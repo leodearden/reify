@@ -17,12 +17,15 @@
 //!
 //! A defined item that is not a structure, or whose kind no stdlib load
 //! declares, fails the whole decode: a load is never dropped for being
-//! unrecognised.
+//! unrecognised. So does a kind the solver path does not honour yet:
+//! [`decode_loads`] takes the [`LoadPath`] it decodes for, and
+//! [`honoured_kind`] is the one statement of which path honours which kind,
+//! naming the live task that owns honouring each refused one.
 
 use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
-    DecodeFailure, InputDecodeError, Target, VariantPayload, closed_set_member,
+    DecodeFailure, HonourOwner, InputDecodeError, Target, VariantPayload, closed_set_member,
     decode_optional_target, read_direction, required_direction, required_field,
     required_variant_and_payload, spellings_of, structure_fields,
 };
@@ -53,6 +56,51 @@ const LOAD_KINDS: [(&str, LoadKind); 5] = [
     ("TractionLoad", LoadKind::Traction),
     ("BodyForce", LoadKind::BodyForce),
 ];
+
+/// The solver path a `loads` list is decoded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadPath {
+    /// The elastic solve on its synthetic box.
+    ElasticBox,
+    /// The elastic solve on a realized mesh.
+    ElasticRealized,
+    /// The buckling solve's column.
+    BucklingColumn,
+}
+
+impl LoadPath {
+    /// The path, as a refusal names it.
+    fn on(self) -> &'static str {
+        match self {
+            Self::ElasticBox => "the elastic synthetic box",
+            Self::ElasticRealized => "a realized mesh",
+            Self::BucklingColumn => "the buckling column",
+        }
+    }
+}
+
+/// A load kind a solver path applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppliedKind {
+    Point,
+    Pressure,
+    Gravity,
+}
+
+/// Applying TractionLoad and BodyForce on every solver path is owned by #5800.
+const TRACTION_AND_BODY_FORCE_OWNER: u32 = 5800;
+
+/// Which load kinds each solver path honours: a kind `path` does not honour
+/// yet is refused, naming the live task that owns honouring it there.
+fn honoured_kind(path: LoadPath, kind: LoadKind) -> Result<AppliedKind, HonourOwner> {
+    let owned_by = |task| Err(HonourOwner { on: path.on(), task });
+    match (kind, path) {
+        (LoadKind::Point, _) => Ok(AppliedKind::Point),
+        (LoadKind::Pressure, _) => Ok(AppliedKind::Pressure),
+        (LoadKind::Gravity, _) => Ok(AppliedKind::Gravity),
+        (LoadKind::Traction | LoadKind::BodyForce, _) => owned_by(TRACTION_AND_BODY_FORCE_OWNER),
+    }
+}
 
 /// One declared load.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,8 +157,12 @@ const PRESSURE_DIRECTIONS: [(&str, PressureDirectionDecoder); 2] =
 const PRESSURE_DIRECTION_NAMES: [&str; PRESSURE_DIRECTIONS.len()] =
     spellings_of(&PRESSURE_DIRECTIONS);
 
-/// The positional `loads` input, one [`LoadSpec`] per decoded item in order.
-pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeError> {
+/// The positional `loads` input as `path` reads it, one [`LoadSpec`] per
+/// decoded item in order.
+pub(crate) fn decode_loads(
+    value: &Value,
+    path: LoadPath,
+) -> Result<Vec<LoadSpec>, InputDecodeError> {
     let items = match value {
         Value::List(items) => items,
         Value::Undef => {
@@ -131,22 +183,24 @@ pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeEr
     };
     items
         .iter()
-        .map(decode_load)
+        .map(|item| decode_load(item, path))
         .filter(|load| !matches!(load, Err(err) if err.is_unresolved()))
         .collect()
 }
 
-/// One item: an `Undef` item, or one with an unresolved position, is
-/// `Unresolved`.
-fn decode_load(item: &Value) -> Result<LoadSpec, InputDecodeError> {
+/// One item, as `path` reads it: an `Undef` item, or one with an unresolved
+/// position, is `Unresolved`. A kind `path` refuses is refused before any of
+/// its fields is read.
+fn decode_load(item: &Value, path: LoadPath) -> Result<LoadSpec, InputDecodeError> {
     let data = structure_fields(item, LOAD)?;
-    Ok(match load_kind(&data.type_name)? {
-        LoadKind::Point => LoadSpec::Point(PointLoadSpec {
+    let kind = load_kind(&data.type_name)?;
+    Ok(match honoured_kind(path, kind) {
+        Ok(AppliedKind::Point) => LoadSpec::Point(PointLoadSpec {
             force: required_field(data, POINT_LOAD, "force", &force_spec())?,
             direction: required_direction(data, POINT_LOAD, "direction")?,
             target: point_load_target(data)?,
         }),
-        LoadKind::Pressure => LoadSpec::Pressure(PressureLoadSpec {
+        Ok(AppliedKind::Pressure) => LoadSpec::Pressure(PressureLoadSpec {
             magnitude: required_field(data, PRESSURE_LOAD, "magnitude", &pressure_spec())?,
             face: resolved_or_unresolved(
                 decode_optional_target(data, PRESSURE_LOAD, "face")?,
@@ -155,13 +209,11 @@ fn decode_load(item: &Value) -> Result<LoadSpec, InputDecodeError> {
             )?,
             direction: pressure_direction(data)?,
         }),
-        LoadKind::Gravity => LoadSpec::Gravity(GravitySpec {
+        Ok(AppliedKind::Gravity) => LoadSpec::Gravity(GravitySpec {
             magnitude: required_field(data, GRAVITY, "magnitude", &acceleration_spec())?,
             direction: required_direction(data, GRAVITY, "direction")?,
         }),
-        LoadKind::Traction | LoadKind::BodyForce => {
-            return Err(unsupported_kind(&data.type_name));
-        }
+        Err(owner) => return Err(unsupported_kind(&data.type_name, Some(owner))),
     })
 }
 
@@ -172,15 +224,16 @@ fn load_kind(type_name: &str) -> Result<LoadKind, InputDecodeError> {
         .iter()
         .find(|(spelling, _)| *spelling == type_name)
         .map(|(_, kind)| *kind)
-        .ok_or_else(|| unsupported_kind(type_name))
+        .ok_or_else(|| unsupported_kind(type_name, None))
 }
 
-fn unsupported_kind(type_name: &str) -> InputDecodeError {
+fn unsupported_kind(type_name: &str, owner: Option<HonourOwner>) -> InputDecodeError {
     InputDecodeError::new(
         LOAD,
         None,
         DecodeFailure::UnsupportedKind {
             kind: type_name.to_string(),
+            owner,
         },
     )
 }

@@ -93,8 +93,8 @@ use reify_solver_elastic::{
 };
 
 use super::stdlib_inputs::{
-    BucklingMode, BucklingOptions, DecodeStdlibInput, InputDecodeError, LoadSpec, decode_loads,
-    read_positional,
+    BucklingMode, BucklingOptions, DecodeStdlibInput, InputDecodeError, LoadPath, LoadSpec,
+    decode_loads, read_positional,
 };
 use crate::arg_acceptance::length_spec;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -667,7 +667,7 @@ fn read_buckling_inputs(value_inputs: &[Value]) -> Result<BucklingInputs, InputD
 /// Sum the `force` of every `PointLoad` the `loads` list decodes to; other
 /// load kinds do not contribute. Falls back to 1.0 N when the total is zero.
 fn total_point_load(val: &Value) -> Result<f64, InputDecodeError> {
-    let total: f64 = decode_loads(val)?
+    let total: f64 = decode_loads(val, LoadPath::BucklingColumn)?
         .iter()
         .map(|load| match load {
             LoadSpec::Point(point) => point.force,

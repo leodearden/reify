@@ -231,9 +231,9 @@ use super::fea_diagnostics::fea_diagnostic_to_core;
 use super::fea_loads::material_density;
 use super::stdlib_inputs::{
     AdaptiveParams, ComponentRead, DecodeFailure, DecodeStdlibInput, ElasticOptions,
-    ExecutionParams, GravitySpec, InputDecodeError, LoadSpec, PointLoadSpec, PressureDirection,
-    PressureLoadSpec, ShellRouteParams, SupportSpec, Target, decode_loads, decode_supports,
-    read_component, read_positional, required_field, support_structure_name,
+    ExecutionParams, GravitySpec, InputDecodeError, LoadPath, LoadSpec, PointLoadSpec,
+    PressureDirection, PressureLoadSpec, ShellRouteParams, SupportSpec, Target, decode_loads,
+    decode_supports, read_component, read_positional, required_field, support_structure_name,
 };
 use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
@@ -537,8 +537,8 @@ pub fn solve_elastic_static_trampoline(
     // copy-paste mistake.
     //
     // Scope: this gates value_inputs[0..=5] — material, the three lengths,
-    // loads (`decode_loads`: a missing or malformed field, or a TractionLoad /
-    // BodyForce, is a coded Failed) and supports (`decode_supports`: an unknown support kind, a
+    // loads (`decode_loads`: a missing or malformed field, or a load kind the
+    // solve does not honour, is a coded Failed) and supports (`decode_supports`: an unknown support kind, a
     // missing or malformed target is a coded Failed, PRD
     // `trampoline-decode-and-result-build.md` D1; an Undef target is a
     // support the cantilever does not realize, reported by the
@@ -589,7 +589,8 @@ pub fn solve_elastic_static_trampoline(
         material_density(&value_inputs[0])
             .map_err(|r| InputDecodeError::refused("ElasticMaterial", r))
     );
-    let loads: &[LoadSpec] = &gate_or_fail!(decode_loads(&value_inputs[4]));
+    let loads: &[LoadSpec] =
+        &gate_or_fail!(decode_loads(&value_inputs[4], LoadPath::ElasticBox));
     let ExtractedLoads {
         tip_force,
         pressures,
@@ -5222,7 +5223,7 @@ mod tests {
     }
 
     fn decoded_loads(loads: &Value) -> Vec<LoadSpec> {
-        decode_loads(loads).expect("these loads decode")
+        decode_loads(loads, LoadPath::ElasticBox).expect("these loads decode")
     }
 
     /// The trampoline's load step on a raw `loads` input: the decode gate,
@@ -5230,7 +5231,7 @@ mod tests {
     /// `stdlib_inputs::loads`' contract, pinned there; the tests here pin what
     /// the collection does with the decoded loads.
     fn decode_and_collect_loads(loads: &Value, density: f64) -> Result<ExtractedLoads, InputDecodeError> {
-        Ok(collect_loads(&decode_loads(loads)?, density))
+        Ok(collect_loads(&decode_loads(loads, LoadPath::ElasticBox)?, density))
     }
 
     // ── task 4091: realized-VolumeMesh consumption test scaffolding ───────────

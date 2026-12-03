@@ -35,7 +35,8 @@ pub(crate) use elastic_options::{
 };
 pub(crate) use fdm::{AsPrintedOptions, FdmProcess};
 pub(crate) use loads::{
-    GravitySpec, LoadSpec, PointLoadSpec, PressureDirection, PressureLoadSpec, decode_loads,
+    GravitySpec, LoadPath, LoadSpec, PointLoadSpec, PressureDirection, PressureLoadSpec,
+    decode_loads,
 };
 pub(crate) use supports::{SupportSpec, decode_supports, support_structure_name};
 pub(crate) use target::{Target, decode_optional_target, decode_target};
@@ -103,14 +104,27 @@ pub(crate) enum DecodeFailure {
     /// Any present value the position's `ArgSpec` refuses, a wrong dimension
     /// or not a number at all; the rejection names its own path.
     Rejected(FieldRejection),
-    /// A structure whose kind the trampoline does not support.
-    UnsupportedKind { kind: String },
+    /// A structure whose kind the decoding solver path does not honour:
+    /// `owner` names the live task that owns honouring it there, and is
+    /// `None` for a kind no task will honour (a user-defined one).
+    UnsupportedKind {
+        kind: String,
+        owner: Option<HonourOwner>,
+    },
     /// A string- or kind-typed position holding a value outside its closed
     /// set: never a fallthrough to a default variant (C1 inv 4).
     UnknownVariant {
         got: String,
         supported: &'static [&'static str],
     },
+}
+
+/// Who honours a refused kind later: `task`, the live task that owns
+/// honouring it on `on`, the solver path that cannot honour it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HonourOwner {
+    pub on: &'static str,
+    pub task: u32,
 }
 
 impl InputDecodeError {
@@ -211,7 +225,15 @@ impl std::fmt::Display for InputDecodeError {
                 write!(f, ": expected {expected}, got {got}")
             }
             DecodeFailure::DatumRefused(error) => write!(f, ": {error}"),
-            DecodeFailure::UnsupportedKind { kind } => write!(f, ": unsupported kind '{kind}'"),
+            DecodeFailure::UnsupportedKind { kind, owner } => {
+                write!(f, ": unsupported kind '{kind}'")?;
+                match owner {
+                    Some(HonourOwner { on, task }) => {
+                        write!(f, " on {on}; honouring it there is owned by #{task}")
+                    }
+                    None => Ok(()),
+                }
+            }
             DecodeFailure::UnknownVariant { got, supported } => write!(
                 f,
                 ": unknown variant {got:?}, expected one of {}",
