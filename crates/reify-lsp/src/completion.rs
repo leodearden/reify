@@ -2978,63 +2978,207 @@ type Speed = Length
             .unwrap_or_else(|| panic!("signature has no return type: {signature}"))
     }
 
-    /// The text of a type before its first `<`, trimmed: `List<Int>` -> `List`.
+    /// The head of a type: its text before the first `<`, without the
+    /// dimension digit some spellings carry. `List<Int>` -> `List`, and
+    /// `Orientation<3>`, `Orientation3` and `Orientation` are one head.
     fn type_head(ty: &str) -> &str {
-        ty.split('<').next().unwrap_or(ty).trim()
+        ty.split('<')
+            .next()
+            .unwrap_or(ty)
+            .trim()
+            .trim_end_matches(|ch: char| ch.is_ascii_digit())
+    }
+
+    /// The source of a structure `S` whose cell `r` is `call`, after `setup`.
+    fn call_source(setup: &str, call: &str) -> String {
+        format!("structure def S {{\n    {setup}\n    let r = {call}\n}}\n")
+    }
+
+    /// The compiler's type for the cell `r` of `source`; panics unless `source`
+    /// compiles without errors.
+    fn compiled_result_type(source: &str, call: &str) -> String {
+        let compiled = reify_test_support::compile_source_with_stdlib(source);
+        let errors = reify_test_support::errors_only(&compiled);
+        assert!(
+            errors.is_empty(),
+            "{call} must compile cleanly; got: {errors:?}"
+        );
+        reify_test_support::get_value_cell(&compiled, "r")
+            .cell_type
+            .to_string()
+    }
+
+    /// The kind (`Value::kind_name`) of the value the cell `r` of `source`
+    /// evaluates to; panics when there is no value or it is undef. The kind is
+    /// read rather than `try_infer_type`: an undef value infers as `Bool`, and a
+    /// frame, transform or matrix infers as nothing.
+    fn evaluated_result_kind(source: &str, call: &str) -> &'static str {
+        let ctx = AnalysisContext::new(source, &test_uri());
+        let value = ctx
+            .get_value("S", "r")
+            .unwrap_or_else(|| panic!("{call} must evaluate to a value"));
+        assert!(
+            !value.is_undef(),
+            "{call} must evaluate to a defined value, not undef"
+        );
+        value.kind_name()
     }
 
     /// For each row, the served return type's head must equal the head of the
-    /// compiler's cell type for a real call AND the head of the type that call
-    /// evaluates to. Head means the text before the first `<`, trimmed.
+    /// compiler's cell type for a real call AND the kind of the value that call
+    /// evaluates to. A head is the text before the first `<`, without a
+    /// trailing dimension digit (the compiler's `Frame3` is the served `Frame`).
+    ///
+    /// Rows are the served return types spelled as the compiler and the
+    /// evaluator spell them. A `Real` row is one whose result is literally
+    /// dimensionless, not the `Scalar<Q>` of a dimension-generic row. Rows
+    /// whose short vocabulary differs from theirs are left out: `Point`,
+    /// `Vector` and `Angle`, `Matrix` (the compiler and evaluator say `Tensor`),
+    /// and `Solid` / `Surface` (the compiler says `Geometry`). So are the
+    /// geometry predicates (`is_closed`, ..), which evaluate to undef without
+    /// a geometry kernel.
     #[test]
     fn completion_return_heads_agree_with_the_compiler_and_evaluator() {
+        const COMPLEX: &str = "let z = complex(1.0, 2.0)";
+        const LENGTH: &str = "let x = 1mm";
+        const FRAMES: &str = "let a = frame3_identity()\n    let b = frame3_identity()";
+        const BOUNDS: &str = "let bb = bbox(point3(0mm, 0mm, 0mm), point3(1mm, 2mm, 3mm))";
+        const MATRIX: &str = "let m = matrix([[2.0, 0.0], [0.0, 3.0]])";
+        let rows = [
+            ("eigenvalues", MATRIX, "eigenvalues(m)"),
+            ("mod", "", "mod(7, 3)"),
+            ("determined", LENGTH, "determined(x)"),
+            ("undetermined", LENGTH, "undetermined(x)"),
+            ("constrained", LENGTH, "constrained(x)"),
+            ("partially_determined", LENGTH, "partially_determined(x)"),
+            ("complex", "", "complex(1.0, 2.0)"),
+            ("conjugate", COMPLEX, "conjugate(z)"),
+            ("complex_add", COMPLEX, "complex_add(z, z)"),
+            ("complex_mul", COMPLEX, "complex_mul(z, z)"),
+            ("complex_div", COMPLEX, "complex_div(z, z)"),
+            (
+                "frame3",
+                "",
+                "frame3(point3(0mm, 0mm, 0mm), orient_identity())",
+            ),
+            ("frame3_identity", "", "frame3_identity()"),
+            (
+                "transform3",
+                "",
+                "transform3(orient_identity(), vec3(0mm, 0mm, 0mm))",
+            ),
+            ("transform3_identity", "", "transform3_identity()"),
+            ("frame_to_frame", FRAMES, "frame_to_frame(a, b)"),
+            ("orient_identity", "", "orient_identity()"),
+            (
+                "orient_quaternion",
+                "",
+                "orient_quaternion(1.0, 0.0, 0.0, 0.0)",
+            ),
+            (
+                "orient_euler",
+                "",
+                "orient_euler(EulerConvention.XYZ, 0.1, 0.2, 0.3)",
+            ),
+            (
+                "orient_to_euler",
+                "",
+                "orient_to_euler(orient_identity(), EulerConvention.XYZ)",
+            ),
+            (
+                "orient_basis",
+                "",
+                "orient_basis(dir(1.0, 0.0, 0.0), dir(0.0, 1.0, 0.0), dir(0.0, 0.0, 1.0))",
+            ),
+            (
+                "orient_axis_angle",
+                "",
+                "orient_axis_angle(dir(0.0, 0.0, 1.0), 90deg)",
+            ),
+            (
+                "orient_look_at",
+                "",
+                "orient_look_at(dir(1.0, 0.0, 0.0), dir(0.0, 0.0, 1.0))",
+            ),
+            ("dir", "", "dir(1.0, 0.0, 0.0)"),
+            (
+                "bbox",
+                "",
+                "bbox(point3(0mm, 0mm, 0mm), point3(1mm, 2mm, 3mm))",
+            ),
+            ("bbox_size", BOUNDS, "bbox_size(bb)"),
+            ("bbox_center", BOUNDS, "bbox_center(bb)"),
+            ("determinant", MATRIX, "determinant(m)"),
+            ("trace", MATRIX, "trace(m)"),
+            ("complex_magnitude", COMPLEX, "complex_magnitude(z)"),
+            ("sin", "", "sin(30deg)"),
+            ("cos", "", "cos(30deg)"),
+            ("tan", "", "tan(30deg)"),
+            ("sinh", "", "sinh(0.5)"),
+            ("cosh", "", "cosh(0.5)"),
+            ("tanh", "", "tanh(0.5)"),
+            ("exp", "", "exp(1.0)"),
+            ("log", "", "log(2.0)"),
+            ("log10", "", "log10(100.0)"),
+        ];
         let items = compute_completions(
             reify_test_support::bracket_source(),
             &test_uri(),
             Position::new(1, 0),
         );
-        let rows = [
-            (
-                "eigenvalues",
-                "let m = matrix([[2.0, 0.0], [0.0, 3.0]])",
-                "eigenvalues(m)",
-            ),
-            ("mod", "", "mod(7, 3)"),
-        ];
 
         for (name, setup, call) in rows {
             let signature = served_signature(&items, name);
             let served_head = type_head(served_return(&signature));
+            let source = call_source(setup, call);
 
-            let source = format!("structure def S {{\n    {setup}\n    let r = {call}\n}}\n");
-            let compiled = reify_test_support::compile_source_with_stdlib(&source);
-            let errors = reify_test_support::errors_only(&compiled);
-            assert!(
-                errors.is_empty(),
-                "{call} must compile cleanly; got: {errors:?}"
-            );
-            let compiler_type = reify_test_support::get_value_cell(&compiled, "r")
-                .cell_type
-                .to_string();
+            let compiler_type = compiled_result_type(&source, call);
+            let evaluated_kind = evaluated_result_kind(&source, call);
 
-            let ctx = AnalysisContext::new(&source, &test_uri());
-            let evaluated_type = ctx
-                .get_value("S", "r")
-                .and_then(|value| value.try_infer_type())
-                .map(|ty| ty.to_string())
-                .unwrap_or_else(|| panic!("{call} must evaluate to a typed value, not undef"));
-
-            let compiler_head = type_head(&compiler_type);
-            let evaluated_head = type_head(&evaluated_type);
             assert_eq!(
-                served_head, compiler_head,
+                served_head,
+                type_head(&compiler_type),
                 "{name}: the served signature `{signature}` must return the head of the \
                  compiler type `{compiler_type}` for `{call}`"
             );
             assert_eq!(
-                served_head, evaluated_head,
-                "{name}: the served signature `{signature}` must return the head of the \
-                 evaluated type `{evaluated_type}` for `{call}`"
+                served_head, evaluated_kind,
+                "{name}: the served signature `{signature}` must return the kind of the \
+                 value `{call}` evaluates to, `{evaluated_kind}`"
+            );
+        }
+    }
+
+    /// For each row, the served return type's head must equal the kind of the
+    /// value a real call evaluates to, and the call must compile cleanly.
+    ///
+    /// These are the rows the compiler cannot witness: it types `floor(2.5)`
+    /// as `Real`, not the `Int` it evaluates to.
+    #[test]
+    fn completion_return_heads_agree_with_the_evaluator() {
+        let rows = [
+            ("floor", "", "floor(2.5)"),
+            ("ceil", "", "ceil(2.5)"),
+            ("round", "", "round(2.5)"),
+        ];
+        let items = compute_completions(
+            reify_test_support::bracket_source(),
+            &test_uri(),
+            Position::new(1, 0),
+        );
+
+        for (name, setup, call) in rows {
+            let signature = served_signature(&items, name);
+            let source = call_source(setup, call);
+
+            compiled_result_type(&source, call);
+            let evaluated_kind = evaluated_result_kind(&source, call);
+
+            assert_eq!(
+                type_head(served_return(&signature)),
+                evaluated_kind,
+                "{name}: the served signature `{signature}` must return the kind of the \
+                 value `{call}` evaluates to, `{evaluated_kind}`"
             );
         }
     }
