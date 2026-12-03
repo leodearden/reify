@@ -32,7 +32,6 @@ pub(crate) const DRILLING_PENALTY_SCALE: f64 = 0.01;
 /// `dn` are the constant shape gradients in the facet frame, `area` the facet
 /// area and `thickness` the section thickness. The integrals are exact:
 /// `∫NᵢNⱼ dA = A(1+δᵢⱼ)/12` and `∫Nᵢ dA = A/3`.
-#[allow(clippy::needless_range_loop)]
 pub(crate) fn accumulate_drilling_k(
     k_loc: &mut [[f64; N_DOFS]; N_DOFS],
     dn: &[[f64; 2]; N_NODES],
@@ -45,9 +44,9 @@ pub(crate) fn accumulate_drilling_k(
 
     // ω = b · u over the in-plane DOFs.
     let mut b = [0.0_f64; N_DOFS];
-    for i in 0..N_NODES {
-        b[N_DOFS_PER_NODE * i + IN_PLANE[0]] = -0.5 * dn[i][1];
-        b[N_DOFS_PER_NODE * i + IN_PLANE[1]] = 0.5 * dn[i][0];
+    for (node, grad) in dn.iter().enumerate() {
+        b[N_DOFS_PER_NODE * node + IN_PLANE[0]] = -0.5 * grad[1];
+        b[N_DOFS_PER_NODE * node + IN_PLANE[1]] = 0.5 * grad[0];
     }
     let in_plane_dofs =
         (0..N_NODES).flat_map(|node| IN_PLANE.map(|offset| N_DOFS_PER_NODE * node + offset));
@@ -91,9 +90,9 @@ mod tests {
         let two_a = (xy[1][0] - xy[0][0]) * (xy[2][1] - xy[0][1])
             - (xy[2][0] - xy[0][0]) * (xy[1][1] - xy[0][1]);
         let mut dn = [[0.0_f64; 2]; 3];
-        for i in 0..3 {
+        for (i, grad) in dn.iter_mut().enumerate() {
             let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-            dn[i] = [(xy[j][1] - xy[k][1]) / two_a, (xy[k][0] - xy[j][0]) / two_a];
+            *grad = [(xy[j][1] - xy[k][1]) / two_a, (xy[k][0] - xy[j][0]) / two_a];
         }
         (dn, 0.5 * two_a)
     }
@@ -174,9 +173,9 @@ mod tests {
         for node in 0..N_NODES {
             for offset in [2, 3, 4] {
                 let dof = N_DOFS_PER_NODE * node + offset;
-                for other in 0..N_DOFS {
+                for (other, row) in k.iter().enumerate() {
                     assert_eq!(k[dof][other], 0.0, "K[{dof}][{other}] must be 0.0");
-                    assert_eq!(k[other][dof], 0.0, "K[{other}][{dof}] must be 0.0");
+                    assert_eq!(row[dof], 0.0, "K[{other}][{dof}] must be 0.0");
                 }
             }
         }
@@ -223,13 +222,12 @@ mod tests {
     fn drilling_matrix_is_symmetric() {
         let k = drilling_k(&GENERIC_TRI);
         let tol = 1e-15 * k_max(&k);
-        for i in 0..N_DOFS {
-            for j in 0..N_DOFS {
+        for (i, row) in k.iter().enumerate() {
+            for (j, &k_ij) in row.iter().enumerate() {
+                let k_ji = k[j][i];
                 assert!(
-                    (k[i][j] - k[j][i]).abs() <= tol,
-                    "K[{i}][{j}] = {} vs K[{j}][{i}] = {}",
-                    k[i][j],
-                    k[j][i]
+                    (k_ij - k_ji).abs() <= tol,
+                    "K[{i}][{j}] = {k_ij} vs K[{j}][{i}] = {k_ji}"
                 );
             }
         }

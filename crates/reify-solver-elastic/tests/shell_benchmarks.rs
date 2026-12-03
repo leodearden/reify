@@ -1124,7 +1124,7 @@ fn twisted_beam_benchmark(nz: usize, ny: usize) -> CurvedShellBenchmark {
     use std::f64::consts::FRAC_PI_2;
     const L: f64 = 12.0;
     assert!(
-        ny % 2 == 0,
+        ny.is_multiple_of(2),
         "twisted_beam_benchmark({nz}, {ny}): ny must be even for a tip-centroid node"
     );
     let (nodes, connectivity) = twisted_beam_mesh(nz, ny);
