@@ -746,6 +746,62 @@ mod tests {
         assert_eq!(wps[0].x, 10.0, "G1 X10");
         assert_eq!(wps[1].x, 20.0, "G1 X20");
     }
+
+    // ── Extrusion mode: M82/M83 select how E words resolve to absolute E ──
+
+    /// Lower a Marlin source and return each segment's waypoint `e` values
+    /// (native mm), asserting a clean parse.
+    fn waypoint_e_per_segment(src: &str) -> Vec<Vec<f64>> {
+        let result = lower_gcode(src, GcodeImportDialect::Marlin);
+        assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
+        result
+            .segments
+            .iter()
+            .map(|segment| segment.waypoints.iter().map(|wp| wp.e).collect())
+            .collect()
+    }
+
+    /// Under `M83` each E word is a per-move delta; the published waypoint `e`
+    /// is the accumulated absolute extruder position. A move with no E word
+    /// adds nothing. `M83` precedes every move, so its split emits no segment.
+    #[test]
+    fn m83_relative_e_words_accumulate_into_absolute_waypoint_e() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E1\nG1 X20 E2\nG1 X30\nG1 X40 E0.5");
+        assert_eq!(e, vec![vec![1.0, 3.0, 3.0, 3.5]]);
+    }
+
+    /// `M82` switches back to absolute E words, taken verbatim. Both mode
+    /// codes still split the motion run.
+    #[test]
+    fn m82_restores_absolute_e_after_m83() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E1\nG1 X20 E2\nM82\nG1 X30 E10\nG1 X40 E12");
+        assert_eq!(e, vec![vec![1.0, 3.0], vec![10.0, 12.0]]);
+    }
+
+    /// `G92 E` rebases the absolute extruder position in either mode; later
+    /// relative E words accumulate from the rebased value.
+    #[test]
+    fn g92_e_rebases_the_relative_e_accumulator() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E2\nG92 E5\nG1 X20 E1");
+        assert_eq!(e, vec![vec![2.0, 6.0]]);
+    }
+
+    /// A `G2`/`G3` arc resolves its E word through the same path as a linear
+    /// move, so relative E accumulates across a mixed linear/arc run.
+    #[test]
+    fn m83_arc_e_word_accumulates_like_a_linear_move() {
+        let e = waypoint_e_per_segment("M83\nG1 X0 Y0 E1\nG2 X10 Y0 I5 J0 E2");
+        assert_eq!(e, vec![vec![1.0, 3.0]]);
+    }
+
+    /// Without `M82`/`M83` the extruder is in absolute mode (the Marlin and
+    /// Klipper power-on default): E words are taken verbatim.
+    #[test]
+    fn absolute_e_is_the_default_without_m82_or_m83() {
+        let e = waypoint_e_per_segment("G1 X10 E1\nG1 X20 E2");
+        assert_eq!(e, vec![vec![1.0, 2.0]]);
+    }
+
     // ── Unit-regime contract: the DSL-visible payload is SI and dimensioned ──
 
     /// Build a `MarlinDialect` dialect value as the eval path receives it: a
