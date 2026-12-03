@@ -495,6 +495,43 @@ mod read_family_tests {
     }
 
     #[test]
+    fn a_present_non_finite_motion_argument_is_invalid_not_the_default() {
+        let nested_nan = Value::Option(Some(Box::new(Value::angle(f64::NAN))));
+        let cases: [(&str, Result<Option<f64>, InputFault>); 6] = [
+            (
+                "NaN angle neutral",
+                neutral(Some(&Value::angle(f64::NAN)), &RangeKind::Angle).map(Some),
+            ),
+            (
+                "bare infinite neutral on the angle path",
+                neutral(Some(&Value::Real(f64::INFINITY)), &RangeKind::Angle).map(Some),
+            ),
+            (
+                "NaN length neutral",
+                neutral(Some(&Value::length(f64::NAN)), &RangeKind::Length).map(Some),
+            ),
+            (
+                "infinite angle declared_range",
+                declared_range(Some(&Value::angle(f64::INFINITY)), &RangeKind::Angle),
+            ),
+            (
+                "negative-infinite length declared_range",
+                declared_range(Some(&Value::length(f64::NEG_INFINITY)), &RangeKind::Length),
+            ),
+            (
+                "nested Some(NaN angle) neutral",
+                neutral(Some(&nested_nan), &RangeKind::Angle).map(Some),
+            ),
+        ];
+        for (case, read) in cases {
+            assert!(
+                matches!(read, Err(InputFault::Invalid)),
+                "{case}: expected Invalid, got {read:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_bare_neutral_is_radians_for_an_angle_but_refused_for_a_length() {
         assert_eq!(neutral(Some(&Value::Real(0.1)), &RangeKind::Angle).unwrap(), 0.1);
         assert_eq!(rejected_path(neutral(Some(&Value::Real(0.001)), &RangeKind::Length)), "neutral");
