@@ -25,9 +25,7 @@ source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== GUI typecheck runs on the verify.sh test side (Fix 1) ==="
 
-# --scope all forces the full plan. Each RAW dump is captured and certified
-# complete by plan_capture_lib.sh's capture_print_plan, then reduced to its
-# command lines (env comment lines dropped).
+# --scope all forces the full plan.
 TEST_PLAN_FULL=""
 LINT_PLAN_FULL=""
 ALL_PLAN_FULL=""

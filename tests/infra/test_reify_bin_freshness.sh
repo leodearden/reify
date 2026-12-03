@@ -486,8 +486,6 @@ assert "resolve_trusted_reify_bin: both bins present+fresh → resolves release 
 #           merge-tier plan (DF_VERIFY_ROLE=merge — see the file-header note
 #           above on why this oracle, not the plain --include-infra one, is
 #           used post-task-5125). Hermetic: --print-plan never runs cargo.
-#           The RAW dump is captured and certified complete by
-#           plan_capture_lib.sh's capture_print_plan.
 # ==============================================================================
 echo ""
 echo "--- Check 18: verify.sh merge-tier plan orders the reify-cli pre-build + stamp before run_all.sh ---"

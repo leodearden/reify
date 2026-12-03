@@ -41,10 +41,7 @@ source "$SCRIPT_DIR/plan_capture_lib.sh"
 echo "=== verify.sh compile-gate wiring tests (task 4618) ==="
 
 # ---------------------------------------------------------------------------
-# Capture plans (hermetic: --print-plan, no cargo/npm execution). Each RAW dump
-# is captured and certified complete by plan_capture_lib.sh's
-# capture_print_plan, then reduced to its command lines with
-# plan_strip_comments.
+# Capture plans (hermetic: --print-plan, no cargo/npm execution)
 # ---------------------------------------------------------------------------
 PLAN_LINT_FULL=""
 PLAN_TC_FULL=""

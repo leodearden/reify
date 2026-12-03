@@ -26,9 +26,7 @@ source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== verify.sh fail-fast ordering tests (task 4448) ==="
 
-# Capture plan outputs. Each RAW dump is captured and certified complete by
-# plan_capture_lib.sh's capture_print_plan, then reduced to its command lines
-# with plan_strip_comments.
+# Capture plan outputs.
 # DF_VERIFY_ROLE=merge test --scope all defaults to --profile both (both debug + release passes).
 MERGE_TEST_PLAN_FULL=""
 ALL_PLAN_FULL=""

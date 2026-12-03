@@ -12,11 +12,10 @@
 #   (B) KNOB-NAME / VALUE CROSS-CHECK -- always runs (bash grep, no python needed):
 #       `sequential_lint_first: true` and `concurrent_verify: false` are both cited
 #       verbatim in the yaml, and lint_command routes through `./scripts/verify.sh lint`.
-#   (C) STRICT-SUPERSET CROSS-CHECK -- verify.sh's own --print-plan oracle (captured
-#       and certified by plan_capture_lib.sh's capture_print_plan) proves the `--scope
-#       all` lint plan still emits the full-workspace strict-clippy invocation. A pure
-#       yaml grep of lint_command's string cannot catch a regression that narrows clippy
-#       below --workspace or drops -D warnings inside verify.sh; this cross-check can.
+#   (C) STRICT-SUPERSET CROSS-CHECK -- verify.sh's own --print-plan oracle proves the
+#       `--scope all` lint plan still emits the full-workspace strict-clippy invocation.
+#       A pure yaml grep of lint_command's string cannot catch a regression that narrows
+#       clippy below --workspace or drops -D warnings inside verify.sh; this cross-check can.
 #
 # (A) is SKIPPED if python3 + PyYAML are unavailable (mirrors the SKIP idiom used by
 #     test_cpu_governance_config.sh / test_cargo_incremental_lane_decision.sh:25).
@@ -125,9 +124,7 @@ assert "lint_command routes through './scripts/verify.sh lint'" \
 # ---------------------------------------------------------------------------
 echo "--- (C) lint_command strict-superset cross-check (verify.sh --print-plan oracle) ---"
 
-# --scope all forces the full plan. The RAW dump is captured and certified
-# complete by plan_capture_lib.sh's capture_print_plan, then reduced to its
-# command lines with plan_strip_comments.
+# --scope all forces the full plan.
 LINT_PLAN_FULL=""
 capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
     bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --print-plan || true

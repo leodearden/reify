@@ -159,9 +159,7 @@ assert "grep-derived release_sensitive_set EXCLUDES reify-mesh-morph (A5 exit gu
 # ---------------------------------------------------------------------------
 # Plan-shape assertions (Tests 4-7) — task 4451 folded contract
 # Source of truth: scripts/verify.sh --print-plan (the oracle the orchestrator
-# calls). --profile both --scope all forces the full plan. The RAW dump is
-# captured and certified complete by plan_capture_lib.sh's capture_print_plan,
-# then reduced to its command lines with plan_strip_comments (env lines dropped).
+# calls). --profile both --scope all forces the full plan.
 #
 # Folded contract (task 4451):
 #   - NO cargo-test-occt-gated.sh invocation in the plan

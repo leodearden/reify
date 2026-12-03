@@ -661,10 +661,8 @@ assert "P2: the remediation block is emitted EXACTLY ONCE per run, not once per 
 # ===========================================================================
 # Section O: plan-shape — verify.sh emits the gate EARLY under RUN_RUST=1, among
 # the cheap fail-fast poles before check-manifold-deps.sh / psi-gate / run_all.sh.
-# Hermetic --print-plan oracle, each RAW dump captured and certified complete by
-# plan_capture_lib.sh's capture_print_plan, + `grep -n` relative-index technique
-# (mirrors test_infra_classification_manifest_gate.sh section (e); never runs
-# cargo/npm).
+# Hermetic --print-plan oracle + `grep -n` relative-index technique (mirrors
+# test_infra_classification_manifest_gate.sh section (e); never runs cargo/npm).
 #
 # Two plan captures: the role=task `all --scope all` plan carries the psi-gate
 # and check-manifold-deps.sh poles but NOT run_all.sh (the wholesale pool suite

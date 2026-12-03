@@ -21,9 +21,7 @@ PKG="$REPO_ROOT/gui/package.json"
 # the typecheck invocation is asserted against verify.sh --print-plan (the
 # single source), not the hook/orchestrator literals. These assertions are
 # invariant across the hook/orchestrator flip — they reference only verify.sh.
-# --scope all forces the full plan. Each RAW dump is captured and certified
-# complete by plan_capture_lib.sh's capture_print_plan, then reduced to its
-# command lines.
+# --scope all forces the full plan.
 LINT_PLAN_FULL=""
 TEST_PLAN_FULL=""
 capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \

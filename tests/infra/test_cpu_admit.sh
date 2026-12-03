@@ -1048,9 +1048,7 @@ assert "W2: verify-pipeline-guard.sh classifies cpu-admit.sh as load-bearing (ex
     bash "$REPO_ROOT/scripts/verify-pipeline-guard.sh" requires-full-gate scripts/cpu-admit.sh
 
 # W3: plan shape regression — all --scope all --print-plan still emits both
-# verify.sh psi-gate and verify.sh compile-gate lines (role-invariant). The RAW
-# dump is captured and certified complete by plan_capture_lib.sh's
-# capture_print_plan.
+# verify.sh psi-gate and verify.sh compile-gate lines (role-invariant)
 _PLAN_W3_FULL=""
 capture_print_plan _PLAN_W3_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
     bash "$VERIFY" all --scope all --print-plan 2>/dev/null || true

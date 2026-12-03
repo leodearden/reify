@@ -22,8 +22,6 @@ source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== typecheck gate compiles integration tests (--tests flag) ==="
 
-# Capture the typecheck plan RAW, certify it complete with plan_capture_lib.sh's
-# capture_print_plan, then reduce it to its command lines.
 # --scope all forces the full plan regardless of changed-file scope.
 TYPECHECK_PLAN_FULL=""
 capture_print_plan TYPECHECK_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \

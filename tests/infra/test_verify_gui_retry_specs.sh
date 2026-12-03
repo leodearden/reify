@@ -24,8 +24,7 @@
 # Oracle: verify.sh --print-plan (hermetic — never runs cargo/npm; the gui
 # block has no PRINT_PLAN special-casing, so it reads REIFY_GUI_RETRY_SPECS
 # identically in print and execute modes, and the emitted plan line directly
-# encodes the forwarding mechanism). Each plan is captured with
-# plan_capture_lib.sh's capture_print_plan and certified complete, as in
+# encodes the forwarding mechanism). Capture/assert idiom mirrors
 # test_verify_failfast_order.sh's top-of-file captures.
 #
 # OUT OF SCOPE (owned by sibling leaves; not asserted here): the honest
@@ -46,9 +45,7 @@ source "$SCRIPT_DIR/plan_capture_lib.sh"
 echo "=== verify.sh gui REIFY_GUI_RETRY_SPECS forwarding tests (task 5289) ==="
 
 # Capture four plans that differ ONLY in the REIFY_GUI_RETRY_SPECS environment.
-# Each RAW dump is captured and certified complete by plan_capture_lib.sh's
-# capture_print_plan, then reduced to its command lines with
-# plan_strip_comments. --print-plan is hermetic (no cargo/npm executed).
+# --print-plan is hermetic (no cargo/npm executed).
 RETRY_PLAN_FULL=""
 MULTI_PLAN_FULL=""
 EMPTY_PLAN_FULL=""

@@ -218,12 +218,10 @@ assert "role=background, knob=1: verify.sh exits 0 (plan generation succeeds)" \
     bash -c 'DF_VERIFY_ROLE=background REIFY_GATE_EXCLUDE_HEAVY=1 bash "$1/scripts/verify.sh" test --scope all --print-plan >/dev/null 2>&1' \
     _ "$REPO_ROOT"
 
-# Captured RAW and certified complete by plan_capture_lib.sh's
-# capture_print_plan. Its '|| true' keeps an exhausted capture (verify.sh
-# exiting non-zero, or a plan missing its structural markers) from tripping
-# this script's own `set -euo pipefail`: the failure surfaces instead as the
-# completeness assert below, ahead of the negative checks it would otherwise
-# satisfy vacuously.
+# The '|| true' keeps an exhausted capture (verify.sh exiting non-zero, or a
+# plan missing its structural markers) from tripping this script's own
+# `set -euo pipefail`: the failure surfaces instead as the completeness assert
+# below, ahead of the negative checks it would otherwise satisfy vacuously.
 BACKGROUND_HEAVY_PLAN_FULL=""
 capture_print_plan BACKGROUND_HEAVY_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
     env DF_VERIFY_ROLE=background REIFY_GATE_EXCLUDE_HEAVY=1 \

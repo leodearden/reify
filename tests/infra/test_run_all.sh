@@ -188,10 +188,6 @@ echo "--- Test 5: verify.sh plan wiring — run_all.sh gated to the merge tier -
 # the merge-role plan; (b) is the drift guard confirming it is now ABSENT
 # from the role=task --include-infra plan (moved, not duplicated). Mirrors
 # test_verify_failfast_order.sh Test 6(a)/(e).
-#
-# Each RAW dump is captured and certified complete by plan_capture_lib.sh's
-# capture_print_plan before either check reads it, so (b)'s negation cannot
-# pass on an empty or truncated capture.
 T5_MERGE_TEST_PLAN_FULL=""
 T5_TASK_INFRA_TEST_PLAN_FULL=""
 capture_print_plan T5_MERGE_TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \

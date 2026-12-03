@@ -81,8 +81,7 @@ echo "--- Test 3: if/then/fi guards for npm ci in the verify.sh plan ---"
 # The npm-ci hardening now lives in scripts/verify.sh (called by the orchestrator
 # since task 3766), so assert against verify.sh --print-plan rather than
 # dark-factory-orchestrator.yaml. --include-infra so the infra leaves appear; --scope all for
-# a full, index-independent plan. Each RAW dump is captured and certified complete
-# by plan_capture_lib.sh's capture_print_plan, then reduced to its command lines.
+# a full, index-independent plan.
 TEST_PLAN_FULL=""
 LINT_PLAN_FULL=""
 capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \

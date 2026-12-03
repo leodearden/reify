@@ -19,9 +19,7 @@ echo "=== check_event_inventory.sh wiring tests ==="
 # Since task 3766 the orchestrator runs scripts/verify.sh, so check_event_inventory
 # wiring is asserted against the verify.sh lint plan, not dark-factory-orchestrator.yaml.
 # --include-infra so the lint-side infra leaf appears; --scope all for the full
-# plan. Each RAW dump is captured and certified complete by plan_capture_lib.sh's
-# capture_print_plan, then reduced to its command lines; certification needs the
-# comment markers.
+# plan.
 LINT_PLAN_FULL=""
 TEST_PLAN_FULL=""
 capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \

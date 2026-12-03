@@ -130,9 +130,7 @@ done <<< "$DECLARED_CRATES"
 # ---------------------------------------------------------------------------
 # Tests 4–8: folded-contract plan-shape assertions (task 4451)
 # Source of truth: scripts/verify.sh --print-plan (the oracle the orchestrator
-# calls). --profile both --scope all forces the full plan. The RAW dump is
-# captured and certified complete by plan_capture_lib.sh's capture_print_plan,
-# then reduced to its command lines with plan_strip_comments (env lines dropped).
+# calls). --profile both --scope all forces the full plan.
 #
 # Folded contract: (1) no cargo-test-occt-gated.sh invocation; (2) full-workspace
 # debug pass is `cargo nextest run --workspace` with NO --exclude; (3) release pass

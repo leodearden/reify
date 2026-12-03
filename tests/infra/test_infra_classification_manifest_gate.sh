@@ -140,10 +140,8 @@ assert "gate output NAMES the offending undeclared file ('$_DROPPED')" \
 
 # ---------------------------------------------------------------------------
 # (e) plan-shape: verify.sh emits the gate EARLY, before the expensive poles.
-# Hermetic --print-plan oracle, each RAW dump captured and certified complete by
-# plan_capture_lib.sh's capture_print_plan, + `grep -n` relative-index technique
-# (as in test_verify_failfast_order.sh's top-of-file plan captures; never runs
-# cargo/npm).
+# Hermetic --print-plan oracle + `grep -n` relative-index technique (as in
+# test_verify_failfast_order.sh's top-of-file plan captures; never runs cargo/npm).
 #
 # Two plan captures are needed because the two "expensive pole" anchors live in
 # different tiers: the role=task `all --scope all` plan carries the psi-gate and

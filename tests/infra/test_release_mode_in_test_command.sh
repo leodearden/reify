@@ -23,13 +23,11 @@ echo "=== release-mode test_command tests ==="
 
 # Canonical command lists from verify.sh --print-plan (the oracle the
 # orchestrator calls since task 3766), not dark-factory-orchestrator.yaml directly. --scope
-# all forces the full plan. Each RAW dump is captured and certified complete by
-# plan_capture_lib.sh's capture_print_plan, then reduced to its command lines
-# with plan_strip_comments (env lines dropped). Both
-# runner spellings (cargo test / cargo nextest run) are accepted — under nextest
-# the UNGATED tail drops `-- --test-threads=1` (nextest isolates per test), while
-# the GATED OCCT passes keep it. So Test 3 below pins single-threaded release to
-# the gated pass, where the OCCT serialization actually matters.
+# all forces the full plan. Both runner spellings (cargo test / cargo nextest
+# run) are accepted — under nextest the UNGATED tail drops `-- --test-threads=1`
+# (nextest isolates per test), while the GATED OCCT passes keep it. So Test 3
+# below pins single-threaded release to the gated pass, where the OCCT
+# serialization actually matters.
 #
 # NEXTEST-LESS HOST AUDIT (task 5604): this suite needs NO change. Every grep
 # that names the test pass already uses the `cargo (test|nextest run)`
