@@ -504,6 +504,8 @@ const AGGREGATE_PAYLOAD_LINE = "AGGREGATE INPUT JSON:";
 const AGGREGATE_RELAY_FAILED = "<aggregate-relay-failed>";
 
 function aggregatePrompt(aggregateInput) {
+    const failed = relayFailedVerdict(
+        "failed: exit <exit code>: <stderr VERBATIM>", aggregateInput.leaves.length);
     return `You are the Aggregate step for γ decompose-phase verification.
 
 Your task: run the deterministic aggregation harness over the per-leaf results
@@ -518,23 +520,16 @@ Steps (use your own shell/file tools):
 2. Run: python3 scripts/prd-decompose-verify.py aggregate /tmp/pdv_aggregate.json
    Capture stdout VERBATIM.
 3. On exit 0 or 1, parse the stdout as JSON — it is the batch verdict
-     {disposition, blocks, blocking, summary, leaf_dispositions, leaves_total,
-      leaves_probed, leaves_unenumerated, leaves_not_verified,
-      unenumerated_leaves, not_verified_leaves, malformed_records,
-      fixture_absent_records}
+     {${AGGREGATE_SCHEMA.required.join(", ")}}
    and return that object VERBATIM.  Exit 1 means the batch blocks; its
    stdout is still the answer to relay.  Do NOT recompute, reorder, summarize
    or drop anything: the harness is the adjudicator and you are relaying its
    answer.  disposition is one of ${BATCH_DISPOSITIONS.join(" / ")}, and each
    leaf_dispositions[].disposition one of ${LEAF_DISPOSITIONS.join(" / ")}.
 
-If the command exits with any other code, or stdout is not valid JSON, return:
-  {disposition: "${BATCH_DISPOSITION.BLOCKS}", blocks: true,
-   blocking: ["${AGGREGATE_RELAY_FAILED}"],
-   summary: "γ BLOCKS — the Aggregate relay failed: exit <exit code>: <stderr VERBATIM>",
-   leaf_dispositions: [], leaves_total: ${aggregateInput.leaves.length}, leaves_probed: 0,
-   leaves_unenumerated: 0, leaves_not_verified: 0, unenumerated_leaves: [],
-   not_verified_leaves: [], malformed_records: 0, fixture_absent_records: 0}`;
+If the command exits with any other code, or stdout is not valid JSON, return
+this, with the exit code and stderr filled in:
+  ${JSON.stringify(failed)}`;
 }
 
 // The one fail-closed verdict, shaped as pdv's WorkflowVerdict: the Aggregate

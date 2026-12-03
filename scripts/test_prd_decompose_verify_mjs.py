@@ -1742,6 +1742,24 @@ class TestMjsSchemaParity(unittest.TestCase, _MjsScenarioMixin):
             with self.subTest(phase=phase):
                 self.assertTrue(_states_as_one_list(verdicts, prompt), verdicts)
 
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_the_aggregate_prompt_lists_every_verdict_field(self):
+        [prompt] = self._prompts("aggregate")
+        fields = json.loads(_pdv_print_schema())["aggregate"]["required"]
+        self.assertTrue(_states_as_one_list(fields, prompt), fields)
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_the_aggregate_prompts_fallback_is_a_relay_failed_verdict(self):
+        """The verdict the prompt's last line tells the agent to return when pdv
+        aggregate fails passes the agent's own schema, so it reaches the
+        workflow carrying the exit code and stderr it was written for."""
+        [prompt] = self._prompts("aggregate")
+        fallback = json.loads(prompt.splitlines()[-1])
+        aggregate = json.loads(_pdv_print_schema())["aggregate"]
+        self.assertEqual(schema_errors(fallback, aggregate), [])
+        self.assertEqual(fallback["blocking"], ["<aggregate-relay-failed>"])
+        self.assertEqual(fallback["leaves_total"], 1)
+
 
 # ---------------------------------------------------------------------------
 # task #9772: the operator names α's reify binary through an args envelope
