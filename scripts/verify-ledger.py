@@ -29,6 +29,7 @@ import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from verify_events_lib import read_events  # noqa: E402  (imported after sys.path manipulation)
@@ -958,8 +959,9 @@ def sccache_report(ledger_dir, min_samples):
 
 # ---------------------------------------------------------------------------
 # Phase report: whole-run and per-phase walls of one population (role, action,
-# verdict), grouped by when the run started and bucketed by the D10 rule
-# lifted to the record (the max over its steps' snapshot pairs).
+# verdict), grouped by when the run started (ISO week, or the named window
+# holding it: a scope's cpu.weight is read at spawn) and bucketed by the D10
+# rule lifted to the record (the max over its steps' snapshot pairs).
 # ---------------------------------------------------------------------------
 
 STRATIFY_FIELDS = {"verify-runs": "other_verify_runs", "agent-cargo": "cargo_outside_verifies"}
@@ -979,6 +981,68 @@ def record_stratum(record, field):
 def iso_week(epoch):
     year, week, _ = datetime.fromtimestamp(epoch, timezone.utc).isocalendar()
     return f"{year}-W{week:02d}"
+
+
+def utc_iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+class Window(NamedTuple):
+    """A named half-open span [start, end) of epoch seconds."""
+
+    label: str
+    start: float
+    end: float
+
+    def holds(self, epoch):
+        return self.start <= epoch < self.end
+
+    def __str__(self):
+        return f"{self.label}=[{utc_iso(self.start)}, {utc_iso(self.end)})"
+
+
+def parse_instant(text):
+    """ISO 8601 -> epoch seconds; a naive time is UTC."""
+    moment = datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def parse_window(spec):
+    label, equals, span = spec.partition("=")
+    start, slash, end = span.partition("/")
+    if not (label and equals and slash):
+        raise argparse.ArgumentTypeError(f"{spec!r}: expected LABEL=START/END")
+    try:
+        window = Window(label, parse_instant(start), parse_instant(end))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{spec!r}: {exc}") from None
+    if window.end <= window.start:
+        raise argparse.ArgumentTypeError(f"{spec!r}: END must be after START")
+    return window
+
+
+def window_conflicts(windows):
+    """One message per duplicate label or overlapping pair, in CLI order."""
+    for index, later in enumerate(windows):
+        for earlier in windows[:index]:
+            if later.label == earlier.label:
+                yield f"duplicate window label {later.label!r}"
+            elif later.start < earlier.end and earlier.start < later.end:
+                yield f"window {later} overlaps window {earlier}"
+
+
+def grouping_axis(windows):
+    """(started_at -> group label or None, labels seen -> report order)."""
+    if not windows:
+        return iso_week, sorted
+    labels = [window.label for window in windows]
+
+    def window_label(epoch):
+        return next((window.label for window in windows if window.holds(epoch)), None)
+
+    return window_label, lambda _seen: labels
 
 
 def in_population(record, population):
@@ -1072,13 +1136,15 @@ def summarize_cell(stratum, cell, min_samples):
     }
 
 
-def phase_report(ledger_dir, population, stratify, min_samples):
+def summarize_group(group, strata, min_samples):
+    return {"group": group, "strata": [summarize_cell(k, strata[k], min_samples) for k in sorted(strata)]}
+
+
+def phase_report(ledger_dir, population, stratify, min_samples, windows=()):
     discarded = {}
-    cells = gather_cells(ledger_dir, population, STRATIFY_FIELDS[stratify], iso_week, discarded)
-    groups = [
-        {"group": group, "strata": [summarize_cell(k, cells[group][k], min_samples) for k in sorted(cells[group])]}
-        for group in sorted(cells)
-    ]
+    group_of, order = grouping_axis(windows)
+    cells = gather_cells(ledger_dir, population, STRATIFY_FIELDS[stratify], group_of, discarded)
+    groups = [summarize_group(group, cells.get(group, {}), min_samples) for group in order(cells)]
     return {
         "filter": population,
         "stratify": stratify,
@@ -1158,8 +1224,10 @@ def cmd_sccache_report(args):
 
 
 def cmd_phase_report(args):
+    for conflict in window_conflicts(args.window):
+        args.usage_error(conflict)
     population = {"role": args.role, "action": args.action, "verdict": args.verdict}
-    report = phase_report(args.ledger_dir, population, args.stratify, args.min_samples)
+    report = phase_report(args.ledger_dir, population, args.stratify, args.min_samples, args.window)
     sys.stdout.write(json.dumps(report, indent=2) + "\n")
 
 
@@ -1221,7 +1289,11 @@ def build_parser():
     phases.add_argument("--verdict", default="pass")
     phases.add_argument("--stratify", choices=tuple(STRATIFY_FIELDS), default="verify-runs")
     phases.add_argument("--min-samples", type=int, default=10)
-    phases.set_defaults(func=cmd_phase_report)
+    phases.add_argument(
+        "--window", type=parse_window, action="append", default=[], metavar="LABEL=START/END",
+        help="group by this half-open window of started_at instead of ISO week (repeatable; naive times are UTC)",
+    )
+    phases.set_defaults(func=cmd_phase_report, usage_error=phases.error)
 
     seed = sub.add_parser("seed-stamp", help="atomically (re)write <lane_dir>.seed-stamp.json after a seed")
     seed.add_argument("--lane-dir", required=True)
