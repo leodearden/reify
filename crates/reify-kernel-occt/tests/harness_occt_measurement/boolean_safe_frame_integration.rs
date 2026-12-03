@@ -1,8 +1,8 @@
 //! Booleans of semi-infinite prisms whose direction has a negative component (#9654).
 //!
-//! OCCT 7.8.1's `BndLib::Add(gp_Lin)` bounds a semi-infinite line as if it pointed
-//! along +axis whatever its sign, so a `-Z` prism's seam edges get a bounding box on
-//! the wrong side of their base and the boolean silently prunes real interferences:
+//! OCCT 7.8.1's `BndLib::Add(gp_Lin)` bounds a semi-infinite line as if its direction
+//! had no negative component, so a `-Z` prism's seam edges get a bounding box on the
+//! wrong side of their base and the boolean silently prunes real interferences:
 //! a clip returned 0 volume and a bore removed nothing. Every expected value here is
 //! analytic: a 3mm disk swept through a 40mm box encloses `pi * r^2 * depth`, with the
 //! depth measured along the box's z-extent whatever the sweep's slant (Cavalieri).

@@ -2,9 +2,9 @@
 
 // The cube rotation under which every semi-infinite straight edge of a boolean's
 // operands points along non-negative axes, so OCCT bounds it correctly: OCCT 7.8.1's
-// BndLib::Add(gp_Lin) opens a semi-infinite line's box toward +axis whatever the
-// direction's sign, and the boolean then prunes real interferences (#9654;
-// tests/harness_occt_measurement/boolean_safe_frame_integration.rs).
+// BndLib::Add(gp_Lin) bounds a semi-infinite line as if its curve direction had no
+// negative component, so for a direction that has one the boolean prunes real
+// interferences (#9654; tests/harness_occt_measurement/boolean_safe_frame_integration.rs).
 
 #include <variant>
 
@@ -16,10 +16,10 @@
 namespace occt {
 
 // Two semi-infinite straight-edge directions with opposite signs on one axis, which
-// no cube rotation makes both non-negative; `first` is the positive one.
+// no cube rotation makes both non-negative.
 struct OpposedSemiInfiniteEdges {
-    gp_Dir first;
-    gp_Dir second;
+    gp_Dir positive;
+    gp_Dir negative;
 };
 
 class BooleanSafeFrame {

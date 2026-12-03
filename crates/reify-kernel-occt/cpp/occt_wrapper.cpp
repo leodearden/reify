@@ -1248,7 +1248,7 @@ void build_boolean_pass(BRepAlgoAPI_BooleanOperation& op,
     t_boolean_pass_count += 1;
 }
 
-std::string axis_text(const gp_Dir& direction) {
+std::string direction_text(const gp_Dir& direction) {
     std::ostringstream text;
     text << "(" << direction.X() << ", " << direction.Y() << ", " << direction.Z() << ")";
     return text.str();
@@ -1259,8 +1259,8 @@ BooleanSafeFrame require_boolean_safe_frame(const TopTools_ListOfShape& operands
     auto frame_or_refusal = BooleanSafeFrame::for_operands(operands);
     if (const auto* opposed = std::get_if<OpposedSemiInfiniteEdges>(&frame_or_refusal)) {
         throw ContractViolation(
-            "operands carry semi-infinite edges along " + axis_text(opposed->first) + " and " +
-            axis_text(opposed->second) +
+            "operands carry semi-infinite edges along " + direction_text(opposed->positive) +
+            " and " + direction_text(opposed->negative) +
             " that OCCT cannot bound in one boolean; bound one operand first, e.g. intersect "
             "it with a box");
     }
@@ -1295,7 +1295,9 @@ TopoDS_Shape run_binary_boolean(BRepAlgoAPI_BooleanOperation& op,
 //
 //   - empty list → std::runtime_error (nonsensical)
 //   - 1 element  → returned as-is (no BOP; identity)
-//   - N elements → single-pass fuse
+//   - N elements whose semi-infinite edges run both ways along one axis →
+//     ContractViolation (they have no BooleanSafeFrame; #9654)
+//   - N elements → single-pass fuse, run in their BooleanSafeFrame
 //
 // The result is normalized by the shared `normalize_boolean_result` above,
 // exactly as the three binary boolean ops are (task 7054): the COMPOUND the
