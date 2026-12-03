@@ -1047,29 +1047,9 @@ mod tests {
         }
     }
 
-    /// Hand-built evidence for the determinedness tests: `lo` / `hi` as
-    /// `(value, open)`, each sourced from constraint 0.
-    fn sides_of(lo: Option<(f64, bool)>, hi: Option<(f64, bool)>) -> Sides {
-        let endpoint = |(value, is_open): (f64, bool)| {
-            if is_open {
-                open(value, 0)
-            } else {
-                closed(value, 0)
-            }
-        };
-        let mut sides = Sides::default();
-        if let Some(lo) = lo {
-            sides.tighten_lo(endpoint(lo));
-        }
-        if let Some(hi) = hi {
-            sides.tighten_hi(endpoint(hi));
-        }
-        sides
-    }
-
-    // ---- default_bounded_strict_autos tests (task #5711, amendment 2) ----
+    // ---- default_bounded_strict tests (task #5711, amendment 2) ----
     //
-    // `default_bounded_strict_autos` is the pure evidence function behind the γ
+    // `default_bounded_strict` is the pure evidence function behind the γ
     // (`cost_robustness_tradeoff`) branch of `verify_uniqueness`. The
     // perturbation machinery is STRUCTURALLY INAPPLICABLE on that path —
     // `solve_cost_robustness_tradeoff` is not seed-invariant where its blend is
@@ -1089,11 +1069,8 @@ mod tests {
     //
     // `default_bounds_for(Length)` is `(1e-6, 10.0)` and every fixture here uses
     // the production `bounds: None` shape, so those are the two numbers the
-    // assertions quote.
-    //
-    // The function is PURE: no solve, no I/O, no mutation. These fixtures
-    // therefore build `Sides` values directly rather than routing
-    // through `derive_param_intervals`.
+    // assertions quote. Each fixture's evidence comes from the domain table
+    // `derive_domains` builds for its constraints, as a solve's does.
 
     /// A strict (`free: false`) auto param named `Part::<name>` with the
     /// PRODUCTION `bounds: None` shape (the module doc records that no `.ri`
@@ -1109,39 +1086,59 @@ mod tests {
         }
     }
 
+    /// `Part.<name>`, the id [`bracketed_test_param`] gives.
+    fn part_id(name: &str) -> reify_core::ValueCellId {
+        reify_core::ValueCellId::new("Part", name)
+    }
+
+    /// The determinedness evidence for `params` under `constraints`, read from
+    /// the domain table a solve derives.
+    fn default_bounded_of(
+        params: Vec<reify_ir::AutoParam>,
+        constraints: Vec<reify_ir::CompiledExpr>,
+    ) -> Vec<super::DefaultBoundedParam> {
+        let problem = seed_problem(params, constraints, ValueMap::new());
+        let table = super::derive_domains(&problem, None)
+            .expect("fixture integrity: a determinedness fixture is not refuted");
+        super::default_bounded_strict(&problem.auto_params, &table)
+    }
+
     #[test]
-    fn default_bounded_strict_autos_two_sided_is_empty() {
-        use std::collections::HashSet;
+    fn default_bounded_strict_two_sided_is_empty() {
+        use reify_ir::BinOp;
 
-        use super::default_bounded_strict_autos;
-
-        let params = vec![bracketed_test_param("t", false)];
+        let t = part_id("t");
         // `1mm < t < 4mm` — both sides supplied by the user's constraints.
-        let iv = sides_of(Some((0.001, true)), Some((0.004, true)));
-
         assert!(
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new())
-                .is_empty(),
+            default_bounded_of(
+                vec![bracketed_test_param("t", false)],
+                vec![
+                    length_cmp(BinOp::Gt, &t, 0.001),
+                    length_cmp(BinOp::Lt, &t, 0.004)
+                ],
+            )
+            .is_empty(),
             "a strict auto bracketed on BOTH sides is constraint-determined, so there \
              is no default-bounds evidence to report"
         );
     }
 
     #[test]
-    fn default_bounded_strict_autos_missing_hi_reports_the_upper_default() {
-        use std::collections::HashSet;
+    fn default_bounded_strict_missing_hi_reports_the_upper_default() {
+        use reify_ir::BinOp;
 
-        use super::default_bounded_strict_autos;
-
-        let params = vec![bracketed_test_param("t", false)];
         // The one-sided `t > 1mm` shape (tests/prd-gate/fixtures/
         // cost_robustness_tradeoff_form.ri): the upper side would come from
         // `default_bounds_for(Length)`, not from the model.
-        let iv = sides_of(Some((0.001, true)), None);
-
-        let evidence =
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new());
-        assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
+        let evidence = default_bounded_of(
+            vec![bracketed_test_param("t", false)],
+            vec![length_cmp(BinOp::Gt, &part_id("t"), 0.001)],
+        );
+        assert_eq!(
+            evidence.len(),
+            1,
+            "expected one reported param, got {evidence:?}"
+        );
         assert_eq!(evidence[0].id.to_string(), "Part.t");
         assert_eq!(
             (evidence[0].default_lo, evidence[0].default_hi),
@@ -1152,17 +1149,18 @@ mod tests {
     }
 
     #[test]
-    fn default_bounded_strict_autos_missing_lo_reports_the_lower_default() {
-        use std::collections::HashSet;
+    fn default_bounded_strict_missing_lo_reports_the_lower_default() {
+        use reify_ir::BinOp;
 
-        use super::default_bounded_strict_autos;
-
-        let params = vec![bracketed_test_param("t", false)];
-        let iv = sides_of(None, Some((0.004, true)));
-
-        let evidence =
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new());
-        assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
+        let evidence = default_bounded_of(
+            vec![bracketed_test_param("t", false)],
+            vec![length_cmp(BinOp::Lt, &part_id("t"), 0.004)],
+        );
+        assert_eq!(
+            evidence.len(),
+            1,
+            "expected one reported param, got {evidence:?}"
+        );
         assert_eq!(
             (evidence[0].default_lo, evidence[0].default_hi),
             (Some(1e-6), None),
@@ -1172,15 +1170,13 @@ mod tests {
     }
 
     #[test]
-    fn default_bounded_strict_autos_unbounded_reports_both_defaults() {
-        use std::collections::HashSet;
-
-        use super::default_bounded_strict_autos;
-
-        let params = vec![bracketed_test_param("t", false)];
-
-        let evidence = default_bounded_strict_autos(&params, &[Sides::default()], &HashSet::new());
-        assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
+    fn default_bounded_strict_unbounded_reports_both_defaults() {
+        let evidence = default_bounded_of(vec![bracketed_test_param("t", false)], vec![]);
+        assert_eq!(
+            evidence.len(),
+            1,
+            "expected one reported param, got {evidence:?}"
+        );
         assert_eq!(
             (evidence[0].default_lo, evidence[0].default_hi),
             (Some(1e-6), Some(10.0)),
@@ -1194,12 +1190,7 @@ mod tests {
     /// a bare `10` would not tell a mm-scale user that the ceiling is 10 m.
     #[test]
     fn default_bounded_param_clause_renders_both_sides_with_units() {
-        use std::collections::HashSet;
-
-        use super::default_bounded_strict_autos;
-
-        let params = vec![bracketed_test_param("t", false)];
-        let evidence = default_bounded_strict_autos(&params, &[Sides::default()], &HashSet::new());
+        let evidence = default_bounded_of(vec![bracketed_test_param("t", false)], vec![]);
         assert_eq!(
             evidence.len(),
             1,
@@ -1213,21 +1204,23 @@ mod tests {
     }
 
     #[test]
-    fn default_bounded_strict_autos_free_params_are_exempt() {
-        use std::collections::HashSet;
-
-        use super::default_bounded_strict_autos;
+    fn default_bounded_strict_free_params_are_exempt() {
+        use reify_ir::BinOp;
 
         // A bracketed STRICT param alongside an entirely unbracketed FREE one.
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", true),
-        ];
-        let bracketed = sides_of(Some((0.001, true)), Some((0.004, true)));
-
+        let t = part_id("t");
         assert!(
-            default_bounded_strict_autos(&params, &[bracketed, Sides::default()], &HashSet::new())
-                .is_empty(),
+            default_bounded_of(
+                vec![
+                    bracketed_test_param("t", false),
+                    bracketed_test_param("u", true),
+                ],
+                vec![
+                    length_cmp(BinOp::Gt, &t, 0.001),
+                    length_cmp(BinOp::Lt, &t, 0.004)
+                ],
+            )
+            .is_empty(),
             "free params carry no §11.6 obligation (finalise_uniqueness only calls \
              verify_uniqueness when at least one param is strict), so an unbracketed free \
              param must not appear in the evidence"
@@ -1235,21 +1228,14 @@ mod tests {
     }
 
     #[test]
-    fn default_bounded_strict_autos_no_strict_params_is_vacuously_empty() {
-        use std::collections::HashSet;
-
-        use super::default_bounded_strict_autos;
-
-        let params = vec![
-            bracketed_test_param("t", true),
-            bracketed_test_param("u", true),
-        ];
-
+    fn default_bounded_strict_no_strict_params_is_vacuously_empty() {
         assert!(
-            default_bounded_strict_autos(
-                &params,
-                &[Sides::default(), Sides::default()],
-                &HashSet::new()
+            default_bounded_of(
+                vec![
+                    bracketed_test_param("t", true),
+                    bracketed_test_param("u", true),
+                ],
+                vec![],
             )
             .is_empty(),
             "with no strict params the §11.6 obligation is vacuous and there is nothing \
@@ -1258,93 +1244,30 @@ mod tests {
     }
 
     #[test]
-    fn default_bounded_strict_autos_index_beyond_intervals_is_reported() {
-        use std::collections::HashSet;
+    fn default_bounded_strict_strict_bounds_still_count() {
+        use reify_ir::BinOp;
 
-        use super::default_bounded_strict_autos;
-
-        // Two params, ONE interval — a length mismatch is a bug in the caller.
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", false),
-        ];
-        let iv = sides_of(Some((0.001, true)), Some((0.004, true)));
-
-        let evidence =
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new());
-        assert_eq!(
-            evidence.len(),
-            1,
-            "only the interval-less param is reported; `t` is bracketed. got {evidence:?}"
-        );
-        assert_eq!(
-            (
-                evidence[0].id.to_string(),
-                evidence[0].default_lo,
-                evidence[0].default_hi,
-            ),
-            ("Part.u".to_string(), Some(1e-6), Some(10.0)),
-            "a strict param with no corresponding interval must be REPORTED on both \
-             sides — preserving solutions_agree's loud-not-silent contract rather than \
-             silently reading as bracketed"
-        );
-    }
-
-    /// The PRECEDENCE between the two "no positive bracketing evidence" inputs:
-    /// a param that is BOTH beyond the `intervals` slice AND in the abstention
-    /// set is OMITTED, because the `underivable` filter runs before the
-    /// `intervals.get(i)` lookup. Pins the half of
-    /// `default_bounded_strict_autos`' doc that the missing-entry test
-    /// above does not reach — the two together are the whole contract.
-    #[test]
-    fn default_bounded_strict_autos_abstention_outranks_missing_interval() {
-        use std::collections::HashSet;
-
-        use super::default_bounded_strict_autos;
-
-        // Two params, ONE interval: index 1 has no entry at all.
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", false),
-        ];
-        let iv = sides_of(Some((0.001, true)), Some((0.004, true)));
-
-        assert!(
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::from([1]))
-                .is_empty(),
-            "abstention must outrank a missing `intervals` entry — the `underivable` \
-             filter runs before the `intervals.get(i)` lookup"
-        );
-        assert_eq!(
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new()).len(),
-            1,
-            "without that abstention the SAME missing entry must be REPORTED \
-             (the loud-not-silent half)"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_strict_bounds_still_count() {
-        use std::collections::HashSet;
-
-        use super::default_bounded_strict_autos;
-
-        let params = vec![bracketed_test_param("t", false)];
+        let t = part_id("t");
         // BOTH sides strict (`>` / `<`) — mirroring the seed box's
         // `StrictBound::Kept`. The question this function answers is "did
         // the USER's constraints supply this side", NOT "is it a legal clamp
         // target", so bound strictness is irrelevant.
-        let strict_both = sides_of(Some((0.001, true)), Some((0.004, true)));
+        let strict_both = vec![
+            length_cmp(BinOp::Gt, &t, 0.001),
+            length_cmp(BinOp::Lt, &t, 0.004),
+        ];
         // …and the non-strict (`>=` / `<=`) pair must agree.
-        let non_strict_both = sides_of(Some((0.001, false)), Some((0.004, false)));
+        let non_strict_both = vec![
+            length_cmp(BinOp::Ge, &t, 0.001),
+            length_cmp(BinOp::Le, &t, 0.004),
+        ];
 
         assert!(
-            default_bounded_strict_autos(&params, &[strict_both], &HashSet::new()).is_empty(),
+            default_bounded_of(vec![bracketed_test_param("t", false)], strict_both).is_empty(),
             "a strict (`>`/`<`) bound still SUPPLIES that side"
         );
         assert!(
-            default_bounded_strict_autos(&params, &[non_strict_both], &HashSet::new())
-                .is_empty(),
+            default_bounded_of(vec![bracketed_test_param("t", false)], non_strict_both).is_empty(),
             "a non-strict (`>=`/`<=`) bound must give the same verdict as a strict one"
         );
     }
@@ -1605,29 +1528,36 @@ mod tests {
     }
 
     /// The function ABSTAINS (omits the param) for a strict param whose missing
-    /// side is attributable to an unreadable constraint — and only then. Same
-    /// fixture, empty abstention set ⇒ still REPORTED, which is what keeps
-    /// `gamma_strict_auto_one_sided_stays_non_unique` green.
+    /// side is attributable to an unreadable constraint — and only then. The
+    /// same fixture without the unreadable `t == 2mm` is still REPORTED, which
+    /// is what keeps `gamma_strict_auto_one_sided_stays_non_unique` green.
     #[test]
-    fn default_bounded_strict_autos_abstains_for_underivable_param() {
-        use std::collections::HashSet;
+    fn default_bounded_strict_abstains_for_underivable_param() {
+        use reify_ir::BinOp;
 
-        use super::default_bounded_strict_autos;
-
-        let params = vec![bracketed_test_param("t", false)];
-        // Lower side readable (`t > 1mm`); upper side opaque.
-        let iv = sides_of(Some((0.001, true)), None);
-
+        let t = part_id("t");
+        // Lower side readable (`t > 1mm`); `t == 2mm` mentions `t` and is no
+        // order relation, so the derivation cannot read the upper side.
         assert!(
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::from([0]))
-                .is_empty(),
+            default_bounded_of(
+                vec![bracketed_test_param("t", false)],
+                vec![
+                    length_cmp(BinOp::Gt, &t, 0.001),
+                    length_cmp(BinOp::Eq, &t, 0.002)
+                ],
+            )
+            .is_empty(),
             "a missing side traceable to a constraint the derivation could not READ must \
              abstain, not report non-determinedness"
         );
         assert_eq!(
-            default_bounded_strict_autos(&params, std::slice::from_ref(&iv), &HashSet::new()).len(),
+            default_bounded_of(
+                vec![bracketed_test_param("t", false)],
+                vec![length_cmp(BinOp::Gt, &t, 0.001)],
+            )
+            .len(),
             1,
-            "with no unreadable-constraint evidence the SAME interval must still report \
+            "with no unreadable-constraint evidence the SAME sides must still report \
              default-bounds-determined"
         );
     }
@@ -1636,24 +1566,27 @@ mod tests {
     /// data at all": one abstaining param must not excuse a sibling the
     /// derivation positively confirms is one-sided.
     #[test]
-    fn default_bounded_strict_autos_abstention_does_not_leak_across_params() {
-        use std::collections::HashSet;
+    fn default_bounded_strict_abstention_does_not_leak_across_params() {
+        use reify_ir::BinOp;
 
-        use super::default_bounded_strict_autos;
-
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", false),
-        ];
-        let one_sided = sides_of(Some((0.001, true)), None);
-
-        let evidence = default_bounded_strict_autos(
-            &params,
-            &[one_sided.clone(), one_sided],
-            &HashSet::from([0]),
+        let t = part_id("t");
+        let u = part_id("u");
+        let evidence = default_bounded_of(
+            vec![
+                bracketed_test_param("t", false),
+                bracketed_test_param("u", false),
+            ],
+            vec![
+                length_cmp(BinOp::Gt, &t, 0.001),
+                length_cmp(BinOp::Eq, &t, 0.002),
+                length_cmp(BinOp::Gt, &u, 0.001),
+            ],
         );
         assert_eq!(
-            evidence.iter().map(|e| e.id.to_string()).collect::<Vec<_>>(),
+            evidence
+                .iter()
+                .map(|e| e.id.to_string())
+                .collect::<Vec<_>>(),
             vec!["Part.u".to_string()],
             "param 1 has no unreadable-constraint evidence, so it must still be \
              reported — and param 0's abstention must not put IT in the list"
@@ -1669,13 +1602,13 @@ mod tests {
     /// found ZERO instances of in 715 tracked `.ri` files, which is why this is
     /// characterisation rather than a regression fixture.
     ///
-    /// Unlike its neighbours above this routes through the REAL
-    /// `derive_param_intervals` / `params_in_underivable_constraints` rather
-    /// than hand-built `Sides`: what changed is which sides and
-    /// which abstention set those two produce for this model, and a hand-built
-    /// pair would pin the prediction instead of the behaviour.
+    /// Like its neighbours above this routes through the REAL
+    /// [`super::derive_domains`] rather than hand-built `Sides`: what changed
+    /// is which sides and which blind spots the derivation produces for this
+    /// model, and a hand-built table would pin the prediction instead of the
+    /// behaviour.
     ///
-    /// MEASURED on this branch, same fixture, by flipping only
+    /// MEASURED, same fixture, by flipping only
     /// `DerivationCtx::varies_with_solve` back to its pre-#6146 body
     /// (`auto_index.contains_key(id)`) and re-running:
     ///
@@ -1687,13 +1620,12 @@ mod tests {
     /// BEFORE, the bogus bound populated `lo`, so the blind-spot walk
     /// saw a readable side and withheld the abstention — and the model errored
     /// on the strength of a bound the user never wrote. AFTER, `a` derives
-    /// neither side, lands in the abstention set, and the esc-5711-3 abstention
+    /// neither side, lands in the blind spots, and the esc-5711-3 abstention
     /// counts it as bracketed.
     ///
-    /// The direction is MONOTONE, which is the test's actual point: the fix can
-    /// only GROW the abstention set, and `default_bounded_strict_autos` is
-    /// documented monotone in it ("growing that set can only move a param from
-    /// 'reported' to 'abstained', never the reverse"). So no previously-
+    /// The direction is MONOTONE, which is the test's actual point: the fix
+    /// only GROWS the blind-spot set, and a blind spot can only move a param
+    /// from "reported" to "abstained", never the reverse. So no previously-
     /// `Solved` γ model can newly fail — the evidence list can only SHRINK.
     ///
     /// SCOPE: that argument covers the γ branch ONLY. The non-γ path reuses the
@@ -1756,48 +1688,53 @@ mod tests {
             &trial_model(&ValueMap::new(), &params, &cells),
             &[0.0, 0.0025],
         );
+        let problem = ResolutionProblem {
+            dependent_cells: cells,
+            auto_params: params.clone(),
+            constraints,
+            current_values: values,
+            objective: None,
+            functions: vec![].into(),
+        };
 
-        let intervals =
-            super::derive_param_intervals(&params, &constraints, &cells, &values, &[], None);
-        let underivable = super::params_in_underivable_constraints(
-            &params,
-            &constraints,
-            &cells,
-            &values,
-            &[],
-            None,
-        );
+        let table = super::derive_domains(&problem, None).expect("`a >= 3*c` is satisfiable");
+        let domain = table.get(0).expect("one entry per auto");
 
         assert_eq!(
-            intervals[0],
-            Sides::default(),
+            (domain.lo(), domain.hi()),
+            (None, None),
             "`a >= side` with `side = 3*c` must leave BOTH sides of `a` underived; \
              before #6146 the lower side held this trial's 0.0075"
         );
         assert!(
-            underivable.contains(&0),
+            table.blind_spots().contains(&0),
             "a constraint that now derives nothing for `a` is exactly the \
              unreadable-constraint evidence the abstention keys on, so `a` must \
-             enter the abstention set — before #6146 the bogus `lo` looked like \
-             a readable side and withheld it"
+             be a blind spot — before #6146 the bogus `lo` looked like a readable \
+             side and withheld it"
         );
         assert!(
-            super::default_bounded_strict_autos(&params, &intervals, &underivable).is_empty(),
+            super::default_bounded_strict(&params, &table).is_empty(),
             "`a` abstains, so the γ path reports the model determined rather than \
              erroring on the strength of a bound the user never wrote"
         );
+        let without_blind_spots = crate::domain::DomainTable::new(
+            &params,
+            vec![Sides::default(), Sides::default()],
+            HashSet::new(),
+        );
         assert_eq!(
-            super::default_bounded_strict_autos(&params, &intervals, &HashSet::new()).len(),
+            super::default_bounded_strict(&params, &without_blind_spots).len(),
             1,
-            "MONOTONICITY, the point of this fixture: the empty-abstention call \
-             `verify_uniqueness` makes FIRST still REPORTS `a`, so the new verdict \
-             comes only from GROWING the abstention set. A larger set can move a \
-             param `reported` → `abstained` and never the reverse, so no \
+            "MONOTONICITY, the point of this fixture: the same sides WITHOUT the \
+             blind spot still REPORT `a`, so the new verdict comes only from \
+             GROWING the blind-spot set. A larger set can move a param \
+             `reported` → `abstained` and never the reverse, so no \
              previously-`Solved` γ model can newly fail"
         );
     }
 
-    // ---- end default_bounded_strict_autos tests ----
+    // ---- end default_bounded_strict tests ----
 
     // ─────────────────────────────────────────────────────────────────────────
     // Constraint-derived bounds (task #5618) — `derive_param_intervals` /
