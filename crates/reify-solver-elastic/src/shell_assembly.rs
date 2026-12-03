@@ -2429,22 +2429,12 @@ mod tests {
         }
     }
 
-    /// The 9 legitimate zero-energy modes of the degenerate shell element on the
-    /// patch (`nodes`, `directors`): 3 rigid translations, 3 rigid rotations
-    /// about the mid-surface centroid, and 3 nodal drilling rotations (`θ_i = V_i`
-    /// at node `i`, all else 0). The drilling modes are EXACT zero-energy: every
-    /// strain term reads a nodal rotation only through `(θ_i × V_i) =
-    /// −skew(V_i)·θ_i`, which annihilates `θ_i ∥ V_i`. On a curved patch
-    /// (non-parallel directors) these 9 vectors are linearly independent (no
-    /// uniform `ω` can equal a per-node multiple of three non-parallel
-    /// directors), so they span a 9-dimensional kernel.
-    fn legitimate_kernel_modes(
-        nodes: &[[f64; 3]; 3],
-        directors: &[[f64; 3]; 3],
-    ) -> Vec<[f64; Mitc3Plus::N_DOFS]> {
+    /// The 6 rigid-body modes of a three-node shell element on `nodes`: 3 rigid
+    /// translations along the global axes and 3 rigid rotations about the
+    /// mid-surface centroid `c` (`u_i = ω×(x_i−c)`, `θ_i = ω`).
+    fn rigid_body_modes(nodes: &[[f64; 3]; 3]) -> Vec<[f64; Mitc3Plus::N_DOFS]> {
         const NDP: usize = Mitc3Plus::N_DOFS_PER_NODE;
-        let mut modes: Vec<[f64; Mitc3Plus::N_DOFS]> = Vec::with_capacity(9);
-        // (a) 3 rigid translations along each global axis.
+        let mut modes: Vec<[f64; Mitc3Plus::N_DOFS]> = Vec::with_capacity(6);
         for axis in 0..3 {
             let mut u = [0.0_f64; Mitc3Plus::N_DOFS];
             for node in 0..Mitc3Plus::N_NODES {
@@ -2452,8 +2442,6 @@ mod tests {
             }
             modes.push(u);
         }
-        // (b) 3 rigid rotations about the mid-surface centroid: u_i = ω×(x_i−c),
-        // θ_i = ω.
         let c = [
             (nodes[0][0] + nodes[1][0] + nodes[2][0]) / 3.0,
             (nodes[0][1] + nodes[1][1] + nodes[2][1]) / 3.0,
@@ -2476,28 +2464,35 @@ mod tests {
             }
             modes.push(u);
         }
-        // (c) 3 nodal drilling rotations θ_i = V_i (zero translation).
-        for node in 0..Mitc3Plus::N_NODES {
-            let mut u = [0.0_f64; Mitc3Plus::N_DOFS];
-            u[NDP * node + 3] = directors[node][0];
-            u[NDP * node + 4] = directors[node][1];
-            u[NDP * node + 5] = directors[node][2];
-            modes.push(u);
-        }
         modes
+    }
+
+    /// The nodal drilling mode about `axis` at `node`: `θ_node = axis`, every
+    /// other DOF zero.
+    fn nodal_drilling_mode(node: usize, axis: [f64; 3]) -> [f64; Mitc3Plus::N_DOFS] {
+        const NDP: usize = Mitc3Plus::N_DOFS_PER_NODE;
+        let mut u = [0.0_f64; Mitc3Plus::N_DOFS];
+        u[NDP * node + 3..NDP * node + 6].copy_from_slice(&axis);
+        u
+    }
+
+    /// The Rayleigh quotient `uᵀKu / |u|²` of an element stiffness.
+    fn rayleigh_quotient(k: &ElementStiffness, u: &[f64; Mitc3Plus::N_DOFS]) -> f64 {
+        let ku = matvec(k, u);
+        let utku: f64 = ku.iter().zip(u.iter()).map(|(a, b)| a * b).sum();
+        let unorm2: f64 = u.iter().map(|x| x * x).sum();
+        utku / unorm2
     }
 
     #[test]
     fn degenerate_element_has_no_spurious_zero_energy_modes() {
         // On a CURVED patch (non-parallel directors ⇒ the varying J is active),
-        // the free element's kernel must be EXACTLY the legitimate rigid-body +
-        // MITC3 drilling kernel and nothing more — no spurious (hourglass)
-        // mechanism. We do NOT assert "exactly 6 zero modes": pure MITC3/MITC3+
-        // carries a drilling-rotation kernel by construction (no local θ_z
-        // stiffness — see the drilling-singularity note on
-        // `shell_element_stiffness_mitc3_plus`), so the legitimate kernel here is
-        // 9-dimensional (6 rigid + 3 nodal drilling). The assertion targets the
-        // absence of a mode BEYOND rigid+drilling.
+        // the free element's kernel must be EXACTLY the 6 rigid-body modes and
+        // nothing more — no spurious (hourglass) mechanism. The nodal drilling
+        // rotations θ_i = V_i, which the degenerate strains read only through
+        // θ_i × V_i and so annihilate, carry stiffness from the facet-normal
+        // drilling stabilization (`crate::elements::shell_drilling`), so they
+        // are not in the kernel.
         let mat = steel_like();
         let t = 0.05_f64;
         let nodes = UNIT_TRI;
@@ -2505,50 +2500,127 @@ mod tests {
         let thicknesses = [t; 3];
         let k = shell_element_stiffness_degenerate(&nodes, &directors, &thicknesses, &mat);
         let k_max = element_k_max(&k);
-        // Kernel eigenvalues measure ~1e-16·k_max; the first deformational
-        // eigenvalue ~5.4e-4·k_max — a ~12-order gap, so 1e-9·k_max cleanly
+        // Kernel eigenvalues measure ~1e-16·k_max; the first non-rigid
+        // eigenvalue (a drilling mode) ~9.4e-7·k_max, so 1e-9·k_max cleanly
         // separates them.
         let zero_tol = 1e-9 * k_max;
 
-        // (A) Each of the 9 KNOWN kernel modes is zero-energy (Rayleigh quotient
-        // ≈ 0). This pins WHICH 9-dimensional subspace the kernel is.
-        let modes = legitimate_kernel_modes(&nodes, &directors);
-        assert_eq!(modes.len(), 9, "expected 9 legitimate kernel modes");
+        // (A) Each of the 6 rigid modes is zero-energy (Rayleigh quotient ≈ 0).
+        // This pins WHICH 6-dimensional subspace the kernel is.
+        let modes = rigid_body_modes(&nodes);
+        assert_eq!(modes.len(), 6, "expected 6 rigid-body modes");
         for (m, u) in modes.iter().enumerate() {
-            let ku = matvec(&k, u);
-            let energy: f64 = 0.5 * ku.iter().zip(u.iter()).map(|(a, b)| a * b).sum::<f64>();
-            let unorm2: f64 = u.iter().map(|x| x * x).sum::<f64>();
+            let rq = rayleigh_quotient(&k, u);
             assert!(
-                energy.abs() < zero_tol * unorm2,
-                "legitimate kernel mode {m} not zero-energy: ½uᵀKu = {energy} \
-                 (tol {})",
-                zero_tol * unorm2,
+                rq.abs() < zero_tol,
+                "rigid-body mode {m} not zero-energy: uᵀKu/|u|² = {rq} (tol {zero_tol})",
             );
         }
 
-        // (B) EXACTLY 9 near-zero eigenvalues ⇒ the kernel is exactly the
-        // 9-dim span of the known modes (≥9 because (A) gives 9 independent
-        // zero-energy modes; =9 because no 10th eigenvalue is near zero), so
-        // there is NO spurious zero mode.
+        // (A') Each nodal drilling mode θ_i = V_i carries energy.
+        for (node, &v) in directors.iter().enumerate() {
+            let rq = rayleigh_quotient(&k, &nodal_drilling_mode(node, v));
+            assert!(
+                rq > zero_tol,
+                "nodal drilling mode θ_{node} = V_{node} = {v:?} is zero-energy: \
+                 uᵀKu/|u|² = {rq} (λ/k_max = {}, expected > 1e-9)",
+                rq / k_max,
+            );
+        }
+
+        // (B) EXACTLY 6 near-zero eigenvalues ⇒ the kernel is exactly the 6-dim
+        // span of the rigid modes (≥6 because (A) gives 6 independent zero-energy
+        // modes; =6 because no 7th eigenvalue is near zero), so there is NO
+        // spurious zero mode.
         let mut eig = element_eigenvalues(&k);
         eig.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let n_zero = eig.iter().filter(|&&l| l.abs() < zero_tol).count();
         assert_eq!(
-            n_zero, 9,
-            "degenerate kernel dimension = {n_zero}, expected 9 (6 rigid + 3 \
-             drilling); spectrum = {eig:?}",
+            n_zero, 6,
+            "degenerate kernel dimension = {n_zero}, expected 6 (rigid body); spectrum = {eig:?}",
         );
 
-        // (C) The first deformational eigenvalue (10th smallest) is STRICTLY
-        // positive with a wide gap above the kernel — every mode outside
-        // rigid+drilling carries genuine stiffness.
-        let first_positive = eig[9];
+        // (C) The first non-rigid eigenvalue (7th smallest) is STRICTLY positive
+        // with a gap above the kernel — every mode outside the rigid modes
+        // carries genuine stiffness.
+        let first_positive = eig[6];
         assert!(
-            first_positive > 1e-6 * k_max,
-            "first deformational eigenvalue {first_positive} not strictly positive \
-             (λ/k_max = {}, expected > 1e-6)",
+            first_positive > 1e-8 * k_max,
+            "first non-rigid eigenvalue {first_positive} not strictly positive \
+             (λ/k_max = {}, expected > 1e-8)",
             first_positive / k_max,
         );
+    }
+
+    #[test]
+    fn every_shell_element_resists_a_nodal_drilling_rotation_about_its_facet_normal() {
+        // Each of the five three-node shell elements, on a tilted flat facet with
+        // normal n, gives the nodal drilling mode θ_i = n (everything else zero)
+        // positive energy, and keeps its six rigid-body modes zero-energy. The
+        // degenerate family is fed directors ∥ n. Per-mode Rayleigh quotients,
+        // not a zero-eigenvalue count: flat MITC3+ (and the flat degenerate
+        // family) carry an unrelated single-element eigenvalue at ~4.6e-9·k_max.
+        let mat = steel_like();
+        let t = 0.05_f64;
+        let q = tilted_q_for_shell_tests();
+        let rotate = |v: [f64; 3]| -> [f64; 3] {
+            [
+                q[0][0] * v[0] + q[0][1] * v[1] + q[0][2] * v[2],
+                q[1][0] * v[0] + q[1][1] * v[1] + q[1][2] * v[2],
+                q[2][0] * v[0] + q[2][1] * v[1] + q[2][2] * v[2],
+            ]
+        };
+        let n = rotate([0.0, 0.0, 1.0]);
+        let directors = [n; 3];
+        let thicknesses = [t; 3];
+
+        for (tri_name, tri) in [("UNIT_TRI", UNIT_TRI), ("DISTORTED_TRI", DISTORTED_TRI)] {
+            let nodes = [rotate(tri[0]), rotate(tri[1]), rotate(tri[2])];
+            for (kernel, k) in [
+                ("bare MITC3", shell_element_stiffness(&nodes, t, &mat)),
+                (
+                    "MITC3+",
+                    shell_element_stiffness_mitc3_plus(&nodes, t, &mat),
+                ),
+                (
+                    "degenerate",
+                    shell_element_stiffness_degenerate(&nodes, &directors, &thicknesses, &mat),
+                ),
+                (
+                    "degenerate+ANS",
+                    shell_element_stiffness_degenerate_ans(&nodes, &directors, &thicknesses, &mat),
+                ),
+                (
+                    "degenerate+ANS+bubble",
+                    shell_element_stiffness_degenerate_ans_bubble(
+                        &nodes,
+                        &directors,
+                        &thicknesses,
+                        &mat,
+                    ),
+                ),
+            ] {
+                let k_max = element_k_max(&k);
+                for node in 0..Mitc3Plus::N_NODES {
+                    let rq = rayleigh_quotient(&k, &nodal_drilling_mode(node, n));
+                    assert!(
+                        rq > 1e-9 * k_max,
+                        "{kernel} on Q·{tri_name}: nodal drilling mode θ_{node} = n has \
+                         uᵀKu/|u|² = {rq} (λ/k_max = {}), expected > 1e-9·k_max",
+                        rq / k_max,
+                    );
+                }
+                for (m, u) in rigid_body_modes(&nodes).iter().enumerate() {
+                    let rq = rayleigh_quotient(&k, u);
+                    assert!(
+                        rq.abs() < 1e-9 * k_max,
+                        "{kernel} on Q·{tri_name}: rigid-body mode {m} has uᵀKu/|u|² = {rq} \
+                         (λ/k_max = {}), expected zero-energy",
+                        rq / k_max,
+                    );
+                }
+            }
+        }
     }
 
     // --- Degenerate flat-reduction anchor (task 4068 steps 19/20) + the non-unit

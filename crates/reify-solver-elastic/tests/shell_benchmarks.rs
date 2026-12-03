@@ -893,6 +893,35 @@ impl CurvedShellBenchmark {
             &self.material,
         ))
     }
+
+    /// The reference ratio of each of the five three-node shell kernels on this
+    /// benchmark, labelled: bare MITC3, flat MITC3+, and the degenerate family
+    /// (substrate, + ANS membrane, + ANS membrane + rotation bubble) fed this
+    /// benchmark's analytic directors.
+    fn every_kernel_ratio(&self) -> [(&'static str, f64); 5] {
+        let (nodes, conn, dirs) = (&self.nodes, &self.connectivity, &self.directors);
+        let (t, mat) = (self.thickness, &self.material);
+        [
+            (
+                "bare MITC3",
+                self.ratio(&build_shell_stiffnesses(nodes, conn, t, mat)),
+            ),
+            ("MITC3+", self.flat_mitc3_plus_ratio()),
+            (
+                "degenerate",
+                self.ratio(&build_shell_stiffnesses_degenerate(
+                    nodes, conn, dirs, t, mat,
+                )),
+            ),
+            (
+                "degenerate+ANS",
+                self.ratio(&build_shell_stiffnesses_degenerate_ans(
+                    nodes, conn, dirs, t, mat,
+                )),
+            ),
+            ("degenerate+ANS+bubble", self.curved_stack_ratio()),
+        ]
+    }
 }
 
 /// The MacNeal-Harder hemisphere benchmark on an `n × n` quadrant mesh (R=10,
@@ -1081,6 +1110,80 @@ fn twisted_beam_mesh(nz: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
     }
 
     (nodes, connectivity)
+}
+
+/// The MacNeal-Harder twisted cantilever on an `nz × ny` helicoid mesh
+/// ([`twisted_beam_mesh`]: L=12, w=1.1, t=0.32, E=29×10⁶, ν=0.22), clamped at
+/// the root and loaded by F_y = 1 shared equally among the tip nodes; the
+/// response is u_y at the tip centroid (0, 0, L), reference
+/// [`TWISTED_BEAM_F_Y_TIP_REF`].
+///
+/// The directors are the analytic unit helicoid normals `∂r/∂s × ∂r/∂z`, which
+/// matches the mesh's `[a, b, d]` / `[a, d, c]` winding. The tip centroid is
+/// node `nz(ny+1) + ny/2` in the row-major ordering of [`twisted_beam_mesh`],
+/// so `ny` must be even.
+fn twisted_beam_benchmark(nz: usize, ny: usize) -> CurvedShellBenchmark {
+    use std::f64::consts::FRAC_PI_2;
+    const L: f64 = 12.0;
+    assert!(
+        ny % 2 == 0,
+        "twisted_beam_benchmark({nz}, {ny}): ny must be even for a tip-centroid node"
+    );
+    let (nodes, connectivity) = twisted_beam_mesh(nz, ny);
+    // tol=0.1 is below half the z-spacing L/nz up to 48×8 (0.125).
+    let tol = 0.1_f64;
+
+    let twist_rate = FRAC_PI_2 / L;
+    let directors = nodes
+        .iter()
+        .map(|p| {
+            let alpha = twist_rate * p[2];
+            let s = p[0] * alpha.cos() + p[1] * alpha.sin();
+            normalize3([alpha.sin(), -alpha.cos(), s * twist_rate])
+        })
+        .collect();
+
+    let bcs = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[2].abs() < tol)
+        .flat_map(|(node, _)| {
+            (0..6_usize).map(move |d| DirichletBc {
+                dof: node * 6 + d,
+                value: 0.0,
+            })
+        })
+        .collect();
+    let tip_f = 1.0 / (ny + 1) as f64;
+    let loads = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[2] - L).abs() < tol)
+        .map(|(node, _)| (node * 6 + 1, tip_f))
+        .collect();
+
+    let tip_centroid = nz * (ny + 1) + ny / 2;
+    let p = nodes[tip_centroid];
+    assert!(
+        p[0].abs() < tol && p[1].abs() < tol && (p[2] - L).abs() < tol,
+        "twisted_beam_benchmark({nz}, {ny}): node {tip_centroid} is {p:?}, expected (0, 0, L)"
+    );
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 0.32,
+        material: IsotropicElastic {
+            youngs_modulus: 29.0e6,
+            poisson_ratio: 0.22,
+        },
+        bcs,
+        loads,
+        response_dof: tip_centroid * 6 + 1,
+        response_sign: 1.0,
+        reference: TWISTED_BEAM_F_Y_TIP_REF,
+    }
 }
 
 // ─── step-3: Scordelis-Lo roof (MacNeal-Harder §3.4) ─────────────────────────
@@ -1830,6 +1933,56 @@ fn twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference() {
     }
 }
 
+/// Every three-node shell kernel converges to the MacNeal-Harder twisted-beam
+/// reference under refinement (12×2 → 24×4 → 48×8): every ratio is finite, no
+/// refinement step moves the response more than 0.01 further from the
+/// reference, and the 48×8 ratio is within 0.05 of it.
+///
+/// Reproducer for defect `followup:9567:0d22133184fffecd`. Before the kernels
+/// carried facet-normal drilling stabilization, the twisted beam's near-parallel
+/// adjacent facet normals left a near-zero-energy drilling mode: bare MITC3 read
+/// 1.054 → 1.273 → 2.065 and flat MITC3+ 1.058 → 1.275 → 2.068 (drifting away
+/// from the reference), and the degenerate family was singular at 48×8 (−0.005 /
+/// 0.006 / −0.001).
+#[test]
+fn twisted_beam_converges_to_the_reference_under_refinement_for_every_shell_kernel() {
+    const MESHES: [(usize, usize); 3] = [(12, 2), (24, 4), (48, 8)];
+    const REFINEMENT_SLACK: f64 = 0.01;
+    const FINEST_BAND: f64 = 0.05;
+
+    let per_mesh: Vec<[(&'static str, f64); 5]> = MESHES
+        .iter()
+        .map(|&(nz, ny)| twisted_beam_benchmark(nz, ny).every_kernel_ratio())
+        .collect();
+
+    for kernel in 0..5 {
+        let name = per_mesh[0][kernel].0;
+        let ratios: Vec<f64> = per_mesh.iter().map(|row| row[kernel].1).collect();
+        let summary = format!(
+            "{name} twisted-beam ratios at 12×2 / 24×4 / 48×8: {:.4} / {:.4} / {:.4}",
+            ratios[0], ratios[1], ratios[2]
+        );
+        assert!(
+            ratios.iter().all(|r| r.is_finite()),
+            "{summary}: a ratio is not finite"
+        );
+        for step in ratios.windows(2) {
+            assert!(
+                (step[1] - 1.0).abs() <= (step[0] - 1.0).abs() + REFINEMENT_SLACK,
+                "{summary}: refinement moved the response from {:.4} to {:.4}, more than \
+                 {REFINEMENT_SLACK} further from the reference",
+                step[0],
+                step[1]
+            );
+        }
+        let finest = ratios[2];
+        assert!(
+            (finest - 1.0).abs() <= FINEST_BAND,
+            "{summary}: the 48×8 ratio {finest:.4} is more than {FINEST_BAND} from the reference"
+        );
+    }
+}
+
 // ─── step-11: locking detection ──────────────────────────────────────────────
 
 /// MITC3 shear-locking detection test for the pinched cylinder.
@@ -1977,11 +2130,19 @@ fn mitc3_thin_shell_pinched_cylinder_does_not_lock_under_decreasing_thickness() 
 
 // ─── step-1: sanity check ────────────────────────────────────────────────────
 
-/// Sanity check for the end-to-end shell pipeline.
+/// Sanity check for the end-to-end shell pipeline, run with and without
+/// drilling pins.
 ///
 /// A 2-element flat unit-square cantilever clamped at x=0 with a transverse
 /// (+z) tip point load at the free edge (x=1) must develop a positive
-/// transverse displacement at each free-edge node.
+/// transverse displacement at each free-edge node, for both bare MITC3 and
+/// flat MITC3+.
+///
+/// Each kernel is solved twice: once with θ_z pinned at the free nodes, and
+/// once with no θ_z pin. On a flat patch the facet-normal drilling
+/// stabilization couples θ_z only to the in-plane displacements (u_x, u_y), and
+/// the transverse block (u_z, θ_x, θ_y) does not see the drilling DOFs, so the
+/// unpinned system is solvable and its u_z equals the pinned one.
 ///
 /// Mesh layout (XY plane):
 /// ```text
@@ -1992,10 +2153,11 @@ fn mitc3_thin_shell_pinched_cylinder_does_not_lock_under_decreasing_thickness() 
 /// ```
 /// - Nodes: 0:(0,0,0), 1:(1,0,0), 2:(0,1,0), 3:(1,1,0)
 /// - Elements: [0,1,3] and [0,3,2]
-/// - BCs: clamp nodes 0 and 2 (x=0 edge), all 6 DOFs fixed
+/// - BCs: clamp nodes 0 and 2 (x=0 edge), all 6 DOFs fixed; optionally θ_z at
+///   nodes 1 and 3
 /// - Load: Fz = 1 at nodes 1 and 3 (x=1 edge)
 #[test]
-fn flat_plate_cantilever_under_tip_load_displaces_in_load_direction() {
+fn flat_plate_cantilever_displaces_in_load_direction_with_or_without_drilling_pins() {
     let nodes: Vec<[f64; 3]> = vec![
         [0.0, 0.0, 0.0], // node 0 — clamped
         [1.0, 0.0, 0.0], // node 1 — free, loaded
@@ -2009,58 +2171,62 @@ fn flat_plate_cantilever_under_tip_load_displaces_in_load_direction() {
     };
     let thickness = 0.1;
     let n_nodes = nodes.len();
-
-    // Build per-element stiffness matrices via the production code path.
-    let stiffness = build_shell_stiffnesses(&nodes, &connectivity, thickness, &mat);
-    let elements = assembly_elements_for(&connectivity, &stiffness);
+    const FREE_NODES: [usize; 2] = [1, 3];
 
     // BCs: clamp nodes 0 and 2 (x=0 edge), all 6 DOFs = 0.
-    let mut bcs: Vec<DirichletBc> = Vec::new();
-    for node in [0_usize, 2_usize] {
-        for dof in 0..6_usize {
-            bcs.push(DirichletBc {
-                dof: node * 6 + dof,
+    let clamp: Vec<DirichletBc> = [0_usize, 2]
+        .iter()
+        .flat_map(|&node| {
+            (0..6_usize).map(move |d| DirichletBc {
+                dof: node * 6 + d,
                 value: 0.0,
-            });
-        }
-    }
-    // Pin θ_z (drilling rotation about the element normal) at the free
-    // nodes. On this flat patch every element shares the same normal
-    // e3 = (0,0,1), so the local θ_z DOF coincides with the global θ_z
-    // DOF and `shell_element_stiffness` carries zero stiffness for it
-    // (MITC3 has no drilling rotation). Without this pin, `K_global` is
-    // rank-deficient on a flat patch and the LU solve produces NaN. The four
-    // curved MacNeal-Harder
-    // smoke tests don't need this pin because their adjacent elements
-    // have different normals — the variation across normals supplies the
-    // missing local θ_z constraint at each interior node.
-    for node in [1_usize, 3_usize] {
-        bcs.push(DirichletBc {
-            dof: node * 6 + 5,
-            value: 0.0,
-        });
-    }
+            })
+        })
+        .collect();
+    // The same clamp plus θ_z (the drilling rotation about the shared +z
+    // normal) pinned at the free nodes.
+    let mut clamp_and_drilling_pins = clamp.clone();
+    clamp_and_drilling_pins.extend(FREE_NODES.map(|node| DirichletBc {
+        dof: node * 6 + 5,
+        value: 0.0,
+    }));
 
     // Load: transverse (+z) unit load at free-edge nodes 1 and 3.
-    let point_loads: Vec<(usize, f64)> = vec![
-        (1 * 6 + 2, 1.0), // node 1, z-DOF
-        (3 * 6 + 2, 1.0), // node 3, z-DOF
-    ];
+    let point_loads: Vec<(usize, f64)> =
+        FREE_NODES.iter().map(|&node| (node * 6 + 2, 1.0)).collect();
 
-    // Solve: returns 6 * n_nodes displacement vector.
-    let u = solve_shell_system(&elements, n_nodes, &bcs, &point_loads);
+    for (kernel, stiffness) in [
+        (
+            "bare MITC3",
+            build_shell_stiffnesses(&nodes, &connectivity, thickness, &mat),
+        ),
+        (
+            "MITC3+",
+            build_shell_stiffnesses_mitc3_plus(&nodes, &connectivity, thickness, &mat),
+        ),
+    ] {
+        let elements = assembly_elements_for(&connectivity, &stiffness);
+        let pinned = solve_shell_system(&elements, n_nodes, &clamp_and_drilling_pins, &point_loads);
+        let unpinned = solve_shell_system(&elements, n_nodes, &clamp, &point_loads);
 
-    // Sign-only assertion: free-edge nodes must deflect in the +z direction.
-    assert!(
-        u[1 * 6 + 2] > 0.0,
-        "node 1 z-displacement must be positive under +z load (got {})",
-        u[1 * 6 + 2]
-    );
-    assert!(
-        u[3 * 6 + 2] > 0.0,
-        "node 3 z-displacement must be positive under +z load (got {})",
-        u[3 * 6 + 2]
-    );
+        for node in FREE_NODES {
+            let u_z_pinned = pinned[node * 6 + 2];
+            let u_z_unpinned = unpinned[node * 6 + 2];
+            for (case, u_z) in [("θ_z pinned", u_z_pinned), ("θ_z free", u_z_unpinned)] {
+                assert!(
+                    u_z.is_finite() && u_z > 0.0,
+                    "{kernel}, {case}: node {node} z-displacement must be finite and positive \
+                     under +z load (got {u_z})"
+                );
+            }
+            assert!(
+                (u_z_unpinned - u_z_pinned).abs() <= 1e-9 * u_z_pinned.abs(),
+                "{kernel}: node {node} u_z with θ_z free ({u_z_unpinned:.12e}) differs from \
+                 u_z with θ_z pinned ({u_z_pinned:.12e}); on a flat patch the transverse \
+                 response must not depend on the drilling DOFs"
+            );
+        }
+    }
 }
 
 // Note: the four MacNeal-Harder smoke tests + the locking-detection test +
