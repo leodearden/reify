@@ -2806,19 +2806,82 @@ type Speed = Length
             .unwrap_or_else(|| panic!("{name}: completion has no detail (signature)"))
     }
 
-    /// The parameter names a served signature lists, in order: the text before
-    /// each `:` inside its first `(..)`. An empty `()` lists no parameters.
-    fn served_param_names(signature: &str) -> Vec<&str> {
-        let params = signature
+    /// The parts of `text` separated by commas outside any `<..>` or `(..)`
+    /// nesting, trimmed. The `>` of a `->` arrow closes no nesting.
+    fn split_top_level_commas(text: &str) -> Vec<&str> {
+        let mut parts = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        let mut previous = None;
+        for (index, ch) in text.char_indices() {
+            match ch {
+                '<' | '(' => depth += 1,
+                '>' if previous != Some('-') => depth = depth.saturating_sub(1),
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(text[start..index].trim());
+                    start = index + 1;
+                }
+                _ => {}
+            }
+            previous = Some(ch);
+        }
+        parts.push(text[start..].trim());
+        parts
+    }
+
+    /// The parameters a served signature lists, in order: the top-level
+    /// entries of its first `(..)`, each `name: Type`, trimmed. An empty `()`
+    /// lists no parameters. Every served-signature test reads parameters
+    /// through here.
+    fn served_params(signature: &str) -> Vec<&str> {
+        let (_, rest) = signature
             .split_once('(')
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .map(|(params, _)| params)
             .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
-        params
-            .split(',')
-            .map(|param| param.split(':').next().unwrap_or(param).trim())
+        let mut depth = 0usize;
+        let close = rest
+            .char_indices()
+            .find_map(|(index, ch)| match ch {
+                '(' => {
+                    depth += 1;
+                    None
+                }
+                ')' if depth == 0 => Some(index),
+                ')' => {
+                    depth -= 1;
+                    None
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
+        split_top_level_commas(&rest[..close])
+            .into_iter()
             .filter(|param| !param.is_empty())
             .collect()
+    }
+
+    /// The parameter names a served signature lists, in order: the text before
+    /// each parameter's `:`.
+    fn served_param_names(signature: &str) -> Vec<&str> {
+        served_params(signature)
+            .into_iter()
+            .map(|param| param.split(':').next().unwrap_or(param).trim())
+            .collect()
+    }
+
+    /// Unit tests of the shared parser on the generic-typed rows that motivated
+    /// it, independent of what the completion table currently serves.
+    #[test]
+    fn served_params_split_only_top_level_commas() {
+        assert_eq!(
+            served_param_names("sample(field: Field<D, C>, at: D) -> C"),
+            ["field", "at"]
+        );
+        assert_eq!(
+            served_params("map(f: fn(Real, Real) -> Real, xs: List<Real>) -> List<Real>"),
+            ["f: fn(Real, Real) -> Real", "xs: List<Real>"]
+        );
+        assert!(served_params("now() -> Real").is_empty());
     }
 
     /// `dir` has two arities; the served signature must advertise both.
@@ -2979,52 +3042,6 @@ type Speed = Length
         }
     }
 
-    /// Number of top-level parameters in a served signature, ignoring commas
-    /// nested inside `<..>` generics.
-    fn served_param_count(signature: &str) -> usize {
-        let (_, rest) = signature
-            .split_once('(')
-            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
-        let mut depth = 0usize;
-        let mut count = 0usize;
-        let mut in_param = false;
-        for ch in rest.chars() {
-            match ch {
-                '<' => depth += 1,
-                '>' => depth = depth.saturating_sub(1),
-                ')' if depth == 0 => break,
-                ',' if depth == 0 => in_param = false,
-                c if !c.is_whitespace() && !in_param => {
-                    in_param = true;
-                    count += 1;
-                }
-                _ => {}
-            }
-        }
-        count
-    }
-
-    /// The parts of `text` separated by commas outside any `<..>` nesting,
-    /// trimmed.
-    fn split_top_level_commas(text: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        for (index, ch) in text.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    parts.push(text[start..index].trim());
-                    start = index + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(text[start..].trim());
-        parts
-    }
-
     /// The top-level generic arguments of a type spelled `Name<A, B, ..>`.
     fn top_level_generic_args(ty: &str) -> Vec<&str> {
         let inner = ty
@@ -3036,16 +3053,9 @@ type Speed = Length
     }
 
     /// The type a served signature gives its first parameter: the text after
-    /// the first `:` of the first top-level parameter.
+    /// the first `:` of the first parameter.
     fn served_first_param_type(signature: &str) -> &str {
-        let params = signature
-            .rsplit_once("->")
-            .map(|(head, _)| head.trim())
-            .and_then(|head| head.strip_suffix(')'))
-            .and_then(|head| head.split_once('('))
-            .map(|(_, params)| params)
-            .unwrap_or_else(|| panic!("signature has no parameter list: {signature}"));
-        split_top_level_commas(params)
+        served_params(signature)
             .first()
             .and_then(|param| param.split_once(':'))
             .map(|(_, ty)| ty.trim())
@@ -3197,13 +3207,14 @@ type Speed = Length
     /// Over a 1-D `fn_field`, a call with as many arguments as the served
     /// signature names must compile and evaluate to a field (`gradient`,
     /// `laplacian`) or a defined value (`sample`), and the same call with one
-    /// further argument must evaluate to undef.
+    /// further argument must evaluate to undef or to no value at all.
     ///
     /// `divergence` and `curl` are not covered: both reject a 1-D domain at
-    /// any arity, and a field over `Point3` cannot be written in source (a
-    /// lambda parameter typed `Point3<Length>` and a `field def` domain of
-    /// `Point3` are both unresolved types), so no source call can tell their
-    /// arities apart.
+    /// any arity, and a unit-test fixture cannot construct a Point3-domain
+    /// field value for the evaluator to differentiate (a lambda parameter
+    /// typed `Point3<Length>` and a `field def` domain of `Point3` are both
+    /// unresolved types, and an FEA-sampled field needs a solve), so no
+    /// fixture call can tell their arities apart.
     #[test]
     fn field_operator_completion_rows_name_the_arity_the_evaluator_accepts() {
         let items = compute_completions(
@@ -3217,7 +3228,7 @@ type Speed = Length
             let served_arguments: Vec<&str> = std::iter::once("f")
                 .chain(std::iter::repeat_n(
                     "3.0",
-                    served_param_count(&signature) - 1,
+                    served_param_names(&signature).len() - 1,
                 ))
                 .collect();
             let call = format!("{name}({})", served_arguments.join(", "));
