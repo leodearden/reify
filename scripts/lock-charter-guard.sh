@@ -260,7 +260,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # and is deliberately not restated here — follow it rather than guessing, because this is
 # a SHARED α/γ vector and a unilateral α widening re-opens the seam divergence noted above.
 # ---------------------------------------------------------------------------
-_EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-config gcode gitattributes gitignore gitkeep gitmodules golden grammar h hh hpp html icns ico jq js json jsonc jsonl jsx lock log manifest md mjs mts npmrc png py python-version ri rs scss service sh stderr step stl svg template timer tombstones toml ts tsv tsx txt typed yaml yml"
+_EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-config gcode gitattributes gitignore gitkeep gitmodules golden grammar h hh hpp html icns ico jq js json jsonc jsonl jsx lock log manifest md mjs mts npmrc png py python-version ri rs scss service sh sql stderr step stl svg template timer tombstones toml ts tsv tsx txt typed yaml yml"
 
 # ---------------------------------------------------------------------------
 # Canonical extensionless-basename allowlist (C-P1 clause (ii) — PRD §11 Q2;
