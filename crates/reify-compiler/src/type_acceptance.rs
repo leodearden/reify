@@ -125,8 +125,6 @@ fn point_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
         (Type::Point { n: param_n, .. }, Type::Point { n: arg_n, .. }) if param_n == arg_n => {
             quantity_verdict(param, arg)
         }
-        // Spec §4.9 Known limitation (#8121): a scalar at a Point field is not rejected.
-        _ if is_numeric_scalar_leaf(arg) => ArgVerdict::Accept,
         _ => ArgVerdict::Reject(ParamFamily::Point),
     }
 }
@@ -232,8 +230,8 @@ fn arg_type_is_unverifiable(arg_ty: &Type) -> bool {
 }
 
 /// The scalar-family arg types: `Int`, any `Scalar` whatever its dimension, and a
-/// dimension-generic `ScalarParam`. The Point arm tolerates them (#8121); the Matrix/Tensor
-/// arm admits them only at a rank-0 Tensor.
+/// dimension-generic `ScalarParam`. The Matrix/Tensor arm admits them only at a rank-0
+/// Tensor, and `list_bottoms_out_numeric` accepts them as a nested list's bottom.
 fn is_numeric_scalar_leaf(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Scalar { .. } | Type::ScalarParam(_))
 }
