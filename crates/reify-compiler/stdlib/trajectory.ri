@@ -85,8 +85,8 @@ import std.units
 // (Transform != AnySelector → compile error on confusion).
 //
 // Resolved (pose3-type): task 4577 surfaces "Transform3" in the
-// type resolver and aliases Pose3 to it. Kinematic runtime
-// resolution is owned by task 4122.
+// type resolver and aliases Pose3 to it. Runtime Selector resolution
+// landed in R3b (#4122) and R3c (#4655); see LocationId below.
 pub type Pose3 = Transform3
 
 // Vec3<Q>: parametric 3-D Euclidean vector over any Dimension Q.

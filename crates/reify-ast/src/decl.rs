@@ -488,8 +488,8 @@ pub struct SubDecl {
     /// `is_none()` does not mean "opens no specialization scope".
     ///
     /// Both the grammar (task 3569) and the CST→AST lowering (task 3571) are
-    /// wired. `param_assignment` nodes inside the body are currently dropped
-    /// during lowering — their full round-trip is tracked by task 3573.
+    /// wired. `param_assignment` nodes are not members: they lower into
+    /// `spec_param_overrides` (task 3806) instead.
     pub body: Option<Vec<MemberDecl>>,
     /// Parameter overrides from the specialization-body (`specialization_body`
     /// grammar rule).  E.g. `sub b : Bearing { bore = auto }` →
