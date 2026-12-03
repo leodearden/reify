@@ -13,6 +13,9 @@
 //!
 //! Resolution is innermost-wins: a lookup for a given purpose consults that
 //! purpose's own map first and falls back to the file level on a miss.
+//! `crates/reify-eval/tests/structure_in_purpose_ambient_eval.rs` pins this end
+//! to end: a structure nested in a purpose gets that purpose's default over the
+//! file level's.
 //!
 //! A declaration whose value the declaration site rejected still occupies its
 //! slot, as [`AmbientValue::Rejected`], so a consumer's member is filled rather
