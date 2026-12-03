@@ -7,7 +7,8 @@
 //! Handle convention (as in `topology_filtered_selectors_mock.rs`): id 1 is the
 //! parent solid, then the faces, then the edges.
 
-use reify_eval::selector_vocabulary_v2::edges_bounding_faces_by_normal;
+use reify_eval::selector_vocabulary_v2::{edges_bounding_faces_by_normal, edges_by_convexity};
+use reify_ir::value::EdgeConvexity;
 use reify_ir::{GeometryHandleId, QueryError, Value};
 use reify_test_support::MockGeometryKernel;
 
@@ -120,4 +121,42 @@ fn an_extract_edges_error_propagates() {
         matches!(got, Err(QueryError::InvalidHandle(h)) if h == PARENT),
         "the extract_edges error must propagate unchanged, got {got:?}"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// edges_by_convexity (concave_edges / convex_edges)
+//
+// The sign test itself is pinned on real OCCT solids in
+// `edge_class_selectors_e2e.rs`: mocking it would need point-keyed replies that
+// pin the probe offset.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn convexity_rejects_a_tolerance_outside_zero_to_pi() {
+    let mut kernel = MockGeometryKernel::new().with_extracted_edges(PARENT, vec![]);
+    for tol in [-0.1, 3.5, f64::NAN] {
+        let got = edges_by_convexity(&mut kernel, PARENT, EdgeConvexity::Convex, tol);
+        assert!(matches!(got, Err(QueryError::QueryFailed(_))), "tol {tol}: got {got:?}");
+    }
+}
+
+#[test]
+fn convexity_skips_an_edge_without_exactly_two_ancestors_before_probing_it() {
+    // Only extraction and ancestor replies are staged, so any probe query
+    // (BoundingBox, ClosestPointOnShape, FaceNormalAt, Contains) would fail.
+    let normals = [UP, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let (mut kernel, _) = solid_with_topology(&normals, &[&[0], &[0, 1, 2]]);
+    for class in [EdgeConvexity::Convex, EdgeConvexity::Concave] {
+        let got = edges_by_convexity(&mut kernel, PARENT, class, ONE_DEG)
+            .expect("edges without exactly two ancestor faces are skipped, not probed");
+        assert!(got.is_empty(), "{class:?}: got {got:?}");
+    }
+}
+
+#[test]
+fn convexity_of_a_solid_without_edges_is_empty() {
+    let (mut kernel, _) = solid_with_topology(&BOX_FACE_NORMALS, &[]);
+    let got = edges_by_convexity(&mut kernel, PARENT, EdgeConvexity::Concave, ONE_DEG)
+        .expect("an edgeless solid resolves");
+    assert!(got.is_empty());
 }

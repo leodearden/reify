@@ -9,7 +9,7 @@
 use reify_core::identity::RealizationNodeId;
 use reify_core::ty::SelectorKind;
 use reify_eval::topology_selectors;
-use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
+use reify_ir::value::{EdgeConvexity, GeometryHandleRef, LeafQuery, SelectorValue};
 use reify_ir::{GeometryHandleId, GeometryOp, GeometryQuery, Value};
 use reify_kernel_occt::{OCCT_AVAILABLE, OcctKernelHandle};
 
@@ -137,4 +137,85 @@ fn boundary_of_up_faces_on_a_tray_is_both_rim_loops_and_the_floor_ring() {
     assert_eq!(up.len(), 12, "rim ring (outer + inner loop) and pocket floor: 8 + 4 edges");
     assert_eq!(count_flat_at(&kernel, &up, 15.0), 8, "outer and inner rim loops at z = +15 mm");
     assert_eq!(count_flat_at(&kernel, &up, -10.0), 4, "the pocket floor ring at z = −10 mm");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ByConvexity (convex_edges / concave_edges)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn by_convexity(convexity: EdgeConvexity) -> LeafQuery {
+    LeafQuery::ByConvexity { convexity, tol_rad: ONE_DEG }
+}
+
+#[test]
+fn every_box_edge_is_convex() {
+    if skip_without_occt("every_box_edge_is_convex") {
+        return;
+    }
+    let mut kernel = OcctKernelHandle::spawn();
+    let b = plain_box(&kernel);
+    assert_eq!(resolve_edges(&mut kernel, b, by_convexity(EdgeConvexity::Convex)).len(), 12);
+    assert!(resolve_edges(&mut kernel, b, by_convexity(EdgeConvexity::Concave)).is_empty());
+}
+
+/// The tray's rim face is a ring whose centroid floats over the pocket, the
+/// case a face-centroid sign test misreads: its inner rim edges must be convex.
+#[test]
+fn tray_pocket_edges_are_concave_and_its_inner_rim_is_convex() {
+    if skip_without_occt("tray_pocket_edges_are_concave_and_its_inner_rim_is_convex") {
+        return;
+    }
+    let mut kernel = OcctKernelHandle::spawn();
+    let t = tray(&kernel);
+
+    let concave = resolve_edges(&mut kernel, t, by_convexity(EdgeConvexity::Concave));
+    assert_eq!(concave.len(), 8, "4 floor-wall edges + 4 inner wall-wall corners");
+    assert_eq!(count_flat_at(&kernel, &concave, -10.0), 4, "the floor-wall edges");
+    let inner_corners = concave
+        .iter()
+        .map(|&e| bbox(&kernel, e))
+        .filter(|b| {
+            near(b[2], -10.0 * MM)
+                && near(b[5], 15.0 * MM)
+                && b[3].abs() < 50.0 * MM
+                && b[4].abs() < 30.0 * MM
+        })
+        .count();
+    assert_eq!(inner_corners, 4, "the inner vertical corners run floor to rim inside the walls");
+
+    let convex = resolve_edges(&mut kernel, t, by_convexity(EdgeConvexity::Convex));
+    assert_eq!(convex.len(), 16, "the outer box's 12 edges + the 4 inner rim edges");
+    let inner_rim = convex
+        .iter()
+        .map(|&e| bbox(&kernel, e))
+        .filter(|&b| flat_at(b, 15.0) && b[3] <= 45.0 * MM + BBOX_SLACK_M && b[0] >= -45.0 * MM - BBOX_SLACK_M)
+        .count();
+    assert_eq!(inner_rim, 4, "the inner rim loop at z = +15 mm is convex");
+}
+
+#[test]
+fn cylinder_rims_are_convex_and_its_seam_is_neither() {
+    if skip_without_occt("cylinder_rims_are_convex_and_its_seam_is_neither") {
+        return;
+    }
+    let mut kernel = OcctKernelHandle::spawn();
+    let c = make(
+        &kernel,
+        GeometryOp::Cylinder { radius: Value::Real(5.0 * MM), height: Value::Real(10.0 * MM) },
+    );
+    assert_eq!(resolve_edges(&mut kernel, c, by_convexity(EdgeConvexity::Convex)).len(), 2);
+    assert!(resolve_edges(&mut kernel, c, by_convexity(EdgeConvexity::Concave)).is_empty());
+}
+
+#[test]
+fn a_fully_filleted_box_has_no_convex_or_concave_edges() {
+    if skip_without_occt("a_fully_filleted_box_has_no_convex_or_concave_edges") {
+        return;
+    }
+    let mut kernel = OcctKernelHandle::spawn();
+    let b = plain_box(&kernel);
+    let edges = kernel.extract_edges(b).expect("box edges");
+    let rounded = make(&kernel, GeometryOp::Fillet { target: b, edges, radius: Value::Real(1.0 * MM) });
+    assert!(resolve_edges(&mut kernel, rounded, by_convexity(EdgeConvexity::Convex)).is_empty());
+    assert!(resolve_edges(&mut kernel, rounded, by_convexity(EdgeConvexity::Concave)).is_empty());
 }

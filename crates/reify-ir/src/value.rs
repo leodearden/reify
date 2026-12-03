@@ -13487,6 +13487,46 @@ mod tests {
             );
         }
 
+        // ── Task 5202: ByConvexity (concave_edges / convex_edges) ─────────────
+
+        // K1 leaf↔query: ByConvexity requires Edge.
+        #[test]
+        fn k1_leaf_by_convexity_requires_edge() {
+            use crate::value::EdgeConvexity;
+            let q = LeafQuery::ByConvexity { convexity: EdgeConvexity::Concave, tol_rad: 0.01 };
+            assert_eq!(q.required_kind(), Some(SelectorKind::Edge));
+            assert_eq!(
+                SelectorValue::leaf(SelectorKind::Face, ghr("B", 0, [0u8; 32], 1), q.clone()),
+                Err(SelectorError::KindMismatch {
+                    expected: SelectorKind::Edge,
+                    found: SelectorKind::Face,
+                })
+            );
+            assert!(SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).is_ok());
+        }
+
+        #[test]
+        fn by_convexity_content_hash_distinguishes_class_tol_and_variant() {
+            use crate::value::EdgeConvexity;
+            let edge_leaf = |q: LeafQuery| {
+                SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).unwrap()
+            };
+            let convex =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Convex, tol_rad: 0.01 });
+            let concave =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Concave, tol_rad: 0.01 });
+            let convex_wider =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Convex, tol_rad: 0.02 });
+            let boundary = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.01,
+            });
+            assert_ne!(convex.content_hash(), concave.content_hash(), "the class must enter the hash");
+            assert_ne!(convex.content_hash(), convex_wider.content_hash(), "tol must enter the hash");
+            assert_ne!(convex.content_hash(), boundary.content_hash());
+            assert_ne!(concave.content_hash(), boundary.content_hash());
+        }
+
         // ── Task 4536: ByRole(Role) attribute-role leaf query (step-5 RED) ─────
         // RED (compile-failure) until step-6 adds the LeafQuery::ByRole variant.
 
