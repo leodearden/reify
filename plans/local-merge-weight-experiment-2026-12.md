@@ -64,19 +64,24 @@ LOCAL share this lever touches. No phase record of any W36-W40 verify exists.
 
 ### (b) Ledger-era decomposition, W42-W49
 
-Commands (run from a checkout of this branch; every read is read-only):
+Commands (run from a checkout of this branch; every read is read-only). They read the snapshot of Appendix A.1,
+the ledger as it stood at the read time, because the live ledger keeps growing and later W49 records would move
+the W49 cells and the `post9985` window:
 
 ```bash
-LD=/home/leo/src/reify/data/verify-logs
-python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD"                                  # test legs, verify-runs strata
-python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" --stratify agent-cargo           # test legs, agent-cargo strata
-python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" --action lint                    # lint legs
-python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" --action lint --stratify agent-cargo
-python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" --min-samples 10 \
+SNAP=/tmp/8827-ledger-snapshot     # Appendix A.1
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$SNAP"                                  # test legs, verify-runs strata
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$SNAP" --stratify agent-cargo           # test legs, agent-cargo strata
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$SNAP" --action lint                    # lint legs
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$SNAP" --action lint --stratify agent-cargo
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$SNAP" --min-samples 10 \
   --window flat=2026-11-05T00:23:00/2026-11-19T00:23:00 \
   --window slice=2026-11-19T00:23:00/2026-11-22T13:29:00 \
   --window post9985=2026-11-22T13:29:00/2026-12-03T16:00:00 --compare flat post9985   # and again with --stratify agent-cargo
 ```
+
+`phase-report` always stratifies, so the pooled table below and the serial-phase attribution come from the
+scripts in Appendix A.2 and A.3.
 
 **Population.** A merge gate's lint and test legs are separate records. Passing merge test legs: n=314, all
 carrying concurrency snapshots. Passing merge lint legs: n=457, one without snapshots. W42 starts on Wednesday
@@ -86,9 +91,9 @@ carrying concurrency snapshots. Passing merge lint legs: n=457, one without snap
 4:10, 5:2. The zero bucket holds one leg in seven weeks (W46, 46.1 min). It is reported first and it is
 inconclusive. Strata 2 and 3 carry the signal.
 
-**Pooled weekly medians** (all strata together, test legs, minutes). These are not an effect estimate, because
-the stratum mix moves between weeks. They are shown only to reconcile with the architect's leads, which they
-reproduce exactly:
+**Pooled weekly medians** (all strata together, test legs, minutes; Appendix A.2). These are not an effect
+estimate, because the stratum mix moves between weeks. They are shown only to reconcile with the architect's leads,
+which they reproduce exactly:
 
 | week | n | wall | infra_pool | debug_nextest | release_nextest |
 |---|---|---|---|---|---|
@@ -157,7 +162,7 @@ the `slice` window.
   +4.1 and +6.5 min in verify-runs strata 2 and 3, +2.9 to +3.5 (intervals spanning 0) with agent cargo present,
   +0.4 without.
 - **Inside `infra_pool`, the serial sub-phase grew most.** From the records' `run_all` summaries (passing merge
-  test legs, weekly medians): serial 10.1-11.2 min through W46, 13.0 in W47, 19.5 in W48, 17.9 in W49; the pool
+  test legs, weekly medians; Appendix A.3): serial 10.1-11.2 min through W46, 13.0 in W47, 19.5 in W48, 17.9 in W49; the pool
   sub-phase 10.0-12.5 (19.0 in W43) → 15.1 / 15.4. Members per run 224 → 246 / 252, summed member-minutes 165 → 174 / 165.
   The member rows carry no phase (see below), so a member is attributed to the serial phase when its start falls
   inside that phase's window. Serial members per run went from 7 (W42-W47) to 12 (W48-W49). Mean serial minutes per
@@ -165,8 +170,8 @@ the `slice` window.
   `test_live_refs_namespace.sh` 0.10 → 0.73, `test_canon_run_host.sh` 0 → 0.32, `test_canon_interactive.sh`
   0 → 0.22, and one more under 0.1) add about 3.3 minutes; two existing ones slowed by about 4
   (`test_tree_sitter_pipeline.sh` 4.61 → 6.95, `test_verify_nextest_absent_suites.sh` 6.32 → 7.97). About 4
-  minutes of the step's median wall in W48-W49 also falls outside the three `run_all` phases, against under 1 minute
-  before (a difference of medians, so approximate).
+  minutes of the step's median wall in W48-W49 (4.1, 4.3) also falls outside the three `run_all` phases, against
+  0.5-0.7 in W45-W47 and -1.5 to 1.2 in W42-W44 (a difference of medians, so approximate).
 
 Hypothesis: the W48-W49 `infra_pool` rise is mostly a change in the infra suite itself (more members, a heavier
 serial phase), not CPU starvation, because it appears in full with zero agent cargo. A merge-scope weight would
@@ -191,7 +196,7 @@ they coincide with peak concurrency. runs.db holds no per-phase or per-process d
 proxy. For every local `merge_verify` event (`runner = local`; start = event time minus `duration_ms`), it counts
 the tasks inside their verify phase (`phase_enter` → `phase_exit`, phase `verify`) at the merge's start, the other
 local merge verifies in flight, and whether a laptop merge verify was in flight. Weeks are ISO weeks of the start.
-The probe opened `file:…/runs.db?immutable=1` with `pragma temp_store=memory`, and wrote nothing.
+The probe (Appendix A.4) opened `file:…/runs.db?immutable=1` with `pragma temp_store=memory`, and wrote nothing.
 
 | week | local merges | laptop merges | passed local wall mean / p50 min (n) | tasks in verify phase at start, p50 / mean | other local merges in flight, mean | laptop busy at start, share |
 |---|---|---|---|---|---|---|
@@ -207,6 +212,13 @@ The probe opened `file:…/runs.db?immutable=1` with `pragma temp_store=memory`,
 The weekly means here (50.6, 55.2, 59.8, 77.9, 93.0) are close to the task's 52 → 54 → 69 → 90 → 93 but not equal;
 the task text does not give its exact filter.
 
+A runs.db local merge is not one ledger record, which is why W42's 15 local merges (12 passed) sit beside 19
+passing ledger merge test legs from a W42 that starts only on Wednesday 10-14: the ledger holds every merge-role
+test leg run on this host, and only 4 of those 19 carry the head SHA of a local `merge_verify` event. 12 of the 19
+ran in ephemeral `_merge-<id>` worktrees, 10 of them with a head no `merge_verify` event carries and 2 with a head
+the laptop verified (Appendix A.5). Hypothesis: those are gates the merge lane re-ran inside one merge attempt, and
+local re-checks of laptop-verified commits, which runs.db does not log as `merge_verify`.
+
 Era boundaries: `max_concurrent_tasks` 48 → 24 on 2026-09-14 (start of W38); `prefer_remote` on 2026-09-30 (W40);
 #5205's scope weights about 2026-10-04 (end of W40); agent governance on, then off, around 2026-10-13 (W42). W36-W39
 precede `prefer_remote`, so the overflow hypothesis can bear on W40 only.
@@ -217,7 +229,7 @@ precede `prefer_remote`, so the overflow hypothesis can bear on W40 only.
 - **In W40 most local merges did not start while the laptop was busy** (share 0.25). So the W40 local merges were
   not mainly overflow, as far as runs.db shows.
 - **Speculative merge verifies arrived in the same weeks**: the share of local merge verifies marked `speculative`
-  was 0.00 through W37, 0.01 in W38, 0.12 in W39 and 0.40 in W40.
+  was 0.00 through W37, 0.01 in W38, 0.12 in W39 and 0.41 in W40 (24 of 59).
 
 Not reproduced in runs.db: the proxy counts tasks inside the verify phase, which includes tasks queued for the
 host's test semaphore, not running `verify.sh` processes or CPU demand; host PSI and runqueue for W36-W40 were not
@@ -303,7 +315,10 @@ model gave 2-5 minutes [7112 §5].
 ### Population and outcomes
 
 - **Population:** the workstation ledger, `role` merge, `action` test, `verdict` pass. The lint leg (`--action
-  lint`) is secondary.
+  lint`) is secondary. It holds every merge-role test leg run on this host, not only the merge queue's logged
+  verifies: legs in `_merge-verify`, `_spec-<n>`, ephemeral `_merge-<id>`, `_driftcheck-<id>` and `_mainprobe-<id>`
+  worktrees (§1(c), Appendix A.5). This study did not trace whether each class's scope is spawned with the merge
+  weight. Their mix is a logged confound (below).
 - **Primary outcome:** the test-leg wall `median_diff` per `other_verify_runs` stratum (D10), for B − A1 and for
   B − A2. The zero bucket is listed first and is expected to be inconclusive: it held one leg in seven weeks.
   **Decisive strata: 2 and 3**, the only ones expected to reach `--min-samples 10` per arm.
@@ -331,7 +346,10 @@ reaches the CPU-bound phase", to inform DF 9984.
 
 - **Reify local task-verify legs:** `phase-report --role task --action test` and `--action lint`, same windows,
   same `--compare`. Since 2026-11-16 (`verify_task_host_policy: remote_all`) these are the task legs that ran on
-  the workstation; ledger counts W42-W49 were 48-219 test legs per week.
+  the workstation; ledger counts W42-W49 were 48-219 test legs per week. Their wall is composition-sensitive: a
+  task verify is scoped to the modules the task touched, so its wall moves with what tasks touched in the window.
+  A `--scope` filter would not help: 1,134 of the 1,135 passing task test legs in W42-W49 carry `scope` branch
+  and `profile` debug, and their walls run from 1.2 to 102.9 min (Appendix A.6).
 - **Reify agent CPU stall:** dark-factory `data/load-samples.db` (DF 10456): metric `own_cpu_some10` (cpu.pressure
   some avg10) for the leaf `orchestrator-reify.service`, and `consumer_cpu_usec` per consumer. Once DF 10463 lands,
   `scripts/resource_report.py costs` per verify role and leg. This study could not read the database: an
@@ -347,7 +365,12 @@ reaches the CPU-bound phase", to inform DF 9984.
 Roll back to 100 at once (same procedure as §Toggle) if either holds, read daily from day 3 of B:
 
 - reify local task test-leg p50 in stratum 1 or 2 (once that stratum has at least 10 B-arm legs) more than **25%**
-  above the same stratum's A1 p50;
+  above the same stratum's A1 p50. This trigger is composition-sensitive (Cost side above): it can fire on a
+  change in what tasks touched, and a real cost can hide behind one. Before rolling back on it, read the
+  per-phase medians the same `phase-report` lists for that stratum in A1 and B: roll back only if a phase with at
+  least `--min-samples` legs in both arms (`debug_nextest` first) also rose by more than 25%. A wall rise that no
+  such phase shows is a mix change: it is logged, not acted on. The reverse, such a phase up by more than 25%
+  while the wall is not, is reported as a cost in the readout;
 - reify landings per day, as a 3-day mean, below **15.6** (the W44 rate, the existing `max_concurrent_tasks`
   tripwire in `dark-factory-orchestrator.yaml`).
 
@@ -366,6 +389,15 @@ A rollback ends B early. The readout then reports B as truncated, and the decisi
   against DF `orchestrator/src/orchestrator/config.py` and its `RELOADABLE_FIELDS` before toggling (today:
   `verify_cgroup_cpu_weight_merge`, `Field(default=100, ge=1, le=10000)`, reloadable).
 - A DF 9984 change to intra-slice weights during the run invalidates it.
+- **Lane and speculative mix.** The population's legs come from several worktree classes (Population, above),
+  and the classes differ in wall. W45-W49 test-leg medians (Appendix A.5): `_merge-verify` 63.4 min (n=76),
+  `_spec-<n>` 66.5 (100), `_driftcheck-<id>` 76.7 (6), ephemeral `_merge-<id>` 89.2 (39). That spread is several
+  times the projected effect of 3-6 minutes. The speculative share also moves: runs.db's local `merge_verify` events were speculative
+  in 9 of 19 in W46, 65 of 115 in W47, 33 of 43 in W48 and 23 of 28 in W49. The readout logs per arm the
+  population's legs by lane class and by whether a local `merge_verify`, a laptop one or none carries their head,
+  and the speculative share of local `merge_verify` events (Appendix A.5 with the arm's bounds). The decision rule
+  is unchanged, but a lane class or speculative share differing by more than 10 percentage points between B and
+  an A arm is reported beside that comparison as a confound.
 
 ### Readout
 
@@ -378,6 +410,8 @@ python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" $W --compare A1
 python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" $W --compare A2 B   # gives B - A2
 python3 scripts/verify-ledger.py phase-report --ledger-dir "$LD" $W --compare A1 A2  # the drift gauge, A2 - A1
 # repeat each with --stratify agent-cargo, with --action lint, and with --role task --action test / lint
+# the lane and speculative mix per arm (§2 Confounds), from the Appendix A.5 directory:
+python3 a5_population.py "$LD/verify-runs.jsonl" /home/leo/src/reify/data/orchestrator/runs.db <arm START> <arm END>
 ```
 
 Ready-to-file readout task (file it when the toggle happens, with a delayed milestone of T0 + 28 d + R, the total
@@ -387,7 +421,8 @@ arm length plus the rollback latency):
 > commands of `plans/local-merge-weight-experiment-2026-12.md` §2 Readout with the recorded T0 and R, under both
 > strata, for merge test and lint legs and for task test and lint legs. Read the cost side (load-samples.db
 > `own_cpu_some10` for `orchestrator-reify.service`, landings per day, other projects' local merge walls). Apply
-> the §2 decision rule as written, report the zero bucket first, list the deploy/restart/suite-change log, and
+> the §2 decision rule as written, report the zero bucket first, list the deploy/restart/suite-change log and
+> each arm's lane and speculative mix (§2 Confounds), and
 > recommend keep-300 or revert-to-100. Do not change the rule after seeing the data. Files:
 > `plans/local-merge-weight-experiment-2026-12.md` (append §4 Readout).
 
@@ -456,3 +491,215 @@ Leo is asked for one of:
   use `phase-report --window/--compare` as its reify readout.
 
 The go-request reaches Leo as a decision gate spawned from task 8827, so it fires only after this study is on main.
+
+## Appendix: the read-only probes behind §1 and §2
+
+Added on review of steps 8 and 9, so that every table above can be re-derived. Every probe only reads: the ledger
+through a copy, runs.db through an `immutable=1` open with `pragma temp_store=memory`.
+
+### A.1 The ledger snapshot
+
+```bash
+SNAP=/tmp/8827-ledger-snapshot; mkdir -p "$SNAP"
+head -n 4804 /home/leo/src/reify/data/verify-logs/verify-runs.jsonl > "$SNAP/verify-runs.jsonl"
+```
+
+The ledger is append-only, so its first 4,804 lines are the ledger as read at 2026-12-03T15:51Z: 4,803 records and
+1 malformed line, the last record started 15:44:36Z. Every ledger number in §1 and §2 reproduces from it, the
+`phase-report` tables included.
+
+### A.2-A.6 Scripts
+
+Save each block below under its file name in one scratch directory and run it from there. `ledger_lib.py` is
+shared by the ledger scripts; they read passing merge test legs unless a script asks for another role.
+
+`ledger_lib.py`:
+
+```python
+import json, re, statistics
+from datetime import datetime, timezone
+
+def legs(path, role="merge", action="test", verdict="pass"):
+    for line in open(path, encoding="utf-8", errors="replace"):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and (r.get("role"), r.get("action"), r.get("verdict")) == (role, action, verdict):
+            yield r
+
+def week(epoch):
+    return f"W{datetime.fromtimestamp(epoch, timezone.utc).isocalendar()[1]:02d}"
+
+def minutes(values):
+    return f"{statistics.median(values) / 60:.1f}" if values else "-"
+
+def lane_class(lane):
+    return re.sub(r"-[0-9a-f]{8}$|-\d+$", "-*", (lane or "").rsplit("/", 1)[-1])
+```
+
+**A.2 Pooled weekly medians** (§1(b)). `python3 a2_pooled.py "$SNAP/verify-runs.jsonl"` prints week, n, and the
+median wall, `infra_pool`, `debug_nextest` and `release_nextest` in minutes. Phase totals are per record, as in
+`phase-report`.
+
+`a2_pooled.py`:
+
+```python
+import sys
+from ledger_lib import legs, week, minutes
+cells = {}
+for r in legs(sys.argv[1]):
+    cell = cells.setdefault(week(r["started_at"]), {"wall": []})
+    cell["wall"].append(r["wall_secs"])
+    totals = {}
+    for s in r["steps"]:
+        if isinstance(s.get("wall_secs"), (int, float)):
+            totals[s["phase"]] = totals.get(s["phase"], 0) + s["wall_secs"]
+    for phase, total in totals.items():
+        cell.setdefault(phase, []).append(total)
+for w, cell in sorted(cells.items()):
+    print(w, len(cell["wall"]), *(minutes(cell.get(p, [])) for p in ("wall", "infra_pool", "debug_nextest", "release_nextest")))
+```
+
+**A.3 Serial-phase attribution** (§1(b)). `python3 a3_serial.py "$SNAP/verify-runs.jsonl"` prints per week the
+median serial and pool sub-phase walls, members per run, summed member-minutes, serial members per run and the
+minutes outside the three phases; then each serial-phase member's mean minutes per run, W45-W47 against W48-W49.
+A member is in the serial phase when its `started_at` falls in that phase's window.
+
+`a3_serial.py`:
+
+```python
+import statistics, sys
+from ledger_lib import legs, week
+med = lambda values: statistics.median(values) / 60
+span = lambda w: w["ended_at"] - w["began_at"]
+runs = [(week(r["started_at"]), s["wall_secs"], s["run_all"]) for r in legs(sys.argv[1]) for s in r["steps"]
+        if s.get("phase") == "infra_pool" and (s.get("run_all") or {}).get("summary")]
+
+def serial_rows(block):
+    w = block["summary"]["phases"]["serial"]
+    return [m for m in block["members"] if m["started_at"] is not None and w["began_at"] <= m["started_at"] < w["ended_at"]]
+
+for w in sorted({w for w, _, _ in runs}):
+    rows = [(wall, b) for x, wall, b in runs if x == w]
+    phase = {n: med([span(b["summary"]["phases"][n]) for _, b in rows if n in b["summary"]["phases"]]) for n in ("pool", "serial", "retry")}
+    print(w, len(rows), "serial %.1f pool %.1f" % (phase["serial"], phase["pool"]),
+          "members", statistics.median(len(b["members"]) for _, b in rows),
+          "member-min %.0f" % med([sum(m["ended_at"] - m["started_at"] for m in b["members"] if m["started_at"] is not None) for _, b in rows]),
+          "serial-members", statistics.median(len(serial_rows(b)) for _, b in rows),
+          "outside %.1f" % (med([wall for wall, _ in rows]) - sum(phase.values())))
+
+def mean_serial_minutes(weeks):
+    chosen = [b for w, _, b in runs if w in weeks]
+    totals = {}
+    for b in chosen:
+        for m in serial_rows(b):
+            totals[m["name"]] = totals.get(m["name"], 0) + (m["ended_at"] - m["started_at"]) / 60 / len(chosen)
+    return totals
+
+before, after = mean_serial_minutes({"W45", "W46", "W47"}), mean_serial_minutes({"W48", "W49"})
+for name in sorted(before.keys() | after.keys(), key=lambda n: before.get(n, 0) - after.get(n, 0)):
+    print(f"{name:45s} {before.get(name, 0):5.2f} -> {after.get(name, 0):5.2f}")
+```
+
+**A.4 runs.db composition probe** (§1(c)). `python3 a4_runsdb.py /home/leo/src/reify/data/orchestrator/runs.db`
+prints one line per week, W35-W42, in the table's column order, plus the speculative count behind the shares
+quoted under the table.
+
+`a4_runsdb.py`:
+
+```python
+import json, sqlite3, statistics, sys
+from datetime import datetime, timezone
+db = sqlite3.connect(f"file:{sys.argv[1]}?immutable=1", uri=True)
+db.execute("pragma temp_store=memory")
+LO, HI = "2026-08-17", "2026-10-26"
+epoch = lambda ts: datetime.fromisoformat(ts).timestamp()
+merges = []
+for ts, data in db.execute("select timestamp, data from events where event_type = 'merge_verify' "
+                           "and timestamp >= ? and timestamp < ?", (LO, HI)):
+    d = json.loads(data)
+    merges.append({"start": epoch(ts) - d["duration_ms"] / 1000, "end": epoch(ts), **d})
+verify, open_at = [], {}
+for ts, task, kind in db.execute("select timestamp, task_id, event_type from events where phase = 'verify' and event_type "
+                                 "in ('phase_enter', 'phase_exit') and timestamp >= ? and timestamp < ? order by timestamp", (LO, HI)):
+    if kind == "phase_enter":
+        open_at[task] = epoch(ts)
+    elif task in open_at:
+        verify.append((open_at.pop(task), epoch(ts)))
+covering = lambda spans, t: sum(1 for a, b in spans if a <= t < b)
+spans = lambda runner, skip=None: [(m["start"], m["end"]) for m in merges if m["runner"] == runner and m is not skip]
+for w in range(35, 43):
+    rows = [m for m in merges if datetime.fromtimestamp(m["start"], timezone.utc).isocalendar()[1] == w]
+    local = [m for m in rows if m["runner"] == "local"]
+    walls = [(m["end"] - m["start"]) / 60 for m in local if m["passed"]]
+    tasks = [covering(verify, m["start"]) for m in local]
+    print(f"W{w} local {len(local)} laptop {len(rows) - len(local)} wall {statistics.mean(walls):.1f} / {statistics.median(walls):.1f} ({len(walls)})",
+          f"tasks {statistics.median(tasks)} / {statistics.mean(tasks):.1f}",
+          f"others {statistics.mean(covering(spans('local', m), m['start']) for m in local):.2f}",
+          f"laptop-busy {statistics.mean(covering(spans('laptop'), m['start']) > 0 for m in local):.2f}",
+          f"speculative {sum(1 for m in local if m.get('speculative'))}/{len(local)}")
+```
+
+**A.5 Population reconciliation and lane mix** (§1(c), §2 Population and Confounds). `python3 a5_population.py
+"$SNAP/verify-runs.jsonl" /home/leo/src/reify/data/orchestrator/runs.db` counts, per week, the passing merge test
+legs by worktree class and by which runner's `merge_verify` event carries their head SHA (`none`: no event does),
+the median wall per class, and the speculative share of local `merge_verify` events by start week. Given
+`START END` (ISO, naive is UTC) it reports that one half-open window instead: the readout's per-arm mix. The
+Confounds medians are `... 2026-11-02T00:00:00 2026-12-03T16:00:00` (W45 to the read time).
+
+`a5_population.py`:
+
+```python
+import collections, json, sqlite3, statistics, sys
+from datetime import datetime, timezone
+from ledger_lib import legs, week, lane_class
+ledger, runs_db, *bounds = sys.argv[1:]
+
+
+def instant(text):  # naive ISO times are UTC
+    moment = datetime.fromisoformat(text)
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+
+
+span = [instant(b) for b in bounds]
+group = (lambda t: "window" if span[0] <= t < span[1] else None) if span else week
+db = sqlite3.connect(f"file:{runs_db}?immutable=1", uri=True)
+db.execute("pragma temp_store=memory")
+runners, speculative = {}, collections.Counter()
+for ts, data in db.execute("select timestamp, data from events where event_type = 'merge_verify' and timestamp >= '2026-10-01'"):
+    d = json.loads(data)
+    runners.setdefault(d["merge_sha"], set()).add(d["runner"])
+    g = group(datetime.fromisoformat(ts).timestamp() - d["duration_ms"] / 1000)
+    if g and d["runner"] == "local":
+        speculative[g, bool(d.get("speculative"))] += 1
+table, walls = collections.Counter(), {}
+for r in legs(ledger):
+    g = group(r["started_at"])
+    if g:
+        table[g, lane_class(r.get("lane")), "/".join(sorted(runners.get(r.get("head"), ()))) or "none"] += 1
+        walls.setdefault((g, lane_class(r.get("lane"))), []).append(r["wall_secs"] / 60)
+for key in sorted(table):
+    print(*key, table[key])
+for key in sorted(walls):
+    print(*key, f"median wall {statistics.median(walls[key]):.1f} min (n={len(walls[key])})")
+for g in sorted({key[0] for key in table}):
+    print(g, "local merge_verify speculative", speculative[g, True], "of", speculative[g, True] + speculative[g, False])
+```
+
+**A.6 Task-leg scope mix** (§2 Cost side). `python3 a6_task_scope.py "$SNAP/verify-runs.jsonl"` counts the passing
+task test legs by `scope` and `profile`, and gives the wall range of the `branch` / `debug` ones.
+
+`a6_task_scope.py`:
+
+```python
+import collections, sys
+from ledger_lib import legs
+task = list(legs(sys.argv[1], role="task"))
+print(collections.Counter((r.get("scope"), r.get("profile")) for r in task))
+walls = [r["wall_secs"] / 60 for r in task if (r.get("scope"), r.get("profile")) == ("branch", "debug")]
+print(f"branch/debug walls {min(walls):.1f} to {max(walls):.1f} min")
+```
+
+An `immutable=1` open ignores runs.db's live WAL, so the newest events (here W48-W49) can grow by a few once the WAL
+is checkpointed. W35-W47 are settled.
