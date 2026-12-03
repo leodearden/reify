@@ -1049,6 +1049,75 @@ class TestCpuAdmitExemption(unittest.TestCase):
         self.assertEqual(outcome.stderr.splitlines(), [self.fail_open("cpu-admit")])
 
 
+SEMAPHORE_LIB = REPO_ROOT / "scripts" / "lib_test_semaphore.sh"
+ACQUIRED = "acquired test slot"
+
+
+def semaphore_bypass(role):
+    return f"lib_test_semaphore.sh: bypass (role={role}) — no slot acquired"
+
+
+class TestSemaphoreExemption(unittest.TestCase):
+    """The test-slot exemption: the role decides unless --hold passes --admission-exempt (§5 B5)."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.lock = str(Path(scratch.name) / "semaphore.lock")
+
+    def run_lib(self, role, *argv):
+        env = base_env(
+            DF_VERIFY_ROLE=role, REIFY_TEST_SEMAPHORE_LOCK=self.lock, REIFY_TEST_SEMAPHORE_WAIT="0"
+        )
+        return _run([BASH, str(SEMAPHORE_LIB), *argv], env, REPO_ROOT)
+
+    def test_standalone_role_contract(self):
+        roles, _ = python_roles(base_env())
+        self.assertEqual(set(roles), set(ROLES))
+        for role in ROLES:
+            with self.subTest(role=role):
+                outcome = self.run_lib(role, "true")
+                self.assertEqual(outcome.returncode, 0, outcome.stderr)
+                if roles[role]["policy"]["admission_exempt"]:
+                    self.assertIn(semaphore_bypass("merge"), outcome.stderr.splitlines())
+                    self.assertNotIn(ACQUIRED, outcome.stderr)
+                else:
+                    self.assertIn(ACQUIRED, outcome.stderr)
+                    self.assertNotIn("bypass", outcome.stderr)
+
+    def assert_held(self, outcome):
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(outcome.stdout, "held\n")
+
+    def test_explicit_exemption_overrides_the_role(self):
+        outcome = self.run_lib("task", "--hold", "--admission-exempt", "1")
+        self.assert_held(outcome)
+        self.assertIn(semaphore_bypass("task"), outcome.stderr.splitlines())
+        self.assertNotIn(ACQUIRED, outcome.stderr)
+
+    def test_explicit_non_exemption_overrides_the_role(self):
+        outcome = self.run_lib("merge", "--hold", "--admission-exempt", "0")
+        self.assert_held(outcome)
+        self.assertIn(ACQUIRED, outcome.stderr)
+        self.assertNotIn("bypass", outcome.stderr)
+
+    def test_bare_hold_keeps_the_role_contract(self):
+        outcome = self.run_lib("merge", "--hold")
+        self.assert_held(outcome)
+        self.assertIn(semaphore_bypass("merge"), outcome.stderr.splitlines())
+
+    def test_usage_errors(self):
+        for argv in (
+            ("--hold", "--admission-exempt", "2"),
+            ("--hold", "--admission-exempt"),
+            ("--hold", "--bogus"),
+        ):
+            with self.subTest(argv=argv):
+                outcome = self.run_lib("task", *argv)
+                self.assertEqual(outcome.returncode, 64, outcome.stderr)
+                self.assertEqual(outcome.stdout, "")
+
+
 INFRA_MAP = REPO_ROOT / "scripts" / "verify-pipeline-infra-tests.txt"
 PACKAGE_DIR = REPO_ROOT / "scripts" / "reify_verify"
 PIPELINE_GUARD = REPO_ROOT / "scripts" / "verify-pipeline-guard.sh"

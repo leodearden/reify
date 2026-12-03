@@ -1160,6 +1160,12 @@ tests/infra/plan_parity_harness.py    tests/infra/test_verify_print_gates.sh
 tests/infra/scope_record_harness.py    tests/infra/test_verify_print_gates.sh
 tests/infra/tree_under_test.py    tests/infra/test_verify_print_gates.sh
 tests/infra/verify_ledger_env.py    tests/infra/test_verify_print_gates.sh
+# S18 ε (#9101; PRD verify-structured-plan-and-role-table §5 B6, D10): B6, the executor-contract
+# member. Its own .py, the helpers it imports and the semaphore lib whose --hold arm it pins
+# select its wrapper; the package modules select it through their tests/infra/test_verify_*.sh rows.
+tests/infra/test_verify_executor_contract.py    tests/infra/test_verify_executor_contract.sh
+tests/infra/verify_ledger_env.py    tests/infra/test_verify_executor_contract.sh
+scripts/lib_test_semaphore.sh    tests/infra/test_verify_executor_contract.sh
 # Task 10341: the PRD-gate substrate guard is sourced by two wrappers and tested directly by a third.
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_substrate_guard.sh
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_corpus.sh
