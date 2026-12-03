@@ -9404,7 +9404,7 @@ TessResult tessellate_shape(const OcctShape& shape, double tolerance) {
         for (TopExp_Explorer ex(shape.shape, TopAbs_FACE); ex.More(); ex.Next()) {
             TopoDS_Face face = TopoDS::Face(ex.Current());
             // Emit triangles in the solid-outward sense (see
-            // `outward_triangle`).  Idiom reused from L2716/L2990.
+            // `outward_triangle`).
             bool reversed = (face.Orientation() == TopAbs_REVERSED);
             TopLoc_Location loc;
             Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
@@ -9419,7 +9419,7 @@ TessResult tessellate_shape(const OcctShape& shape, double tolerance) {
             // In both branches, flip the normal for REVERSED faces so that supplied normals
             // remain consistent with the outward winding emitted below.
             // Idiom mirrors `if (face.Orientation() == TopAbs_REVERSED) { n.Reverse(); }`
-            // used elsewhere in this file (L270 surface_normal, L2990 curvature_at).
+            // used elsewhere in this file (`face_outward_unit_normal_at_uv`, `curvature_at`).
             if (tri->HasNormals()) {
                 for (int i = 1; i <= nb_nodes; ++i) {
                     gp_Dir n = tri->Normal(i);
