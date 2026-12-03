@@ -63,6 +63,7 @@
 
 use crate::assembly::ElementStiffness;
 use crate::constitutive::IsotropicElastic;
+use crate::elements::shell_drilling::accumulate_drilling_k;
 use crate::elements::shell_frame::{
     ShellSection, build_shell_frame, membrane_node_pair_block, plane_stress_d, rotate_blockdiag,
 };
@@ -307,27 +308,17 @@ fn rotate_local_to_global(
 /// Returns an [`ElementStiffness`] with `n_dofs = 18`. DOF ordering is
 /// `6 · node_idx + i` with `i ∈ {0..5}` for `(u_x, u_y, u_z, θ_x, θ_y, θ_z)`.
 ///
-/// **Drilling singularity.** The local drilling rotation — rotation about the
-/// element normal — carries zero stiffness by construction (pure MITC3, no
-/// Allman/Hughes enrichment).  In the *local* frame this is the `θ_z` DOF
-/// (i=5 in each node's rotation triple), i.e. row/column 5, 11, 17 of K_local
-/// are zero.  After rotation to global via R^T·K_local·R the singular
-/// direction is **not** global `θ_z` unless the shell is xy-aligned.  For a
-/// tilted element, the zero-stiffness eigenvector in each node's
-/// three-component rotation sub-block is `R\[2\]` — the local frame's normal
-/// axis expressed in global coordinates.  Derivation: `K_local · R · v = 0
-/// ⇒ R · v ∥ ê_z ⇒ v ∝ Rᵀ · ê_z`, which is exactly the third row of `R`,
-/// i.e. `e3 = R\[2\]`.
-///
-/// The global sparse-assembly consumer (PRD T#11) must either:
-/// (a) constrain each node's rotation about the per-element local normal
-///     `R\[2\]` explicitly, or
-/// (b) add Allman/Hughes drilling stabilization at the assembly layer.
+/// **Drilling rotation.** The rotation about the element normal (local `θ_z`,
+/// rows/columns 5, 11, 17 of K_local) has no MITC3 stiffness of its own; the
+/// element carries the facet-normal drilling stabilization of
+/// `crate::elements::shell_drilling`, which ties it to the membrane in-plane
+/// rotation, so only the six rigid-body modes are zero-energy.
 ///
 /// # Contributions
 ///
-/// K = K_membrane + K_bending + K_shear, assembled in local mid-surface frame
-/// then rotated into global: `K_global[a..a+3, b..b+3] = Rᵀ · K_local[...] · R`.
+/// K = K_membrane + K_bending + K_shear + K_drilling, assembled in local
+/// mid-surface frame then rotated into global:
+/// `K_global[a..a+3, b..b+3] = Rᵀ · K_local[...] · R`.
 #[allow(clippy::needless_range_loop)]
 pub fn shell_element_stiffness(
     nodes: &[[f64; 3]; 3],
@@ -424,6 +415,9 @@ pub fn shell_element_stiffness(
         }
     }
 
+    // ---- Facet-normal drilling stabilization ----
+    accumulate_drilling_k(&mut k_loc, &dn, area, t, material);
+
     // ---- Symmetrize, then rotate local → global (shared helpers) ----
     // Each B^T·D·B contribution is symmetric in form; averaging the triangles
     // minimises residual asymmetry before the Rᵀ·K·R block rotation.
@@ -436,9 +430,10 @@ pub fn shell_element_stiffness(
 /// shell element (Lee, Lee & Bathe 2014), sibling of the bare-MITC3
 /// [`shell_element_stiffness`].
 ///
-/// `nodes`, `thickness`, `material`, the DOF ordering, the drilling-rotation
-/// singularity, and the local→global rotation are all exactly as documented on
-/// [`shell_element_stiffness`]; only the transverse-shear treatment differs.
+/// `nodes`, `thickness`, `material`, the DOF ordering, the facet-normal
+/// drilling stabilization, and the local→global rotation are all exactly as
+/// documented on [`shell_element_stiffness`]; only the transverse-shear
+/// treatment differs.
 ///
 /// # Formulation (element-local, flat facet, constant Jacobian)
 ///
@@ -602,6 +597,11 @@ pub fn shell_element_stiffness_mitc3_plus(
     );
     let mut k_loc = condense_bubble(&k);
 
+    // ---- Facet-normal drilling stabilization ----
+    // It touches no bubble DOF, so adding it after condensation equals adding
+    // it before.
+    accumulate_drilling_k(&mut k_loc, &dn, area, t, material);
+
     // ---- Symmetrize, then rotate local → global (shared helpers, identical to
     // the bare path — only the transverse-shear treatment differs) ----
     symmetrize_in_place(&mut k_loc);
@@ -638,9 +638,16 @@ struct DegenerateFormulation {
 /// `directors` the per-node unit directors `V_i` (provenance-agnostic — supplied
 /// explicitly by the caller; see [`crate::elements::degenerate_shell`] for the
 /// neighbour-averaged fallback), `thicknesses` the per-node thicknesses `t_i`,
-/// and `material` the isotropic linear-elastic law. DOF ordering, the drilling
-/// singularity, and the [`ElementStiffness`] container are exactly as documented
-/// on [`shell_element_stiffness`].
+/// and `material` the isotropic linear-elastic law. DOF ordering and the
+/// [`ElementStiffness`] container are exactly as documented on
+/// [`shell_element_stiffness`].
+///
+/// The degenerate strains read a nodal rotation only through `θᵢ × Vᵢ`, so the
+/// rotation about each director has no stiffness of its own. The element adds
+/// the same facet-normal drilling stabilization as the flat siblings
+/// (`crate::elements::shell_drilling`), built in the chord-facet frame at the
+/// mean nodal thickness and rotated into the global frame; on a flat facet it
+/// is therefore identical to flat MITC3+'s.
 ///
 /// # Formulation (Ahmad/Bathe degenerated shell)
 ///
@@ -890,6 +897,12 @@ fn degenerate_stiffness_core(
         }
     }
 
+    // The chord facet and the mean nodal thickness: the flat surrogate used by
+    // the inert-path K_BB below and by the drilling stabilization.
+    let t_avg = (thicknesses[0] + thicknesses[1] + thicknesses[2]) / 3.0;
+    let frame = build_shell_frame(nodes);
+    let kin = crate::shell_kinematics::shell_kinematics(nodes, &frame);
+
     // ---- Bubble bending self-term K_BB (flat mid-surface kinematics, inert path) ----
     // The bubble-active (curved) path accumulated its K_BB from the degenerate
     // kinematics in the quadrature loop above. The inert path takes the MITC3+
@@ -897,10 +910,7 @@ fn degenerate_stiffness_core(
     // mean nodal thickness; K_NB ≡ 0 there, so K_BB is inert (see
     // accumulate_bubble_k_bb / condense_bubble).
     if !bubble_active {
-        let t_avg = (thicknesses[0] + thicknesses[1] + thicknesses[2]) / 3.0;
         let flat_surrogate = ShellSection::new(t_avg, *material);
-        let frame = build_shell_frame(nodes);
-        let kin = crate::shell_kinematics::shell_kinematics(nodes, &frame);
         accumulate_bubble_k_bb(
             &mut k,
             &kin.jac2_inv_t,
@@ -927,11 +937,23 @@ fn degenerate_stiffness_core(
     );
     let mut k_loc = condense_bubble(&k);
 
+    // ---- Facet-normal drilling stabilization ----
+    // Built in the chord-facet frame (the flat siblings' frame, so a flat facet
+    // gets the identical block), then rotated into the global frame K lives in.
+    let mut drilling = [[0.0_f64; NDOF]; NDOF];
+    accumulate_drilling_k(&mut drilling, &kin.dn, frame.area, t_avg, material);
+    let drilling = rotate_local_to_global(&drilling, &frame.r);
+    for (k_row, drilling_row) in k_loc.iter_mut().zip(drilling.iter()) {
+        for (k_ab, d_ab) in k_row.iter_mut().zip(drilling_row.iter()) {
+            *k_ab += d_ab;
+        }
+    }
+
     // ---- Symmetrize and pack ----
     // The degenerate B-matrices map global DOFs to lamina-frame strains, so K is
-    // already in the global frame — there is NO local→global rotation (unlike the
-    // flat-facet siblings). Each Bᵀ·D·B contribution is symmetric in form;
-    // averaging the triangles minimises residual asymmetry before packing.
+    // already in the global frame — there is NO local→global rotation of K itself
+    // (unlike the flat-facet siblings). Each Bᵀ·D·B contribution is symmetric in
+    // form; averaging the triangles minimises residual asymmetry before packing.
     symmetrize_in_place(&mut k_loc);
     pack_element_stiffness(&k_loc)
 }
@@ -1479,7 +1501,7 @@ mod tests {
         // No-spurious-modes proxy: representative membrane, bending, and shear
         // strain modes each carry strictly positive energy. K* is PSD (the
         // Schur complement of the PSD uncondensed matrix w.r.t. the SPD bubble
-        // block) and these modes lie outside the rigid-body/drilling null space.
+        // block) and these modes lie outside the rigid-body null space.
         let mat = steel_like();
         let t = 0.05_f64;
         let k = shell_element_stiffness_mitc3_plus(&UNIT_TRI, t, &mat);
