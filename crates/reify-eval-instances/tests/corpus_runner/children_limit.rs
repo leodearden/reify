@@ -53,7 +53,7 @@ fn a_node_declaring_more_children_than_the_setting_fails_limit() {
 /// constraint per value of `0..1000000000000` and its summary, past 10. A
 /// path below it, `Asm/constraint[0][0]`, answers the failure of that node.
 /// So many values cannot be held in memory, so the answer also shows that
-/// the block holds its range by its first value and count and yields its
+/// the block holds its range by its first and last values and yields its
 /// steps without building them.
 #[test]
 fn a_forall_block_over_a_range_of_more_values_than_the_setting_fails_limit() {
