@@ -138,7 +138,6 @@ done <<< "$DECLARED_CRATES"
 # debug pass is `cargo nextest run --workspace` with NO --exclude; (3) release pass
 # includes -p reify-eval (OCCT∩release-sensitive, folded); (4) workspace pass is
 # wrapped in the standard outer timeout.
-# RED against current verify.sh (which still emits the gated pass).
 # ---------------------------------------------------------------------------
 TEST_PLAN_FULL=""
 capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \

@@ -202,7 +202,8 @@ assert "all plan: f2 ensure-gui-sidecar-placeholder NOT preceded by nice/ionice"
     bash -c '! printf "%s\n" "$1" | grep -qE "nice -n.*ensure-gui-sidecar-placeholder"' _ "$ALL_PLAN"
 
 # (e) role-prio regression lock: only cargo lines carry the nice/ionice prefix
-# (copied verbatim from test_verify_role_prio.sh:107-109, with task role)
+# (mirrors test_verify_role_prio.sh Cycle B's task/all/all nice/ionice assert,
+# with task role)
 ROLE_ALL_PLAN_FULL=""
 capture_print_plan ROLE_ALL_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
     env DF_VERIFY_ROLE=task bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan || true
