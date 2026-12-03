@@ -928,11 +928,11 @@ def stats_with(hits, misses, not_cacheable):
     }
 
 
-def conc(other_runs):
+def conc(other_runs, agent_cargo=0):
     return {
         "other_verify_runs": other_runs,
         "cargo_in_other_verifies": 0,
-        "cargo_outside_verifies": 0,
+        "cargo_outside_verifies": agent_cargo,
         "rustc_total": 0,
         "host": {"loadavg_1": 1.0, "psi_cpu_some_avg10": 0.0},
     }
@@ -1016,6 +1016,196 @@ class SccacheReportTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, empty, True)
         proc = run_tool("sccache-report", "--ledger-dir", str(empty))
         self.assertEqual(json.loads(proc.stdout), {"min_samples": 10, "buckets": [], "discarded": {}})
+
+
+def phase_step(phase, wall, runs=None, cargo=(0, 0), nextest=None):
+    """One record step; `runs` / `cargo` are (before, after) concurrency counts."""
+    step = {"phase": phase, "wall_secs": wall}
+    if runs is not None:
+        step["concurrency"] = {"before": conc(runs[0], cargo[0]), "after": conc(runs[1], cargo[1])}
+    if nextest is not None:
+        step["nextest"] = nextest
+    return step
+
+
+def nextest_split_of(pre_exec, exec_secs):
+    return {"exec_started_at": 0.0, "exec_secs": exec_secs, "pre_exec_secs": pre_exec, "post_exec_secs": 1.0}
+
+
+def run_record(started_at, wall, steps, role="merge", action="test", verdict="pass"):
+    return {
+        "schema": "reify.verify-run/1",
+        "run_id": f"{role}-{action}-{verdict}-{started_at}",
+        "role": role,
+        "action": action,
+        "profile": "both",
+        "scope": "all",
+        "started_at": started_at,
+        "wall_secs": wall,
+        "verdict": verdict,
+        "steps": steps,
+    }
+
+
+def iso_week(epoch):
+    year, week, _ = datetime.fromtimestamp(epoch, timezone.utc).isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def at_utc(*fields):
+    return datetime(*fields, tzinfo=timezone.utc).timestamp()
+
+
+class PhaseReportTests(unittest.TestCase):
+    WEEK1 = at_utc(2026, 11, 18, 12)
+    WEEK2 = WEEK1 + 7 * 86400
+    DEFAULT_FILTER = {"role": "merge", "action": "test", "verdict": "pass"}
+
+    def setUp(self):
+        self.ledger = Path(tempfile.mkdtemp(prefix="vl-phase-"))
+        self.addCleanup(shutil.rmtree, self.ledger, True)
+
+    def write_ledger(self, records, extra_lines=()):
+        lines = [json.dumps(record) for record in records] + list(extra_lines)
+        (self.ledger / "verify-runs.jsonl").write_text("".join(line + "\n" for line in lines))
+
+    def standard_ledger(self):
+        week1, week2 = self.WEEK1, self.WEEK2
+        self.write_ledger(
+            [
+                run_record(week2, 2500, [
+                    phase_step("release_nextest", 350, runs=(0, 0)),
+                    phase_step("debug_nextest", 1100, runs=(2, 1),
+                               nextest={"available": False, "reason": "stale-junit"}),
+                    phase_step("infra_pool", 600),
+                ]),
+                run_record(week1 + 3600, 3000, [
+                    phase_step("test_slot_acquire", 1),
+                    phase_step("debug_nextest", 1400, runs=(1, 2), nextest=nextest_split_of(500, 800)),
+                    phase_step("test_slot_acquire", 3),
+                    phase_step("infra_pool", 700),
+                ]),
+                run_record(week1, 2000, [
+                    phase_step("preflight", None),
+                    phase_step("debug_nextest", 1000, runs=(0, 0), nextest=nextest_split_of(300, 600)),
+                    phase_step("infra_pool", 500),
+                    phase_step("test_slot_acquire", 2),
+                ]),
+                run_record(week1 + 7200, 2600, [
+                    phase_step("debug_nextest", 1200, runs=(0, 0), nextest=nextest_split_of(400, 700)),
+                    phase_step("release_nextest", 300, runs=(0, 0),
+                               nextest={"available": False, "reason": "no-junit"}),
+                    phase_step("infra_pool", 900),
+                ]),
+                run_record(week1, 240, [phase_step("clippy", 200, runs=(0, 0))], action="lint"),
+                run_record(week1, 900, [phase_step("debug_nextest", 800, runs=(0, 0))], role="task"),
+                run_record(week1, 1500, [phase_step("debug_nextest", 1500, runs=(0, 0))], verdict="fail"),
+                run_record(week1, 1700, [phase_step("infra_pool", 1600)]),
+            ],
+            extra_lines=['{"schema": "reify.verify-run/1", "run_id": "trunc'],
+        )
+
+    def report(self, *extra):
+        before = {path.name: path.read_bytes() for path in self.ledger.iterdir()}
+        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger), *extra)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual({path.name: path.read_bytes() for path in self.ledger.iterdir()}, before)
+        return json.loads(proc.stdout)
+
+    def test_weekly_groups_and_strata(self):
+        self.standard_ledger()
+        report = self.report()
+        self.assertEqual(report["filter"], self.DEFAULT_FILTER)
+        self.assertEqual(report["stratify"], "verify-runs")
+        self.assertEqual(report["min_samples"], 10)
+        self.assertEqual(
+            report["groups"],
+            [
+                {"group": iso_week(self.WEEK1), "strata": [
+                    {"stratum": 0, "samples": 2, "conclusive": False,
+                     "wall_secs": {"median": 2300, "p90": 2600},
+                     "phases": {
+                         "debug_nextest": {"samples": 2, "median": 1100, "p90": 1200},
+                         "infra_pool": {"samples": 2, "median": 700, "p90": 900},
+                         "test_slot_acquire": {"samples": 1, "median": 2, "p90": 2},
+                         "release_nextest": {"samples": 1, "median": 300, "p90": 300},
+                     },
+                     "debug_nextest_split": {"samples": 2, "pre_exec_secs": 350, "exec_secs": 650}},
+                    {"stratum": 2, "samples": 1, "conclusive": False,
+                     "wall_secs": {"median": 3000, "p90": 3000},
+                     "phases": {
+                         "test_slot_acquire": {"samples": 1, "median": 4, "p90": 4},
+                         "debug_nextest": {"samples": 1, "median": 1400, "p90": 1400},
+                         "infra_pool": {"samples": 1, "median": 700, "p90": 700},
+                     },
+                     "debug_nextest_split": {"samples": 1, "pre_exec_secs": 500, "exec_secs": 800}},
+                ]},
+                {"group": iso_week(self.WEEK2), "strata": [
+                    {"stratum": 2, "samples": 1, "conclusive": False,
+                     "wall_secs": {"median": 2500, "p90": 2500},
+                     "phases": {
+                         "release_nextest": {"samples": 1, "median": 350, "p90": 350},
+                         "debug_nextest": {"samples": 1, "median": 1100, "p90": 1100},
+                         "infra_pool": {"samples": 1, "median": 600, "p90": 600},
+                     },
+                     "debug_nextest_split": {"samples": 0, "pre_exec_secs": None, "exec_secs": None}},
+                ]},
+            ],
+        )
+        self.assertNotEqual(iso_week(self.WEEK1), iso_week(self.WEEK2))
+
+    def test_discarded_out_of_population_records_are_not_counted(self):
+        self.standard_ledger()
+        self.assertEqual(self.report()["discarded"], {"no-concurrency": 1, "malformed-record": 1})
+
+    def test_p90_is_nearest_rank_over_many_records(self):
+        walls = [100 * k for k in range(1, 13)]
+        self.write_ledger([
+            run_record(self.WEEK1 + k, wall, [phase_step("debug_nextest", wall, runs=(1, 1))])
+            for k, wall in enumerate(walls)
+        ])
+        stratum = self.report()["groups"][0]["strata"][0]
+        self.assertEqual(stratum["samples"], 12)
+        self.assertTrue(stratum["conclusive"])
+        self.assertEqual(stratum["wall_secs"], {"median": 650, "p90": 1100})
+
+    def test_min_samples_sets_conclusive(self):
+        self.standard_ledger()
+        groups = self.report("--min-samples", "2")["groups"]
+        self.assertEqual(
+            [[s["conclusive"] for s in group["strata"]] for group in groups],
+            [[True, False], [False]],
+        )
+
+    def test_action_selects_the_lint_leg(self):
+        self.standard_ledger()
+        report = self.report("--action", "lint")
+        self.assertEqual(report["filter"], {**self.DEFAULT_FILTER, "action": "lint"})
+        self.assertEqual(
+            report["groups"],
+            [{"group": iso_week(self.WEEK1), "strata": [
+                {"stratum": 0, "samples": 1, "conclusive": False,
+                 "wall_secs": {"median": 240, "p90": 240},
+                 "phases": {"clippy": {"samples": 1, "median": 200, "p90": 200}},
+                 "debug_nextest_split": {"samples": 0, "pre_exec_secs": None, "exec_secs": None}},
+            ]}],
+        )
+        self.assertEqual(report["discarded"], {"malformed-record": 1})
+
+    def test_untimed_record_is_discarded(self):
+        self.write_ledger([
+            run_record(None, 2000, [phase_step("debug_nextest", 1000, runs=(0, 0))]),
+            run_record(self.WEEK1, None, [phase_step("debug_nextest", 1000, runs=(0, 0))]),
+        ])
+        report = self.report()
+        self.assertEqual(report["groups"], [])
+        self.assertEqual(report["discarded"], {"untimed": 2})
+
+    def test_empty_ledger(self):
+        report = self.report()
+        self.assertEqual(report["groups"], [])
+        self.assertEqual(report["discarded"], {})
 
 
 def load_events(journal):
