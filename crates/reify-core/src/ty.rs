@@ -247,7 +247,7 @@
 //! which together pin order independence.  Each has a HOMOGENEOUS twin — same
 //! route, same param.
 //!
-//! **What V2 keeps of the unknown-ness fence.**  `is_numeric_placeholder_leaf`
+//! **What V2 keeps of the unknown-ness fence.**  `is_numeric_scalar_leaf`
 //! (`type_acceptance.rs`) still admits a whole scalar-family arg — `Int`, any
 //! `Scalar`, a `ScalarParam` — at the `Point` (#8121) and `Matrix`/`Tensor`
 //! (#8317) arms; a `ScalarParam` quantity still names nothing on either side

@@ -126,7 +126,7 @@ fn point_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
             quantity_verdict(param, arg)
         }
         // Spec §4.9 Known limitation (#8121): a scalar at a Point field is not rejected.
-        _ if is_numeric_placeholder_leaf(arg) => ArgVerdict::Accept,
+        _ if is_numeric_scalar_leaf(arg) => ArgVerdict::Accept,
         _ => ArgVerdict::Reject(ParamFamily::Point),
     }
 }
@@ -145,7 +145,7 @@ fn matrix_tensor_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
                 rank: 0, quantity, ..
             },
             _,
-        ) if is_numeric_placeholder_leaf(arg) => quantity_pair_verdict(quantity, arg),
+        ) if is_numeric_scalar_leaf(arg) => quantity_pair_verdict(quantity, arg),
         _ => ArgVerdict::Reject(ParamFamily::MatrixTensor),
     }
 }
@@ -234,7 +234,7 @@ fn arg_type_is_unverifiable(arg_ty: &Type) -> bool {
 /// The scalar-family arg types: `Int`, any `Scalar` whatever its dimension, and a
 /// dimension-generic `ScalarParam`. The Point arm tolerates them (#8121); the Matrix/Tensor
 /// arm admits them only at a rank-0 Tensor.
-fn is_numeric_placeholder_leaf(ty: &Type) -> bool {
+fn is_numeric_scalar_leaf(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Scalar { .. } | Type::ScalarParam(_))
 }
 
@@ -272,7 +272,7 @@ fn list_bottoms_out_numeric(ty: &Type) -> bool {
         Type::List(inner) => list_bottoms_out_numeric(inner),
         Type::Vector { .. } | Type::Matrix { .. } | Type::Tensor { .. } => true,
         Type::Error | Type::TypeParam(_) => true,
-        other => is_numeric_placeholder_leaf(other),
+        other => is_numeric_scalar_leaf(other),
     }
 }
 

@@ -1435,7 +1435,7 @@ fn migrated_hydro_conformer_port_body_stays_clean() {
 // rule at the ctor seam, not a carve-out from it.
 //
 // This is NOT the placeholder tolerance. That still exists
-// (`is_numeric_placeholder_leaf`, in `type_acceptance.rs`) and covers `Int`, ANY
+// (`is_numeric_scalar_leaf`, in `type_acceptance.rs`) and covers `Int`, ANY
 // `Type::Scalar { .. }` (dimension-blind) and `Type::ScalarParam(_)` — see
 // `bare_numeric_literal_at_point_param_stays_clean` and
 // `dimensioned_scalar_at_point_param_stays_clean` further down this file.
@@ -1553,7 +1553,7 @@ structure def Root {
 "#;
 
 /// THE RESIDUAL that survived task 5344 — the only remaining justification for
-/// `is_numeric_placeholder_leaf`'s `Point` branch, and until now pinned by
+/// `is_numeric_scalar_leaf`'s `Point` branch, and until now pinned by
 /// nothing at all.
 ///
 /// Spec §4.9 lists this cell as Known limitation #8121, but in prose only. This
@@ -1573,7 +1573,7 @@ structure def Root {
 /// `scalar_returning_call_at_point_param_stays_clean` pin the rest.
 ///
 /// That "every other test stays green" is MEASURED, not assumed. Killing the
-/// `is_numeric_placeholder_leaf(arg)` branch of `point_verdict` in
+/// `is_numeric_scalar_leaf(arg)` branch of `point_verdict` in
 /// `type_acceptance.rs` (replacing its `Accept` with `Reject`) fails exactly this
 /// fixture and the two siblings named above —
 /// `dimensioned_scalar_at_point_param_stays_clean` and
@@ -1611,7 +1611,7 @@ fn bare_numeric_literal_at_point_param_stays_clean() {
     assert!(
         diags.is_empty(),
         "a bare numeric literal at a Point3<Length> param must stay SILENT — this is the \
-         `is_numeric_placeholder_leaf` Point branch's `Int` leg, and it is a deliberate \
+         `is_numeric_scalar_leaf` Point branch's `Int` leg, and it is a deliberate \
          GHR-γ placeholder exclusion, not an oversight. If this now fires, that branch has \
          been narrowed or deleted: re-read the ruling in crates/reify-core/src/ty.rs and the \
          arm's own comment in conformance/mod.rs before retargeting, and check the branch's \
@@ -1638,7 +1638,7 @@ structure def Root {
 /// `bare_numeric_literal_at_point_param_stays_clean`, and the reason that test's
 /// cell must not be read as the branch's whole membership.
 ///
-/// [`is_numeric_placeholder_leaf`] matches `Int | Scalar { .. } | ScalarParam(_)`,
+/// [`is_numeric_scalar_leaf`] matches `Int | Scalar { .. } | ScalarParam(_)`,
 /// and `Type::Scalar { .. }` is dimension-BLIND. So a scalar of the WRONG
 /// dimension at a `Point` slot — `Anchor(origin: 5kg)` against
 /// `Point3<Length>` — is silent too, even though the very same `5kg` at a
@@ -1646,7 +1646,7 @@ structure def Root {
 /// That asymmetry is the actual bounded cost, and it is strictly larger than a
 /// bare literal.
 ///
-/// Pinned so the membership claim in `is_numeric_placeholder_leaf`'s doc cannot
+/// Pinned so the membership claim in `is_numeric_scalar_leaf`'s doc cannot
 /// drift back to "a bare numeric literal and `ScalarParam` only": narrowing the
 /// shared predicate to `Int | ScalarParam` to make that claim true would fail
 /// THIS test — and would also break the `Matrix`/`Tensor` arm's rank-0 scalar
@@ -1664,7 +1664,7 @@ fn dimensioned_scalar_at_point_param_stays_clean() {
     assert!(
         diags.is_empty(),
         "a DIMENSIONED scalar at a Point3<Length> param is silent today — \
-         `is_numeric_placeholder_leaf` matches any `Type::Scalar {{ .. }}` regardless of \
+         `is_numeric_scalar_leaf` matches any `Type::Scalar {{ .. }}` regardless of \
          dimension. If this now fires, the Point arm's tolerance has been narrowed: that is a \
          legitimate tightening, but re-read the ruling in crates/reify-core/src/ty.rs and \
          check the Matrix/Tensor rank-0 accept, which shares the predicate. Got: {diags:#?}"
@@ -2573,7 +2573,7 @@ fn g_i3_bare_real_arg_at_dimensioned_slot_errors() {
 
 /// I3 — the `Int` spelling of the same bare arg is rejected too.
 ///
-/// Also the fence on the D4-5 `ScalarParam` accept: `is_numeric_placeholder_leaf`
+/// Also the fence on the D4-5 `ScalarParam` accept: `is_numeric_scalar_leaf`
 /// matches `Int`, so an over-wide fence would make THIS case silent. It must
 /// keep failing-then-passing, never become silent.
 #[test]
@@ -3028,7 +3028,7 @@ fn g_migration_hint_example_round_trips_for_every_named_dimension() {
 // Every fixture below is the SAME shape modulo the forwarded arg's declared
 // type, so the only thing that can vary the outcome is the arg type itself.
 // That is what makes the narrowness fences bite: an over-wide fence reached for
-// via `is_numeric_placeholder_leaf` (which also matches `Int` and any concrete
+// via `is_numeric_scalar_leaf` (which also matches `Int` and any concrete
 // `Scalar { .. }`) leaves the RED pair green while breaking these by name.
 
 const SRC_G_I5_DIMENSIONED_GIVEN_SCALARPARAM: &str = r#"module test.g_i5_scalarparam
@@ -3133,7 +3133,7 @@ fn g_i5_bool_slot_given_scalarparam_still_errors() {
 ///
 /// Deliberately restated here, adjacent to the fence and in the fence's own
 /// fn-forwarding shape, even though `g_i2_cross_dimension_arg_at_dimensioned_slot_errors`
-/// covers the invariant: `is_numeric_placeholder_leaf` matches any concrete
+/// covers the invariant: `is_numeric_scalar_leaf` matches any concrete
 /// `Scalar { .. }`, so reaching for it as the arg-side accept would make THIS
 /// case silent. Failing by a name that says `i5` points at the fence rather than
 /// at the promotion.
@@ -3148,7 +3148,7 @@ fn g_i5_dimensioned_slot_given_concrete_cross_dimension_still_errors() {
 
 /// NARROWNESS FENCE vs I3 — `Scalar<Length> ← Int` STILL fires.
 ///
-/// The other half of `is_numeric_placeholder_leaf`'s membership set, and the
+/// The other half of `is_numeric_scalar_leaf`'s membership set, and the
 /// other rejection γ exists to produce. Same restatement rationale as above.
 #[test]
 fn g_i5_dimensioned_slot_given_int_still_errors() {

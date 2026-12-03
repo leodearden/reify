@@ -4160,7 +4160,7 @@ mod tests {
     /// Pinned separately from (a-i) because a rule that compared only one side
     /// against `None` would pass (a-i) and fail here. Together they pin that
     /// [`crate::type_acceptance::quantity_verdict`] requires BOTH sides to name a dimension —
-    /// which is also how the `is_numeric_placeholder_leaf` unknown-ness fence
+    /// which is also how the `is_numeric_scalar_leaf` unknown-ness fence
     /// (D4-5) survives at these arms.
     #[test]
     fn dimensioned_quantity_param_accepts_generic_vector_arg() {
