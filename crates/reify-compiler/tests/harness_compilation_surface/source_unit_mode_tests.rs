@@ -15,9 +15,10 @@
 use std::collections::HashMap;
 
 use reify_compiler::{
-    CompilationScope, CompiledModule, CompiledSourceUnit, ElementBinder, InstanceRequest,
-    LOCAL_REFERENCE_ENTITY, LocalReference, ReferenceRead, ReferenceRoot, RequestArgument,
-    SourceStep, SourceUnitNames, SourceUnitSpec, StructuralQuery, TopologyTemplate,
+    CompilationScope, CompiledModule, CompiledSourceUnit, ElementBinder, ElementStanding,
+    InstanceRequest, LOCAL_REFERENCE_ENTITY, LocalReference, ReferenceRead, ReferenceRoot,
+    RequestArgument, SourceStep, SourceUnitNames, SourceUnitSpec, StructuralQuery,
+    TopologyTemplate,
 };
 use reify_core::{Diagnostic, DiagnosticCode, Severity, Type, ValueCellId};
 use reify_ir::CompiledExprKind;
@@ -727,7 +728,7 @@ fn a_forall_blocks_variable_roots_paths_at_the_element() {
     let scope = definition_scope(&module, &registry, "Asm");
     let binder = ElementBinder {
         name: "v",
-        definition: "Vent",
+        stands_at: ElementStanding::Instance("Vent"),
     };
 
     let (unit, diagnostics) =
@@ -763,6 +764,50 @@ fn a_forall_blocks_variable_roots_paths_at_the_element() {
         "{:?}",
         unit.references
     );
+}
+
+/// A forall block's variable can stand at a value of what the block ranges
+/// over (a range of `Int`, or a list): it is read at the element root with no
+/// steps, typed as the value, and compares as any value of that type.
+#[test]
+fn a_forall_blocks_variable_can_stand_at_a_value() {
+    let module = compile_clean(COLLECTIONS_SOURCE);
+    let registry = template_registry(&module);
+    let scope = definition_scope(&module, &registry, "Asm");
+    let index = ElementBinder {
+        name: "i",
+        stands_at: ElementStanding::Value(&Type::Int),
+    };
+
+    let (unit, diagnostics) =
+        compile_unit_with_element("i < self.n", Some(index), &scope, &module);
+    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
+    let table: Vec<_> = unit.references.iter().map(shape).collect();
+    assert_eq!(
+        table,
+        vec![
+            (ReferenceRoot::Element, Vec::new(), ReferenceRead::Value),
+            own_value(members(&["n"])),
+        ]
+    );
+
+    let (unit, diagnostics) = compile_unit_with_element("i", Some(index), &scope, &module);
+    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
+    let (reference, ty) = sole_reference(&unit);
+    assert_eq!(
+        shape(reference),
+        (ReferenceRoot::Element, Vec::new(), ReferenceRead::Value)
+    );
+    assert_eq!(ty, &Type::Int);
+
+    let length = Type::length();
+    let width = ElementBinder {
+        name: "w",
+        stands_at: ElementStanding::Value(&length),
+    };
+    let (unit, diagnostics) = compile_unit_with_element("w > 2mm", Some(width), &scope, &module);
+    assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
+    assert_eq!(unit.expr.result_type, Type::Bool);
 }
 
 #[test]
