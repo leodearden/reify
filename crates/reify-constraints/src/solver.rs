@@ -5,14 +5,15 @@ mod residual;
 
 use std::collections::HashMap;
 
-use crate::domain::{StrictBound, effective_bounds};
+use crate::domain::{Sides, StrictBound, effective_bounds};
 use crate::inequality::for_each_inequality_leaf;
 use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_contribution};
 use crate::trial::{TrialModel, build_scoring_values, build_trial_values, ctx_with};
 use argmin::core::{CostFunction, Error as ArgminError, Executor, State, TerminationReason};
 use argmin::solver::neldermead::NelderMead;
+pub(crate) use derive::derive_domains;
 use derive::{
-    DefaultBoundedParam, DerivedInterval, Determinedness, default_bounded_after_abstention,
+    DefaultBoundedParam, Determinedness, default_bounded_after_abstention,
     derive_param_intervals, derived_seed_box, extract_initial_point, refuted_before_solve,
     resolve_bounds, seed_box_from_intervals,
 };
@@ -341,7 +342,7 @@ fn worst_unmet_floor_term(
 /// `target` — never an inference from a derived box.
 /// `derive_param_intervals` SKIPs nonlinear and multi-auto shapes, so a
 /// non-degenerate derived box is not evidence of satisfiability: measured,
-/// `2·x > 60mm ∧ 2·x < 20mm` derives `DerivedInterval { lo: None, hi: None }`
+/// `2·x > 60mm ∧ 2·x < 20mm` derives no side for `x` (`Sides::default()`)
 /// and hence the non-degenerate `default_bounds_for(Length) = (1e-6, 10.0)` for
 /// a region that is genuinely EMPTY.  A box-emptiness shortcut would over-claim
 /// exactly there; control test
@@ -608,7 +609,7 @@ fn floor_infeasible_diagnostic(
 fn centrality_corner_picks(
     problem: &ResolutionProblem,
     solved_values: &HashMap<ValueCellId, Value>,
-    intervals: &[DerivedInterval],
+    intervals: &[Sides],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> Vec<DefaultBoundedParam> {
     default_bounded_after_abstention(problem, intervals, dispatch, |param| {

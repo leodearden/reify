@@ -44,7 +44,7 @@
 use std::collections::{HashMap, HashSet};
 
 use reify_core::diagnostics::{BoundSide, UnboundedSide, unbounded_auto_clause};
-use reify_core::{ConstraintNodeId, DiagnosticCode, DimensionVector, Type, ValueCellId};
+use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
 use reify_ir::{
     AutoParam, BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, ResolutionProblem,
     SolveResult, Value, ValueMap, dimension_of,
@@ -52,7 +52,9 @@ use reify_ir::{
 
 use super::residual::{FEASIBILITY_THRESHOLD, order_holds};
 use crate::dependent_reads::{CellReads, DependentCellReads};
-use crate::domain::{StrictBound, effective_bounds};
+use crate::domain::{
+    BoundSource, DomainTable, Endpoint, Refuted, Sides, StrictBound, effective_bounds,
+};
 use crate::hc4;
 use crate::inequality::for_each_leaf_conjunct;
 use crate::interval::Interval;
@@ -127,10 +129,14 @@ pub(super) fn extract_initial_point(
                 compose_interval(param, &intervals[i], StrictBound::Kept)
             {
                 let nudge = |v: f64| (SEED_NUDGE_REL * v.abs()).max(SEED_NUDGE_ABS);
-                match (intervals[i].lo, intervals[i].hi) {
+                match (intervals[i].lo(), intervals[i].hi()) {
                     (Some(_), Some(_)) => return (box_lo + box_hi) / 2.0,
-                    (Some((lo, _)), None) => return (box_lo + nudge(lo)).clamp(box_lo, box_hi),
-                    (None, Some((hi, _))) => return (box_hi - nudge(hi)).clamp(box_lo, box_hi),
+                    (Some(lo), None) => {
+                        return (box_lo + nudge(lo.value())).clamp(box_lo, box_hi);
+                    }
+                    (None, Some(hi)) => {
+                        return (box_hi - nudge(hi.value())).clamp(box_lo, box_hi);
+                    }
                     (None, None) => {}
                 }
             }
@@ -140,56 +146,14 @@ pub(super) fn extract_initial_point(
         .collect()
 }
 
-/// A bounding interval derived for one auto param from the inequality constraints.
-///
-/// Each side carries `(value, strict)`, where `strict` is `true` when the tightest
-/// contributing comparison was strict (`Gt`/`Lt`).  `None` means no usable
-/// constraint bounded that side.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct DerivedInterval {
-    lo: Option<(f64, bool)>,
-    hi: Option<(f64, bool)>,
-}
-
-impl DerivedInterval {
-    /// Record a candidate lower bound, keeping the tightest (largest) value.
-    ///
-    /// On an exact tie the STRICT candidate wins: `{p > c}` is a proper subset of
-    /// `{p ≥ c}`, so it is the tighter bound. Under [`StrictBound::Dropped`] the
-    /// side is then dropped rather than clamped to `c`, a value the strict twin
-    /// rejects; under [`StrictBound::SteppedInside`] it becomes `next_up(c)`,
-    /// where both hold; under [`StrictBound::Kept`] the value is `c` either way.
-    fn push_lo(&mut self, value: f64, strict: bool) {
-        let tighter = match self.lo {
-            None => true,
-            Some((cur, cur_strict)) => value > cur || (value == cur && strict && !cur_strict),
-        };
-        if tighter {
-            self.lo = Some((value, strict));
-        }
-    }
-
-    /// Record a candidate upper bound, keeping the tightest (smallest) value.
-    /// Same strict-wins tie rule as [`DerivedInterval::push_lo`].
-    fn push_hi(&mut self, value: f64, strict: bool) {
-        let tighter = match self.hi {
-            None => true,
-            Some((cur, cur_strict)) => value < cur || (value == cur && strict && !cur_strict),
-        };
-        if tighter {
-            self.hi = Some((value, strict));
-        }
-    }
-}
-
 /// Everything the bound-derivation family reads and nothing it mutates:
-/// [`derive_param_intervals`], [`params_in_underivable_constraints`] and the
-/// per-leaf worker they share ([`derive_from_leaf`]), to which it is also the
+/// [`derive_domains`], [`derive_param_intervals`] and the per-leaf worker they
+/// share ([`derive_from_leaf`]), to which it is also the
 /// [`hc4::OperandClassifier`]. A lookup the whole family needs is a new MEMBER
 /// here rather than a parameter on every signature.
 ///
-/// Built once per walk by the derivation's two entry points and by
-/// [`refuted_before_solve`]; every inner member takes `&DerivationCtx`.
+/// Built once per walk by the derivation's entry points; every inner member
+/// takes `&DerivationCtx`.
 ///
 /// COST: `auto_reads` is a pure function of `(dependent_cells, auto_params)`,
 /// neither of which changes across a resolution — yet it is rebuilt at every
@@ -204,8 +168,7 @@ impl DerivedInterval {
 /// which is task #7728 rather than part of the fix this context exists to
 /// carry.
 struct DerivationCtx<'a> {
-    /// The auto params, in the order every `DerivedInterval` buffer is
-    /// addressed by.
+    /// The auto params, in the order every [`Sides`] buffer is addressed by.
     autos: &'a [AutoParam],
     /// Position of each auto param within `autos` — the family's test for "is
     /// this ref an auto?".
@@ -357,8 +320,185 @@ fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Optio
         .filter(|v| v.is_finite())
 }
 
-/// Derive one [`DerivedInterval`] per auto param (in `auto_params` order) from the
-/// inequality constraints.
+/// The single producer of the per-auto domain table: every consumer of an
+/// auto's feasible domain reads the table this returns rather than re-mining
+/// the constraints.
+///
+/// Two phases over ONE [`DerivationCtx`] and the ORIGINAL constraints (the
+/// robustness floor does not exist yet, so a floor-infeasible but feasible
+/// model keeps its `RobustnessFloorInfeasible` diagnosis):
+///
+/// 1. the pre-solve interval refutation (task #6655): contract EVERY leaf
+///    conjunct, auto-free ones included, from the whole real line, relaxed by
+///    the solver's own acceptance (`FEASIBILITY_THRESHOLD` for order rows, the
+///    #6653 policy for `==`). An empty box is a PROOF that no point is
+///    accepted, reported as [`Refuted`] naming the constraint whose narrowing
+///    emptied it — before any solver evaluation;
+/// 2. one per-leaf walk recording each auto's sides, sourced by constraint,
+///    and its blind spots ([`derive_sides`]).
+///
+/// Phase 1 is the ONLY refutation. Per-leaf sides that still cross after it
+/// cross inside the solver's acceptance — a crossing beyond it empties the
+/// contraction — so they make a degenerate domain, not a proof
+/// (`x >= 1mm ∧ x <= 1mm − 1e-13` is solved, and must not be refuted).
+///
+/// Explicit `AutoParam.bounds` and `default_bounds_for` are not part of either
+/// proof: a box they empty has no constraint to name.
+pub(crate) fn derive_domains(
+    problem: &ResolutionProblem,
+    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
+) -> Result<DomainTable, Refuted> {
+    let ctx = DerivationCtx::new(
+        &problem.auto_params,
+        &problem.dependent_cells,
+        &problem.current_values,
+        &problem.functions,
+        dispatch,
+    );
+    refute_by_contraction(&problem.constraints, &ctx)?;
+    let Derivation { sides, blind_spots } = derive_sides(&problem.constraints, &ctx);
+    Ok(DomainTable::new(&problem.auto_params, sides, blind_spots))
+}
+
+/// Phase 1 of [`derive_domains`]: the #6655 HC4 contraction over every leaf.
+fn refute_by_contraction(
+    constraints: &[(ConstraintNodeId, CompiledExpr)],
+    ctx: &DerivationCtx<'_>,
+) -> Result<(), Refuted> {
+    let mut sources = Vec::new();
+    let mut relations = Vec::new();
+    for (id, expr) in constraints {
+        for_each_leaf_conjunct(expr, &mut |leaf| {
+            if let Some(relation) = hc4::Relation::compile(leaf, ctx) {
+                relations.push(relation);
+                sources.push(id);
+            }
+        });
+    }
+    let mut bx = vec![Interval::ENTIRE; ctx.autos.len()];
+    let slack = hc4::Slack::Acceptance {
+        inequality: FEASIBILITY_THRESHOLD,
+    };
+    match hc4::contract(&relations, &mut bx, slack) {
+        hc4::Contraction::Empty { relation } => Err(Refuted::new(sources[relation].clone())),
+        _ => Ok(()),
+    }
+}
+
+/// The pre-solve refutation as the solve outcome it is reported as:
+/// [`derive_domains`]' refutation, if any, rendered by
+/// [`Refuted::into_solve_result`].
+pub(super) fn refuted_before_solve(
+    problem: &ResolutionProblem,
+    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
+) -> Option<SolveResult> {
+    derive_domains(problem, dispatch)
+        .err()
+        .map(Refuted::into_solve_result)
+}
+
+/// What one per-leaf walk over a constraint set yields: each auto's merged
+/// [`Sides`], in auto order, and its blind spots.
+struct Derivation {
+    sides: Vec<Sides>,
+    /// Autos some leaf MENTIONS (via `CompiledExpr::collect_value_refs`) while
+    /// bounding them on neither side (task #5711, esc-5711-3).
+    blind_spots: HashSet<usize>,
+}
+
+/// The per-leaf walk: every leaf conjunct, split on `And` by
+/// [`for_each_leaf_conjunct`], is read on its own by [`derive_from_leaf`],
+/// which tightens the sides of each auto it bounds; an auto the leaf mentions
+/// but bounds on neither side is a blind spot.
+///
+/// **The blind-spot rule is GENERAL, and its reach is wide.** It is
+/// deliberately not a list of enumerated shapes: [`derive_from_leaf`] reads
+/// any ORDER relation HC4 can compile, one leaf at a time from the whole real
+/// line, so what it cannot read derives nothing and abstains. Examples, NOT an
+/// exhaustive taxonomy:
+///
+/// - `Eq` is not a derivation input, yet `constraint x == 10mm` is the
+///   canonical DSL way to determine a strict auto
+///   (`examples/auto_binding_sites.ri`);
+/// - a COUPLED or SUM bound (`y < 5mm - x`, `x + y > 1mm`) bounds neither param
+///   on its own, since every other auto starts unbounded;
+/// - `Or`, `Ne` and `Implies` compile to no relation (`Or` is not split like
+///   `And`), so such a conjunct abstains for every param it mentions;
+/// - an OPAQUE call — an unrecognised builtin, or a DISPATCH-BACKED predicate
+///   (`stress(t) < LIMIT`, the FEA shape this crate's own `fea_binding_problem`
+///   fixture uses) — encloses to the whole real line with nothing to invert;
+/// - a ref that moves with the solve without being an auto
+///   ([`DerivationCtx::varies_with_solve`]) bounds nothing.
+///
+/// Those missing sides are derivation BLIND SPOTS, not evidence that the user
+/// left a side unbounded — the distinction the determinedness evidence
+/// ([`default_bounded_strict_autos`]) needs in order to reserve an ENTRY for
+/// params positively confirmed unbounded.
+///
+/// ACCEPTED CONSEQUENCE (review, robustness): because the rule is general, a γ
+/// model carrying ONE unreadable constraint abstains for every strict auto that
+/// constraint mentions — including one whose sides really are
+/// `default_bounds_for`'s. That over-abstention is the deliberate direction of
+/// error: it can only turn a `ConstraintNonUnique` error into a `Solved`
+/// verdict, never the reverse, and the alternative (reading a blind spot as
+/// evidence) was MEASURED to reject valid, bounded models. Narrowing it means
+/// teaching the derivation the missing shapes, not tightening the test here.
+/// PINNED in `tests/cost_robustness_tradeoff_blend.rs`:
+/// `gamma_one_sided_plus_unreadable_conjunct_abstains_to_solved` builds the
+/// losing shape, `gamma_one_sided_plus_coefficient_conjunct_stays_non_unique`
+/// is its control. Re-deciding the rule means re-deciding those tests.
+///
+/// Per-conjunct granularity is what the `And` split buys: in
+/// `x > 1mm AND y < 5mm - x` the first conjunct is readable and the second is
+/// not, and scoring each conjunct alone is what keeps `x` from being called
+/// readable on the strength of a DIFFERENT conjunct while the one that
+/// actually mentions it is opaque.
+///
+/// # The MENTIONS test stays syntactic, by design and not by oversight
+///
+/// It uses the raw `leaf.collect_value_refs()`, so an auto a constraint
+/// reaches only THROUGH a derived cell is invisible to it, while the
+/// far-operand test ([`DerivationCtx::varies_with_solve`]) IS transitive
+/// (task #6146). The asymmetry has a cost: `constraint side >= 5` with
+/// `side = 3*c` bounds nothing for strict auto `c` AND never marks `c` a blind
+/// spot, so `c` is neither bracketed nor abstaining and the γ path reports
+/// `ConstraintNonUnique`. Widening it is NOT a doc-sized change:
+/// `dependent_reads::reach_of` would supply the reach, but it needs the
+/// cycle-tainted treatment `varies_with_solve` encodes, and growing the set
+/// moves models from erroring to `Solved` — a §11.6 verdict change that wants
+/// its own regression sweep. Tracked as task #7727.
+///
+/// Pure function of its inputs — no RNG, clock, solve or mutation.
+fn derive_sides(
+    constraints: &[(ConstraintNodeId, CompiledExpr)],
+    ctx: &DerivationCtx<'_>,
+) -> Derivation {
+    let mut derivation = Derivation {
+        sides: vec![Sides::default(); ctx.autos.len()],
+        blind_spots: HashSet::new(),
+    };
+    if ctx.autos.is_empty() {
+        return derivation;
+    }
+    for (id, expr) in constraints {
+        for_each_leaf_conjunct(expr, &mut |leaf| {
+            let bounded = derive_from_leaf(leaf, id, ctx, &mut derivation.sides);
+            for mentioned in leaf.collect_value_refs() {
+                if let Some(&i) = ctx.auto_index.get(&mentioned)
+                    && !bounded.contains(&i)
+                {
+                    derivation.blind_spots.insert(i);
+                }
+            }
+        });
+    }
+    derivation
+}
+
+/// The per-leaf walk over `constraints` alone, without the refutation phase:
+/// one [`Sides`] per auto param, in `auto_params` order. Shared by
+/// [`derive_domains`]' callers that need sides over a constraint set other
+/// than the problem's own (the clamp box over the floor-augmented set).
 ///
 /// Pure function of its inputs — no RNG, clock or mutation of `problem`.
 pub(super) fn derive_param_intervals(
@@ -368,38 +508,29 @@ pub(super) fn derive_param_intervals(
     values: &ValueMap,
     functions: &[CompiledFunction],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<DerivedInterval> {
-    let mut out = vec![DerivedInterval::default(); auto_params.len()];
-    if auto_params.is_empty() {
-        return out;
-    }
+) -> Vec<Sides> {
     let ctx = DerivationCtx::new(auto_params, dependent_cells, values, functions, dispatch);
-    for (_, expr) in constraints {
-        for_each_leaf_conjunct(expr, &mut |leaf| {
-            derive_from_leaf(leaf, &ctx, &mut out);
-        });
-    }
-    out
+    derive_sides(constraints, &ctx).sides
 }
 
-/// Per-leaf worker for [`derive_param_intervals`] and
-/// [`collect_underivable_in_leaf`]: HC4-revise ONE leaf conjunct alone, every
-/// auto starting at the whole real line, and record each finite side it
-/// narrows.
+/// Per-leaf worker for [`derive_sides`]: HC4-revise ONE leaf conjunct alone,
+/// every auto starting at the whole real line, tighten each finite side it
+/// narrows into `out` as an [`Endpoint`] sourced by `source`, and return the
+/// autos it bounded on at least one side.
 ///
 /// Reads ORDER relations only (`Ge`/`Gt`/`Le`/`Lt`). An `Eq` pin contracts to
-/// a point, and a point box makes [`compose_interval`] discard the sibling
-/// inequality bounds wholesale, so `==` is read by the refutation pre-check
+/// a point, and a point box makes a composed seed or clamp box discard the
+/// sibling inequality sides wholesale, so `==` is read by the refutation phase
 /// alone. A leaf that is empty on its own records nothing; the refutation
 /// reports it.
 ///
 /// Per leaf, not to a cross-constraint fixpoint, so each side has ONE source
-/// leaf and is strict only if that leaf is. A side the leaf's operator DOMAIN
-/// sets rather than its comparison (`sqrt(q) < 3` ⇒ `q >= 0`) is no strict
-/// bound, so where a [`LeafProbe`] can check the leaf, a side is strict only
-/// if the model's evaluator rejects the strict leaf there. Any other leaf keeps
-/// its strictness on every side: at worst one ulp lost, the safe direction for
-/// every [`StrictBound`] policy.
+/// leaf and is open only if that leaf is strict. A side the leaf's operator
+/// DOMAIN sets rather than its comparison (`sqrt(q) < 3` ⇒ `q >= 0`) is no
+/// strict bound, so where a [`LeafProbe`] can check the leaf, a side is open
+/// only if the model's evaluator rejects the strict leaf there. Any other leaf
+/// keeps its strictness on every side: at worst one ulp lost, the safe
+/// direction for every [`StrictBound`] policy.
 ///
 /// HC4 compiles order leaves through the same
 /// [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of) the slack and
@@ -409,77 +540,45 @@ pub(super) fn derive_param_intervals(
 ///
 /// Takes ONE leaf and does not recurse: an `A AND B` node is not a relation
 /// and derives NOTHING; go through [`for_each_leaf_conjunct`].
-fn derive_from_leaf(leaf: &CompiledExpr, ctx: &DerivationCtx<'_>, out: &mut [DerivedInterval]) {
+fn derive_from_leaf(
+    leaf: &CompiledExpr,
+    source: &ConstraintNodeId,
+    ctx: &DerivationCtx<'_>,
+    out: &mut [Sides],
+) -> Vec<usize> {
     let Some(relation) = hc4::Relation::compile(leaf, ctx).filter(hc4::Relation::is_order) else {
-        return;
+        return Vec::new();
     };
     let mut bx = vec![Interval::ENTIRE; out.len()];
     if relation.revise(&mut bx, hc4::Slack::Exact) == hc4::Revision::Empty {
-        return;
+        return Vec::new();
     }
     let mut probe = LeafProbe::of(leaf, &relation, ctx);
-    for (auto, (side, derived)) in bx.iter().zip(out.iter_mut()).enumerate() {
-        let mut edge = |value: f64, inward: fn(f64) -> f64| match probe.as_mut() {
-            Some(probe) if probe.auto == auto => probe.settled_edge(value, inward),
-            _ => (value, relation.is_strict()),
+    let mut bounded = Vec::new();
+    for (auto, (side, sides)) in bx.iter().zip(out.iter_mut()).enumerate() {
+        let mut edge = |value: f64, inward: fn(f64) -> f64| {
+            let (value, open) = match probe.as_mut() {
+                Some(probe) if probe.auto == auto => probe.settled_edge(value, inward),
+                _ => (value, relation.is_strict()),
+            };
+            let source = BoundSource::Constraint(source.clone());
+            if open {
+                Endpoint::Open { value, source }
+            } else {
+                Endpoint::Closed { value, source }
+            }
         };
         if side.lo().is_finite() {
-            let (lo, strict) = edge(side.lo(), f64::next_up);
-            derived.push_lo(lo, strict);
+            sides.tighten_lo(edge(side.lo(), f64::next_up));
         }
         if side.hi().is_finite() {
-            let (hi, strict) = edge(side.hi(), f64::next_down);
-            derived.push_hi(hi, strict);
+            sides.tighten_hi(edge(side.hi(), f64::next_down));
+        }
+        if side.lo().is_finite() || side.hi().is_finite() {
+            bounded.push(auto);
         }
     }
-}
-
-/// The pre-solve interval refutation (task #6655): contract EVERY original
-/// leaf conjunct, auto-free ones included, from the whole real line, relaxed by
-/// the solver's own acceptance (`FEASIBILITY_THRESHOLD` for order rows, the
-/// #6653 policy for `==`). An empty box is a PROOF that no point is accepted,
-/// reported as [`DiagnosticCode::ConstraintRefuted`] naming the constraint whose
-/// narrowing emptied it — before any solver evaluation.
-///
-/// Explicit `AutoParam.bounds` and `default_bounds_for` are not part of the
-/// proof: a box they empty has no constraint to name. The constraints are the
-/// ORIGINAL ones: the robustness floor does not exist yet, so a floor-infeasible
-/// but feasible model keeps its `RobustnessFloorInfeasible` diagnosis.
-pub(super) fn refuted_before_solve(
-    problem: &ResolutionProblem,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Option<SolveResult> {
-    let operands = DerivationCtx::new(
-        &problem.auto_params,
-        &problem.dependent_cells,
-        &problem.current_values,
-        &problem.functions,
-        dispatch,
-    );
-    let mut sources = Vec::new();
-    let mut relations = Vec::new();
-    for (id, expr) in &problem.constraints {
-        for_each_leaf_conjunct(expr, &mut |leaf| {
-            if let Some(relation) = hc4::Relation::compile(leaf, &operands) {
-                relations.push(relation);
-                sources.push(id);
-            }
-        });
-    }
-    let mut bx = vec![Interval::ENTIRE; problem.auto_params.len()];
-    let slack = hc4::Slack::Acceptance {
-        inequality: FEASIBILITY_THRESHOLD,
-    };
-    let hc4::Contraction::Empty { relation } = hc4::contract(&relations, &mut bx, slack) else {
-        return None;
-    };
-    let narrowing = sources[relation].clone();
-    Some(SolveResult::Infeasible {
-        diagnostics: vec![
-            reify_core::Diagnostic::error(reify_ir::Completeness::Refuted { narrowing }.describe())
-                .with_code(DiagnosticCode::ConstraintRefuted),
-        ],
-    })
+    bounded
 }
 
 /// How many ulps [`LeafProbe::settled_edge`] may move a derived side.
@@ -627,17 +726,16 @@ impl hc4::OperandClassifier for DerivationCtx<'_> {
 /// empty in representable floats) takes the same wholesale fallback.
 fn compose_interval(
     param: &AutoParam,
-    interval: &DerivedInterval,
+    interval: &Sides,
     policy: StrictBound,
 ) -> Option<(f64, f64)> {
     let (base_lo, base_hi) = effective_bounds(param);
-    let side_value = |side: Option<(f64, bool)>, inward: fn(f64) -> f64| match (side?, policy) {
-        ((value, false), _) | ((value, true), StrictBound::Kept) => Some(value),
-        ((_, true), StrictBound::Dropped) => None,
-        ((value, true), StrictBound::SteppedInside) => Some(inward(value)),
-    };
-    let lo = side_value(interval.lo, f64::next_up).map_or(base_lo, |v| v.max(base_lo));
-    let hi = side_value(interval.hi, f64::next_down).map_or(base_hi, |v| v.min(base_hi));
+    let lo = policy
+        .side_value(interval.lo(), f64::next_up)
+        .map_or(base_lo, |v| v.max(base_lo));
+    let hi = policy
+        .side_value(interval.hi(), f64::next_down)
+        .map_or(base_hi, |v| v.min(base_hi));
     (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
 }
 
@@ -651,7 +749,7 @@ fn compose_interval(
 /// all three consumers and why the distinction is load-bearing.
 pub(super) fn resolve_bounds(
     auto_params: &[AutoParam],
-    intervals: &[DerivedInterval],
+    intervals: &[Sides],
     policy: StrictBound,
 ) -> Vec<(f64, f64)> {
     auto_params
@@ -711,89 +809,14 @@ pub(super) fn derived_seed_box(
 /// intervals through this one function cannot.
 pub(super) fn seed_box_from_intervals(
     auto_params: &[AutoParam],
-    intervals: &[DerivedInterval],
+    intervals: &[Sides],
 ) -> Vec<(f64, f64)> {
     resolve_bounds(auto_params, intervals, StrictBound::Kept)
 }
 
 /// Auto-param indices that appear in at least one constraint conjunct the bound
-/// derivation could NOT read as a bound on them (task #5711, esc-5711-3).
-///
-/// **The rule is GENERAL, and its reach is wide.** A param is recorded here
-/// whenever some leaf conjunct MENTIONS it (via
-/// `CompiledExpr::collect_value_refs`, which walks every expression kind) while
-/// yielding NO bound at all for it. That is deliberately not a list of
-/// enumerated shapes: [`derive_from_leaf`] reads any ORDER relation HC4 can
-/// compile, one leaf at a time from the whole real line, so what it cannot read
-/// derives to `None` and abstains. Examples, NOT an exhaustive taxonomy:
-///
-/// - `Eq` is not a derivation input, yet `constraint x == 10mm` is the
-///   canonical DSL way to determine a strict auto
-///   (`examples/auto_binding_sites.ri`);
-/// - a COUPLED or SUM bound (`y < 5mm - x`, `x + y > 1mm`) bounds neither param
-///   on its own, since every other auto starts unbounded;
-/// - `Or`, `Ne` and `Implies` compile to no relation (`Or` is not split like
-///   `And`), so such a conjunct abstains for every param it mentions;
-/// - an OPAQUE call — an unrecognised builtin, or a DISPATCH-BACKED predicate
-///   (`stress(t) < LIMIT`, the FEA shape this crate's own `fea_binding_problem`
-///   fixture uses) — encloses to the whole real line with nothing to invert;
-/// - a ref that moves with the solve without being an auto
-///   ([`DerivationCtx::varies_with_solve`]) bounds nothing.
-///
-/// Those `None`s are derivation BLIND SPOTS, not evidence that the user left a
-/// side unbounded — the distinction [`default_bounded_strict_autos`] needs in
-/// order to reserve an ENTRY for params positively confirmed unbounded.
-///
-/// ACCEPTED CONSEQUENCE (review, robustness): because the rule is general, a γ
-/// model carrying ONE unreadable constraint abstains for every strict auto that
-/// constraint mentions — including one whose sides really are
-/// `default_bounds_for`'s. That over-abstention is the deliberate direction of
-/// error: it can only turn a `ConstraintNonUnique` error into a `Solved`
-/// verdict, never the reverse, and the alternative (reading a blind spot as
-/// evidence) was MEASURED to reject valid, bounded models. Narrowing it means
-/// teaching the derivation the missing shapes, not tightening the test here.
-///
-/// That consequence is PINNED, not merely narrated, in
-/// `tests/cost_robustness_tradeoff_blend.rs`:
-/// `gamma_one_sided_plus_unreadable_conjunct_abstains_to_solved` builds the
-/// losing shape — a genuinely unbounded upper side plus ONE redundant `Or`
-/// conjunct mentioning the same param — where every λ reports
-/// `Solved { unique: true }`, λ=0 landing on `default_bounds_for`'s 10 m
-/// `Length` ceiling; `gamma_one_sided_plus_coefficient_conjunct_stays_non_unique`
-/// is its control, a readable conjunct that leaves the error standing.
-/// Re-deciding the rule means re-deciding those tests.
-///
-/// Conjuncts are split on `And` before the test, by the SAME
-/// [`for_each_leaf_conjunct`] walk [`derive_param_intervals`] drives — one
-/// recursion, so the two cannot disagree about what a leaf is (review
-/// suggestion 3). Granularity is what the split buys: in
-/// `x > 1mm AND y < 5mm - x` the first conjunct is readable and the second is
-/// not, and per-conjunct scoring is what keeps `x` from being called readable
-/// on the strength of a DIFFERENT conjunct while the one that actually
-/// mentions it is opaque.
-///
-/// Pure function of its inputs — no solve, no I/O, no mutation.
-///
-/// # The MENTIONS test stays syntactic, by design and not by oversight
-///
-/// [`collect_underivable_in_leaf`] asks which autos a leaf MENTIONS using the
-/// raw `leaf.collect_value_refs()`, so an auto a constraint reaches only
-/// THROUGH a derived cell is invisible to it. Since task #6146 the far-operand
-/// test on the other side of this family IS transitive
-/// ([`DerivationCtx::varies_with_solve`]), so the two halves are deliberately
-/// asymmetric.
-///
-/// The asymmetry has a cost, pre-dating #6146 and unchanged by it:
-/// `constraint side >= 5` with `side = 3*c` bounds nothing for strict auto `c`
-/// AND never adds `c` to this set, so `c` is neither bracketed nor abstaining
-/// and the γ path reports `ConstraintNonUnique` — the same class of §11.6 false
-/// negative #6146 removed, in the mirror direction.
-///
-/// Widening it is NOT a doc-sized change: `dependent_reads::reach_of` exists
-/// and would supply the reach, but it needs the cycle-tainted treatment
-/// [`DerivationCtx::varies_with_solve`] encodes, and growing this set moves
-/// models from erroring to `Solved` — a §11.6 verdict change that wants its own
-/// regression sweep rather than a ride-along. Tracked as task #7727.
+/// derivation could NOT read as a bound on them (task #5711, esc-5711-3): the
+/// blind spots of [`derive_sides`], whose doc states the rule and its reach.
 fn params_in_underivable_constraints(
     auto_params: &[AutoParam],
     constraints: &[(ConstraintNodeId, CompiledExpr)],
@@ -802,54 +825,8 @@ fn params_in_underivable_constraints(
     functions: &[CompiledFunction],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> HashSet<usize> {
-    let mut out = HashSet::new();
-    if auto_params.is_empty() {
-        return out;
-    }
     let ctx = DerivationCtx::new(auto_params, dependent_cells, values, functions, dispatch);
-    // One scratch buffer for the whole walk, reset per leaf conjunct rather than
-    // reallocated (review suggestion 1): `collect_underivable` scores EVERY leaf,
-    // so a per-leaf `vec![DerivedInterval::default(); n]` allocated a fresh Vec
-    // for each conjunct of every constraint.
-    let mut scratch = vec![DerivedInterval::default(); auto_params.len()];
-    for (_, expr) in constraints {
-        for_each_leaf_conjunct(expr, &mut |leaf| {
-            collect_underivable_in_leaf(leaf, &ctx, &mut scratch, &mut out);
-        });
-    }
-    out
-}
-
-/// Per-leaf worker for [`params_in_underivable_constraints`]: scores ONE leaf
-/// conjunct by re-running [`derive_from_leaf`] on it into a scratch buffer and
-/// comparing what it bounded against what it mentions.
-///
-/// Does not recurse — the caller drives [`for_each_leaf_conjunct`], the single
-/// `And` split shared with [`derive_param_intervals`] (review suggestion 3).
-/// Passing an `A AND B` node here directly would score the conjunction as ONE
-/// leaf and lose the per-conjunct granularity this function exists to provide.
-///
-/// `scratch` is caller-owned and RESET (not reallocated) at each leaf; it must be
-/// `auto_params.len()` long, since `derive_from_leaf` indexes it by auto index.
-/// Its contents carry no meaning across leaves — the per-conjunct granularity
-/// documented on [`params_in_underivable_constraints`] depends on the reset.
-fn collect_underivable_in_leaf(
-    leaf: &CompiledExpr,
-    ctx: &DerivationCtx<'_>,
-    scratch: &mut [DerivedInterval],
-    out: &mut HashSet<usize>,
-) {
-    scratch.fill(DerivedInterval::default());
-    derive_from_leaf(leaf, ctx, scratch);
-    for id in leaf.collect_value_refs() {
-        if let Some(&i) = ctx.auto_index.get(&id)
-            && scratch
-                .get(i)
-                .is_some_and(|iv| iv.lo.is_none() && iv.hi.is_none())
-        {
-            out.insert(i);
-        }
-    }
+    derive_sides(constraints, &ctx).blind_spots
 }
 
 /// One strict auto param whose resolved value was fixed on at least one side by
@@ -879,10 +856,10 @@ pub(super) struct DefaultBoundedParam {
 impl DefaultBoundedParam {
     /// `Some` when `interval` leaves at least one side of `param` unbounded;
     /// `None` when the user's constraints supplied both sides.
-    fn new(param: &AutoParam, interval: &DerivedInterval) -> Option<Self> {
+    fn new(param: &AutoParam, interval: &Sides) -> Option<Self> {
         let (lo, hi) = effective_bounds(param);
-        let default_lo = interval.lo.is_none().then_some(lo);
-        let default_hi = interval.hi.is_none().then_some(hi);
+        let default_lo = interval.lo().is_none().then_some(lo);
+        let default_hi = interval.hi().is_none().then_some(hi);
         (default_lo.is_some() || default_hi.is_some()).then(|| Self {
             id: param.id.clone(),
             dimension: dimension_of(&param.param_type),
@@ -995,7 +972,7 @@ pub(super) enum Determinedness {
 ///   evidence about the user's model. Whatever a leaf's per-leaf HC4 revise
 ///   cannot read is invisible to [`derive_param_intervals`] — `Eq`, coupled,
 ///   sum, `Or` and dispatch-backed predicates among them, as EXAMPLES rather
-///   than a taxonomy (see [`params_in_underivable_constraints`] for the general
+///   than a taxonomy (see [`derive_sides`] for the general
 ///   rule). Letting one
 ///   masquerade as "the user did not bound this side" converts a valid, bounded
 ///   γ model into a user-facing `error: strict auto parameter resolution is not
@@ -1090,7 +1067,7 @@ pub(super) enum Determinedness {
 /// side and would erase exactly the `None`s this function keys on.
 fn default_bounded_strict_autos(
     auto_params: &[AutoParam],
-    intervals: &[DerivedInterval],
+    intervals: &[Sides],
     underivable: &HashSet<usize>,
 ) -> Vec<DefaultBoundedParam> {
     if intervals.len() != auto_params.len() {
@@ -1102,6 +1079,7 @@ fn default_bounded_strict_autos(
             intervals.len()
         );
     }
+    let underived = Sides::default();
     auto_params
         .iter()
         .enumerate()
@@ -1110,7 +1088,7 @@ fn default_bounded_strict_autos(
         .filter_map(|(i, p)| {
             // A missing `intervals` entry is read as "no side derived", which is
             // the loud half of the PRECEDENCE rule above.
-            DefaultBoundedParam::new(p, &intervals.get(i).copied().unwrap_or_default())
+            DefaultBoundedParam::new(p, intervals.get(i).unwrap_or(&underived))
         })
         .collect()
 }
@@ -1126,7 +1104,7 @@ fn default_bounded_strict_autos(
 /// only shrink the first, so an empty first answer is final.
 pub(super) fn default_bounded_after_abstention(
     problem: &ResolutionProblem,
-    intervals: &[DerivedInterval],
+    intervals: &[Sides],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
     keep: impl Fn(&DefaultBoundedParam) -> bool,
 ) -> Vec<DefaultBoundedParam> {
@@ -1818,7 +1796,7 @@ mod tests {
     /// | BEFORE | `lo = Some((0.0075, false))`, `hi = None` | `{}` | `ConstraintNonUnique` |
     /// | AFTER  | `lo = None`, `hi = None` | `{0}` | `Solved` |
     ///
-    /// BEFORE, the bogus bound populated `lo`, so `collect_underivable_in_leaf`
+    /// BEFORE, the bogus bound populated `lo`, so the blind-spot walk
     /// saw a readable side and withheld the abstention — and the model errored
     /// on the strength of a bound the user never wrote. AFTER, `a` derives
     /// neither side, lands in the abstention set, and the esc-5711-3 abstention

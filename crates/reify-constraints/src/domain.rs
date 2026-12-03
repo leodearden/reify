@@ -74,15 +74,6 @@ pub(crate) enum BoundSource {
     Constraint(ConstraintNodeId),
 }
 
-impl BoundSource {
-    /// The constraint a refutation built on this side names.
-    fn narrowing(&self) -> ConstraintNodeId {
-        match self {
-            BoundSource::Constraint(id) => id.clone(),
-        }
-    }
-}
-
 /// One side of a domain: closed (`>=`/`<=`) or open (`>`/`<`), with the source
 /// that set it.
 #[derive(Clone, Debug, PartialEq)]
@@ -209,8 +200,10 @@ impl Sides {
     }
 }
 
-/// A proof that no point satisfies the constraints: the constraint whose
-/// narrowing emptied an auto's domain.
+/// A proof that no point the solver would accept satisfies the constraints:
+/// the constraint whose narrowing emptied the box. Produced by the domain
+/// producer's contraction, which judges emptiness under the solver's own
+/// acceptance; crossing sides alone are no such proof (see [`ParamDomain`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Refuted {
     narrowing: ConstraintNodeId,
@@ -257,9 +250,12 @@ pub(crate) enum IntRangeRefusal {
 /// whether it is integer-valued, an optional explicit value set, and the base
 /// box a missing side falls back to.
 ///
-/// INVARIANT: the low side's value is not above the high side's, enforced by
-/// [`ParamDomain::new`], the only constructor. Equal sides are a degenerate
-/// domain, not a refutation.
+/// Sides that meet or cross are a DEGENERATE domain, not a refutation: the
+/// producer refutes only what its contraction proves empty under the solver's
+/// acceptance, so any crossing left by then lies inside that acceptance
+/// (`x >= 1mm ∧ x <= 1mm − 1e-13` is solved, not refuted). A degenerate domain
+/// has no seed box, clamps to the base box, holds no integer, and reports no
+/// default-bounded side.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ParamDomain {
     lo: Option<Endpoint>,
@@ -270,22 +266,16 @@ pub(crate) struct ParamDomain {
 }
 
 impl ParamDomain {
-    /// The domain of `param` bounded by `sides`, or the refutation naming the
-    /// high side's source when the sides cross.
-    pub(crate) fn new(param: &AutoParam, sides: Sides) -> Result<Self, Refuted> {
+    /// The domain of `param` bounded by `sides`.
+    pub(crate) fn new(param: &AutoParam, sides: Sides) -> Self {
         let Sides { lo, hi } = sides;
-        if let (Some(low), Some(high)) = (&lo, &hi)
-            && low.value() > high.value()
-        {
-            return Err(Refuted::new(high.source().narrowing()));
-        }
-        Ok(Self {
+        Self {
             lo,
             hi,
             integrality: Integrality::of(&param.param_type),
             finite: None,
             base: effective_bounds(param),
-        })
+        }
     }
 
     pub(crate) fn lo(&self) -> Option<&Endpoint> {
@@ -385,17 +375,12 @@ pub(crate) struct DomainTable {
 }
 
 impl DomainTable {
-    /// One domain per entry of `autos`, from the sides gathered for it; the
-    /// first auto whose sides cross refutes the whole table.
+    /// One domain per entry of `autos`, from the sides gathered for it.
     ///
     /// # Panics
     ///
     /// When `sides` does not hold exactly one entry per auto.
-    pub(crate) fn new(
-        autos: &[AutoParam],
-        sides: Vec<Sides>,
-        blind_spots: HashSet<usize>,
-    ) -> Result<Self, Refuted> {
+    pub(crate) fn new(autos: &[AutoParam], sides: Vec<Sides>, blind_spots: HashSet<usize>) -> Self {
         assert_eq!(
             autos.len(),
             sides.len(),
@@ -405,11 +390,11 @@ impl DomainTable {
             .iter()
             .zip(sides)
             .map(|(param, sides)| ParamDomain::new(param, sides))
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
+            .collect();
+        Self {
             domains,
             blind_spots,
-        })
+        }
     }
 
     /// The domain of the auto at index `i`.
@@ -467,7 +452,7 @@ mod tests {
 
     use super::{
         BoundSource, DomainTable, Endpoint, FiniteDomain, FiniteDomainError, IntRangeRefusal,
-        Integrality, ParamDomain, Sides, StrictBound, effective_bounds,
+        Integrality, ParamDomain, Refuted, Sides, StrictBound, effective_bounds,
     };
 
     const EVERY_POLICY: [StrictBound; 3] = [
@@ -522,7 +507,7 @@ mod tests {
     }
 
     fn domain(param_type: Type, lo: Option<Endpoint>, hi: Option<Endpoint>) -> ParamDomain {
-        ParamDomain::new(&auto(param_type, None), sides(lo, hi)).expect("sides do not cross")
+        ParamDomain::new(&auto(param_type, None), sides(lo, hi))
     }
 
     fn real_domain(lo: Option<Endpoint>, hi: Option<Endpoint>) -> ParamDomain {
@@ -653,15 +638,40 @@ mod tests {
 
     // ---- ParamDomain::new: the refutation rule and integrality ----
 
+    /// Crossing sides are left by the producer only inside the solver's
+    /// acceptance, so they are no proof: the domain is degenerate, and every
+    /// projection falls back exactly as an empty composed box does.
     #[test]
-    fn crossing_sides_refute_naming_the_upper_side_source() {
-        let refuted = ParamDomain::new(
-            &auto(Type::length(), None),
-            sides(Some(closed(0.005, 1)), Some(closed(0.003, 2))),
-        )
-        .expect_err("lo 5mm above hi 3mm is a proof of emptiness");
-        assert_eq!(refuted.narrowing(), &constraint(2));
+    fn crossing_or_equal_sides_are_a_degenerate_domain_not_a_refutation() {
+        let base = (1e-6, 10.0);
+        for (lo, hi) in [
+            (closed(0.005, 1), closed(0.003, 2)),
+            (closed(0.005, 1), closed(0.005, 2)),
+            (open(0.005, 1), open(0.005, 2)),
+        ] {
+            let degenerate = domain(Type::length(), Some(lo.clone()), Some(hi.clone()));
+            assert_eq!(degenerate.lo(), Some(&lo), "the sides are kept as derived");
+            assert_eq!(degenerate.hi(), Some(&hi));
+            assert_eq!(degenerate.seed_box(), None, "{lo:?} / {hi:?}");
+            for policy in EVERY_POLICY {
+                assert_eq!(degenerate.clamp_box(policy), base, "{policy:?}");
+            }
+            assert_eq!(
+                degenerate.default_bounded_sides(),
+                (None, None),
+                "both sides were bounded by the model"
+            );
+        }
+        assert_eq!(
+            int_domain(Some(closed(5.0, 1)), Some(closed(3.0, 2))).int_range(),
+            Err(IntRangeRefusal::Empty)
+        );
+    }
 
+    #[test]
+    fn a_refutation_is_reported_as_constraint_refuted_naming_its_narrowing() {
+        let refuted = Refuted::new(constraint(2));
+        assert_eq!(refuted.narrowing(), &constraint(2));
         let SolveResult::Infeasible { diagnostics } = refuted.into_solve_result() else {
             panic!("a refutation must surface as SolveResult::Infeasible");
         };
@@ -674,23 +684,6 @@ mod tests {
             }
             .describe()
         );
-    }
-
-    #[test]
-    fn equal_sides_are_a_degenerate_domain_not_a_refutation() {
-        for (lo, hi) in [
-            (closed(5.0, 0), closed(5.0, 1)),
-            (open(5.0, 0), open(5.0, 1)),
-        ] {
-            assert!(
-                ParamDomain::new(
-                    &auto(Type::dimensionless_scalar(), None),
-                    sides(Some(lo.clone()), Some(hi.clone()))
-                )
-                .is_ok(),
-                "{lo:?} / {hi:?}"
-            );
-        }
     }
 
     #[test]
@@ -882,8 +875,7 @@ mod tests {
                 Sides::default(),
             ],
             HashSet::new(),
-        )
-        .expect("no crossing");
+        );
         let base = (1e-6, 10.0);
         assert_eq!(table.seed_boxes(), vec![(0.001, 0.004), base]);
         assert_eq!(
@@ -896,21 +888,6 @@ mod tests {
             Some(&open(0.001, 0))
         );
         assert!(table.get(2).is_none(), "one entry per auto");
-    }
-
-    #[test]
-    fn the_table_refutes_on_the_first_crossing_auto() {
-        let autos = [named_auto("a"), named_auto("b")];
-        let refuted = DomainTable::new(
-            &autos,
-            vec![
-                Sides::default(),
-                sides(Some(closed(0.005, 3)), Some(closed(0.003, 4))),
-            ],
-            HashSet::new(),
-        )
-        .expect_err("auto b's sides cross");
-        assert_eq!(refuted.narrowing(), &constraint(4));
     }
 
     /// The γ / #6692 determinedness evidence: a side no constraint bounded
@@ -937,8 +914,7 @@ mod tests {
                 Sides::default(),
             ],
             HashSet::from([4]),
-        )
-        .expect("no crossing");
+        );
 
         assert_eq!(
             table.default_bounded_sides(),
