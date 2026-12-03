@@ -3,8 +3,9 @@
 Each seam is a typed record: a BashCall for a library function, a BashExport
 for a variable a library exports, a DataFile for a data file, a SourcedFile
 for a shell file sourced for what it exports, a ScriptCall for a repo script
-run as a program. Each module declares the constants it uses, and
---print-gates (PRD D15) collects them from the modules. run, ask,
+run as a program. Each is a PlannerInput, whose repo_path names the file it
+reads. Each module declares the constants it uses, and --print-gates
+(PRD D15) collects them from the modules. run, ask,
 read_export and source_delta each fork ONE `bash -c` per call; run_script
 forks the script itself. Paths, the function name and its arguments travel as argv
 and are never interpolated into the script text. A lib is sourced and called
@@ -15,6 +16,7 @@ A data file that cannot be read raises DataFileUnreadable whatever the cause.
 Each reader turns that into its own conservative value and a stderr warning.
 """
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from os.path import isfile
@@ -40,33 +42,54 @@ _ENV_AROUND_SOURCE = (
 _DROPPED_ENV = ("BASH_ENV", "ENV")
 
 
+class PlannerInput(ABC):
+    """A file the planner reads or runs directly; --print-gates lists each repo_path that is not None."""
+
+    @property
+    @abstractmethod
+    def repo_path(self) -> str | None:
+        """The file relative to the repo root, or None for a file outside the repo."""
+
+
 @dataclass(frozen=True)
-class BashCall:
+class BashCall(PlannerInput):
     """A function of a bash library, the library path relative to the repo root."""
 
     lib: str
     function: str
+
+    @property
+    def repo_path(self) -> str:
+        return self.lib
 
     def __str__(self) -> str:
         return f"{self.lib}::{self.function}"
 
 
 @dataclass(frozen=True)
-class BashExport:
+class BashExport(PlannerInput):
     """A variable a bash library exports when sourced, the library path relative to the repo root."""
 
     lib: str
     name: str
+
+    @property
+    def repo_path(self) -> str:
+        return self.lib
 
     def __str__(self) -> str:
         return f"{self.lib}::${self.name}"
 
 
 @dataclass(frozen=True)
-class DataFile:
+class DataFile(PlannerInput):
     """A data file a module reads, relative to the repo root."""
 
     path: str
+
+    @property
+    def repo_path(self) -> str:
+        return self.path
 
     def is_file(self, repo_root: Path) -> bool:
         """bash's `[ -f ]`: a regular file, after symlinks; False whenever that cannot be told."""
@@ -81,23 +104,29 @@ class DataFile:
 
 
 @dataclass(frozen=True)
-class ScriptCall:
+class ScriptCall(PlannerInput):
     """A repo script run as a program, the path relative to the repo root."""
 
     path: str
+
+    @property
+    def repo_path(self) -> str:
+        return self.path
 
     def __str__(self) -> str:
         return self.path
 
 
 @dataclass(frozen=True)
-class SourcedFile:
-    """A shell file sourced for the environment it exports, relative to $HOME.
-
-    It lives outside the repo, so it is never a --print-gates path.
-    """
+class SourcedFile(PlannerInput):
+    """A shell file sourced for the environment it exports, relative to $HOME."""
 
     home_relative: str
+
+    @property
+    def repo_path(self) -> None:
+        """None: the file lives outside the repo, so it is never a --print-gates path."""
+        return None
 
     def path(self, env: Mapping[str, str]) -> str:
         """bash's "$HOME/<file>"."""

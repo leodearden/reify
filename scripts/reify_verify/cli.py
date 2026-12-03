@@ -154,8 +154,8 @@ USAGE = (
     ),
     *_option(
         Query.GATES.value,
-        "Print every repo path the gate's verdict rests on, sorted,",
-        "one per line: step gate paths and the planner's inputs.",
+        "Print every step gate path an emitter declares and the",
+        "planner's direct inputs, sorted, one repo path per line.",
     ),
     *_option("-h|--help", "Show this usage."),
 )

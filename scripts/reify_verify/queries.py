@@ -19,7 +19,7 @@ from types import ModuleType
 
 import reify_verify
 from reify_verify import build, knobs, narrowing, policy, scope, selection
-from reify_verify.bashcall import BashCall, BashExport, DataFile, ScriptCall
+from reify_verify.bashcall import PlannerInput
 from reify_verify.jsondata import to_data
 from reify_verify.invocation import Invocation
 
@@ -105,12 +105,14 @@ def scope_report(invocation: Invocation, env: Mapping[str, str], repo_root: Path
 
 
 def gates_report(repo_root: Path) -> QueryOutput:
-    """Every repo path a gate verdict rests on (PRD D12, D15), sorted and unique.
+    """Step gate paths and the planner's direct inputs (PRD D12, D15), sorted and unique.
 
-    Two declarations, never a list: the gate paths each of build.EMITTERS
-    declares, and a census of the package — each module's file, the seam
-    records among its globals and the tree module each global comes from —
-    plus ENTRY_POINT.
+    Two declarations, never a list: the step gate paths each of
+    build.EMITTERS declares, and the planner's direct inputs, a census of the
+    package — each module's file, the PlannerInput records among its globals
+    and the tree module each global comes from — plus ENTRY_POINT. A file one
+    of those inputs reads in turn (a data file a bash lib opens) is not
+    listed; verify-pipeline-paths.txt covers it.
     """
     gate_paths = (path for emitter in build.EMITTERS for path in emitter.gate_paths)
     return QueryOutput(tuple(sorted({*gate_paths, *_planner_inputs(repo_root)})), ())
@@ -132,15 +134,9 @@ def _package_modules() -> tuple[ModuleType, ...]:
 
 
 def _tree_paths(value) -> Iterator[str]:
-    """The repo path a seam record names; a tuple or list yields its items' paths."""
+    """The repo path a PlannerInput names; a tuple or list yields its items' paths."""
     match value:
-        case (
-            BashCall(lib=path)
-            | BashExport(lib=path)
-            | DataFile(path=path)
-            | ScriptCall(path=path)
-            | build.LoadTimeLib(path=path)
-        ):
+        case PlannerInput(repo_path=str() as path):
             yield path
         case tuple() | list():
             for item in value:
