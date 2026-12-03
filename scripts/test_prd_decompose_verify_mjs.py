@@ -17,6 +17,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _pdv_test_support import PDV_MJS, PDV_PY, load_pcc, load_pdv
+from _schema_test_support import schema_errors
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +45,46 @@ def _run_node_module(source: str):
         input=source, capture_output=True, text=True, timeout=60,
     )
     return proc.returncode, proc.stdout, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# realAggregate — the Aggregate role's mock runs the REAL `pdv aggregate`
+# ---------------------------------------------------------------------------
+#
+# The prompt is an agent's only channel, so the mock reads the payload where
+# the Aggregate agent would: the JSON after the line AGGREGATE INPUT JSON:, up
+# to the first blank line (pretty-printed JSON holds none).  It records each
+# payload, and throws on a layout drift or a pdv exit other than 0 / 1, so a
+# scenario fails loudly instead of passing vacuously.  One snippet serves both
+# node harnesses below.
+
+_REAL_AGGREGATE_JS = (
+    f"const AGGREGATE_PAYLOAD_LINE = {json.dumps('AGGREGATE INPUT JSON:')};\n"
+    f"const AGGREGATE_PYTHON = {json.dumps(sys.executable)};\n"
+    f"const AGGREGATE_PDV_PY = {json.dumps(PDV_PY)};\n"
+    """\
+// ── mock: the Aggregate role runs the real `pdv aggregate -` ─────────────────
+import { spawnSync } from "node:child_process";
+globalThis.__AGGREGATE_PAYLOADS = [];
+function realAggregate(prompt) {
+    const lines = prompt.split("\\n");
+    const start = lines.indexOf(AGGREGATE_PAYLOAD_LINE);
+    const end = start === -1 ? -1 : lines.indexOf("", start + 1);
+    if (end === -1) {
+        throw new Error("realAggregate: no blank-line-terminated payload after the line "
+            + JSON.stringify(AGGREGATE_PAYLOAD_LINE) + " in the Aggregate prompt");
+    }
+    const input = lines.slice(start + 1, end).join("\\n");
+    globalThis.__AGGREGATE_PAYLOADS.push(JSON.parse(input));
+    const run = spawnSync(AGGREGATE_PYTHON, [AGGREGATE_PDV_PY, "aggregate", "-"],
+                          { input, encoding: "utf8" });
+    if (run.status !== 0 && run.status !== 1) {
+        throw new Error(`realAggregate: pdv aggregate exited ${run.status}: ${run.stderr}`);
+    }
+    return JSON.parse(run.stdout);
+}
+"""
+)
 
 
 # ---------------------------------------------------------------------------
@@ -127,9 +168,13 @@ class TestMjsInjectedGlobalsContract(unittest.TestCase):
 const SENTINEL = "{self._SENTINEL}";
 const MJS_PATH = "{mjs_abs}";
 
+{_REAL_AGGREGATE_JS}
 // ── mock: agent(prompt, opts) — returns canned shapes based on opts.phase ──────
 globalThis.agent = async (prompt, opts = {{}}) => {{
     const phase = (opts.phase || "").toLowerCase();
+    if (phase === "aggregate") {{
+        return realAggregate(prompt);
+    }}
     if (phase === "enumerate") {{
         return {{
             premises: [{{
@@ -528,6 +573,7 @@ _MJS_PHASES_MARK = "SCENARIO_PHASES:"
 _MJS_LOGS_MARK = "SCENARIO_LOGS:"
 _MJS_PIPELINE_ERRORS_MARK = "SCENARIO_PIPELINE_ERRORS:"
 _MJS_AGENT_CALLS_MARK = "SCENARIO_AGENT_CALLS:"
+_MJS_AGGREGATE_PAYLOADS_MARK = "SCENARIO_AGGREGATE_PAYLOADS:"
 _MJS_ERROR_MARK = "SCENARIO_ERROR:"
 
 
@@ -540,7 +586,9 @@ def _mjs_scenario_source(leaves_js: str, responses_js: str,
         leaves_js:    a JS expression for globalThis.args (the leaf array).
         responses_js: a JS expression evaluating to an object mapping a
                       lower-cased phase name to either a value or a
-                      (prompt, opts) => value function.
+                      (prompt, opts) => value function.  `aggregate`
+                      defaults to realAggregate, the real pdv aggregate; a
+                      scenario may override it with null or a wrapper.
         compacting_pipeline: when true, the mock pipeline() OMITS an item
                       whose stage threw instead of nulling it in place: a
                       hypothetical compacting runtime that breaks the
@@ -563,16 +611,21 @@ const PHASES_MARK = "{_MJS_PHASES_MARK}";
 const LOGS_MARK = "{_MJS_LOGS_MARK}";
 const PIPELINE_ERRORS_MARK = "{_MJS_PIPELINE_ERRORS_MARK}";
 const AGENT_CALLS_MARK = "{_MJS_AGENT_CALLS_MARK}";
+const AGGREGATE_PAYLOADS_MARK = "{_MJS_AGGREGATE_PAYLOADS_MARK}";
 const ERROR_MARK = "{_MJS_ERROR_MARK}";
 
+{_REAL_AGGREGATE_JS}
 // ── mock: agent(prompt, opts) — parameterized, and records each phase ────────
 globalThis.__PHASES = [];
 globalThis.__AGENT_CALLS = [];
-const RESPONSES = {responses_js};
+const RESPONSES = {{ aggregate: realAggregate, ...({responses_js}) }};
 globalThis.agent = async (prompt, opts = {{}}) => {{
     const phase = (opts.phase || "").toLowerCase();
     globalThis.__PHASES.push(phase);
-    globalThis.__AGENT_CALLS.push({{ phase, prompt, schema: opts.schema ?? null }});
+    globalThis.__AGENT_CALLS.push({{
+        phase, prompt, schema: opts.schema ?? null,
+        model: opts.model ?? null, effort: opts.effort ?? null,
+    }});
     const r = RESPONSES[phase];
     if (typeof r === "function") return r(prompt, opts);
     if (r !== undefined) return r;
@@ -641,6 +694,7 @@ console.log(PHASES_MARK + JSON.stringify(globalThis.__PHASES));
 console.log(LOGS_MARK + JSON.stringify(globalThis.__LOG_LINES));
 console.log(PIPELINE_ERRORS_MARK + JSON.stringify(globalThis.__PIPELINE_ERRORS));
 console.log(AGENT_CALLS_MARK + JSON.stringify(globalThis.__AGENT_CALLS));
+console.log(AGGREGATE_PAYLOADS_MARK + JSON.stringify(globalThis.__AGGREGATE_PAYLOADS));
 """
 
 
@@ -794,7 +848,8 @@ class _MjsScenarioMixin:
 
     def _run_scenario_agent_calls(self, leaves_js: str, responses_js: str,
                                   compacting_pipeline: bool = False):
-        """Return every agent() call as {phase, prompt, schema}, in call order.
+        """Return every agent() call as {phase, prompt, schema, model, effort},
+        in call order.
 
         Cached the same way as _run_scenario_logs (see its docstring).
         """
@@ -806,6 +861,21 @@ class _MjsScenarioMixin:
                       if ln.startswith(_MJS_AGENT_CALLS_MARK)]
         self.assertTrue(call_lines, f"no agent-calls marker; stdout: {out!r}")
         return json.loads(call_lines[-1][len(_MJS_AGENT_CALLS_MARK):])
+
+    def _run_scenario_aggregate_payloads(self, leaves_js: str, responses_js: str,
+                                         compacting_pipeline: bool = False):
+        """Return each payload realAggregate read out of an Aggregate prompt.
+
+        Cached the same way as _run_scenario_logs (see its docstring).
+        """
+        rc, out, err = _run_node_module(
+            _mjs_scenario_source(leaves_js, responses_js, compacting_pipeline))
+        self.assertEqual(
+            rc, 0, f"node exited {rc}; stderr: {err!r}; stdout: {out!r}")
+        payload_lines = [ln for ln in out.splitlines()
+                         if ln.startswith(_MJS_AGGREGATE_PAYLOADS_MARK)]
+        self.assertTrue(payload_lines, f"no aggregate-payloads marker; stdout: {out!r}")
+        return json.loads(payload_lines[-1][len(_MJS_AGGREGATE_PAYLOADS_MARK):])
 
     def _run_scenario_error(self, leaves_js: str, responses_js: str,
                             compacting_pipeline: bool = False):
@@ -1199,16 +1269,16 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
             f"expected the caught enumerator error at index 1; got {errors!r}",
         )
 
-    # ── (F) zero leaves — the empty-batch early return owes the same contract ─
+    # ── (F) zero leaves owe the same contract ────────────────────────────────
 
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
     def test_zero_leaf_batch_has_full_consumer_contract(self):
-        """The empty-batch early return must not omit fields a consumer would
-        reasonably read off any other return path (task #7369 review): before
-        this test, `blocking`/`disposition`/the counters existed only on the
-        aggregation-tail path, so `verdict.blocking.length` or
-        `verdict.disposition === 'PASS'` was `undefined` on a zero-leaf batch
-        instead of the vacuously-true answer.
+        """A zero-leaf batch must not omit fields a consumer would reasonably
+        read off any other return (task #7369 review): `verdict.blocking.length`
+        or `verdict.disposition === 'PASS'` must give the vacuously-true answer,
+        not `undefined`.  No per-leaf role runs; the Aggregate relay alone
+        answers, so the empty batch's verdict comes from where every other
+        batch's does, pdv aggregate (task #8655).
         """
         verdict, phases = self._run_scenario("[]", "{}")
         self._assert_consumer_contract(verdict)
@@ -1217,20 +1287,29 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
         self.assertEqual(verdict.get("blocking"), [])
         self.assertEqual(verdict.get("leaves_total"), 0)
         self.assertEqual(verdict.get("leaves_probed"), 0)
-        self.assertEqual(phases, [], "zero leaves must never invoke any agent stage")
+        self.assertEqual(phases, ["aggregate"], "zero leaves run no per-leaf role")
 
         # _assert_consumer_contract only pins a hand-picked subset of keys —
         # exactly the kind of subset check that let the zero-leaf path drift
-        # from the aggregation tail's key set in the first place (task #7369
+        # from the populated path's key set in the first place (task #7369
         # review round 2). Pin the FULL key set instead, against a populated
-        # scenario that goes through the normal tail: this single assertion
-        # subsumes any per-key list and cannot itself drift, because both
-        # paths now build through the shared batchVerdict() constructor.
+        # scenario: this single assertion subsumes any per-key list.
         populated, _ = self._run_scenario(self._B_LEAVES, self.VERIFIED_RESPONSES)
         self.assertEqual(
             set(verdict), set(populated),
-            "zero-leaf return must expose the same keys as the aggregation tail",
+            "zero-leaf return must expose the same keys as a populated batch's",
         )
+
+
+def _keys_at_any_depth(value):
+    """Every key of every dict nested anywhere in a JSON value."""
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            yield key
+            yield from _keys_at_any_depth(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            yield from _keys_at_any_depth(nested)
 
 
 # ---------------------------------------------------------------------------
@@ -1424,6 +1503,29 @@ class TestMjsWorkflowReturnPinned(unittest.TestCase, _MjsScenarioMixin):
                     leaves_js, responses_js, compacting_pipeline=compacting)
                 self._assert_return_is_pinned(verdict, expected)
 
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_each_pinned_scenario_relays_through_one_aggregate_call(self):
+        """B10's loop: the disposition comes back from the real pdv aggregate, fed
+        the payload the Aggregate agent reads, and no report crosses that hop (D7)."""
+        aggregate_input = json.loads(_pdv_print_schema())["aggregate_input"]
+        for name, leaves_js, responses_js, compacting, _ in self._SCENARIOS:
+            with self.subTest(scenario=name):
+                _, phases = self._run_scenario(
+                    leaves_js, responses_js, compacting_pipeline=compacting)
+                self.assertEqual(phases[-1:], ["aggregate"], phases)
+                self.assertEqual(phases.count("aggregate"), 1, phases)
+                [payload] = self._run_scenario_aggregate_payloads(
+                    leaves_js, responses_js, compacting_pipeline=compacting)
+                self.assertEqual(schema_errors(payload, aggregate_input), [])
+                self.assertNotIn("report", set(_keys_at_any_depth(payload)))
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_the_aggregate_role_runs_on_haiku_at_low_effort(self):
+        calls = self._run_scenario_agent_calls(self._CLEAN_LEAF_JS, self.VERIFIED_RESPONSES)
+        self.assertEqual(
+            [(call["model"], call["effort"]) for call in calls if call["phase"] == "aggregate"],
+            [("haiku", "low")])
+
     # R14 m8: every leafLabelFor branch, through the public seam.  Each leaf's
     # Enumerator throws, so each is dropped and named by its label.
     _LABEL_LEAVES_JS = '[{ signal: "sig-a" }, { text: "txt-b" }, {}, null, "plain"]'
@@ -1444,6 +1546,72 @@ class TestMjsWorkflowReturnPinned(unittest.TestCase, _MjsScenarioMixin):
             verdict["summary"],
             "γ BLOCKS — 5 premise(s)/leaf(ves) failed or dropped "
             "(5 leaf(ves) dropped by pipeline errors)")
+
+
+# ---------------------------------------------------------------------------
+# B11 (PRD §6, D6): a failed Aggregate relay blocks
+# ---------------------------------------------------------------------------
+
+class TestMjsAggregateRelayFailsClosed(unittest.TestCase, _MjsScenarioMixin):
+    """The Aggregate relay is an agent, so it can die or mis-copy.  Either way
+    the workflow blocks and names the relay, and trusts no disposition from it:
+    a relay that dropped or reordered a row would otherwise attach one leaf's
+    report to another leaf's disposition."""
+
+    _ONE_LEAF = '[{ signal: "relay leaf a" }]'
+    _TWO_LEAVES = '[{ signal: "relay leaf a" }, { signal: "relay leaf b" }]'
+
+    def _relayed_by(self, aggregate_js):
+        return f"{{ ...({self.VERIFIED_RESPONSES}), aggregate: {aggregate_js} }}"
+
+    def _tampered(self, tamper_js):
+        return self._relayed_by(
+            f"(prompt) => {{ const v = realAggregate(prompt); {tamper_js}; return v; }}")
+
+    def _assert_fails_closed(self, verdict, leaves_total):
+        normal, _ = self._run_scenario(self._TWO_LEAVES, self.VERIFIED_RESPONSES)
+        self.assertEqual(set(verdict), set(normal))
+        self.assertEqual({key: value for key, value in verdict.items() if key != "summary"}, {
+            "disposition": "BLOCKS",
+            "blocks": True,
+            "blocking": ["<aggregate-relay-failed>"],
+            "leaf_verdicts": [],
+            "leaves_total": leaves_total,
+            "leaves_probed": 0,
+            "leaves_unenumerated": 0,
+            "leaves_not_verified": 0,
+            "unenumerated_leaves": [],
+            "not_verified_leaves": [],
+            "malformed_records": 0,
+            "fixture_absent_records": 0,
+        })
+        self.assertIn("Aggregate relay", verdict["summary"])
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_a_null_relay_blocks(self):
+        verdict, _ = self._run_scenario(self._ONE_LEAF, self._relayed_by("null"))
+        self._assert_fails_closed(verdict, leaves_total=1)
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_a_misaligned_relay_blocks(self):
+        tampers = (
+            ("a dropped row", "v.leaf_dispositions.pop()"),
+            ("reordered rows", "v.leaf_dispositions.reverse()"),
+            ("a row of another report kind",
+             'v.leaf_dispositions[0].report_kind = "unenumerated"'),
+        )
+        for case, tamper_js in tampers:
+            with self.subTest(case=case):
+                verdict, _ = self._run_scenario(self._TWO_LEAVES, self._tampered(tamper_js))
+                self._assert_fails_closed(verdict, leaves_total=2)
+                self.assertIn("misaligned", verdict["summary"])
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_a_short_relay_names_both_lengths_and_the_relayed_summary(self):
+        verdict, _ = self._run_scenario(
+            self._TWO_LEAVES, self._tampered("v.leaf_dispositions.pop()"))
+        self.assertIn("1 row(s) for 2 held leaf result(s)", verdict["summary"])
+        self.assertIn("γ PASS — all 2 leaf(ves) verified (2 probed)", verdict["summary"])
 
 
 # ---------------------------------------------------------------------------
@@ -1529,6 +1697,7 @@ class TestMjsSchemaParity(unittest.TestCase, _MjsScenarioMixin):
         "prove": "results",
         "adversary": "results",
         "synthesize": "verdict",
+        "aggregate": "aggregate",
     }
 
     def _calls(self):
@@ -1635,7 +1804,7 @@ class TestMjsReifyBinArgs(unittest.TestCase, _MjsScenarioMixin):
         verdict, phases = self._run_scenario(
             f'{{ leaves: [], reify_bin: "{self._REIFY_BIN}" }}', self.VERIFIED_RESPONSES)
         empty_verdict, _ = self._run_scenario("[]", self.VERIFIED_RESPONSES)
-        self.assertEqual(phases, [])
+        self.assertEqual(phases, ["aggregate"])
         self.assertEqual(verdict, empty_verdict)
 
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
@@ -1793,11 +1962,11 @@ class TestMjsTopLevelArgs(unittest.TestCase, _MjsScenarioMixin):
         verdict, phases = self._run_scenario("[]", self.VERIFIED_RESPONSES)
         self.assertEqual(verdict["disposition"], "PASS")
         self.assertEqual(verdict["leaves_total"], 0)
-        self.assertEqual(phases, [])
+        self.assertEqual(phases, ["aggregate"])
         stringified_verdict, stringified_phases = self._run_scenario(
             "JSON.stringify([])", self.VERIFIED_RESPONSES)
         self.assertEqual(stringified_verdict, verdict)
-        self.assertEqual(stringified_phases, [])
+        self.assertEqual(stringified_phases, ["aggregate"])
 
 
 # ---------------------------------------------------------------------------
