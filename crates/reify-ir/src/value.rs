@@ -479,9 +479,9 @@ pub enum LeafQuery {
     /// Select edges parallel to `axis` within `tol_rad`.
     ByParallel { axis: [f64; 3], tol_rad: f64 },
     /// Select the edges bounding the region of faces whose outward normal is
-    /// within `tol_rad` of `dir` (task 5202: `top_edges` / `bottom_edges`).
-    /// An edge whose ancestor faces all lie in that region is interior to it
-    /// and not selected.
+    /// within `tol_rad` of `dir` (task 5202: `top_edges` / `bottom_edges`):
+    /// every edge with an ancestor face in that region, unless it has two or
+    /// more ancestors and all lie in the region (it is then interior to it).
     BoundaryOfFacesByNormal { dir: [f64; 3], tol_rad: f64 },
     /// Select the edges of a solid whose dihedral class is `convexity`
     /// (task 5202: `convex_edges` / `concave_edges`). Edges whose two faces
