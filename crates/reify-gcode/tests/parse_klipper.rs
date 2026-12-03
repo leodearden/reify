@@ -127,19 +127,18 @@ fn mixed_marlin_klipper_passthrough_preserves_order() {
 }
 
 // SET_VELOCITY_LIMIT VELOCITY (no =) — malformed KV token surfaces as
-// InvalidParameter with the raw offending token preserved.
+// MalformedKeyValue with the raw offending token preserved.
 // Line-number accuracy: error is on line 2, not line 1 (the prior G1
 // line counts but is not the failure site).
 #[test]
-fn malformed_kv_no_equals_is_invalid_parameter() {
+fn malformed_kv_no_equals_is_malformed_key_value() {
     let err = parse_klipper("G1 X10\nSET_VELOCITY_LIMIT VELOCITY").unwrap_err();
     assert_eq!(
         err,
         ParseError {
             line: 2,
-            kind: ParseErrorKind::InvalidParameter {
-                letter: '=',
-                value: "VELOCITY".to_string(),
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "VELOCITY".to_string(),
             },
         }
     );
@@ -164,15 +163,14 @@ fn unknown_directive_routes_through_marlin_unknown_command() {
 // carries nothing the consumer can dispatch on, so the parser surfaces
 // the malformed input.
 #[test]
-fn empty_key_is_invalid_parameter() {
+fn empty_key_is_malformed_key_value() {
     let err = parse_klipper("SET_VELOCITY_LIMIT =200").unwrap_err();
     assert_eq!(
         err,
         ParseError {
             line: 1,
-            kind: ParseErrorKind::InvalidParameter {
-                letter: '=',
-                value: "=200".to_string(),
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "=200".to_string(),
             },
         }
     );
@@ -218,19 +216,37 @@ fn embedded_equals_splits_at_first_only_and_round_trips() {
 
 // Symmetric malformed-KV path for INPUT_SHAPER: both directives share
 // the `parse_kv_params` helper, so an INPUT_SHAPER token without `=`
-// must surface the same `InvalidParameter { letter: '=', .. }` shape
-// as the SET_VELOCITY_LIMIT case above. Pins the cross-directive
-// symmetry rather than just trusting the shared-helper structure.
+// must surface the same `MalformedKeyValue` shape as the
+// SET_VELOCITY_LIMIT case above. Pins the cross-directive symmetry
+// rather than just trusting the shared-helper structure.
 #[test]
-fn input_shaper_malformed_kv_no_equals_is_invalid_parameter() {
+fn input_shaper_malformed_kv_no_equals_is_malformed_key_value() {
     let err = parse_klipper("INPUT_SHAPER SHAPER_TYPE").unwrap_err();
     assert_eq!(
         err,
         ParseError {
             line: 1,
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "SHAPER_TYPE".to_string(),
+            },
+        }
+    );
+}
+
+// Contrast with the malformed-KV cases above: an axis-letter parameter
+// that fails to parse, routed through the Klipper dialect's marlin
+// fallthrough, stays `InvalidParameter`. The two malformation classes
+// remain distinct kinds within one dialect.
+#[test]
+fn axis_letter_error_through_klipper_stays_invalid_parameter() {
+    let err = parse_klipper("G1 Xabc").unwrap_err();
+    assert_eq!(
+        err,
+        ParseError {
+            line: 1,
             kind: ParseErrorKind::InvalidParameter {
-                letter: '=',
-                value: "SHAPER_TYPE".to_string(),
+                letter: 'X',
+                value: "abc".to_string(),
             },
         }
     );
