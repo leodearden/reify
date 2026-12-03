@@ -15,6 +15,7 @@ mod definition_table;
 mod elements;
 mod failure;
 mod forall_block;
+mod forall_values;
 mod guards;
 mod host;
 mod instance;

@@ -182,6 +182,9 @@ enum ConstraintEvaluation {
     /// By the forall-block kind, from the body at `body`, over the
     /// collection at the core steps `over`.
     ForallBlock { body: InputKey, over: Vec<Step> },
+    /// By the forall-values kind, from the body at `body`, over the values
+    /// of the unit at `values`.
+    ForallValues { body: InputKey, values: InputKey },
     /// By no kind: the constraint answers this failure.
     Failure(InstanceFailure),
 }
@@ -189,7 +192,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -351,7 +354,8 @@ impl ConstraintEvaluation {
     /// verdict of its own and declares a `summary`.
     fn is_a_forall_block(&self) -> bool {
         match self {
-            ConstraintEvaluation::ForallBlock { .. } => true,
+            ConstraintEvaluation::ForallBlock { .. }
+            | ConstraintEvaluation::ForallValues { .. } => true,
             ConstraintEvaluation::Constraint(_) | ConstraintEvaluation::Failure(_) => false,
         }
     }
@@ -362,6 +366,9 @@ impl ConstraintEvaluation {
             ConstraintEvaluation::Constraint(source) => declarations::constraint(source),
             ConstraintEvaluation::ForallBlock { body, over } => {
                 declarations::forall_block(body, over)
+            }
+            ConstraintEvaluation::ForallValues { body, values } => {
+                declarations::forall_values(body, values)
             }
             ConstraintEvaluation::Failure(failure) => declarations::unsupplied(failure),
         }
@@ -687,8 +694,9 @@ fn declared_constraints(
 
 /// How the constraint `member`, written at `site` and `placement`, is
 /// evaluated: by the constraint kind where its row gives that kind and it
-/// has a unit; by the forall-block kind where its row gives that kind, it
-/// has a unit and it ranges over a collection path.
+/// has a unit; where its row gives the forall-block kind and it has a unit,
+/// by that kind when it ranges over a collection path, and by the
+/// forall-values kind when it ranges over the values of a unit.
 fn constraint_evaluation(
     member: &Member,
     placement: &Placement,
@@ -705,12 +713,20 @@ fn constraint_evaluation(
         (Some(kind), None) if kind == kind_ids::CONSTRAINT && site.in_braces() => {
             ConstraintEvaluation::Failure(written_with_no_unit())
         }
-        (Some(kind), Some(unit)) if kind == kind_ids::FORALL_BLOCK => match ranges_over(member) {
-            Some(over) => ConstraintEvaluation::ForallBlock {
+        (Some(kind), Some(unit)) if kind == kind_ids::FORALL_BLOCK => match &member.collection {
+            Some(CollectionMember::Forall {
+                over: Some(ForallOver::Values(values)),
+            }) => ConstraintEvaluation::ForallValues {
                 body: site.unit(unit),
-                over,
+                values: site.unit(*values),
             },
-            None => ConstraintEvaluation::Failure(no_kind_supplied(member, false)),
+            _ => match ranges_over(member) {
+                Some(over) => ConstraintEvaluation::ForallBlock {
+                    body: site.unit(unit),
+                    over,
+                },
+                None => ConstraintEvaluation::Failure(no_kind_supplied(member, false)),
+            },
         },
         _ => ConstraintEvaluation::Failure(no_kind_supplied(member, false)),
     }

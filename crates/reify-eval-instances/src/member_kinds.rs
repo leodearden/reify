@@ -5,8 +5,10 @@
 //! `built()` holds the rows this crate builds: `sub`, to the instance kind,
 //! so one kind makes every instance, a root or a sub; `cell`, to the cell
 //! kind; `constraint`, to the constraint kind; `collection`, to the
-//! collection kind; a forall block, to the forall-block kind; and a count
-//! constraint, to the cell kind, since it gives its collection's count cell.
+//! collection kind; a forall block, to the forall-block kind (the instance
+//! declares a block over a range or a list of values with the forall-values
+//! kind instead); and a count constraint, to the cell kind, since it gives
+//! its collection's count cell.
 //! Every other row is empty, the geometry and `solves` rows included, and a
 //! member whose row is empty answers `no-kind-supplied`.
 

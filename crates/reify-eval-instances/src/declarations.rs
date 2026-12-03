@@ -28,11 +28,15 @@
 //! entry wrote, bound as a sub's arguments and braces are. A forall block
 //! binds its body, its own instance and the collection it ranges over; each
 //! constraint it declares is the constraint kind's, binding its block's
-//! body and instance, and the element it is about.
+//! body and instance, and the element it is about. A forall block over a
+//! range or a list of values binds its body, its own instance and the unit
+//! of what it ranges over; each constraint it declares binds its block's
+//! body and instance, and its value as a constant element.
 
 use reify_core::{DefinitionName, PathKey, PathName};
 use reify_eval_core::{Binding, Declaration, Input, InputKey, KindId, Ref, Step};
 
+use crate::cell_result::CellResult;
 use crate::content::content_of;
 use crate::failure::InstanceFailure;
 use crate::kind_ids;
@@ -92,6 +96,9 @@ pub(crate) const COUNT: &str = "count";
 pub(crate) const KEYS: &str = "keys";
 /// The collection a forall block ranges over.
 pub(crate) const COLLECTION: &str = "collection";
+/// The unit of what a forall block over values ranges over: a range of
+/// `Int`, or a list.
+pub(crate) const VALUES: &str = "values";
 
 pub(crate) fn member_kinds_key() -> InputKey {
     InputKey::named("instances.member-kinds")
@@ -375,6 +382,26 @@ pub(crate) fn element_constraint(element: &Step) -> Declaration {
         .bind(
             ELEMENT,
             Binding::Passed(Ref::binding(COLLECTION).step(element.clone())),
+        )
+}
+
+/// A forall block over the values of the unit at `values`, whose body is
+/// the unit at `body`, its names read at its own instance.
+pub(crate) fn forall_values(body: &InputKey, values: &InputKey) -> Declaration {
+    own_unit(Declaration::new(kind_ids::FORALL_VALUES), body)
+        .bind(VALUES, Binding::Input(values.clone()))
+}
+
+/// The constraint a forall block over values declares about `value`: its
+/// block's body, its names read at its block's instance, and its variable
+/// the value, a constant.
+pub(crate) fn value_constraint(value: &CellResult) -> Declaration {
+    Declaration::new(kind_ids::CONSTRAINT)
+        .bind(UNIT, Binding::Passed(Ref::binding(UNIT)))
+        .bind(INSTANCE, Binding::Passed(Ref::binding(INSTANCE)))
+        .bind(
+            ELEMENT,
+            Binding::Constant(Input::of(value.clone(), value.content())),
         )
 }
 

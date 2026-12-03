@@ -10,6 +10,7 @@ use crate::cell_result::CellResult;
 use crate::elements::Elements;
 use crate::failure::InstanceFailure;
 use crate::forall_block::BlockElements;
+use crate::forall_values::BlockValues;
 use crate::instance::PresentInstance;
 use crate::summary_result::{Group, SummaryResult};
 use crate::verdict::{Verdict, VerdictState};
@@ -114,7 +115,11 @@ pub enum AnswerFailure {
 /// The answer a value gives.
 pub(crate) fn of_value(value: &Erased) -> HostAnswer {
     let any: &dyn Any = value;
-    if any.is::<PresentInstance>() || any.is::<Elements>() || any.is::<BlockElements>() {
+    if any.is::<PresentInstance>()
+        || any.is::<Elements>()
+        || any.is::<BlockElements>()
+        || any.is::<BlockValues>()
+    {
         HostAnswer::Present
     } else if let Some(cell) = any.downcast_ref::<CellResult>() {
         HostAnswer::Value(cell.value.clone())
