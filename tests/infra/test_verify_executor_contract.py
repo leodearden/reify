@@ -18,6 +18,7 @@ import json
 import os
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -631,6 +632,8 @@ class TestNodeLane(unittest.TestCase):
         os.write(go, b"go\n")
         returncode = launched.proc.wait(timeout=HANG_GUARD_SECS)
         survivors = session_members(sid)
+        for pid in survivors:
+            os.kill(pid, signal.SIGKILL)
         kill_strays(str(self.scratch))
         self.assertEqual(returncode, 9, launched.finish().stderr)
         self.assertEqual(survivors, [], f"the lane's session {sid} outlived verify")

@@ -7,11 +7,11 @@ a ${X-d} read keeps an explicit empty value (TEXT_UNSET_ONLY), a
 _resolve_timeout_knob is DURATION. A default computed where the knob is used
 is a DerivedDefault, and an unset knob with one resolves to None.
 
-REIFY_PROC_REAPER_DISABLE is lib_proc_reaper.sh's, and here because the
-executor reads it too. Not here, because something else owns them:
-DF_VERIFY_ROLE (policy.parse_role reads it); the knobs only verify.sh's bash
-libs read (REIFY_TEST_SEMAPHORE_*, REIFY_CLOCK_HEARTBEAT_SECS, the reaper's
-other knobs); and the values verify.sh sets for its children rather than
+REIFY_PROC_REAPER_DISABLE and REIFY_REAPER_GRACE_SECS are lib_proc_reaper.sh's,
+and here because the executor reads them too. Not here, because something else
+owns them: DF_VERIFY_ROLE (policy.parse_role reads it); the knobs only
+verify.sh's bash libs read (REIFY_TEST_SEMAPHORE_*, REIFY_CLOCK_HEARTBEAT_SECS,
+the reaper's other knobs); and the values verify.sh sets for its children rather than
 reads (REIFY_AMBIENT_LD_LIBRARY_PATH, REIFY_RUN_ALL_TIMING_OUT,
 REIFY_HEAVY_NEXTEST_FILTER, REIFY_VERIFY_EVENT_LOG, which it passes through or
 removes).
@@ -317,6 +317,10 @@ RUN_ID = Knob(
 PROC_REAPER_DISABLE = Knob(
     "REIFY_PROC_REAPER_DISABLE", Parser.FLAG_ONE, "",
     "exactly 1 (break-glass): every step runs in verify's own process group and is never torn down",
+)
+REAPER_GRACE_SECS = Knob(
+    "REIFY_REAPER_GRACE_SECS", Parser.TEXT, "10",
+    "seconds teardown waits between TERM and KILL; a value that is not a number means no wait",
 )
 
 DEBUG = Knob(

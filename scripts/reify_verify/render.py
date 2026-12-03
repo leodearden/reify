@@ -174,10 +174,9 @@ def render_command(command: Command) -> str:
             return f"{text} 2>&1" if command.stderr_to_stdout else text
         case NodeProject():
             return f"if test {command.guard_flag} {command.guard_path}; then {_subshell(command)}; fi"
-        case NodeLaneStart(projects=projects):
-            lane = " && ".join(render_command(project) for project in projects)
+        case NodeLaneStart():
             return (
-                f"{{ {LD_SCRUB}{lane} ; }} & {NODE_BG_PID}=$!; "
+                f"{{ {node_lane_command(command)} ; }} & {NODE_BG_PID}=$!; "
                 f"trap 'if kill \"${NODE_BG_PID}\" 2>/dev/null; then :; fi; _verify_cleanup' EXIT"
             )
         case NodeLaneJoin():
@@ -295,6 +294,11 @@ def _attempt_stamp(stamp: AttemptStamp) -> str:
         '"$(git rev-parse HEAD: 2>/dev/null || echo unknown)" '
         f'"{profiles}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "{stamp.path}" 2>/dev/null || true'
     )
+
+
+def node_lane_command(start: NodeLaneStart) -> str:
+    """The text the node lane runs: the loader-path scrub, then each project, joined by ` && `."""
+    return LD_SCRUB + " && ".join(render_command(project) for project in start.projects)
 
 
 def _infra_leaf_loop(leaf: InfraLeafLoop) -> str:

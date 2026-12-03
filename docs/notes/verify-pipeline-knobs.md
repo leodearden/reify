@@ -101,6 +101,7 @@ The authoritative list of every knob `scripts/verify.sh` itself reads, plus `REI
 | `REIFY_VERIFY_RUN_ID` | text | empty | a recording run's id; a run that inherits one is nested and records nothing |
 | **Process teardown** | | | |
 | `REIFY_PROC_REAPER_DISABLE` | flag-one | empty | exactly 1 (break-glass): every step runs in verify's own process group and is never torn down |
+| `REIFY_REAPER_GRACE_SECS` | text | 10 | seconds teardown waits between TERM and KILL; a value that is not a number means no wait |
 | **Diagnostics** | | | |
 | `REIFY_VERIFY_DEBUG` | flag-one | empty | exactly 1: an internal Python error also prints its traceback to stderr |
 
