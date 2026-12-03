@@ -365,9 +365,10 @@ _restore_discard_fail_lane() {
 #      base-absent guard does BEFORE it touches the lane — so the consequence is
 #      observable: gc discards the lane's target/ and counts it reset_cold.
 #   2. the ROTATION, only when $ROTATE_AFTER_LANE names this lane. After its own
-#      reseed it swaps the base symlink to a fresh target.gen.2 and reaps
-#      target.gen.1 together with its .lock, in refresh-warm-base.sh's Step 5
-#      then Step 6 order ($ROTATE_BASE is the base dir). It reaps WITHOUT Step
+#      reseed it creates a fresh target.gen.2 with its .lock, swaps the base
+#      symlink to it and reaps target.gen.1 together with its .lock, in
+#      refresh-warm-base.sh's Step 4b, Step 5 then Step 6 order ($ROTATE_BASE is
+#      the base dir). It reaps WITHOUT Step
 #      6's `flock -n -x`: the stub runs inside gc's own reader window on gen.1,
 #      so it could never win that lock, and the state the NEXT lane then sees is
 #      the same as a refresh that ran between the two lanes.
@@ -381,6 +382,7 @@ echo "${lane##*/} $gen $state" >> "$SEED_LOG"
 rm -rf "$lane/target/DIVERGENT_MARKER" 2>/dev/null || true
 if [ -n "${ROTATE_AFTER_LANE:-}" ] && [ "${lane##*/}" = "$ROTATE_AFTER_LANE" ]; then
     mkdir "$ROTATE_BASE/target.gen.2"
+    touch "$ROTATE_BASE/target.gen.2.lock"
     ln -sfn "$ROTATE_BASE/target.gen.2" "$ROTATE_BASE/target"
     rm -rf "$ROTATE_BASE/target.gen.1"
     rm -f "$ROTATE_BASE/target.gen.1.lock"
@@ -2090,7 +2092,7 @@ assert "S4: reset_cold=1 — a refusing seed left the lane COLD, clone or no clo
 # discards that lane's target/ and counts it reset_cold — cold-but-safe, but a
 # degradation that lasts for the rest of the pass.
 #
-# Four cases, because resolving per lane is necessary but not sufficient:
+# Five cases, because resolving per lane is necessary but not sufficient:
 #   T1  rotation BETWEEN lanes — closed by resolving per lane.
 #   T2  a reap between a reader's resolve and its `flock -s` — NOT closed by
 #       resolving per lane: Step 6 unlinks the .lock it reaped, so the reader can
@@ -2099,6 +2101,9 @@ assert "S4: reset_cold=1 — a refusing seed left the lane COLD, clone or no clo
 #   T3  a base that dangles (no gen at all) — the pin must give up in bounded
 #       time instead of looping, leave the lane cold-but-safe, and litter nothing.
 #   T4  a gen whose lock cannot be opened — the seed must not run unpinned.
+#   T5  a gen with no reader lock — refresh creates the lock with the gen, so gc
+#       opens the existing lock and never creates one: the seed is not run
+#       unpinned, and no lock is littered for refresh's GC to chase (task 9183).
 #
 # Fixtures use _gen_probe_seed_stub_body, whose refusal (exit 76) is what makes
 # that consequence observable, and whose optional rotation models Steps 5-6.
@@ -2196,6 +2201,7 @@ export SEED_LOG="$T2_SEED_LOG"
     touch "$T2_READY"
     if holder_wait_until_waiter_queued "$T2_BASE/target.gen.1.lock"; then
         mkdir "$T2_BASE/target.gen.2"
+        touch "$T2_BASE/target.gen.2.lock"
         ln -sfn "$T2_BASE/target.gen.2" "$T2_BASE/target"
         rm -rf "$T2_BASE/target.gen.1"
         touch "$T2_REAPED"
@@ -2233,7 +2239,7 @@ assert "T2e: reset_cold=0 — the lane was left warm, not discarded cold" \
 # No rotation: the base symlink simply points at a gen that does not exist. The
 # pin must give up after a bounded number of tries instead of looping, must not
 # hand the seed a gen it could not pin, and must not litter a lock file for a gen
-# that refresh's Step-6 GC — which iterates gen DIRECTORIES — could never reap.
+# that does not exist.
 # Up-front validation still passes: readlink -f tolerates a missing last
 # component. The lane ends cold-but-safe, the same accounting as S4.
 T3_REPO="$T_ROOT/t3-repo"
@@ -2272,18 +2278,21 @@ assert "T3f: no reader lock file was created for a gen that does not exist" \
     bash -c '[ ! -e "$1" ]' _ "$T3_BASE/target.gen.1.lock"
 
 # ── T4: the gen's lock cannot be OPENED — the seed must not run unpinned ───────
-# A failed `exec 9>>lock` neither exits the shell nor touches FD 9. If the caller
-# leaked its own open FD 9 into gc, a bare `flock -s 9` after it would succeed on
-# THAT file, and the seed would run with no reader lock on the gen at all — so the
-# open has to be part of the pin's condition. The open is made to fail by making
-# the lock path a directory, which needs no DAC (works as root too); FD 9 is leaked
-# by a per-command redirect, not an `exec 9>`, which would make this file an
-# offender candidate for test_flock_detached_fork_guard.sh.
+# A failed `exec 9` open of the lock neither exits the shell nor touches FD 9. If
+# the caller leaked its own open FD 9 into gc, a bare `flock -s 9` after it would
+# succeed on THAT file, and the seed would run with no reader lock on the gen at
+# all — so the open has to be part of the pin's condition. The open is made to fail
+# by making the lock path a self-referencing symlink: every open of it fails with
+# ELOOP, read-only or not, and it needs no DAC (works as root too). A directory
+# would not do: a read-only open of a directory succeeds. FD 9 is leaked by a
+# per-command redirect, not an `exec 9>`, which would make this file an offender
+# candidate for test_flock_detached_fork_guard.sh.
 T4_REPO="$T_ROOT/t4-repo"
 T4_WORKTREES="$T_ROOT/t4-worktrees"
 T4_BASE="$T_ROOT/t4-base"
 T4_LEAKED_FD9="$T_ROOT/t4-leaked-fd9"
-mkdir -p "$T4_WORKTREES" "$T4_BASE/target.gen.1" "$T4_BASE/target.gen.1.lock"
+mkdir -p "$T4_WORKTREES" "$T4_BASE/target.gen.1"
+ln -s target.gen.1.lock "$T4_BASE/target.gen.1.lock"
 make_repo "$T4_REPO"
 ln -sfn "$T4_BASE/target.gen.1" "$T4_BASE/target"
 
@@ -2310,6 +2319,45 @@ assert "T4c: a stderr line says gc cannot pin a base generation" \
     bash -c 'printf "%s\n" "$1" | grep -qF "cannot pin a base generation"' _ "$ERR_OUT"
 assert "T4d: the lane is reset cold (reset=1 removed=0 preserved=0, reset_cold=1)" \
     bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=0 .*reset_cold=1"' _ "$OUT"
+
+# ── T5: gc opens the gen's reader lock without creating it (task 9183) ─────────
+# refresh-warm-base.sh creates <gen>.lock with the gen, before the swap, and its
+# GC removes the lock last when it reaps the gen. A reader that CREATED a missing
+# lock would re-create the lock of a gen refresh had just reaped, leaving an
+# orphan sidecar behind. So a gen with no lock is not pinnable: the seed is not
+# run, the lane is left cold-but-safe, and the lock file is still absent after.
+T5_REPO="$T_ROOT/t5-repo"
+T5_WORKTREES="$T_ROOT/t5-worktrees"
+T5_BASE="$T_ROOT/t5-base"
+mkdir -p "$T5_WORKTREES" "$T5_BASE/target.gen.1"
+make_repo "$T5_REPO"
+ln -sfn "$T5_BASE/target.gen.1" "$T5_BASE/target"
+
+git -C "$T5_REPO" worktree add -q "$T5_WORKTREES/_lane-1"
+mkdir -p "$T5_WORKTREES/_lane-1/target"
+touch "$T5_WORKTREES/_lane-1/target/DIVERGENT_MARKER"
+
+T5_SEED_LOG="$T_ROOT/t5-seed-calls.log"
+T5_SEED_STUB="$T_ROOT/t5-seed-stub.sh"
+_gen_probe_seed_stub_body > "$T5_SEED_STUB"
+chmod +x "$T5_SEED_STUB"
+export SEED_LOG="$T5_SEED_LOG"
+
+run_helper reclaim \
+    --worktrees-dir "$T5_WORKTREES" \
+    --base-target "$T5_BASE/target" \
+    --seed-script "$T5_SEED_STUB"
+
+assert "T5a: exit 0 — a gen with no reader lock is a per-lane failure, not a pass abort" \
+    test "$RC" -eq 0
+assert "T5b: the seed was NOT invoked — a gen with no reader lock is not pinned" \
+    bash -c '[ ! -s "$1" ]' _ "$T5_SEED_LOG"
+assert "T5c: a stderr line says gc cannot pin a base generation" \
+    bash -c 'printf "%s\n" "$1" | grep -qF "cannot pin a base generation"' _ "$ERR_OUT"
+assert "T5d: the lane is reset cold (reset=1 removed=0 preserved=0, reset_cold=1)" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "reset=1 removed=0 preserved=0 .*reset_cold=1"' _ "$OUT"
+assert "T5e: gc did not create the gen's reader lock" \
+    bash -c '[ ! -e "$1" ] && [ ! -L "$1" ]' _ "$T5_BASE/target.gen.1.lock"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block U — PROTECT_GLOB / LANE_GLOB are matched as patterns, never
