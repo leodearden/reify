@@ -74,7 +74,10 @@ pub struct FlatPlateShellSolve {
 ///   plate the element's drilling stabilization couples θ_z only to the
 ///   in-plane displacements, so under the transverse load the pin leaves the
 ///   response unchanged (the `shell_benchmarks.rs` flat-plate sanity test solves
-///   with and without it and gets the same u_z).
+///   with and without it and gets the same u_z). The pin is harmless only for a
+///   purely transverse load on a flat plate. Under an in-plane load, or on a
+///   curved body, it turns the drilling penalty into a spring on the membrane
+///   rotation and stiffens the response, so do not reuse it there.
 /// - The transverse `-Z` `tip_force` is applied as a consistent traction over
 ///   the last element column (a one-cell-wide patch at the free tip), not a
 ///   pure edge-line load. The patch's root bending moment is
@@ -159,9 +162,10 @@ pub fn solve_flat_plate_shell(
     let (mut bcs, _compat) =
         build_support_bcs(&root_nodes, SupportKind::Fixed, SupportBodyKind::Shell);
     // Pin θ_z (drilling) at every non-root node; on this flat plate under a
-    // transverse load it does not change the response. Root nodes already have
-    // all 6 DOFs (incl. θ_z) clamped, so adding θ_z there would be a duplicate
-    // DOF (apply_dirichlet_row_elimination panics on duplicates in debug builds).
+    // transverse load (only there; see the doc) it does not change the
+    // response. Root nodes already have all 6 DOFs (incl. θ_z) clamped, so
+    // adding θ_z there would be a duplicate DOF (apply_dirichlet_row_elimination
+    // panics on duplicates in debug builds).
     let is_root = |n: usize| n.is_multiple_of(nx1); // ix == 0
     for n in 0..n_nodes {
         if !is_root(n) {
@@ -292,7 +296,6 @@ mod tests {
         let tip_force = 10.0_f64;
 
         let solve = solve_flat_plate_shell(length, width, thickness, &material, tip_force);
-        eprintln!("SCRATCH t={thickness} iters={} conv={} maxvm={:.15e} sum={:.15e}", solve.iterations, solve.converged, max_top_von_mises(&solve), solve.stresses.iter().map(|s| s.top[0][0]+s.mid[1][1]+s.bottom[0][1]).sum::<f64>());
 
         assert!(solve.converged, "flat-plate shell CG must converge");
         assert!(
@@ -359,7 +362,6 @@ mod tests {
         let tip_force = 1000.0_f64;
 
         let solve = solve_flat_plate_shell(length, width, thickness, &material, tip_force);
-        eprintln!("SCRATCH t={thickness} iters={} conv={} maxvm={:.15e} sum={:.15e}", solve.iterations, solve.converged, max_top_von_mises(&solve), solve.stresses.iter().map(|s| s.top[0][0]+s.mid[1][1]+s.bottom[0][1]).sum::<f64>());
         assert!(solve.converged, "dogfood panel CG must converge");
 
         let sigma_ref = 6.0 * tip_force * length / (width * thickness.powi(2));

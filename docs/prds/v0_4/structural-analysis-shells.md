@@ -38,7 +38,7 @@
 
   The evidence behind the routing decision is unchanged: flat MITC3+ is still strictly closer to the reference than the stack on the pinched cylinder and the hemisphere at 4×4 and 8×8; the two are within 0.011 at 16×16; on the roof they are within 0.03 at every mesh.
 
-  **(6) Flat plates under transverse load are unchanged.** On a flat facet the drilling block touches only (u_x, u_y, θ_z), and the transverse block (u_z, θ_x, θ_y) does not see it. `solve_flat_plate_shell` keeps its θ_z pins, and they leave its response unchanged.
+  **(6) Flat plates under transverse load are unchanged.** On a flat facet the drilling block touches only (u_x, u_y, θ_z), and the transverse block (u_z, θ_x, θ_y) does not see it. `solve_flat_plate_shell` keeps its θ_z pins, and they leave its response unchanged: removing them gives bit-identical output (measured on its two unit-test plates: 339 CG iterations and the same peak von Mises either way). The pins are harmless only for a purely transverse load on a flat plate. Under an in-plane load, or on a curved body, a θ_z pin turns the penalty into a spring on the membrane rotation ω and stiffens the response, so neither the curved route (#5119) nor an in-plane load case may copy them.
 
   **(7) Known caveat.** Below the cap the penalty does not vanish under refinement of a thin curved mesh. That accounts for the shift of at most 0.01 in flat MITC3+ on the 16×16 pinched cylinder (0.884 → 0.876) and roof (0.978 → 0.970).
 
