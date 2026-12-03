@@ -1087,8 +1087,8 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
         `blocking`/`disposition` joined this contract in the task #7369
         review: `blocking` is the field that finally carries dropped-leaf
         labels to a caller, and `disposition` is the documented PASS/BLOCKS/
-        INCOMPLETE headline — both must be present on every return path, not
-        just the aggregation-tail one.
+        INCOMPLETE headline — both must be present on every return, not just
+        a populated batch's.
         """
         for key in ("blocks", "blocking", "leaf_verdicts", "summary", "disposition"):
             self.assertIn(key, verdict,
@@ -1217,10 +1217,9 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
 
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
     def test_pipeline_dropped_leaf_is_named_in_batch_level_blocking(self):
-        """The dropped leaf's label must escape droppedLeafLabels() and reach
-        the return value a caller actually consumes (task #7369 review):
-        computing the label and then discarding it was behaviorally a no-op,
-        observable only by the pure-unit test on the helper itself.
+        """The dropped leaf's label must reach the return value a caller
+        actually consumes (task #7369 review): computing the label and then
+        discarding it was behaviorally a no-op.
         """
         verdict, _ = self._run_scenario(self.PIPELINE_DROPPED_LEAVES, self.PIPELINE_DROPPED_RESPONSES)
         self._assert_consumer_contract(verdict)
@@ -1234,8 +1233,8 @@ class TestMjsBatchDisposition(unittest.TestCase, _MjsScenarioMixin):
     @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
     def test_pipeline_dropped_leaf_does_not_shrink_leaves_total(self):
         """`leaves_total` must count the SUBMITTED batch, not just the leaves
-        that survived to `filtered` (task #7369 review): before this fix,
-        leaves_total was filtered.length, so this exact 2-leaf/1-dropped
+        that survived the pipeline (task #7369 review): before this fix,
+        leaves_total counted the survivors, so this exact 2-leaf/1-dropped
         scenario reported leaves_total: 1 — reading as full coverage — while
         `blocking` simultaneously named a leaf that was never adjudicated.
         Only "ok leaf (eta)" (leaves[0]) actually ran a probe, so
