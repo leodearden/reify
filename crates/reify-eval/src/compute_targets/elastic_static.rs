@@ -7361,7 +7361,8 @@ mod tests {
     }
 
     /// No solver supports a TractionLoad, so the elastic solve refuses it
-    /// coded rather than ignoring it beside a PointLoad it does honour.
+    /// coded, naming its live owner, rather than ignoring it beside a
+    /// PointLoad it does honour.
     #[test]
     fn elastic_fails_a_traction_load_as_an_unsupported_kind() {
         use crate::compute_targets::stdlib_inputs::test_support::{
@@ -7388,16 +7389,22 @@ mod tests {
                 ],
             ),
         ]);
-        assert_one_coded_error(
-            &solve_elastic_static_trampoline(
-                &value_inputs,
-                &[],
-                &Value::Undef,
-                None,
-                &CancellationHandle::new(),
-            ),
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let diagnostic = assert_one_coded_error(
+            &outcome,
             DiagnosticCode::FeaLoadKindUnsupported,
             "TractionLoad",
+        );
+        assert!(
+            diagnostic.message.contains("#5800"),
+            "the message cites the owner: {:?}",
+            diagnostic.message
         );
     }
 

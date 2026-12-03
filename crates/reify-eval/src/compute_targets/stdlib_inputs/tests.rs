@@ -130,6 +130,8 @@ fn a_rejected_field_fails_in_the_shared_rejection_wording() {
     assert_eq!(d.message, expected.message);
 }
 
+/// A kind no task owns honouring (a user-defined one) renders with no owner
+/// cite.
 #[test]
 fn an_unsupported_kind_fails_as_one_unsupported_kind_error_naming_it() {
     let d = only_diagnostic(
@@ -138,6 +140,7 @@ fn an_unsupported_kind_fails_as_one_unsupported_kind_error_naming_it() {
             field: None,
             failure: DecodeFailure::UnsupportedKind {
                 kind: "MyForce".to_string(),
+                owner: None,
             },
         }
         .into_failed("transient_response"),
@@ -145,6 +148,7 @@ fn an_unsupported_kind_fails_as_one_unsupported_kind_error_naming_it() {
     assert_eq!(d.severity, Severity::Error);
     assert_eq!(d.code, Some(DiagnosticCode::FeaLoadKindUnsupported));
     assert!(d.message.contains("MyForce"), "{:?}", d.message);
+    assert!(!d.message.contains('#'), "no owner, no cite: {:?}", d.message);
 }
 
 /// Undef in, Undef out, quietly: an unresolved input is no Error.

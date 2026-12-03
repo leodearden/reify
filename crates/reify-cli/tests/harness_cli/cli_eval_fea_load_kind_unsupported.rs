@@ -1,0 +1,80 @@
+//! CLI signals for dimension-checked-readers γ3
+//! (docs/prds/v0_6/dimension-checked-readers.md row B3): a load kind a solver
+//! cannot honour fails `reify eval` naming the kind and the live task that
+//! owns honouring it, and no solved result is printed.
+//!
+//! The CLI prints no diagnostic codes, so code identity is asserted in-process
+//! by the decoder and trampoline tests in reify-eval.
+
+use std::process::ExitStatus;
+
+use crate::common;
+
+/// `dcr_solver_load_dropped_bare.ri` with its tip load replaced by a
+/// `TractionLoad`, which no solver path honours yet.
+const ELASTIC_TRACTION: &str = r#"module elastic_traction_refused
+
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
+structure ElasticTractionRefused {
+    param length : Length = 1000mm
+    param width  : Length = 100mm
+    param height : Length = 100mm
+
+    let material = Steel_AISI_1045()
+    let top_load = TractionLoad(face: face(body, "top"), traction: 5000000Pa)
+    let mount    = FixedSupport(target: face(body, "root"))
+
+    let result = solve_elastic_static(
+        material, length, width, height, [top_load], [mount], ElasticOptions()
+    )
+    let body = box(length, width, height)
+}
+"#;
+
+/// `reify eval` of `source`, written as `<stem>.ri` into a fresh tempdir: the
+/// stem must equal the scene's `module` line.
+fn eval_scene(stem: &str, source: &str) -> (ExitStatus, String, String) {
+    let dir = tempfile::tempdir().expect("a tempdir");
+    let path = dir.path().join(format!("{stem}.ri"));
+    std::fs::write(&path, source).expect("the scene is written");
+    common::run_subcommand("eval", &path.to_string_lossy())
+}
+
+/// Exit 1, stderr naming `named`, and the `<entity>.result = ` line printed
+/// with no `displacement:` field: no solve produced it.
+fn assert_refused_unsolved(entity: &str, named: &[&str], outcome: (ExitStatus, String, String)) {
+    let (status, stdout, stderr) = outcome;
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "reify eval must exit 1\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    for name in named {
+        assert!(
+            stderr.contains(name),
+            "stderr must name {name}\nstderr: {stderr}"
+        );
+    }
+    let cell = format!("{entity}.result = ");
+    let result = stdout
+        .lines()
+        .find(|line| line.starts_with(&cell))
+        .unwrap_or_else(|| panic!("the scene must evaluate to {cell}\nstdout: {stdout}"));
+    assert!(
+        !result.contains("displacement:"),
+        "a refused solve prints no solved result: {result}"
+    );
+}
+
+#[test]
+fn eval_refuses_a_traction_load_naming_its_owner() {
+    assert_refused_unsolved(
+        "ElasticTractionRefused",
+        &["TractionLoad", "#5800"],
+        eval_scene("elastic_traction_refused", ELASTIC_TRACTION),
+    );
+}

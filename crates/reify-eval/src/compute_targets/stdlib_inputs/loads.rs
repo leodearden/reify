@@ -267,8 +267,10 @@ mod tests {
 
     const TARGET: &str = "solve_elastic_static_trampoline";
 
+    /// `items` decoded for the elastic box, the path that honours every
+    /// kind but `TractionLoad` and `BodyForce`.
     fn decode(items: Vec<Value>) -> Result<Vec<LoadSpec>, InputDecodeError> {
-        decode_loads(&Value::List(items))
+        decode_loads(&Value::List(items), LoadPath::ElasticBox)
     }
 
     fn newtons(n: f64) -> Value {
@@ -692,26 +694,47 @@ mod tests {
         );
     }
 
+    /// Row B3: no solver path honours a `TractionLoad` or a `BodyForce` yet,
+    /// so each path refuses them naming the live owner, structurally and in
+    /// the one rendered message.
     #[test]
     fn a_traction_load_or_body_force_is_an_unsupported_kind() {
-        for kind in ["TractionLoad", "BodyForce"] {
-            let err = decode_err(structure(kind, vec![]));
-            assert_eq!(
-                err.failure,
-                DecodeFailure::UnsupportedKind { kind: kind.into() },
-                "{kind}"
-            );
-            assert_one_coded_error(
-                &err.into_failed(TARGET),
-                DiagnosticCode::FeaLoadKindUnsupported,
-                kind,
-            );
+        for path in [
+            LoadPath::ElasticBox,
+            LoadPath::ElasticRealized,
+            LoadPath::BucklingColumn,
+        ] {
+            for kind in ["TractionLoad", "BodyForce"] {
+                let err = decode_loads(&Value::List(vec![structure(kind, vec![])]), path)
+                    .expect_err("the kind is refused");
+                let DecodeFailure::UnsupportedKind {
+                    kind: got,
+                    owner: Some(owner),
+                } = &err.failure
+                else {
+                    panic!("{path:?}: {kind} must be refused naming its owner, got {err:?}");
+                };
+                assert_eq!(got, kind, "{path:?}");
+                assert_eq!(owner.task, 5800, "{path:?}: {kind}");
+                let outcome = err.into_failed(TARGET);
+                let diagnostic = assert_one_coded_error(
+                    &outcome,
+                    DiagnosticCode::FeaLoadKindUnsupported,
+                    kind,
+                );
+                assert!(
+                    diagnostic.message.ends_with("#5800"),
+                    "{path:?}: {kind}: the message cites the owner: {:?}",
+                    diagnostic.message
+                );
+            }
         }
     }
 
     #[test]
     fn a_non_list_loads_is_a_wrong_shape() {
-        let err = decode_loads(&point_load(newtons(1.0), down())).expect_err("not a list");
+        let err = decode_loads(&point_load(newtons(1.0), down()), LoadPath::ElasticBox)
+            .expect_err("not a list");
         assert_wrong_shape_at(&err, "loads", None);
     }
 
@@ -719,7 +742,8 @@ mod tests {
     /// exactly as an unresolved `supports` list is.
     #[test]
     fn an_undef_loads_list_is_unresolved() {
-        let err = decode_loads(&Value::Undef).expect_err("an Undef list has no loads");
+        let err = decode_loads(&Value::Undef, LoadPath::ElasticBox)
+            .expect_err("an Undef list has no loads");
         assert!(err.is_unresolved(), "{err:?}");
         assert_eq!(
             err,
@@ -778,6 +802,7 @@ mod tests {
                 None,
                 DecodeFailure::UnsupportedKind {
                     kind: "PointLaod".into(),
+                    owner: None,
                 },
             )
         );
