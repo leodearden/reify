@@ -31,6 +31,8 @@ mod dimensionless_sub_pose_diagnostic_e2e;
 mod direction_pattern_primitive_forms_e2e;
 #[path = "harness_geometry/direction_typing_boundary_e2e.rs"]
 mod direction_typing_boundary_e2e;
+#[path = "harness_geometry/edge_class_selector_eval.rs"]
+mod edge_class_selector_eval;
 #[path = "harness_geometry/empty_boolean_result_diagnostic_e2e.rs"]
 mod empty_boolean_result_diagnostic_e2e;
 #[path = "harness_geometry/euler_convention_surface.rs"]
