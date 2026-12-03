@@ -120,17 +120,33 @@ pub struct DiagnosticsResult {
     pub check_result: Option<reify_eval::CheckResult>,
 }
 
+impl DiagnosticsResult {
+    /// The result of a pipeline that stopped before evaluating: no geometry,
+    /// no log lines and no `CheckResult`, only the diagnostics collected so far.
+    fn stopped(diagnostics: Vec<lsp_types::Diagnostic>) -> Self {
+        Self {
+            diagnostics,
+            geometry_output: None,
+            log_messages: Vec::new(),
+            check_result: None,
+        }
+    }
+}
+
 /// Run the stateful parse → compile → eval → check pipeline.
 ///
 /// Maintains a persistent Engine in EvalState across calls. On each call:
 /// re-parse, re-compile, then either incremental `eval_cached` (when the
 /// content hash is unchanged) or a fresh cold-start `eval` (when the content
 /// changed), then `check_snapshot` for constraint results, and convert to
-/// LSP diagnostics.
+/// LSP diagnostics. Each of those steps is a private stage function —
+/// `parse_stage`, `compile_stage`, `guard_stage`, `eval_stage`, `check_stage`,
+/// then the stages that each return the diagnostics they own — and this
+/// function is their sequence.
 ///
 /// ## Compile-time checker: real `SimpleConstraintChecker`, not a stub (task #6798)
 ///
-/// The compile stage below compiles via `document_compile::compile_document`
+/// `compile_stage` compiles via `document_compile::compile_document`
 /// under strict stdlib visibility: a program compile
 /// (`program::compile_program_with_parsed_entry`) for a file-backed entry that
 /// follows an import, `program::compile_single_file` for a file-backed one
@@ -192,12 +208,12 @@ pub struct DiagnosticsResult {
 /// constraints (e.g. `constraint peak_stress < limit` over
 /// `result.max_von_mises`) body-inline to `undef` and evaluate as
 /// `Satisfaction::Indeterminate`. Because the two constraint-diagnostic
-/// emitters below (both gated on `entry.satisfaction ==
-/// Satisfaction::Violated` — the `violated_messages` skip-set construction
-/// and the span-aware ERROR emission) skip `Indeterminate`, such a
-/// constraint surfaces **no violation diagnostic** today — and, pending
-/// task C2's hint diagnostic, no diagnostic at all, silently
-/// indistinguishable from "no constraint".
+/// emitters, `check_diagnostics` and `violation_diagnostics` (both gated on
+/// `entry.satisfaction == Satisfaction::Violated` — the `violated_messages`
+/// skip-set construction and the span-aware ERROR emission) skip
+/// `Indeterminate`, such a constraint surfaces **no violation diagnostic**
+/// today — and, pending task C2's hint diagnostic, no diagnostic at all,
+/// silently indistinguishable from "no constraint".
 ///
 /// **Severity of the missing-trampoline diagnostic (task 5311):** the engine
 /// surfaces its own "no registered compute trampoline (falling back to
@@ -228,264 +244,53 @@ pub fn compute_diagnostics_with_state(
     source: &str,
     uri: &Url,
 ) -> DiagnosticsResult {
-    let mut diagnostics = Vec::new();
-    // Server-log lines, returned for the caller to route — see
-    // `DiagnosticsResult::log_messages`.
-    let mut log_messages: Vec<LogLine> = Vec::new();
-
-    let module_name = module_name_from_uri(uri);
-
-    // Parse (prelude-aware so stdlib enum references like `CorrosionClass.C5`
-    // disambiguate to `EnumAccess` rather than `MemberAccess`; pairs with
-    // `document_compile::compile_document` below). See task 2525.
-    let parsed = reify_compiler::parse_with_stdlib(source, ModulePath::single(module_name));
-    for err in &parsed.errors {
-        diagnostics.push(convert::convert_parse_error(err, source, uri));
-    }
     // Early-return on parse errors: the partial AST fed to compile/eval produces
     // misleading secondary diagnostics. Match the behaviour of
     // Engine::load_from_source's early-return on parse errors.
-    if !parsed.errors.is_empty() {
-        return DiagnosticsResult {
-            diagnostics,
-            geometry_output: None,
-            log_messages,
-            check_result: None,
-        };
-    }
-
-    // Compile. Real checker (task #6798, PRD leaf pi) — see this function's
-    // "## Compile-time checker" doc section above for the full rationale.
-    let document =
-        document_compile::compile_document(&parsed, source, uri, &CfgSet::host_default());
-    let compiled = document.module();
-    for diag in &compiled.diagnostics {
-        diagnostics.push(convert::convert_diagnostic(diag, source, uri));
-    }
+    let parsed = match parse_stage(source, uri) {
+        Ok(parsed) => parsed,
+        Err(parse_diagnostics) => return DiagnosticsResult::stopped(parse_diagnostics),
+    };
+    let (document, mut diagnostics) = compile_stage(&parsed, source, uri);
 
     // Containment (task #6851): a FAILED `auto:` resolution leaves an
     // unsubstituted `Type::TypeParam` value cell that panics eval in debug
     // builds — see `eval_guard::first_unrepresentable_cell`'s doc comment for the
     // mechanism. The compile-stage diagnostics, which are the user-visible
-    // signal task #6798 is about, are already collected in the loop above, so
-    // the editor still reports NoCandidate/Ambiguous; we simply never feed such
-    // a graph to the engine. Same containment idiom and same reasoning as the
-    // parse-error early return ~10 lines above: a graph we know is malformed
+    // signal task #6798 is about, are already collected by `compile_stage`
+    // above, so the editor still reports NoCandidate/Ambiguous; we simply never
+    // feed such a graph to the engine. Same containment idiom and same reasoning
+    // as the parse-error early return above: a graph we know is malformed
     // produces misleading (here: fatal) secondary results.
     //
-    // Placement before the state mutations is LOAD-BEARING. `state.version_counter`
-    // and `state.last_eval_cache_key` both stay unadvanced, leaving `EvalState`
-    // exactly as it was, so the next keystroke evaluates `content_unchanged` to
-    // false and takes the cold-start branch. Advancing `last_eval_cache_key` here
-    // would create precisely the stale-cache bug the comment below warns about:
-    // `eval_cached` returns empty diagnostics by construction, so a module that
-    // was never evaluated would silently report none.
-    if let Some(skipped) = eval_guard::skip_reason(compiled) {
-        // Observability: skipping eval silently costs the whole document its
-        // eval-time diagnostics and constraint results, so say so in the
-        // editor as well as the server log. `skip_reason` has already written
-        // the log line (throttled); the Warning below is what a user sees on
-        // the shapes that carry NO compile diagnostic of their own — see
-        // `SkippedEval::diagnostic`.
-        diagnostics.push(skipped.diagnostic());
-        return DiagnosticsResult {
-            diagnostics,
-            geometry_output: None,
-            log_messages,
-            check_result: None,
-        };
+    // Placement before `eval_stage`, the first state mutation, is LOAD-BEARING.
+    // `state.version_counter` and `state.last_eval_cache_key` both stay
+    // unadvanced, leaving `EvalState` exactly as it was, so the next keystroke
+    // evaluates `content_unchanged` to false and takes the cold-start branch.
+    // Advancing `last_eval_cache_key` here would create precisely the
+    // stale-cache bug the `content_unchanged` comment in `eval_stage` warns
+    // about: `eval_cached` returns empty diagnostics by construction, so a
+    // module that was never evaluated would silently report none.
+    if let Some(skip_warning) = guard_stage(document.module()) {
+        diagnostics.push(skip_warning);
+        return DiagnosticsResult::stopped(diagnostics);
     }
 
-    // Eval: use incremental eval_cached when structure unchanged, else cold-start.
-    state.version_counter += 1;
+    let Evaluated {
+        document,
+        eval_diagnostics,
+        mut log_messages,
+    } = eval_stage(state, document);
+    let Checked {
+        check_result,
+        eval_diagnostics,
+        log_messages: check_log_messages,
+    } = check_stage(&mut state.engine, document.module(), eval_diagnostics);
+    log_messages.extend(check_log_messages);
 
-    // Use the incremental eval_cached path only when content is unchanged AND
-    // the engine has already been initialized by a prior eval(). An uninitialized
-    // engine must always take the cold-start branch regardless of last_eval_cache_key:
-    // eval_cached returns empty diagnostics by construction, so routing an
-    // uninitialized engine through it would silently drop eval-time errors.
-    let content_unchanged = state
-        .last_eval_cache_key
-        .map(|key| key == document.eval_cache_key())
-        .unwrap_or(false)
-        && state.is_engine_initialized();
-
-    if !content_unchanged {
-        // Observability: if the key *did* match but the engine was uninitialized,
-        // that is the specific invariant violation the engine-init guard (above) was
-        // added to catch — last_eval_cache_key was set without a preceding eval().
-        // Log a warning in debug builds so the decoupling is not silent. Not a
-        // debug_assert!: the state is reachable, if only through a panic inside
-        // eval after the engine replacement below followed by the server's Mutex
-        // poison recovery, and the right response is to handle it correctly
-        // (which we do below) and warn.
-        #[cfg(debug_assertions)]
-        if state.last_eval_cache_key == Some(document.eval_cache_key())
-            && !state.is_engine_initialized()
-        {
-            log_messages.push(LogLine {
-                typ: lsp_types::MessageType::WARNING,
-                message: "[reify-lsp] WARNING: eval-cache key matched but engine was uninitialized \
-                          — last_eval_cache_key was set without a preceding eval(); \
-                          cold-start forced to prevent silent diagnostic loss (engine-init guard)"
-                    .to_string(),
-            });
-        }
-        let checker = SimpleConstraintChecker;
-        state.engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
-    }
-    let document = document.loaded_into(&mut state.engine);
-    let compiled = document.module();
-
-    // Capture eval-time diagnostics from eval() / eval_cached().
-    //
-    // Both eval() and eval_cached() now emit the same diagnostic kinds:
-    // circular let-binding dependencies, sub-component lookup failures,
-    // param_override type/dimension mismatches, solver Infeasible / NoProgress.
-    // These are NOT reflected in check_snapshot()'s CheckResult and would be
-    // silently dropped without this capture.
-    //
-    // On the rare check_snapshot → None fallback we drop the captured copy
-    // because check() internally re-runs eval() and prepends those diagnostics
-    // to CheckResult.diagnostics — keeping them would double-emit.
-    let mut eval_diagnostics: Vec<Diagnostic> = if content_unchanged {
-        state
-            .engine
-            .eval_cached(compiled, VersionId(state.version_counter))
-            .eval_result
-            .diagnostics
-    } else {
-        state.engine.eval(compiled).diagnostics
-    };
-
-    // Check constraints from snapshot, falling back to full check() if snapshot is absent
-    let check_result = match state.engine.check_snapshot(compiled) {
-        Some(result) => result,
-        None => {
-            log_messages.push(LogLine {
-                typ: lsp_types::MessageType::WARNING,
-                message:
-                    "[reify-lsp] check_snapshot returned None after eval, falling back to full check"
-                        .to_string(),
-            });
-            // check() re-runs eval() internally and includes its diagnostics in
-            // CheckResult.diagnostics; drop our independently captured copy to
-            // avoid double-emission.
-            eval_diagnostics = Vec::new();
-            state.engine.check(compiled)
-        }
-    };
-
-    let constraint_ranges: HashMap<ConstraintNodeId, lsp_types::Range> = compiled
-        .templates
-        .iter()
-        .enumerate()
-        .flat_map(|(index, t)| t.constraints.iter().map(move |c| (index, c)))
-        .map(|(index, c)| {
-            (
-                c.id.clone(),
-                document.template_span_range(source, index, c.span),
-            )
-        })
-        .collect();
-
-    // Convert non-constraint eval diagnostics from check result.
-    // Skip constraint checker messages (formats: "constraint {id} violated" and, when
-    // a label is present, "constraint {label} violated") since we generate span-aware
-    // versions below.
-    //
-    // When a constraint has a label (e.g. `forall@v[0]` from forall_elaborate.rs),
-    // `engine_constraints::labeled_diagnostics` rewrites the message to replace the raw
-    // ConstraintNodeId with the label — producing `"constraint forall@v[0] violated"`.
-    // We must therefore include both the id-format AND the label-format in the filter set
-    // to correctly skip those messages and avoid double-emission.
-    let violated_messages: std::collections::HashSet<String> = check_result
-        .constraint_results
-        .iter()
-        .filter(|e| e.satisfaction == Satisfaction::Violated)
-        .flat_map(|e| {
-            let id_msg = format!("constraint {} violated", e.id);
-            let label_msg = e
-                .label
-                .as_deref()
-                .map(|l| format!("constraint {} violated", l));
-            std::iter::once(id_msg).chain(label_msg)
-        })
-        .collect();
-    for diag in &check_result.diagnostics {
-        if !violated_messages.contains(&diag.message) {
-            diagnostics.push(convert::convert_diagnostic(diag, source, uri));
-        }
-    }
-
-    // Merge eval-time diagnostics. The `eval_diagnostics_never_use_constraint_violation_format`
-    // and `eval_diag_format_*` tests enforce the invariant that eval() never emits the
-    // `constraint <entity>#constraint[<index>] violated` format, covering every known
-    // eval-time emitter:
-    //   - circular let-binding (unfold.rs / engine_eval.rs)
-    //   - param_override type-kind / dimension mismatch (engine_eval.rs)
-    //   - sub-component lookup failure (engine_eval.rs)
-    //   - solver Infeasible / NoProgress (engine_eval.rs)
-    // No *format*-based filter is applied here: if the invariant ever breaks, the
-    // cluster fails loudly in CI and a maintainer must add a filter or update the
-    // merge loop. Keeping a silent defensive filter would hide the very regression
-    // the cluster is designed to detect.
-    //
-    // Exactly one code-based exclusion applies (task 5240):
-    // `DiagnosticCode::EvalCachedGuardedGroupsFallback`. Every diagnostic in the
-    // list above reports a genuine USER fault. That one does not — it is an
-    // internal engine note saying `eval_cached` delegated to the cold `eval()`
-    // because the module carries `where`-guarded groups. The values returned are
-    // the correct cold-eval ones, so nothing user-facing is wrong and nothing
-    // belongs in the editor. Without this drop, every valid `.ri` file using
-    // `where` — including the shipped stdlib
-    // `crates/reify-compiler/stdlib/determinacy_purposes.ri` and
-    // `examples/m5_guarded_enum.ri` — would show a spurious warning that
-    // flickers in and out as the user types, appearing only on the keystrokes
-    // that take the `content_unchanged` warm path above.
-    //
-    // Matched by CODE, not by message substring, per this crate's
-    // `fea_hint::FEA_NOT_EVALUATED_CODE` precedent: a copy-edit to the engine's
-    // wording must never silently re-open the leak. Its presence on the engine
-    // side is locked by
-    // `crates/reify-eval/tests/harness_engine/eval_cached_guarded_groups.rs`.
-    for diag in &eval_diagnostics {
-        if diag.code == Some(DiagnosticCode::EvalCachedGuardedGroupsFallback) {
-            continue;
-        }
-        diagnostics.push(convert::convert_diagnostic(diag, source, uri));
-    }
-
-    // Generate explicit diagnostics for constraint violations with source spans.
-    //
-    // Per-element forall provenance (PRD criterion 10,
-    // docs/prds/forall-statement-form.md): when a constraint originates from a
-    // `forall` statement, `forall_elaborate.rs` emits one `CompiledConstraint`
-    // per element with `label = Some("forall@<var>[<idx>]")` (e.g. `forall@v[0]`).
-    // That label propagates unchanged through
-    // `ConstraintCheckEntry.label` and surfaces verbatim in the LSP diagnostic
-    // message via the `Some(label)` branch below — the resulting message is
-    // `"constraint violated: forall@v[<idx>]"`.  No parsing or reformatting of the
-    // label is required; the index is the per-element provenance carrier.
-    // Regression-lock: `forall_per_element_constraint_violation_surfaces_element_index`
-    // (this file) pins this contract end-to-end.
-    for entry in &check_result.constraint_results {
-        if entry.satisfaction == Satisfaction::Violated {
-            let msg = constraint_violated_message(entry);
-            let range = constraint_ranges
-                .get(&entry.id)
-                .copied()
-                .unwrap_or_default();
-            diagnostics.push(lsp_types::Diagnostic {
-                range,
-                severity: Some(lsp_types::DiagnosticSeverity::ERROR),
-                source: Some("reify".to_string()),
-                message: msg,
-                ..Default::default()
-            });
-        }
-    }
-
+    diagnostics.extend(check_diagnostics(&check_result, source, uri));
+    diagnostics.extend(eval_time_diagnostics(&eval_diagnostics, source, uri));
+    diagnostics.extend(violation_diagnostics(&check_result, &document, source));
     diagnostics.extend(fea_hint::fea_not_evaluated_hints(
         &state.engine,
         &document,
@@ -503,6 +308,330 @@ pub fn compute_diagnostics_with_state(
         log_messages,
         check_result: Some(check_result),
     }
+}
+
+/// Parse `source`, prelude-aware so stdlib enum references like
+/// `CorrosionClass.C5` disambiguate to `EnumAccess` rather than `MemberAccess`;
+/// pairs with [`compile_stage`]. See task 2525.
+///
+/// `Err` carries the converted parse errors when there are any.
+fn parse_stage(
+    source: &str,
+    uri: &Url,
+) -> Result<reify_ast::ParsedModule, Vec<lsp_types::Diagnostic>> {
+    let module_name = module_name_from_uri(uri);
+    let parsed = reify_compiler::parse_with_stdlib(source, ModulePath::single(module_name));
+    if parsed.errors.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(parsed
+            .errors
+            .iter()
+            .map(|err| convert::convert_parse_error(err, source, uri))
+            .collect())
+    }
+}
+
+/// Compile `parsed` with the real checker (task #6798, PRD leaf pi) — see
+/// [`compute_diagnostics_with_state`]'s "## Compile-time checker" doc section
+/// for the full rationale — and convert the compile diagnostics.
+fn compile_stage(
+    parsed: &reify_ast::ParsedModule,
+    source: &str,
+    uri: &Url,
+) -> (CompiledDocument, Vec<lsp_types::Diagnostic>) {
+    let document = document_compile::compile_document(parsed, source, uri, &CfgSet::host_default());
+    let diagnostics = document
+        .module()
+        .diagnostics
+        .iter()
+        .map(|diag| convert::convert_diagnostic(diag, source, uri))
+        .collect();
+    (document, diagnostics)
+}
+
+/// The editor-visible Warning for a document the eval guard skips, if any.
+///
+/// Observability: skipping eval silently costs the whole document its
+/// eval-time diagnostics and constraint results, so say so in the
+/// editor as well as the server log. `skip_reason` has already written
+/// the log line (throttled); the Warning is what a user sees on
+/// the shapes that carry NO compile diagnostic of their own — see
+/// `SkippedEval::diagnostic`.
+fn guard_stage(compiled: &reify_compiler::CompiledModule) -> Option<lsp_types::Diagnostic> {
+    eval_guard::skip_reason(compiled).map(|skipped| skipped.diagnostic())
+}
+
+/// A compiled document after the engine evaluated it.
+struct Evaluated {
+    /// The document, loaded into the engine that evaluated it.
+    document: CompiledDocument,
+    /// Eval-time diagnostics captured from `eval()` / `eval_cached()`.
+    eval_diagnostics: Vec<Diagnostic>,
+    log_messages: Vec<LogLine>,
+}
+
+/// Evaluate `document` on `state`'s engine: incremental `eval_cached` when
+/// structure is unchanged, else cold-start `eval`.
+///
+/// The one stage that advances `state.version_counter` and may replace
+/// `state.engine`; [`check_stage`]'s full-check fallback also mutates that
+/// engine. It leaves `state.last_eval_cache_key` for the caller to advance once
+/// the later stages have run — see the final statement of
+/// [`compute_diagnostics_with_state`].
+fn eval_stage(state: &mut EvalState, document: CompiledDocument) -> Evaluated {
+    state.version_counter += 1;
+
+    // Use the incremental eval_cached path only when content is unchanged AND
+    // the engine has already been initialized by a prior eval(). An uninitialized
+    // engine must always take the cold-start branch regardless of last_eval_cache_key:
+    // eval_cached returns empty diagnostics by construction, so routing an
+    // uninitialized engine through it would silently drop eval-time errors.
+    let content_unchanged = state
+        .last_eval_cache_key
+        .map(|key| key == document.eval_cache_key())
+        .unwrap_or(false)
+        && state.is_engine_initialized();
+
+    // Observability: if the key *did* match but the engine was uninitialized,
+    // that is the specific invariant violation the engine-init guard (above) was
+    // added to catch — last_eval_cache_key was set without a preceding eval().
+    // Log a warning in debug builds so the decoupling is not silent. Not a
+    // debug_assert!: the state is reachable, if only through a panic inside
+    // eval after the engine replacement below followed by the server's Mutex
+    // poison recovery, and the right response is to handle it correctly
+    // (which we do below) and warn.
+    let log_messages: Vec<LogLine> = Vec::new();
+    #[cfg(debug_assertions)]
+    let log_messages: Vec<LogLine> = if state.last_eval_cache_key == Some(document.eval_cache_key())
+        && !state.is_engine_initialized()
+    {
+        vec![LogLine {
+            typ: lsp_types::MessageType::WARNING,
+            message: "[reify-lsp] WARNING: eval-cache key matched but engine was uninitialized \
+                      — last_eval_cache_key was set without a preceding eval(); \
+                      cold-start forced to prevent silent diagnostic loss (engine-init guard)"
+                .to_string(),
+        }]
+    } else {
+        log_messages
+    };
+
+    if !content_unchanged {
+        let checker = SimpleConstraintChecker;
+        state.engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
+    }
+    let document = document.loaded_into(&mut state.engine);
+    let compiled = document.module();
+
+    // Capture eval-time diagnostics from eval() / eval_cached().
+    //
+    // Both eval() and eval_cached() now emit the same diagnostic kinds:
+    // circular let-binding dependencies, sub-component lookup failures,
+    // param_override type/dimension mismatches, solver Infeasible / NoProgress.
+    // These are NOT reflected in check_snapshot()'s CheckResult and would be
+    // silently dropped without this capture. `check_stage` drops the captured
+    // copy on its full-check fallback, where keeping it would double-emit them.
+    let eval_diagnostics: Vec<Diagnostic> = if content_unchanged {
+        state
+            .engine
+            .eval_cached(compiled, VersionId(state.version_counter))
+            .eval_result
+            .diagnostics
+    } else {
+        state.engine.eval(compiled).diagnostics
+    };
+
+    Evaluated {
+        document,
+        eval_diagnostics,
+        log_messages,
+    }
+}
+
+/// The constraint results of an evaluated document, with the eval-time
+/// diagnostics that remain standing beside them.
+struct Checked {
+    check_result: reify_eval::CheckResult,
+    /// The captured eval-time diagnostics, or none when the full-check
+    /// fallback already carries them in `check_result`.
+    eval_diagnostics: Vec<Diagnostic>,
+    log_messages: Vec<LogLine>,
+}
+
+/// Check constraints from the engine's snapshot, falling back to full `check()`
+/// if the snapshot is absent.
+///
+/// `check()` re-runs eval() internally and includes its diagnostics in
+/// `CheckResult.diagnostics`, so on the fallback the independently captured
+/// `eval_diagnostics` are dropped to avoid double-emission.
+fn check_stage(
+    engine: &mut reify_eval::Engine,
+    compiled: &reify_compiler::CompiledModule,
+    eval_diagnostics: Vec<Diagnostic>,
+) -> Checked {
+    match engine.check_snapshot(compiled) {
+        Some(check_result) => Checked {
+            check_result,
+            eval_diagnostics,
+            log_messages: Vec::new(),
+        },
+        None => {
+            let log_line = LogLine {
+                typ: lsp_types::MessageType::WARNING,
+                message:
+                    "[reify-lsp] check_snapshot returned None after eval, falling back to full check"
+                        .to_string(),
+            };
+            Checked {
+                check_result: engine.check(compiled),
+                eval_diagnostics: Vec::new(),
+                log_messages: vec![log_line],
+            }
+        }
+    }
+}
+
+/// The check result's own diagnostics, minus the checker's constraint-violation
+/// lines.
+///
+/// Skips constraint checker messages (formats: "constraint {id} violated" and, when
+/// a label is present, "constraint {label} violated") since [`violation_diagnostics`]
+/// generates span-aware versions.
+///
+/// When a constraint has a label (e.g. `forall@v[0]` from forall_elaborate.rs),
+/// `engine_constraints::labeled_diagnostics` rewrites the message to replace the raw
+/// ConstraintNodeId with the label — producing `"constraint forall@v[0] violated"`.
+/// We must therefore include both the id-format AND the label-format in the filter set
+/// to correctly skip those messages and avoid double-emission.
+fn check_diagnostics(
+    check_result: &reify_eval::CheckResult,
+    source: &str,
+    uri: &Url,
+) -> Vec<lsp_types::Diagnostic> {
+    let violated_messages: std::collections::HashSet<String> = check_result
+        .constraint_results
+        .iter()
+        .filter(|e| e.satisfaction == Satisfaction::Violated)
+        .flat_map(|e| {
+            let id_msg = format!("constraint {} violated", e.id);
+            let label_msg = e
+                .label
+                .as_deref()
+                .map(|l| format!("constraint {} violated", l));
+            std::iter::once(id_msg).chain(label_msg)
+        })
+        .collect();
+    let mut diagnostics = Vec::new();
+    for diag in &check_result.diagnostics {
+        if !violated_messages.contains(&diag.message) {
+            diagnostics.push(convert::convert_diagnostic(diag, source, uri));
+        }
+    }
+    diagnostics
+}
+
+/// The eval-time diagnostics captured from `eval()` / `eval_cached()`, converted
+/// for the editor — the merge stage.
+///
+/// The `eval_diagnostics_never_use_constraint_violation_format` and
+/// `eval_diag_format_*` tests enforce the invariant that eval() never emits the
+/// `constraint <entity>#constraint[<index>] violated` format, covering every known
+/// eval-time emitter:
+///
+/// - circular let-binding (unfold.rs / engine_eval.rs)
+/// - param_override type-kind / dimension mismatch (engine_eval.rs)
+/// - sub-component lookup failure (engine_eval.rs)
+/// - solver Infeasible / NoProgress (engine_eval.rs)
+///
+/// No *format*-based filter is applied here: if the invariant ever breaks, the
+/// cluster fails loudly in CI and a maintainer must add a filter or update this
+/// merge. Keeping a silent defensive filter would hide the very regression
+/// the cluster is designed to detect.
+///
+/// Exactly one code-based exclusion applies (task 5240):
+/// `DiagnosticCode::EvalCachedGuardedGroupsFallback`. Every diagnostic in the
+/// list above reports a genuine USER fault. That one does not — it is an
+/// internal engine note saying `eval_cached` delegated to the cold `eval()`
+/// because the module carries `where`-guarded groups. The values returned are
+/// the correct cold-eval ones, so nothing user-facing is wrong and nothing
+/// belongs in the editor. Without this drop, every valid `.ri` file using
+/// `where` — including the shipped stdlib
+/// `crates/reify-compiler/stdlib/determinacy_purposes.ri` and
+/// `examples/m5_guarded_enum.ri` — would show a spurious warning that
+/// flickers in and out as the user types, appearing only on the keystrokes
+/// that take the `content_unchanged` warm path of [`eval_stage`].
+///
+/// Matched by CODE, not by message substring, per this crate's
+/// `fea_hint::FEA_NOT_EVALUATED_CODE` precedent: a copy-edit to the engine's
+/// wording must never silently re-open the leak. Its presence on the engine
+/// side is locked by
+/// `crates/reify-eval/tests/harness_engine/eval_cached_guarded_groups.rs`.
+fn eval_time_diagnostics(
+    eval_diagnostics: &[Diagnostic],
+    source: &str,
+    uri: &Url,
+) -> Vec<lsp_types::Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for diag in eval_diagnostics {
+        if diag.code == Some(DiagnosticCode::EvalCachedGuardedGroupsFallback) {
+            continue;
+        }
+        diagnostics.push(convert::convert_diagnostic(diag, source, uri));
+    }
+    diagnostics
+}
+
+/// Explicit diagnostics for constraint violations with source spans.
+///
+/// Per-element forall provenance (PRD criterion 10,
+/// docs/prds/forall-statement-form.md): when a constraint originates from a
+/// `forall` statement, `forall_elaborate.rs` emits one `CompiledConstraint`
+/// per element with `label = Some("forall@<var>[<idx>]")` (e.g. `forall@v[0]`).
+/// That label propagates unchanged through
+/// `ConstraintCheckEntry.label` and surfaces verbatim in the LSP diagnostic
+/// message via [`constraint_violated_message`]'s `Some(label)` branch — the
+/// resulting message is `"constraint violated: forall@v[<idx>]"`.  No parsing or
+/// reformatting of the label is required; the index is the per-element provenance carrier.
+/// Regression-lock: `forall_per_element_constraint_violation_surfaces_element_index`
+/// (this file) pins this contract end-to-end.
+fn violation_diagnostics(
+    check_result: &reify_eval::CheckResult,
+    document: &CompiledDocument,
+    source: &str,
+) -> Vec<lsp_types::Diagnostic> {
+    let constraint_ranges: HashMap<ConstraintNodeId, lsp_types::Range> = document
+        .module()
+        .templates
+        .iter()
+        .enumerate()
+        .flat_map(|(index, t)| t.constraints.iter().map(move |c| (index, c)))
+        .map(|(index, c)| {
+            (
+                c.id.clone(),
+                document.template_span_range(source, index, c.span),
+            )
+        })
+        .collect();
+
+    let mut diagnostics = Vec::new();
+    for entry in &check_result.constraint_results {
+        if entry.satisfaction == Satisfaction::Violated {
+            let msg = constraint_violated_message(entry);
+            let range = constraint_ranges
+                .get(&entry.id)
+                .copied()
+                .unwrap_or_default();
+            diagnostics.push(lsp_types::Diagnostic {
+                range,
+                severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                source: Some("reify".to_string()),
+                message: msg,
+                ..Default::default()
+            });
+        }
+    }
+    diagnostics
 }
 
 /// Freshness diagnostics for Pending and Failed cells (arch §7.1, §9.2).
@@ -582,7 +711,7 @@ fn freshness_diagnostics(
 }
 
 /// Format the span-aware "constraint violated" diagnostic message emitted
-/// above for a `Satisfaction::Violated` entry.
+/// by [`violation_diagnostics`] for a `Satisfaction::Violated` entry.
 ///
 /// Extracted to a shared helper (rather than inlined at the call site) so
 /// that the posture-lock test
@@ -1697,6 +1826,85 @@ structure S {
         );
     }
 
+    /// A `where`-guarded group, the shape `examples/m5_guarded_enum.ri` uses:
+    /// `eval_cached` delegates such a module to the cold `eval()` and says so
+    /// in an internal engine note.
+    const GUARDED_GROUP_SRC: &str = "structure G {\n    param bore : Real = 1.0\n    where bore > 0.5 {\n        param depth : Length = 10mm\n    }\n}";
+
+    /// An unchanged repeat of a `where`-guarded document publishes exactly what
+    /// its first call published: the engine's internal "eval_cached fell back
+    /// to cold eval" note, which only the warm path emits, never reaches the
+    /// editor (task 5240).
+    ///
+    /// Characterization guard for the eval stage's warm path and the merge
+    /// stage's code exclusion. The exclusion is otherwise pinned engine-side
+    /// only, in `reify-eval`'s `harness_engine/eval_cached_guarded_groups.rs`.
+    /// The anti-vacuity half drives the engine directly: if it stopped
+    /// emitting the note, the exclusion assertion below would pass vacuously.
+    #[test]
+    fn unchanged_repeat_of_a_guarded_document_publishes_its_first_diagnostics() {
+        let parsed =
+            reify_compiler::parse_with_stdlib(GUARDED_GROUP_SRC, ModulePath::single("test"));
+        let compiled = compile_like_production(&parsed);
+        let mut engine = reify_eval::Engine::new(
+            reify_eval::SolverPosture::SolverFree,
+            Box::new(SimpleConstraintChecker),
+            None,
+        );
+        engine.eval(&compiled);
+        let warm = engine.eval_cached(&compiled, VersionId(2));
+        assert!(
+            warm.eval_result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::EvalCachedGuardedGroupsFallback)),
+            "anti-vacuity: the warm engine path must emit the guarded-groups fallback \
+             note for this fixture; got: {:#?}",
+            warm.eval_result.diagnostics
+        );
+
+        let uri = test_uri();
+        let mut state = EvalState::new();
+        let first = compute_diagnostics_with_state(&mut state, GUARDED_GROUP_SRC, &uri);
+        assert!(
+            state.is_engine_initialized() && state.last_content_hash().is_some(),
+            "anti-vacuity: the first call must leave the warm-path preconditions behind \
+             (initialized engine, recorded cache key), or the repeat cold-starts and the \
+             exclusion assertions below pass vacuously"
+        );
+        let repeat = compute_diagnostics_with_state(&mut state, GUARDED_GROUP_SRC, &uri);
+
+        assert!(
+            first.check_result.is_some() && repeat.check_result.is_some(),
+            "fixture must be evaluated, not skipped, on both calls; got: {:#?}",
+            first.diagnostics
+        );
+        let fallback_note_code = convert::convert_diagnostic(
+            &Diagnostic::warning("eval_cached fell back to cold eval")
+                .with_code(DiagnosticCode::EvalCachedGuardedGroupsFallback),
+            GUARDED_GROUP_SRC,
+            &uri,
+        )
+        .code;
+        assert!(
+            fallback_note_code.is_some(),
+            "a coded engine diagnostic must convert to a coded LSP diagnostic"
+        );
+        let leaked: Vec<_> = repeat
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == fallback_note_code)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "the warm path must not publish the engine's internal fallback note; got: {leaked:#?}"
+        );
+        assert_eq!(
+            repeat.diagnostics, first.diagnostics,
+            "an unchanged repeat must publish the diagnostics its first call published"
+        );
+    }
+
     // --- constraint violation diagnostic range tests (step-31) ---
 
     #[test]
@@ -1748,7 +1956,7 @@ structure S {
     /// `CompiledConstraint` per element with label `forall@v[<idx>]`
     /// (see `forall_elaborate.rs`, the `forall@<var>[<idx>]` label format), and the LSP
     /// surfaces that label verbatim via `format!("constraint violated: {}", label)`
-    /// in `compute_diagnostics_with_state`.
+    /// in `violation_diagnostics`.
     ///
     /// The compiler-layer counterpart is `forall_constraint_label_encodes_element_index`
     /// (crates/reify-compiler/tests/forall_statement_lower_tests.rs).
@@ -1842,6 +2050,104 @@ structure S {
         );
     }
 
+    /// One structure holding a plain constraint that evaluates false (the
+    /// unlabelled arm of the checker-message skip set) and a `forall` failing
+    /// for every element (its labelled arm). No non-boolean constraint: the
+    /// checker's line for one is outside the skip set by design.
+    const VIOLATED_PLAIN_AND_FORALL_SRC: &str = "structure S {\n    param w : Length = 10mm\n    constraint w > 20mm\n    forall v in [1, 2]: constraint v > 100\n}";
+
+    /// The zero-based line of the fixture source's first line containing
+    /// `needle`: where the span-aware emission for that constraint must sit.
+    fn violated_fixture_line_containing(needle: &str) -> u32 {
+        let line = VIOLATED_PLAIN_AND_FORALL_SRC
+            .lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("fixture must contain `{needle}`"));
+        u32::try_from(line).expect("fixture line index fits in u32")
+    }
+
+    /// Every Violated constraint is published exactly once, uncoded, at its
+    /// span: the span-aware emission stands in for the checker's own
+    /// ConstraintViolated-coded line, which the skip set drops for both the
+    /// id-named and the label-named message shape.
+    ///
+    /// Characterization guard for the check and placement stages: a split
+    /// that loses the skip set double-publishes `constraint {id} violated`,
+    /// and one that loses the placement drops the diagnostic or leaves it at
+    /// `Range::default()`. Only the labelled arm is count-pinned elsewhere
+    /// (`forall_per_element_constraint_violation_surfaces_element_index`).
+    #[test]
+    fn each_violated_constraint_is_published_once_at_its_span() {
+        let result = compute_diagnostics_with_state(
+            &mut EvalState::new(),
+            VIOLATED_PLAIN_AND_FORALL_SRC,
+            &test_uri(),
+        );
+        let violated: Vec<_> = result
+            .check_result
+            .as_ref()
+            .expect("an evaluated document must carry its CheckResult")
+            .constraint_results
+            .iter()
+            .filter(|entry| entry.satisfaction == Satisfaction::Violated)
+            .collect();
+
+        assert!(
+            violated.iter().any(|entry| entry.label.is_none()),
+            "fixture must violate an unlabelled constraint; got: {violated:#?}"
+        );
+        assert!(
+            violated.iter().any(|entry| entry
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("forall@"))),
+            "fixture must violate a labelled forall constraint; got: {violated:#?}"
+        );
+
+        for entry in violated {
+            let subject = entry.label.clone().unwrap_or_else(|| entry.id.to_string());
+            let naming_subject: Vec<_> = result
+                .diagnostics
+                .iter()
+                .filter(|d| {
+                    d.severity == Some(DiagnosticSeverity::ERROR) && d.message.contains(&subject)
+                })
+                .collect();
+            assert_eq!(
+                naming_subject.len(),
+                1,
+                "exactly one ERROR must name violated constraint `{subject}`; got: {:#?}",
+                result.diagnostics
+            );
+            let published = naming_subject[0];
+            assert_eq!(
+                published.message,
+                constraint_violated_message(entry),
+                "the one ERROR for `{subject}` must be the span-aware message"
+            );
+            assert_eq!(
+                published.code, None,
+                "the one ERROR for `{subject}` must be the uncoded span-aware emission, \
+                 not the checker's coded line"
+            );
+            assert_ne!(
+                published.range,
+                lsp_types::Range::default(),
+                "the ERROR for `{subject}` must sit at its constraint's span"
+            );
+            let expected_line = if entry.label.is_none() {
+                violated_fixture_line_containing("constraint w > 20mm")
+            } else {
+                violated_fixture_line_containing("forall v in")
+            };
+            assert_eq!(
+                published.range.start.line, expected_line,
+                "the ERROR for `{subject}` must start on its own constraint's line; got: {:#?}",
+                published.range
+            );
+        }
+    }
+
     // --- step-5 regression lock: eval diagnostics never use constraint-violation format ---
 
     /// Regression lock — circular let-binding emitter: `eval()` must never emit diagnostics
@@ -1850,11 +2156,11 @@ structure S {
     ///
     /// This is the first of a six-test cluster (one per known eval-time emitter) that
     /// locks the invariant enabling the unfiltered merge of `eval_diagnostics` in
-    /// `compute_diagnostics_with_state`.
+    /// `eval_time_diagnostics`.
     ///
     /// If this test fails, `eval()` has started emitting the constraint-violation format
     /// from the circular-let-binding path (`unfold.rs` / `engine_eval.rs`) — add a
-    /// filter on the eval merge in `compute_diagnostics_with_state` or update the merge loop.
+    /// filter on the eval merge in `eval_time_diagnostics` or update that merge.
     #[test]
     fn eval_diagnostics_never_use_constraint_violation_format() {
         // Use circular-let-binding source: a known eval-time diagnostic emitter
@@ -1883,8 +2189,8 @@ structure S {
             assert!(
                 !is_violation_format,
                 "eval() emitted a 'constraint ... violated' format message: {:?}. \
-                 The compute_diagnostics_with_state merge loop relies on eval diagnostics \
-                 never using this format — add a filter on the eval merge or update the loop.",
+                 The eval_time_diagnostics merge relies on eval diagnostics \
+                 never using this format — add a filter on the eval merge or update it.",
                 diag.message
             );
         }
@@ -1904,8 +2210,8 @@ structure S {
             assert!(
                 !is_violation_format,
                 "[{label}] eval() emitted a 'constraint ... violated' format message: {:?}. \
-                 The compute_diagnostics_with_state merge loop relies on eval diagnostics \
-                 never using this format — add a filter on the eval merge or update the loop.",
+                 The eval_time_diagnostics merge relies on eval diagnostics \
+                 never using this format — add a filter on the eval merge or update it.",
                 diag.message
             );
         }
