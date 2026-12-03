@@ -642,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn matrix_and_tensor_accept_nominal_shapes_and_numeric_lists() {
+    fn matrix_and_tensor_judge_nominal_shapes_and_lists() {
         let (length, mass, real) = (length(), mass(), real());
         let m33 = || Type::matrix(3, 3, length.clone());
         let reject = ArgVerdict::Reject(ParamFamily::MatrixTensor);

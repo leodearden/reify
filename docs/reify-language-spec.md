@@ -1269,7 +1269,7 @@ structure def Fixture {
 | `PointN<Q>` | a point | same arity and quantity rule as `VectorN<Q>`: a `point2(...)` at `Point3<Length>` is illegal |
 | `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked. A matrix, tensor or vector argument's quantity must match `Q` as for `VectorN<Q>`: `matrix([[1.0, 0.0], [0.0, 1.0]])` at `Matrix<2, 2, Length>` is illegal |
 | `Matrix<M, N, Q>`, or `Tensor<R, N, Q>` with `R ≥ 1` | a scalar: a bare number, a quantity of any dimension, or a dimension-generic `Scalar<Q>` | illegal: a scalar is a rank-0 value. `5kg` at `Matrix<3, 3, MomentOfInertia>` and `5Pa` at `Tensor<2, 3, Pressure>` are illegal |
-| `Tensor<0, N, Q>` | a scalar | legal when its quantity matches `Q`, since a rank-0 tensor is a single scalar value (§3.3.1 "Tensor conversion"): `5m` at `Tensor<0, 3, Length>` is legal and `5kg` is illegal; a bare number is legal only at a dimensionless `Q` |
+| `Tensor<0, N, Q>` | a scalar | legal when its quantity matches `Q`, since a rank-0 tensor is a single scalar value (§3.3.1 "Tensor conversion"): `5m` at `Tensor<0, 3, Length>` is legal and `5kg` is illegal; a bare number is legal only at a dimensionless `Q`; a dimension-generic `Scalar<Q>` is legal, since its dimension is decided only at instantiation |
 | `Field<D, C>` | a field value or a lambda | legal; anything else is illegal |
 | enum `E` | a value of `E` (generic arguments are not compared) | legal |
 | enum `E` | a value of another enum, or a non-enum | illegal |

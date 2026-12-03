@@ -43,7 +43,9 @@ use reify_core::{
     BASE_UNIT_SYMBOLS, Diagnostic, DimensionVector, NAMED_DIMENSIONS, Severity, SourceSpan,
 };
 use reify_ir::{CompiledExprKind, Value};
-use reify_test_support::{compile_source_with_stdlib, errors_only, is_ctor_conformance_code};
+use reify_test_support::{
+    compile_source_with_stdlib, ctor_diagnostic_names_arg, errors_only, is_ctor_conformance_code,
+};
 
 /// All ctor-conformance diagnostics in `module`, of any severity.
 ///
@@ -1614,7 +1616,7 @@ fn bare_numeric_literal_at_point_param_stays_clean() {
          `is_numeric_scalar_leaf` Point branch's `Int` leg, and it is a deliberate \
          GHR-γ placeholder exclusion, not an oversight. If this now fires, that branch has \
          been narrowed or deleted: re-read the ruling in crates/reify-core/src/ty.rs and the \
-         arm's own comment in conformance/mod.rs before retargeting, and check the branch's \
+         arm's own comment in `point_verdict` (type_acceptance.rs) before retargeting, and check the branch's \
          other legs (any Type::Scalar {{ .. }}, Type::ScalarParam(_)) at the same time. \
          Got: {diags:#?}"
     );
@@ -2040,6 +2042,26 @@ fn scalar_param_at_matrix_param_errors_arg_type_mismatch() {
     );
 }
 
+const SRC_SCALAR_PARAM_AT_RANK0_TENSOR_PARAM: &str = r#"module test.scalar_param_at_rank0_tensor
+structure def Holder { param t : Tensor<0, 3, Length> }
+fn fwd<Q: Dimension>(x: Scalar<Q>) -> Holder { Holder(t: x) }
+"#;
+
+/// The `ScalarParam(_)` leg at a rank-0 `Tensor`: legal, and silent.
+///
+/// A rank-0 tensor is a single scalar, so the only question is the dimension, and
+/// a dimension-generic `Scalar<Q>` names none until instantiation (the D4-5 rule
+/// `g_i5_scalarparam_arg_at_dimensioned_slot_is_silent` pins at a `Scalar`
+/// slot). `scalar_param_at_matrix_param_errors_arg_type_mismatch` uses the same
+/// fn-forwarding shape and errors, so this ctor is reached by the walker.
+#[test]
+fn scalar_param_at_rank0_tensor_param_stays_clean() {
+    assert_well_formed_and_no_ctor_conformance_diags(
+        SRC_SCALAR_PARAM_AT_RANK0_TENSOR_PARAM,
+        "ScalarParam leg: Tensor<0,3,Length> ← ScalarParam(Q)",
+    );
+}
+
 // The `Matrix`/`Tensor` arm's NOMINAL SELF-ACCEPT (a genuinely `Type::Matrix`-
 // typed arg at a `Matrix` param, and with it the deliberate ABSENCE of an m/n
 // arity check) is pinned by `matrix_param_accepts_matrix_arg_without_arity_check`
@@ -2047,7 +2069,7 @@ fn scalar_param_at_matrix_param_errors_arg_type_mismatch() {
 // and for the same reason: no inline `.ri` fixture reliably yields a
 // `Type::Matrix`-typed arg, so the `Type` is constructed directly. The probes
 // above cover only the LOOSE accepts (nested list literal, `Vector` →
-// `Tensor<1,…>`, a matching scalar at a rank-0 `Tensor`).
+// `Tensor<1,…>`, a matching or dimension-generic scalar at a rank-0 `Tensor`).
 
 // ── (b) excluded family: Field ← erased Field<Real, Real> ────────────────────
 //
@@ -2348,8 +2370,8 @@ fn assert_single_arg_type_mismatch_error_in<'a>(
         diags[0].code
     );
     assert!(
-        diags[0].message.contains(param_name),
-        "{label}: message must name the offending param {param_name:?}, got: {:?}",
+        ctor_diagnostic_names_arg(&diags[0].message, param_name),
+        "{label}: message must name the offending param as `argument '{param_name}'`, got: {:?}",
         diags[0].message
     );
     diags
