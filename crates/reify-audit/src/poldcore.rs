@@ -63,12 +63,7 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
         .values()
         .filter_map(|task| missed_finding(&list, task))
         .collect();
-    missed.sort_by_key(|f| {
-        (
-            f.subject_key().parse::<u64>().unwrap_or(u64::MAX),
-            f.subject_key().to_string(),
-        )
-    });
+    missed.sort_by_cached_key(|f| f.subject().sort_key());
     holder_finding(&list, tasks)
         .into_iter()
         .chain(missed)
