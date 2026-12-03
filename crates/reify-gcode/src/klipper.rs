@@ -78,37 +78,30 @@ fn parse_klipper_line(line_no: usize, line: &str) -> Result<GcodeCommand, ParseE
 ///
 /// # Split contract
 ///
-/// Tokens are split at the **first** `=` only — `str::find('=')` returns
-/// the earliest match, so the value substring carries any subsequent
-/// `=` chars verbatim. This means `K=A=B` parses to `("K", "A=B")`,
-/// which is what makes round-trip viable for Klipper macro arguments
-/// that legitimately carry `=` inside values (e.g. nested expressions,
-/// comma-lists, default-value sentinels).
+/// Tokens are split at the **first** `=` only — `str::split_once('=')`
+/// splits at the earliest match, so the value substring carries any
+/// subsequent `=` chars verbatim. This means `K=A=B` parses to
+/// `("K", "A=B")`, which is what makes round-trip viable for Klipper
+/// macro arguments that legitimately carry `=` inside values (e.g.
+/// nested expressions, comma-lists, default-value sentinels).
 ///
 /// The KV asymmetry is intentional:
 ///
 /// - **Empty value (`KEY=`) is ACCEPTED** — semantically meaningful
 ///   (e.g. "clear this parameter") and harmless to preserve through
 ///   the round-trip.
-/// - **Empty key (`=200`) is REJECTED** — meaningless because there is
-///   no symbol the consumer can dispatch on; surfacing it as a parse
+/// - **Empty key (`=200`) is REJECTED** as
+///   [`ParseErrorKind::MalformedKeyValue`] — meaningless because there
+///   is no symbol the consumer can dispatch on; surfacing it as a parse
 ///   error catches a real malformed-input bug.
-/// - **No `=` at all** — rejected as `MalformedKeyValue`, like empty
-///   key; the token is structurally not a KV pair.
-///
-/// # Error reporting
-///
-/// Both rejections surface as [`ParseErrorKind::MalformedKeyValue`]
-/// carrying the raw offending token.
+/// - **No `=` at all is REJECTED** the same way — the token is
+///   structurally not a KV pair.
 fn parse_kv_params<'a>(
     line_no: usize,
     tokens: impl Iterator<Item = &'a str>,
 ) -> Result<Vec<(String, String)>, ParseError> {
     let mut out = Vec::new();
     for tok in tokens {
-        // `split_once('=')` splits at the FIRST `=` — see split contract
-        // above. An empty value or further `=` chars in the value are
-        // kept; a missing `=` or an empty key is rejected.
         match tok.split_once('=') {
             Some((key, value)) if !key.is_empty() => {
                 out.push((key.to_string(), value.to_string()));

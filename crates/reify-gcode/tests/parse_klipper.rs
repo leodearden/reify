@@ -176,6 +176,22 @@ fn empty_key_is_malformed_key_value() {
     );
 }
 
+// A valid pair before the malformed token: `token` is the offending
+// token itself, not the first token or the joined parameter list.
+#[test]
+fn malformed_kv_after_valid_pair_reports_offending_token() {
+    let err = parse_klipper("SET_VELOCITY_LIMIT VELOCITY=200 ACCEL").unwrap_err();
+    assert_eq!(
+        err,
+        ParseError {
+            line: 1,
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "ACCEL".to_string(),
+            },
+        }
+    );
+}
+
 // Empty-value (`KEY=`) is accepted: semantically meaningful (e.g.
 // "clear this parameter") and harmless to preserve. Round-trip
 // asserts the rendered line is exactly `SET_VELOCITY_LIMIT KEY=` and
