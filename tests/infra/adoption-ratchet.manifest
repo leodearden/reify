@@ -97,4 +97,4 @@ shape-recognizer | ^ *(pub(\(crate\))? )?fn try_eval_ | crates/reify-eval/src/ge
 # The ERE counts only a capture piped to grep on the same line. An unpiped
 # "$(... --print-plan ...)" capture lacks the oracle too and this row cannot
 # see it, so a 0 here does not mean that no raw capture is left.
-raw-print-plan-capture | --print-plan[^|]*[|] *grep | tests/infra/test_*.sh | 28 | θ2 #9106
+raw-print-plan-capture | --print-plan[^|]*[|] *grep | tests/infra/test_*.sh | 17 | θ2 #9106

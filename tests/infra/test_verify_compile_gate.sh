@@ -35,23 +35,58 @@ VERIFY="$REPO_ROOT/scripts/verify.sh"
 }
 # shellcheck source=tests/infra/test_helpers.sh
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== verify.sh compile-gate wiring tests (task 4618) ==="
 
 # ---------------------------------------------------------------------------
-# Capture plans (hermetic: --print-plan, no cargo/npm execution)
+# Capture plans (hermetic: --print-plan, no cargo/npm execution). Each RAW dump
+# is captured and certified complete by plan_capture_lib.sh's
+# capture_print_plan, then reduced to its command lines with
+# plan_strip_comments.
 # ---------------------------------------------------------------------------
-PLAN_LINT="$(bash "$VERIFY" lint --scope all --print-plan 2>/dev/null | grep -v '^#')"
-PLAN_TC="$(bash "$VERIFY"   typecheck --scope all --print-plan 2>/dev/null | grep -v '^#')"
-PLAN_ALL="$(bash "$VERIFY"  all --scope all --print-plan 2>/dev/null | grep -v '^#')"
-PLAN_TEST="$(bash "$VERIFY" test --scope all --print-plan 2>/dev/null | grep -v '^#')"
+PLAN_LINT_FULL=""
+PLAN_TC_FULL=""
+PLAN_ALL_FULL=""
 # PLAN_TEST_FULL: includes # comment lines so the ACQUIRE marker is visible for
 # index-based ordering assertions (W4 ordering; mirrors capture_plans() in
-# test_verify_semaphore_e2e.sh).
-PLAN_TEST_FULL="$(bash "$VERIFY" test --scope all --print-plan 2>/dev/null)"
-PLAN_MERGE="$(env DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null | grep -v '^#')"
+# test_verify_semaphore_e2e.sh). PLAN_TEST is derived from it.
+PLAN_TEST_FULL=""
+PLAN_MERGE_FULL=""
 # PLAN_MERGE_TEST: merge-role test plan (commands-only) for W4b role-invariance assertion.
-PLAN_MERGE_TEST="$(env DF_VERIFY_ROLE=merge bash "$VERIFY" test --scope all --print-plan 2>/dev/null | grep -v '^#')"
+PLAN_MERGE_TEST_FULL=""
+capture_print_plan PLAN_LINT_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$VERIFY" lint --scope all --print-plan 2>/dev/null || true
+capture_print_plan PLAN_TC_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$VERIFY" typecheck --scope all --print-plan 2>/dev/null || true
+capture_print_plan PLAN_ALL_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$VERIFY" all --scope all --print-plan 2>/dev/null || true
+capture_print_plan PLAN_TEST_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$VERIFY" test --scope all --print-plan 2>/dev/null || true
+capture_print_plan PLAN_MERGE_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null || true
+capture_print_plan PLAN_MERGE_TEST_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=merge bash "$VERIFY" test --scope all --print-plan 2>/dev/null || true
+PLAN_LINT="$(plan_strip_comments "$PLAN_LINT_FULL")"
+PLAN_TC="$(plan_strip_comments "$PLAN_TC_FULL")"
+PLAN_ALL="$(plan_strip_comments "$PLAN_ALL_FULL")"
+PLAN_TEST="$(plan_strip_comments "$PLAN_TEST_FULL")"
+PLAN_MERGE="$(plan_strip_comments "$PLAN_MERGE_FULL")"
+PLAN_MERGE_TEST="$(plan_strip_comments "$PLAN_MERGE_TEST_FULL")"
+
+# ---------------------------------------------------------------------------
+# W0: the captures are COMPLETE, before any check consumes them
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- W0: the verify.sh plan captures are complete ---"
+
+assert "W0-lint: lint plan capture is complete" plan_capture_complete "$PLAN_LINT_FULL"
+assert "W0-tc: typecheck plan capture is complete" plan_capture_complete "$PLAN_TC_FULL"
+assert "W0-all: all plan capture is complete" plan_capture_complete "$PLAN_ALL_FULL"
+assert "W0-test: test plan capture is complete" plan_capture_complete "$PLAN_TEST_FULL"
+assert "W0-merge: merge-role all plan capture is complete" plan_capture_complete "$PLAN_MERGE_FULL"
+assert "W0-merge-test: merge-role test plan capture is complete" plan_capture_complete "$PLAN_MERGE_TEST_FULL"
 
 # ---------------------------------------------------------------------------
 # W1: compile-gate present in lint / typecheck / all plans
