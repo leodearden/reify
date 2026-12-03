@@ -12,8 +12,16 @@
 //! Classification is purely static and emits nothing (like `member_path`'s
 //! C1-i): consumers own reporting, so no diagnostic is emitted twice.
 
-use super::*;
+use std::collections::HashMap;
+
+use reify_core::{Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan, Type};
+use reify_ir::CompiledFunction;
+
+use crate::expr::compile_expr;
 use crate::member_path::{self, MemberPathError, Receiver, Resolved, TerminalKind};
+use crate::scope::CompilationScope;
+use crate::types::{GeomRef, InstanceMemberRef};
+use crate::units::is_geometry_function;
 
 /// How an operand in a geometry position is accepted, and how it lowers.
 #[derive(Debug, Clone, PartialEq)]
@@ -525,6 +533,8 @@ fn geometry_member_names(ty: &Type, scope: &CompilationScope) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::CompiledGeometryOp;
+    use reify_core::Severity;
     use std::cell::RefCell;
     use strum::IntoEnumIterator;
 
