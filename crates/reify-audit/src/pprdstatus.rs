@@ -27,8 +27,9 @@
 //! status — closed vocabulary + decompose-close stamp". This module consumes
 //! that list and does not define it. Task status and `prd` come from
 //! `ctx.task_metadata()` (the fused-memory live loader, or `--tasks-file`),
-//! never from a direct task-DB read. PRD membership comes from `ls_files()`,
-//! and PRD text from the working tree. Capability manifests are excluded:
+//! never from a direct task-DB read. PRD membership comes from the
+//! [`TrackedFiles`] the caller hands [`check`], and PRD text from the working
+//! tree. Capability manifests are excluded:
 //! they are decompose-time gate artifacts with no Status header.
 //!
 //! # Why opt-in, and not a merge gate
@@ -56,7 +57,7 @@
 
 use crate::ptodo::canonical_cite_occurrences;
 use crate::kind::{Kind, PprdStatusKind};
-use crate::{AuditContext, Finding, Severity, TaskMetadata};
+use crate::{AuditContext, Finding, Severity, TaskMetadata, TrackedFiles};
 use std::collections::{BTreeMap, HashMap};
 
 const PRDS_PREFIX: &str = "docs/prds/";
@@ -177,15 +178,16 @@ struct PrdDoc {
     text: String,
 }
 
-/// Every tracked, readable PRD, keyed and so sorted by path.
-fn tracked_prds(ctx: &AuditContext) -> BTreeMap<String, PrdDoc> {
-    ctx.git().ls_files().map(|t| t.paths().to_vec()).unwrap_or_default()
-        .into_iter()
+/// Every PRD in `tracked` that is readable, keyed and so sorted by path.
+fn tracked_prds(ctx: &AuditContext, tracked: &TrackedFiles) -> BTreeMap<String, PrdDoc> {
+    tracked
+        .paths()
+        .iter()
         .filter(|path| is_prd_path(path))
         .filter_map(|path| {
-            let text = ctx.read_relative(&path)?;
+            let text = ctx.read_relative(path)?;
             let header = read_status_header(&text);
-            Some((path, PrdDoc { header, text }))
+            Some((path.clone(), PrdDoc { header, text }))
         })
         .collect()
 }
@@ -451,14 +453,14 @@ fn cite_contradiction_findings(
         .collect()
 }
 
-/// Run PPRDSTATUS over the tracked PRDs against the loaded task corpus: lane-1
-/// findings, then lane-2 findings.
+/// Run PPRDSTATUS over the PRDs in `tracked` against the loaded task corpus:
+/// lane-1 findings, then lane-2 findings.
 ///
 /// An empty corpus yields no findings, which means "not checked", never
 /// "clean", so a caller must not report it as clean. The CLI skips this
 /// detector on an empty corpus and prints a breadcrumb instead.
-pub fn check(ctx: &AuditContext) -> Vec<Finding> {
-    let prds = tracked_prds(ctx);
+pub fn check(ctx: &AuditContext, tracked: &TrackedFiles) -> Vec<Finding> {
+    let prds = tracked_prds(ctx, tracked);
     let mut findings = stale_status_findings(ctx.task_metadata(), &prds);
     findings.extend(cite_contradiction_findings(ctx.task_metadata(), &prds));
     findings

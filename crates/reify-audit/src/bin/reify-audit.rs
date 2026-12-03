@@ -794,12 +794,12 @@ const DETECTORS: &[Detector] = &[
     Detector { token: pattern_flag::PUNTESTED,   in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| puntested::check(ctx).into()),                                  jcodemunch: JcodemunchUse::Required { unexamined: None } },
     Detector { token: pattern_flag::PLAYER,      in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| player::check(ctx).into()),                                     jcodemunch: JcodemunchUse::Required { unexamined: None } },
     Detector { token: pattern_flag::PTODO,       in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: true,  check: Check::Tree(Pattern::PTodo, |ctx, _| ptodo::check_with_stats(ctx).into()),                 jcodemunch: JcodemunchUse::Never },
-    Detector { token: pattern_flag::PDSSENTINEL, in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDsSentinel, |ctx, _| pdssentinel::check(ctx).into()),               jcodemunch: JcodemunchUse::Never },
+    Detector { token: pattern_flag::PDSSENTINEL, in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDsSentinel, |ctx, tracked| pdssentinel::check(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PDIAG,       in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDiag, |ctx, _| pdiag::check(ctx).into()),                           jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PDOCCOVER,   in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDocCover, |ctx, _| pdoccover::check(ctx).into()),                   jcodemunch: JcodemunchUse::Never },
-    Detector { token: pattern_flag::PDCHECK,     in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDeliveredCheckPath, |ctx, _| pdcheck::check(ctx).into()),       jcodemunch: JcodemunchUse::Never },
-    Detector { token: pattern_flag::PCITE,       in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PManifestCite, |ctx, _| pcite::check(ctx).into()),               jcodemunch: JcodemunchUse::Never },
-    Detector { token: pattern_flag::PPRDSTATUS,  in_default_sweep: false, refuses_empty_task_corpus: true,  reads_tasks_db: false, check: Check::Tree(Pattern::PPrdStatus, |ctx, _| pprdstatus::check(ctx).into()),             jcodemunch: JcodemunchUse::Never },
+    Detector { token: pattern_flag::PDCHECK,     in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDeliveredCheckPath, |ctx, tracked| pdcheck::check(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
+    Detector { token: pattern_flag::PCITE,       in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PManifestCite, |ctx, tracked| pcite::check(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
+    Detector { token: pattern_flag::PPRDSTATUS,  in_default_sweep: false, refuses_empty_task_corpus: true,  reads_tasks_db: false, check: Check::Tree(Pattern::PPrdStatus, |ctx, tracked| pprdstatus::check(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PLINECITE,   in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PLineCite, |ctx, _| plinecite::check(ctx).into()),               jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::POLDCORE,    in_default_sweep: false, refuses_empty_task_corpus: true,  reads_tasks_db: false, check: Check::Corpus(|ctx| poldcore::check(ctx).into()),                                   jcodemunch: JcodemunchUse::Never },
 ];
@@ -2654,8 +2654,8 @@ mod tests {
             assert!(unexamined(&findings).is_empty(), "{findings:#?}");
             // The dispatcher's one enumeration, plus one per row that still
             // lists the tree itself through its transitional shim (PTODO,
-            // PCITE and PDSSENTINEL, until they take the dispatcher's listing).
-            assert_eq!(git.ls_files_calls(), 1 + 3);
+            // until it takes the dispatcher's listing).
+            assert_eq!(git.ls_files_calls(), 1 + 1);
         }
     }
 }

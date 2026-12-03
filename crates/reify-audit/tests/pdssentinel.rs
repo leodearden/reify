@@ -312,7 +312,11 @@ Type::dimensionless_scalar()
         vec![entity_path],
         "the handed listing's offender must be reported; got {findings:?}"
     );
-    assert_eq!(git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
+    assert_eq!(
+        git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -179,7 +179,11 @@ fn pprdstatus_reads_the_enumeration_it_is_handed() {
         vec![KERNEL_SEAM_CONTRACTS],
         "{findings:#?}"
     );
-    assert_eq!(git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
+    assert_eq!(
+        git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
 }
 
 #[test]

@@ -144,8 +144,16 @@ fn pcite_reads_the_enumeration_it_is_handed() {
 
     let findings = harness.check(dir.path());
 
-    assert_eq!(names_in(&findings, "fabricated-cite"), vec!["ghost_symbol"], "{findings:#?}");
-    assert_eq!(harness.git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
+    assert_eq!(
+        names_in(&findings, "fabricated-cite"),
+        vec!["ghost_symbol"],
+        "{findings:#?}"
+    );
+    assert_eq!(
+        harness.git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
 }
 
 #[test]
