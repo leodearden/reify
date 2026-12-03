@@ -24,7 +24,7 @@
 //! The `#[cfg_attr(not(feature = "unified-dag"), ignore)]` gate was dropped at the
 //! Stage-4 cutover (#4362 ι) — UnifiedDag is now the production default.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use reify_constraints::SimpleConstraintChecker;
@@ -34,7 +34,7 @@ use reify_ir::{
     GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery,
     KernelAttributeHook, Mesh, QueryError, SampledField, TessError, Value,
 };
-use reify_test_support::{compile_source, compile_source_with_stdlib, errors_only};
+use reify_test_support::{compile_source_with_stdlib, errors_only};
 
 #[test]
 fn fillet_curated_edges_3205_e2e() {
@@ -45,7 +45,8 @@ fn fillet_curated_edges_3205_e2e() {
 
     // box(20mm, 10mm, 15mm) is origin-centered → top face at z = +7.5mm.
     // edges_at_height(b, 7.5mm, 0.1mm) selects exactly the 4 horizontal top edges.
-    let source = r#"pub structure S {
+    let build = RecordedBuild::of(
+        r#"pub structure S {
     let b = box(20mm, 10mm, 15mm)
     let e = edges_at_height(b, 7.5mm, 0.1mm)
     let f = fillet(b, e, 2mm)
@@ -53,75 +54,38 @@ fn fillet_curated_edges_3205_e2e() {
     let v_box = volume(b)
     let v_cur = volume(f)
     let v_all = volume(fall)
-}"#;
-
-    let compiled = compile_source(source);
-    assert!(
-        errors_only(&compiled).is_empty(),
-        "fixture should compile with no errors, got: {:#?}",
-        errors_only(&compiled)
+}"#,
     );
-
-    // Wrap the real OCCT kernel in the transparent RecordingKernel proxy.
-    // Capture the shared Arcs BEFORE moving the kernel into the engine.
-    let recording_kernel =
-        RecordingKernel::new(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let ops_ref = recording_kernel.ops_ref();
-    let op_handles_ref = recording_kernel.op_handles_ref();
-    let volumes_ref = recording_kernel.volumes_ref();
-
-    let mut engine = Engine::new(
-        reify_eval::SolverPosture::SolverFree,
-        Box::new(SimpleConstraintChecker),
-        Some(Box::new(recording_kernel)),
-    );
-    engine.set_build_scheduler(BuildScheduler::UnifiedDag);
-
-    let result = engine.build(&compiled, ExportFormat::Step);
 
     // ── Assertion (b): exactly one Fillet op with 4 curated edges ──
     // Checked FIRST so a failed fillet (0 or wrong edge count) gives a clear
     // error rather than a confusing "volume = Undef".
-    let ops = ops_ref.lock().unwrap();
-    let op_handles = op_handles_ref.lock().unwrap();
-    let volumes = volumes_ref.lock().unwrap();
-
-    let curated_fillet_indices: Vec<usize> = ops
+    let is_four_edge_fillet =
+        |op: &GeometryOp| matches!(op, GeometryOp::Fillet { edges, .. } if edges.len() == 4);
+    let four_edge_fillets = build
+        .ops
         .iter()
-        .enumerate()
-        .filter_map(|(i, op)| {
-            if matches!(op, GeometryOp::Fillet { edges, .. } if edges.len() == 4) {
-                Some(i)
-            } else {
-                None
-            }
-        })
-        .collect();
+        .filter(|op| is_four_edge_fillet(op))
+        .count();
     assert_eq!(
-        curated_fillet_indices.len(),
+        four_edge_fillets,
         1,
         "expected exactly one Fillet op with 4 curated edges; all Fillet ops recorded: {:?}; \
-         diagnostics: {:#?}",
-        ops.iter()
+         errors: {:#?}",
+        build
+            .ops
+            .iter()
             .filter(|op| matches!(op, GeometryOp::Fillet { .. }))
             .collect::<Vec<_>>(),
-        result.diagnostics,
+        build.errors,
     );
-
-    let curated_fillet_handle = op_handles[curated_fillet_indices[0]];
 
     // ── Assertion (a): v_cur — curated fillet has a finite, positive volume ──
     // Volume is obtained from the RecordingKernel's direct-query cache, which
     // bypasses the engine's `result.values` dispatch path (the fallback documented
     // in the plan — `volume(f)` on a Modify result may stay Undef in the engine's
     // geometry-query post-process for the current unified-DAG implementation).
-    let v_cur_si = *volumes.get(&curated_fillet_handle).unwrap_or_else(|| {
-        panic!(
-            "curated fillet volume must be a finite, positive m³ value cached by RecordingKernel; \
-             all cached volumes: {:?}; diagnostics: {:#?}",
-            volumes, result.diagnostics
-        )
-    });
+    let v_cur_si = build.volume_of_first("curated fillet", is_four_edge_fillet);
     assert!(
         v_cur_si.is_finite() && v_cur_si > 0.0,
         "curated fillet volume must be finite and positive, got {v_cur_si}"
@@ -130,35 +94,20 @@ fn fillet_curated_edges_3205_e2e() {
     // ── Assertion (c): volume distinctness ──
     // v_cur ≠ v_box: curated fillet removed material from the box.
     // v_cur ≠ v_all: curated (4 edges) fillet removed less than all-edges fillet.
-    // Non-equality threshold: 1e-10 m³ = 0.1 mm³ — far below real differences
-    // (~tens of mm³) and far above float noise.
-    let box_idx = ops
-        .iter()
-        .position(|op| matches!(op, GeometryOp::Box { .. }))
-        .expect("Box op must be recorded by RecordingKernel");
-    let v_box_si = *volumes
-        .get(&op_handles[box_idx])
-        .expect("box volume must be cached by RecordingKernel");
+    let v_box_si = build.volume_of_first("box", |op| matches!(op, GeometryOp::Box { .. }));
 
     // Distinguish the all-edges fillet from the curated one by edge count: the curated
     // fillet has exactly 4 edges (verified above); the back-compat 2-arg `fillet(b, 2mm)`
     // lowers to `edges.is_empty()` today, but if lowering ever changes to enumerate all
     // edges explicitly the count would still be != 4.  Matching `edges.len() != 4` is
     // therefore more stable than matching `edges.is_empty()` (which would silently miss
-    // a re-encoded all-edges op and cause an opaque `.expect()` panic).
-    let all_fillet_idx = ops
-        .iter()
-        .position(|op| matches!(op, GeometryOp::Fillet { edges, .. } if edges.len() != 4))
-        .expect(
-            "all-edges Fillet op (edges.len() != 4; today this is edges.is_empty() from the \
-             back-compat 'fillet(b, r)' lowering — if lowering changes to enumerate edges \
-             explicitly this check still holds) must be recorded",
-        );
-    let v_all_si = *volumes
-        .get(&op_handles[all_fillet_idx])
-        .expect("all-edges fillet volume must be cached by RecordingKernel");
+    // a re-encoded all-edges op).
+    let v_all_si = build.volume_of_first(
+        "all-edges fillet (edges.len() != 4; today edges.is_empty() from the back-compat \
+         'fillet(b, r)' lowering)",
+        |op| matches!(op, GeometryOp::Fillet { edges, .. } if edges.len() != 4),
+    );
 
-    const EPSILON: f64 = 1e-10; // 0.1 mm³ in m³
     // Physical invariants (directional) — these subsume the original abs-difference
     // distinctness checks and also catch regressions that *increase* volume or that
     // swap the curated/all-edges results:
@@ -166,12 +115,12 @@ fn fillet_curated_edges_3205_e2e() {
     //   v_cur < v_box  — curated fillet removes material from the box.
     //   v_all < v_cur  — all-edges fillet removes MORE material than the 4-edge curated one.
     assert!(
-        v_cur_si < v_box_si - EPSILON,
+        v_cur_si < v_box_si - VOLUME_EPSILON_M3,
         "curated fillet must remove material from box (v_cur < v_box - ε): \
          v_cur={v_cur_si:.15e}, v_box={v_box_si:.15e}"
     );
     assert!(
-        v_all_si < v_cur_si - EPSILON,
+        v_all_si < v_cur_si - VOLUME_EPSILON_M3,
         "all-edges fillet must remove more material than curated (v_all < v_cur - ε): \
          v_all={v_all_si:.15e}, v_cur={v_cur_si:.15e}"
     );
@@ -195,7 +144,7 @@ fn fillet_curated_edges_3205_e2e() {
 ///       an empty list is the all-edges back-compat path, i.e. a silently
 ///       degraded selector, so a degraded build cannot satisfy this;
 ///   (c) the DIRECTIONAL volume invariant `v_filleted < v_blank` on the same
-///       `EPSILON = 1e-10 m³` basis as `fillet_curated_edges_3205_e2e`, taking
+///       [`VOLUME_EPSILON_M3`] basis as `fillet_curated_edges_3205_e2e`, taking
 ///       the outermost blank (`outer_blank`, the largest recorded Box) as the
 ///       un-filleted reference. Material removal is the whole point of a
 ///       fillet, so a build that "succeeds" without shrinking the body has not
@@ -214,61 +163,14 @@ fn bottom_deck_selectors_example_builds_clean_e2e() {
         return;
     }
 
-    let path = reify_test_support::examples_corpus::examples_dir()
-        .join("topology_selectors/bottom_deck_selectors.ri");
-    let source = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-
-    // `compile_source_with_stdlib` (not the bare `compile_source` the 3205 e2e
-    // above uses): the example declares a `Material(... youngs_modulus: 2.1GPa)`
-    // and conforms to `Physical`, both of which need the stdlib prelude.
-    let compiled = compile_source_with_stdlib(&source);
-    assert!(
-        errors_only(&compiled).is_empty(),
-        "the committed example must compile with no errors, got: {:#?}",
-        errors_only(&compiled)
-    );
-
-    let recording_kernel =
-        RecordingKernel::new(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let ops_ref = recording_kernel.ops_ref();
-    let op_handles_ref = recording_kernel.op_handles_ref();
-    let volumes_ref = recording_kernel.volumes_ref();
-
-    let mut engine = Engine::new(
-        reify_eval::SolverPosture::SolverFree,
-        Box::new(SimpleConstraintChecker),
-        Some(Box::new(recording_kernel)),
-    );
-    engine.set_build_scheduler(BuildScheduler::UnifiedDag);
-    let result = engine.build(&compiled, ExportFormat::Step);
+    // The example declares a `Material(... youngs_modulus: 2.1GPa)` and
+    // conforms to `Physical`, both of which need the stdlib prelude.
+    let build = RecordedBuild::of_example("topology_selectors/bottom_deck_selectors.ri");
 
     // ── (a) no build/realization-time geometry-op errors ──
-    let errors: Vec<String> = result
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == reify_core::Severity::Error)
-        .map(|d| d.message.clone())
-        .collect();
-    assert!(
-        errors.is_empty(),
-        "the committed curated-fillet example must build with NO Severity::Error \
-         geometry-op diagnostic; errors={errors:#?}"
-    );
-
-    let ops = ops_ref.lock().unwrap();
-    let op_handles = op_handles_ref.lock().unwrap();
-    let volumes = volumes_ref.lock().unwrap();
+    build.assert_no_errors("bottom_deck_selectors.ri");
 
     // ── (b) all 7 curated fillets resolved to a non-empty edge subset ──
-    let curated: Vec<(usize, usize)> = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| match op {
-            GeometryOp::Fillet { edges, .. } if !edges.is_empty() => Some((i, edges.len())),
-            _ => None,
-        })
-        .collect();
     // Counted by DISTINCT (target, radius), not by raw dispatch count. The build
     // re-dispatches the three blank-box `edges_parallel_to` fillets a second time
     // (each of `outer`/`recess_cut`/`main_cut` is both its own named realization
@@ -277,25 +179,12 @@ fn bottom_deck_selectors_example_builds_clean_e2e() {
     // 10 ops. That duplication is an orthogonal efficiency property; pinning the
     // raw count here would make this test fail on any future de-duplication that
     // is otherwise a pure improvement.
-    let distinct: std::collections::BTreeSet<String> = ops
-        .iter()
-        .filter_map(|op| match op {
-            GeometryOp::Fillet {
-                target,
-                edges,
-                radius,
-            } if !edges.is_empty() => Some(format!("{target:?}|{radius:?}")),
-            _ => None,
-        })
-        .collect();
+    let curated = build.curated_fillets();
     assert_eq!(
-        distinct.len(),
+        curated.len(),
         7,
         "all 7 curated fillets in the example must dispatch with a RESOLVED \
-         (non-empty) edge list; distinct (target, radius) pairs seen: {:?}; \
-         (index, edge_count) of every curated dispatch: {:?}",
-        distinct,
-        curated,
+         (non-empty) edge list; distinct curated fillets seen: {curated:?}",
     );
 
     // ── (c) directional volume invariant: filleted body < un-filleted blank ──
@@ -304,32 +193,26 @@ fn bottom_deck_selectors_example_builds_clean_e2e() {
     // `geometry` body. Both volumes come from the RecordingKernel's immediate
     // post-execute query (same basis as fillet_curated_edges_3205_e2e, which
     // documents why the `volume(...)` DSL cell is not used for Modify results).
-    const EPSILON: f64 = 1e-10; // 0.1 mm³ in m³
-    let v_blank = ops
-        .iter()
-        .enumerate()
-        .filter(|(_, op)| matches!(op, GeometryOp::Box { .. }))
-        .filter_map(|(i, _)| volumes.get(&op_handles[i]).copied())
+    let v_blank = build
+        .volumes_of(|op| matches!(op, GeometryOp::Box { .. }))
+        .into_iter()
+        .flatten()
         .fold(f64::NEG_INFINITY, f64::max);
     assert!(
         v_blank.is_finite() && v_blank > 0.0,
         "the un-filleted blank envelope must have a cached finite positive volume, got {v_blank}"
     );
 
-    let final_handle = op_handles[curated.last().expect("7 curated fillets asserted above").0];
-    let v_filleted = *volumes.get(&final_handle).unwrap_or_else(|| {
-        panic!(
-            "final curated-fillet body must have a cached volume; cached volumes: {volumes:?}"
-        )
-    });
+    let v_filleted = build.volume_of_last("final curated-fillet body", is_curated_fillet);
     assert!(
         v_filleted.is_finite() && v_filleted > 0.0,
         "the final filleted body must have a finite, positive volume, got {v_filleted}"
     );
     assert!(
-        v_filleted < v_blank - EPSILON,
+        v_filleted < v_blank - VOLUME_EPSILON_M3,
         "filleting + hollowing must REMOVE material from the blank envelope: \
-         v_filleted={v_filleted:.15e} must be < v_blank={v_blank:.15e} (EPSILON={EPSILON:e})"
+         v_filleted={v_filleted:.15e} must be < v_blank={v_blank:.15e} \
+         (VOLUME_EPSILON_M3={VOLUME_EPSILON_M3:e})"
     );
 }
 
@@ -344,105 +227,157 @@ fn fillet_top_edges_example_builds_clean_e2e() {
         eprintln!("skipping fillet_top_edges_example_builds_clean_e2e: OCCT not available");
         return;
     }
-    let path = reify_test_support::examples_corpus::examples_dir()
-        .join("topology_selectors/fillet_top_edges.ri");
-    let source = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    let compiled = compile_source_with_stdlib(&source);
-    assert!(
-        errors_only(&compiled).is_empty(),
-        "the committed example must compile with no errors, got: {:#?}",
-        errors_only(&compiled)
-    );
+    let build = RecordedBuild::of_example("topology_selectors/fillet_top_edges.ri");
+    build.assert_no_errors("fillet_top_edges.ri");
 
-    let recording_kernel =
-        RecordingKernel::new(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let ops_ref = recording_kernel.ops_ref();
-    let op_handles_ref = recording_kernel.op_handles_ref();
-    let volumes_ref = recording_kernel.volumes_ref();
-    let mut engine = Engine::new(
-        reify_eval::SolverPosture::SolverFree,
-        Box::new(SimpleConstraintChecker),
-        Some(Box::new(recording_kernel)),
-    );
-    engine.set_build_scheduler(BuildScheduler::UnifiedDag);
-    let result = engine.build(&compiled, ExportFormat::Step);
-
-    let errors: Vec<String> = result
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == reify_core::Severity::Error)
-        .map(|d| d.message.clone())
-        .collect();
-    assert!(
-        errors.is_empty(),
-        "fillet_top_edges.ri must build with NO Severity::Error diagnostic; errors={errors:#?}"
-    );
-
-    let ops = ops_ref.lock().unwrap();
-    let op_handles = op_handles_ref.lock().unwrap();
-    let volumes = volumes_ref.lock().unwrap();
-
-    // Distinct by (target, radius), as in the bottom_deck e2e above: a
-    // re-dispatch of the same fillet is an efficiency property, not a second fillet.
-    let curated: std::collections::BTreeMap<String, (usize, usize)> = ops
-        .iter()
-        .enumerate()
-        .filter_map(|(i, op)| match op {
-            GeometryOp::Fillet {
-                target,
-                edges,
-                radius,
-            } if !edges.is_empty() => Some((format!("{target:?}|{radius:?}"), (i, edges.len()))),
-            _ => None,
-        })
-        .collect();
-    let edge_counts: Vec<usize> = curated.values().map(|(_, n)| *n).collect();
+    let fillet = build.only_curated_fillet("fillet_top_edges.ri");
     assert_eq!(
-        edge_counts,
-        vec![4],
-        "exactly one curated fillet must dispatch, over the 4 top-perimeter edges; \
-         recorded ops: {ops:?}"
+        fillet.edges.len(),
+        4,
+        "the one curated fillet must round the 4 top-perimeter edges: {fillet:?}"
     );
-
-    const EPSILON: f64 = 1e-10; // 0.1 mm³ in m³
-    let box_idx = ops
-        .iter()
-        .position(|op| matches!(op, GeometryOp::Box { .. }))
-        .expect("Box op must be recorded by RecordingKernel");
-    let v_blank = *volumes
-        .get(&op_handles[box_idx])
-        .expect("box volume must be cached by RecordingKernel");
-    let fillet_idx = curated
-        .values()
-        .next()
-        .expect("one curated fillet asserted above")
-        .0;
-    let v_filleted = *volumes
-        .get(&op_handles[fillet_idx])
-        .expect("curated fillet volume must be cached by RecordingKernel");
+    let v_blank = build.volume_of_first("box", |op| matches!(op, GeometryOp::Box { .. }));
+    let v_filleted = fillet_volume("fillet_top_edges.ri", &fillet);
     assert!(
-        v_filleted < v_blank - EPSILON,
+        v_filleted < v_blank - VOLUME_EPSILON_M3,
         "filleting the top edges must REMOVE material: v_filleted={v_filleted:.15e} \
-         must be < v_blank={v_blank:.15e} (EPSILON={EPSILON:e})"
+         must be < v_blank={v_blank:.15e} (VOLUME_EPSILON_M3={VOLUME_EPSILON_M3:e})"
     );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Task #5202: the edge-class selectors as inline fillet arguments, through the
-// production build. Each build gets a fresh kernel: curated fillets are told
-// apart by (target, radius), so two same-radius fillets of one body would merge.
+// production build.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// 0.1 mm³ in m³: real fillet volume changes here are tens of mm³.
+/// `fillet(b, top_edges(b), r)` rounds exactly the edges the hand-rolled
+/// relational walk picks, the four top-perimeter edges. Both fillets come from
+/// one build at distinct radii, so their edge handles, all minted by
+/// `extract_edges(b)`, compare directly.
+#[test]
+fn top_edges_one_liner_matches_the_hand_rolled_walk_e2e() {
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!(
+            "skipping top_edges_one_liner_matches_the_hand_rolled_walk_e2e: OCCT not available"
+        );
+        return;
+    }
+    let build = RecordedBuild::of(
+        r#"pub structure S {
+    let b = box(50mm, 30mm, 10mm)
+    let one_liner = fillet(b, top_edges(b), 1mm)
+    let top = single(faces_by_normal(b, dir(0, 0, 1), 1deg))
+    let walked = flat_map(adjacent_faces(b, top), |f| shared_edges(top, f))
+    let walk = fillet(b, walked, 2mm)
+}"#,
+    );
+    build.assert_no_errors("top_edges one-liner and hand-rolled walk");
+    let fillets = build.curated_fillets();
+    let [one_liner, walk] = &fillets[..] else {
+        panic!(
+            "the 1mm one-liner and the 2mm walk must each dispatch a curated fillet: {fillets:?}"
+        );
+    };
+    assert_eq!(
+        one_liner.edges.len(),
+        4,
+        "top_edges(b) of a box is its 4 top edges: {one_liner:?}"
+    );
+    let edge_set = |f: &CuratedFillet| f.edges.iter().copied().collect::<HashSet<_>>();
+    assert_eq!(
+        edge_set(one_liner),
+        edge_set(walk),
+        "top_edges(b) must pick exactly the walk's edges: {one_liner:?} vs {walk:?}"
+    );
+    let v_box = build.volume_of_first("box", |op| matches!(op, GeometryOp::Box { .. }));
+    let v_one_liner = fillet_volume("top_edges one-liner", one_liner);
+    assert!(
+        v_one_liner < v_box - VOLUME_EPSILON_M3,
+        "filleting must remove material: {v_one_liner:e} vs box {v_box:e}"
+    );
+}
+
+/// The tray's concave edges are its 4 floor-wall edges and 4 inner corners; a
+/// concave fillet adds material.
+#[test]
+fn concave_edges_fillet_of_a_tray_adds_material_e2e() {
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!("skipping concave_edges_fillet_of_a_tray_adds_material_e2e: OCCT not available");
+        return;
+    }
+    let build = RecordedBuild::of(
+        r#"pub structure S {
+    let outer = box(100mm, 60mm, 30mm)
+    let cut = translate(box(90mm, 50mm, 30mm), 0mm, 0mm, 5mm)
+    let tray = difference(outer, cut)
+    let f = fillet(tray, concave_edges(tray), 5mm)
+}"#,
+    );
+    build.assert_no_errors("tray concave fillet");
+    let fillet = build.only_curated_fillet("tray concave fillet");
+    assert_eq!(
+        fillet.edges.len(),
+        8,
+        "the tray has 8 concave edges: {fillet:?}"
+    );
+    let v_tray = build.volume_of_first("tray", |op| matches!(op, GeometryOp::Difference { .. }));
+    let v_filleted = fillet_volume("tray concave fillet", &fillet);
+    assert!(
+        v_filleted > v_tray + VOLUME_EPSILON_M3,
+        "a concave fillet must add material: {v_filleted:e} vs tray {v_tray:e}"
+    );
+}
+
+/// Three fillets of one box at distinct radii, one per remaining class.
+#[test]
+fn vertical_bottom_and_convex_edges_fillets_of_a_box_e2e() {
+    if !reify_kernel_occt::OCCT_AVAILABLE {
+        eprintln!(
+            "skipping vertical_bottom_and_convex_edges_fillets_of_a_box_e2e: OCCT not available"
+        );
+        return;
+    }
+    let build = RecordedBuild::of(
+        r#"pub structure S {
+    let b = box(50mm, 30mm, 10mm)
+    let rounded_corners = fillet(b, vertical_edges(b), 1mm)
+    let rounded_bottom = fillet(b, bottom_edges(b), 1.5mm)
+    let rounded_all = fillet(b, convex_edges(b), 0.5mm)
+}"#,
+    );
+    build.assert_no_errors("box edge-class fillets");
+    let by_radius: Vec<(f64, usize)> = build
+        .curated_fillets()
+        .iter()
+        .map(|f| ((f.radius_m * 1e4).round() / 10.0, f.edges.len()))
+        .collect();
+    assert_eq!(
+        by_radius,
+        vec![(0.5, 12), (1.0, 4), (1.5, 4)],
+        "(radius mm, edge count): convex_edges @0.5mm, vertical_edges @1mm, bottom_edges @1.5mm"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RecordedBuild: one UnifiedDag build of a source through RecordingKernel.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 0.1 mm³ in m³: real fillet volume changes here are tens of mm³, far above
+/// float noise.
 const VOLUME_EPSILON_M3: f64 = 1e-10;
 
 /// A curated (non-empty edge list) fillet as dispatched to the kernel.
 #[derive(Debug)]
 struct CuratedFillet {
     radius_m: f64,
-    edge_count: usize,
+    edges: Vec<GeometryHandleId>,
     volume_m3: Option<f64>,
+}
+
+/// A fillet over a resolved edge list; an empty list is the all-edges
+/// back-compat path.
+fn is_curated_fillet(op: &GeometryOp) -> bool {
+    matches!(op, GeometryOp::Fillet { edges, .. } if !edges.is_empty())
 }
 
 /// What one UnifiedDag build of a source recorded through [`RecordingKernel`].
@@ -490,6 +425,14 @@ impl RecordedBuild {
         }
     }
 
+    /// [`Self::of`] the committed example at `relative_path` under `examples/`.
+    fn of_example(relative_path: &str) -> Self {
+        let path = reify_test_support::examples_corpus::examples_dir().join(relative_path);
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        Self::of(&source)
+    }
+
     fn assert_no_errors(&self, label: &str) {
         assert!(
             self.errors.is_empty(),
@@ -499,7 +442,8 @@ impl RecordedBuild {
     }
 
     /// Curated fillets, one per distinct (target, radius) and sorted by radius:
-    /// a re-dispatch of the same fillet is not a second fillet.
+    /// a re-dispatch of the same fillet is not a second fillet, so two
+    /// same-radius fillets of one body read as one.
     fn curated_fillets(&self) -> Vec<CuratedFillet> {
         let distinct: std::collections::BTreeMap<String, CuratedFillet> = self
             .ops
@@ -514,7 +458,7 @@ impl RecordedBuild {
                     format!("{target:?}|{radius:?}"),
                     CuratedFillet {
                         radius_m: radius.as_f64().expect("a fillet radius is numeric"),
-                        edge_count: edges.len(),
+                        edges: edges.clone(),
                         volume_m3: self.volumes.get(handle).copied(),
                     },
                 )),
@@ -538,17 +482,36 @@ impl RecordedBuild {
         fillets.remove(0)
     }
 
+    /// The cached volume of every recorded op matching `is_op`, in dispatch
+    /// order; `None` where the kernel gave no finite positive volume.
+    fn volumes_of(&self, is_op: impl Fn(&GeometryOp) -> bool) -> Vec<Option<f64>> {
+        self.ops
+            .iter()
+            .zip(&self.op_handles)
+            .filter(|(op, _)| is_op(op))
+            .map(|(_, handle)| self.volumes.get(handle).copied())
+            .collect()
+    }
+
     /// The volume of the first recorded op matching `is_op`.
     fn volume_of_first(&self, label: &str, is_op: impl Fn(&GeometryOp) -> bool) -> f64 {
-        let index = self
-            .ops
-            .iter()
-            .position(is_op)
-            .unwrap_or_else(|| panic!("{label}: no matching op recorded; ops: {:?}", self.ops));
-        *self
-            .volumes
-            .get(&self.op_handles[index])
-            .unwrap_or_else(|| panic!("{label}: the op's volume must be cached"))
+        self.expect_volume(label, self.volumes_of(is_op).first().copied())
+    }
+
+    /// The volume of the last recorded op matching `is_op`.
+    fn volume_of_last(&self, label: &str, is_op: impl Fn(&GeometryOp) -> bool) -> f64 {
+        self.expect_volume(label, self.volumes_of(is_op).last().copied())
+    }
+
+    fn expect_volume(&self, label: &str, matched: Option<Option<f64>>) -> f64 {
+        matched
+            .unwrap_or_else(|| panic!("{label}: no matching op recorded; ops: {:?}", self.ops))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{label}: the op's volume must be cached; volumes: {:?}",
+                    self.volumes
+                )
+            })
     }
 }
 
@@ -556,113 +519,6 @@ fn fillet_volume(label: &str, fillet: &CuratedFillet) -> f64 {
     fillet
         .volume_m3
         .unwrap_or_else(|| panic!("{label}: the fillet's volume must be cached: {fillet:?}"))
-}
-
-/// `fillet(b, top_edges(b), r)` rounds the four top-perimeter edges, the same
-/// edges and so the same volume as the hand-rolled relational walk.
-#[test]
-fn top_edges_one_liner_matches_the_hand_rolled_walk_e2e() {
-    if !reify_kernel_occt::OCCT_AVAILABLE {
-        eprintln!(
-            "skipping top_edges_one_liner_matches_the_hand_rolled_walk_e2e: OCCT not available"
-        );
-        return;
-    }
-    let one_liner = RecordedBuild::of(
-        r#"pub structure S {
-    let b = box(50mm, 30mm, 10mm)
-    let f = fillet(b, top_edges(b), 1mm)
-}"#,
-    );
-    one_liner.assert_no_errors("top_edges one-liner");
-    let fillet = one_liner.only_curated_fillet("top_edges one-liner");
-    assert_eq!(
-        fillet.edge_count, 4,
-        "top_edges(b) of a box is its 4 top edges: {fillet:?}"
-    );
-    let v_box = one_liner.volume_of_first("box", |op| matches!(op, GeometryOp::Box { .. }));
-    let v_one_liner = fillet_volume("top_edges one-liner", &fillet);
-    assert!(
-        v_one_liner < v_box - VOLUME_EPSILON_M3,
-        "filleting must remove material: {v_one_liner:e} vs box {v_box:e}"
-    );
-
-    let walk = RecordedBuild::of(
-        r#"pub structure S {
-    let b = box(50mm, 30mm, 10mm)
-    let top = single(faces_by_normal(b, dir(0, 0, 1), 1deg))
-    let edges = flat_map(adjacent_faces(b, top), |f| shared_edges(top, f))
-    let f = fillet(b, edges, 1mm)
-}"#,
-    );
-    walk.assert_no_errors("hand-rolled walk");
-    let walk_fillet = walk.only_curated_fillet("hand-rolled walk");
-    assert_eq!(walk_fillet.edge_count, 4, "{walk_fillet:?}");
-    let v_walk = fillet_volume("hand-rolled walk", &walk_fillet);
-    assert!(
-        (v_one_liner - v_walk).abs() <= 1e-12,
-        "top_edges(b) must fillet the same edges as the walk: {v_one_liner:e} vs {v_walk:e}"
-    );
-}
-
-/// The tray's concave edges are its 4 floor-wall edges and 4 inner corners; a
-/// concave fillet adds material.
-#[test]
-fn concave_edges_fillet_of_a_tray_adds_material_e2e() {
-    if !reify_kernel_occt::OCCT_AVAILABLE {
-        eprintln!("skipping concave_edges_fillet_of_a_tray_adds_material_e2e: OCCT not available");
-        return;
-    }
-    let build = RecordedBuild::of(
-        r#"pub structure S {
-    let outer = box(100mm, 60mm, 30mm)
-    let cut = translate(box(90mm, 50mm, 30mm), 0mm, 0mm, 5mm)
-    let tray = difference(outer, cut)
-    let f = fillet(tray, concave_edges(tray), 5mm)
-}"#,
-    );
-    build.assert_no_errors("tray concave fillet");
-    let fillet = build.only_curated_fillet("tray concave fillet");
-    assert_eq!(
-        fillet.edge_count, 8,
-        "the tray has 8 concave edges: {fillet:?}"
-    );
-    let v_tray = build.volume_of_first("tray", |op| matches!(op, GeometryOp::Difference { .. }));
-    let v_filleted = fillet_volume("tray concave fillet", &fillet);
-    assert!(
-        v_filleted > v_tray + VOLUME_EPSILON_M3,
-        "a concave fillet must add material: {v_filleted:e} vs tray {v_tray:e}"
-    );
-}
-
-/// Three fillets of one box at distinct radii, one per remaining class.
-#[test]
-fn vertical_bottom_and_convex_edges_fillets_of_a_box_e2e() {
-    if !reify_kernel_occt::OCCT_AVAILABLE {
-        eprintln!(
-            "skipping vertical_bottom_and_convex_edges_fillets_of_a_box_e2e: OCCT not available"
-        );
-        return;
-    }
-    let build = RecordedBuild::of(
-        r#"pub structure S {
-    let b = box(50mm, 30mm, 10mm)
-    let rounded_corners = fillet(b, vertical_edges(b), 1mm)
-    let rounded_bottom = fillet(b, bottom_edges(b), 1.5mm)
-    let rounded_all = fillet(b, convex_edges(b), 0.5mm)
-}"#,
-    );
-    build.assert_no_errors("box edge-class fillets");
-    let by_radius: Vec<(f64, usize)> = build
-        .curated_fillets()
-        .iter()
-        .map(|f| ((f.radius_m * 1e4).round() / 10.0, f.edge_count))
-        .collect();
-    assert_eq!(
-        by_radius,
-        vec![(0.5, 12), (1.0, 4), (1.5, 4)],
-        "(radius mm, edge count): convex_edges @0.5mm, vertical_edges @1mm, bottom_edges @1.5mm"
-    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
