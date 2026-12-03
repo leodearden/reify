@@ -646,6 +646,34 @@ async fn shutdown_completes_cleanly() {
     assert_eq!(result.id, GeometryHandleId(1)); // fresh kernel, fresh ids
 }
 
+/// GUI reload calls `GeometryKernel::reset` from inside a tokio runtime, where
+/// tokio's blocking send/recv panic; `reset()` must still evict.
+#[tokio::test]
+async fn reset_inside_tokio_runtime_evicts_without_panicking() {
+    let handle = OcctKernelHandle::spawn();
+    let op = GeometryOp::Box {
+        size_x: Value::Real(5.0),
+        size_y: Value::Real(5.0),
+        size_z: Value::Real(5.0),
+    };
+    let before = handle.execute_async(&op).await.unwrap();
+
+    handle.reset();
+
+    let after = handle.query_async(&GeometryQuery::Volume(before.id)).await;
+    assert!(
+        matches!(after, Err(reify_ir::QueryError::InvalidHandle(_))),
+        "old handle must surface as InvalidHandle after an in-runtime reset, got {after:?}"
+    );
+    let fresh = handle.execute_async(&op).await.unwrap();
+    assert!(
+        fresh.id.0 > before.id.0,
+        "the kernel must keep serving after an in-runtime reset with a monotonic id: {} !> {}",
+        fresh.id.0,
+        before.id.0
+    );
+}
+
 // --- Warm start: the trait no-op ---
 
 #[test]
