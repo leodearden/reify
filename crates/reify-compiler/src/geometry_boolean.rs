@@ -151,8 +151,7 @@ pub(crate) fn compile_boolean_op(
                 "difference" => BooleanOp::Difference,
                 _ => unreachable!(),
             };
-            // Resolve left arg via the shared helper (task 3441 cross-sub
-            // pre-check + recursive compile fallback).
+            // Each operand is classified, then lowered, by `resolve_boolean_arg`.
             let (left_geom_ref, left_ops) = resolve_boolean_arg(
                 &args[0],
                 name,
@@ -167,7 +166,6 @@ pub(crate) fn compile_boolean_op(
                 &mut constraint_sink.reborrow(),
             )?;
             let right_offset = step_offset + left_ops.len();
-            // Resolve right arg via the same helper.
             let (right_geom_ref, right_ops) = resolve_boolean_arg(
                 &args[1],
                 name,
@@ -203,9 +201,10 @@ pub(crate) fn compile_boolean_op(
             // it is NOT a deviation this task introduced — `compile_geometry_call`'s
             // `Ident` arm (geometry.rs) recursively compiles a geometry let's
             // INITIALIZER, so `union(a, b)` over two geometry lets already
-            // duplicates both operands the same way. The zero-op `GeomRef::Sub`
-            // fast path in `resolve_boolean_arg` matches only the cross-sub
-            // `self.<sub>.<member>` shape, never a sibling let. Referencing the
+            // duplicates both operands the same way. `resolve_boolean_arg`
+            // lowers to a zero-op reference only what `geometry_operand`
+            // classifies as a sub's realized member or a let-instance's
+            // geometry member, never a sibling let. Referencing the
             // already-emitted `<list>#k` realizations instead is a worthwhile
             // change to the whole boolean-arg path — and only worthwhile there,
             // since scoping it to geometry lists alone would leave the identical
@@ -331,11 +330,10 @@ pub(crate) fn compile_boolean_op(
             // After each pair (accumulator, next_arg), emit a Boolean op whose
             // result becomes the next accumulator.
             //
-            // Task 3441: each arg first goes through the cross-sub pre-check
-            // inside `resolve_boolean_arg`; when it matches `self.<sub>.<member>`,
-            // we record a `GeomRef::Sub` and emit zero sub-ops (so
-            // `current_offset` is unchanged for that arg).  Only on the binary
-            // Boolean op emission does the accumulator advance by 1.
+            // An arg that `resolve_boolean_arg` lowers to a reference (a sub's
+            // realized member, a let-instance's geometry member) emits zero
+            // sub-ops, so `current_offset` is unchanged for it. Only on the
+            // binary Boolean op emission does the accumulator advance by 1.
             let mut all_ops: Vec<CompiledGeometryOp> = Vec::new();
             let mut current_offset = step_offset;
 

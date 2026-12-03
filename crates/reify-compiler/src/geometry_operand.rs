@@ -405,7 +405,7 @@ pub(crate) struct GeometrySlot<'s> {
     pub(crate) op: &'s str,
     /// 1-based argument position.
     pub(crate) position: usize,
-    /// The sweep family's slot role (`profile`, `path`, `guide`).
+    /// An individually meaningful slot's role (see `geometry_slot_role`).
     pub(crate) role: Option<&'s str>,
     /// The operand's span.
     pub(crate) span: SourceSpan,
