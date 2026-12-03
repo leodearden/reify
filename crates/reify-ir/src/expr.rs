@@ -482,49 +482,104 @@ pub struct CompiledFnBody {
     pub result_expr: CompiledExpr,
 }
 
+/// One declared `CompiledExpr` tag: its byte, and the compile-error message
+/// raised if that byte repeats an earlier tag's.
+struct TagEntry {
+    byte: u8,
+    reuse_message: &'static str,
+}
+
 /// Content-hash tag bytes for each `CompiledExprKind` variant.
 ///
 /// Each constructor seeds its hash with its tag so structurally-different
 /// expression kinds cannot collide on identical sub-hashes.
 ///
-/// Bytes `[20]`–`[23]` are reserved by `CachedResult::content_hash` in
-/// `reify-eval/src/cache.rs` (a distinct hash domain; sharing bytes would
-/// confuse future readers). Next new `CompiledExpr` variant: use `[30]`.
-pub const TAG_LITERAL: u8 = 0;
-pub const TAG_VALUE_REF: u8 = 1;
-pub const TAG_BIN_OP: u8 = 2;
-pub const TAG_UN_OP: u8 = 3;
-pub const TAG_FUNCTION_CALL: u8 = 4;
-pub const TAG_CONDITIONAL: u8 = 5;
-pub const TAG_USER_FUNCTION_CALL: u8 = 6;
-pub const TAG_LAMBDA: u8 = 7;
-pub const TAG_LIST_LITERAL: u8 = 8;
-pub const TAG_SET_LITERAL: u8 = 9;
-pub const TAG_MAP_LITERAL: u8 = 10;
-pub const TAG_INDEX_ACCESS: u8 = 11;
-pub const TAG_METHOD_CALL: u8 = 12;
-pub const TAG_QUANTIFIER: u8 = 13;
-pub const TAG_OPTION_SOME: u8 = 14;
-pub const TAG_OPTION_NONE: u8 = 15;
-pub const TAG_META_ACCESS: u8 = 16;
-pub const TAG_DETERMINACY_PREDICATE: u8 = 17;
-pub const TAG_RANGE_CONSTRUCTOR: u8 = 18;
-pub const TAG_AD_HOC_SELECTOR: u8 = 19;
-/// task 3540: compile-time structure-instance constructor node. Tags 20–23
-/// were free (TAG_MATCH jumped to 24); 20 is the next sequential slot.
-pub const TAG_STRUCTURE_INSTANCE_CTOR: u8 = 20;
-pub const TAG_MATCH: u8 = 24;
-pub const TAG_PURPOSE_REFLECTIVE_AGGREGATION: u8 = 25;
-pub const TAG_REFLECTIVE_CELL_LIST: u8 = 26;
-pub const TAG_CROSS_SUB_GEOMETRY_REF: u8 = 27;
-/// task 4118 (γ): compiler-inserted Selector→`List<Geometry>` coercion node.
-/// Uses `[28]` per the header note above — bytes `[20]`–`[23]` are
-/// convention-reserved for `CachedResult::content_hash`'s distinct domain, so
-/// the next free `CompiledExpr` tag after `TAG_CROSS_SUB_GEOMETRY_REF` (27) is
-/// 28. (The plan's draft cited 21; superseded by the in-code reservation.)
-pub const TAG_RESOLVE_SELECTOR: u8 = 28;
-/// task 7456: runtime data-carrying enum variant constructor.
-pub const TAG_VARIANT_CTOR: u8 = 29;
+/// The bytes form a `CompiledExpr`-only hash domain. `Value::content_hash` and
+/// reify-eval's `CachedResult::content_hash` choose their bytes independently,
+/// and their hashes are never compared with a `CompiledExpr` hash, so reusing a
+/// byte across domains is harmless. Within this domain every byte must be
+/// distinct, which the const assertion over `COMPILED_EXPR_TAGS` enforces.
+///
+/// Declaring a tag here emits its public `TAG_*` constant and registers it in
+/// `COMPILED_EXPR_TAGS`. A new tag is declared inside the macro invocation
+/// with any unused byte.
+macro_rules! compiled_expr_tags {
+    ( $( $(#[$attr:meta])* $name:ident = $byte:literal; )* ) => {
+        $(
+            /// `CompiledExpr` content-hash tag; see `compiled_expr_tags!` for the domain rule.
+            $(#[$attr])*
+            pub const $name: u8 = $byte;
+        )*
+
+        const COMPILED_EXPR_TAGS: &[TagEntry] = &[
+            $( TagEntry {
+                byte: $name,
+                reuse_message: concat!(
+                    "CompiledExpr tag byte reused: ",
+                    stringify!($name),
+                    " = ",
+                    stringify!($byte)
+                ),
+            } ),*
+        ];
+    };
+}
+
+compiled_expr_tags! {
+    TAG_LITERAL = 0;
+    TAG_VALUE_REF = 1;
+    TAG_BIN_OP = 2;
+    TAG_UN_OP = 3;
+    TAG_FUNCTION_CALL = 4;
+    TAG_CONDITIONAL = 5;
+    TAG_USER_FUNCTION_CALL = 6;
+    TAG_LAMBDA = 7;
+    TAG_LIST_LITERAL = 8;
+    TAG_SET_LITERAL = 9;
+    TAG_MAP_LITERAL = 10;
+    TAG_INDEX_ACCESS = 11;
+    TAG_METHOD_CALL = 12;
+    TAG_QUANTIFIER = 13;
+    TAG_OPTION_SOME = 14;
+    TAG_OPTION_NONE = 15;
+    TAG_META_ACCESS = 16;
+    TAG_DETERMINACY_PREDICATE = 17;
+    TAG_RANGE_CONSTRUCTOR = 18;
+    TAG_AD_HOC_SELECTOR = 19;
+    /// task 3540: compile-time structure-instance constructor node.
+    TAG_STRUCTURE_INSTANCE_CTOR = 20;
+    TAG_MATCH = 24;
+    TAG_PURPOSE_REFLECTIVE_AGGREGATION = 25;
+    TAG_REFLECTIVE_CELL_LIST = 26;
+    TAG_CROSS_SUB_GEOMETRY_REF = 27;
+    /// task 4118 (γ): compiler-inserted Selector→`List<Geometry>` coercion node.
+    TAG_RESOLVE_SELECTOR = 28;
+    /// task 7456: runtime data-carrying enum variant constructor.
+    TAG_VARIANT_CTOR = 29;
+}
+
+/// The reuse message of the first tag whose byte repeats an earlier tag's byte.
+const fn first_reused_tag(tags: &[TagEntry]) -> Option<&'static str> {
+    let mut later = 1;
+    while later < tags.len() {
+        let mut earlier = 0;
+        while earlier < later {
+            if tags[later].byte == tags[earlier].byte {
+                return Some(tags[later].reuse_message);
+            }
+            earlier += 1;
+        }
+        later += 1;
+    }
+    None
+}
+
+/// CompiledExpr content-hash tag bytes must be distinct: a repeated byte lets
+/// two expression kinds collide on identical sub-hashes. The compile error
+/// message names this invariant, the repeated constant and its byte.
+const _: () = if let Some(reuse_message) = first_reused_tag(COMPILED_EXPR_TAGS) {
+    panic!("{}", reuse_message)
+};
 
 impl CompiledExpr {
     /// Create a literal expression.
@@ -2137,54 +2192,6 @@ mod tests {
         );
     }
 
-    /// Regression guard: Match must not share any occupied tag byte.
-    ///
-    /// This test reconstructs the hash that Match *would* produce using each
-    /// tag byte from [0] through [23] (all CompiledExpr tags [0..=19] plus the
-    /// [20..=23] range reserved for `CachedResult` in `reify-eval`) and asserts
-    /// that the actual `match_expr` hash is different from every one of them.
-    ///
-    /// This guards against two classes of regression:
-    /// - Accidentally reverting to [6] (the pre-fix UserFunctionCall collision).
-    /// - Accidentally picking any other already-occupied tag byte for Match.
-    ///
-    /// The test fails against the pre-fix code (where Match used [6]) and passes
-    /// once Match is assigned tag [24].
-    #[test]
-    fn match_expr_does_not_share_tag_byte_with_user_function_call() {
-        let disc = CompiledExpr::literal(Value::Int(0), Type::Int);
-        let body = CompiledExpr::literal(Value::Int(1), Type::Int);
-
-        // Capture sub-hashes before the values are moved into the constructor.
-        let disc_hash = disc.content_hash;
-        let body_hash = body.content_hash;
-        let pattern_hash = ContentHash::of_str("p");
-
-        let arm = CompiledMatchArm {
-            patterns: vec![CompiledPattern::variant("p")],
-            body,
-        };
-        let match_expr = CompiledExpr::match_expr(disc, vec![arm], Type::Int);
-
-        // For every tag byte in [0..=23], reconstruct the hash using the same
-        // combine formula as `match_expr` and assert the actual hash differs.
-        // ContentHash is Copy, so disc_hash/body_hash/pattern_hash can be reused
-        // across loop iterations.
-        for tag in 0u8..=23 {
-            let hypothetical = ContentHash::of(&[tag])
-                .combine(disc_hash)
-                .combine(pattern_hash)
-                .combine(body_hash);
-            assert_ne!(
-                match_expr.content_hash, hypothetical,
-                "Match hash must not equal the hash produced by tag byte [{}] \
-                 (Match must use a unique tag to avoid collisions with existing \
-                 CompiledExpr or CachedResult variants)",
-                tag
-            );
-        }
-    }
-
     // --- S5 RED: INV-6 byte-stability guards (GREEN immediately — hash_token already correct) ---
 
     /// INV-6 byte-stability: `CompiledPattern::Variant{name}` hash_token must
@@ -2271,46 +2278,51 @@ mod tests {
         assert_eq!(refs.len(), 4);
     }
 
-    /// Assert that every TAG_* constant carries the expected byte value.
-    ///
-    /// This test is the "red" step: it fails to compile until the 21 `TAG_*`
-    /// constants are defined (step 2).  Once they exist, the assertions lock
-    /// their values so no future edit can silently change the byte assigned to
-    /// a variant.
+    /// Pins every tag's byte: changing one shifts persisted content hashes (INV-6).
+    /// The `COMPILED_EXPR_TAGS` registry behind the const uniqueness assertion must
+    /// hold exactly these tags, in this order.
     #[test]
     fn tag_byte_constants_have_expected_values() {
-        use super::{
-            TAG_AD_HOC_SELECTOR, TAG_BIN_OP, TAG_CONDITIONAL, TAG_DETERMINACY_PREDICATE,
-            TAG_FUNCTION_CALL, TAG_INDEX_ACCESS, TAG_LAMBDA, TAG_LIST_LITERAL, TAG_LITERAL,
-            TAG_MAP_LITERAL, TAG_MATCH, TAG_META_ACCESS, TAG_METHOD_CALL, TAG_OPTION_NONE,
-            TAG_OPTION_SOME, TAG_QUANTIFIER, TAG_RANGE_CONSTRUCTOR, TAG_REFLECTIVE_CELL_LIST,
-            TAG_SET_LITERAL, TAG_UN_OP, TAG_USER_FUNCTION_CALL, TAG_VALUE_REF, TAG_VARIANT_CTOR,
-        };
+        let pinned_tags: [(u8, u8); 27] = [
+            (TAG_LITERAL, 0),
+            (TAG_VALUE_REF, 1),
+            (TAG_BIN_OP, 2),
+            (TAG_UN_OP, 3),
+            (TAG_FUNCTION_CALL, 4),
+            (TAG_CONDITIONAL, 5),
+            (TAG_USER_FUNCTION_CALL, 6),
+            (TAG_LAMBDA, 7),
+            (TAG_LIST_LITERAL, 8),
+            (TAG_SET_LITERAL, 9),
+            (TAG_MAP_LITERAL, 10),
+            (TAG_INDEX_ACCESS, 11),
+            (TAG_METHOD_CALL, 12),
+            (TAG_QUANTIFIER, 13),
+            (TAG_OPTION_SOME, 14),
+            (TAG_OPTION_NONE, 15),
+            (TAG_META_ACCESS, 16),
+            (TAG_DETERMINACY_PREDICATE, 17),
+            (TAG_RANGE_CONSTRUCTOR, 18),
+            (TAG_AD_HOC_SELECTOR, 19),
+            (TAG_STRUCTURE_INSTANCE_CTOR, 20),
+            (TAG_MATCH, 24),
+            (TAG_PURPOSE_REFLECTIVE_AGGREGATION, 25),
+            (TAG_REFLECTIVE_CELL_LIST, 26),
+            (TAG_CROSS_SUB_GEOMETRY_REF, 27),
+            (TAG_RESOLVE_SELECTOR, 28),
+            (TAG_VARIANT_CTOR, 29),
+        ];
+        let (declared_bytes, pinned_bytes): (Vec<u8>, Vec<u8>) = pinned_tags.into_iter().unzip();
+        assert_eq!(
+            declared_bytes, pinned_bytes,
+            "a TAG_* byte changed: persisted content hashes would shift (INV-6)"
+        );
 
-        assert_eq!(TAG_LITERAL, 0u8);
-        assert_eq!(TAG_VALUE_REF, 1u8);
-        assert_eq!(TAG_BIN_OP, 2u8);
-        assert_eq!(TAG_UN_OP, 3u8);
-        assert_eq!(TAG_FUNCTION_CALL, 4u8);
-        assert_eq!(TAG_CONDITIONAL, 5u8);
-        assert_eq!(TAG_USER_FUNCTION_CALL, 6u8);
-        assert_eq!(TAG_LAMBDA, 7u8);
-        assert_eq!(TAG_LIST_LITERAL, 8u8);
-        assert_eq!(TAG_SET_LITERAL, 9u8);
-        assert_eq!(TAG_MAP_LITERAL, 10u8);
-        assert_eq!(TAG_INDEX_ACCESS, 11u8);
-        assert_eq!(TAG_METHOD_CALL, 12u8);
-        assert_eq!(TAG_QUANTIFIER, 13u8);
-        assert_eq!(TAG_OPTION_SOME, 14u8);
-        assert_eq!(TAG_OPTION_NONE, 15u8);
-        assert_eq!(TAG_META_ACCESS, 16u8);
-        assert_eq!(TAG_DETERMINACY_PREDICATE, 17u8);
-        assert_eq!(TAG_RANGE_CONSTRUCTOR, 18u8);
-        assert_eq!(TAG_AD_HOC_SELECTOR, 19u8);
-        assert_eq!(TAG_MATCH, 24u8);
-        // task-2458: new variant tag byte
-        assert_eq!(TAG_REFLECTIVE_CELL_LIST, 26u8);
-        assert_eq!(TAG_VARIANT_CTOR, 29u8);
+        let registered_bytes: Vec<u8> = COMPILED_EXPR_TAGS.iter().map(|tag| tag.byte).collect();
+        assert_eq!(
+            registered_bytes, pinned_bytes,
+            "COMPILED_EXPR_TAGS must register every TAG_* constant once, in declaration order"
+        );
 
         // Lock: constructing via the public API and reconstructing via TAG_*
         // must produce the same content hash.
@@ -2342,6 +2354,36 @@ mod tests {
             match_e.content_hash, expected_match,
             "match_expr hash must equal TAG_MATCH-based reconstruction"
         );
+    }
+
+    fn tag_entries(bytes_and_messages: &[(u8, &'static str)]) -> Vec<TagEntry> {
+        bytes_and_messages
+            .iter()
+            .map(|&(byte, reuse_message)| TagEntry {
+                byte,
+                reuse_message,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn first_reused_tag_returns_none_for_distinct_bytes() {
+        assert_eq!(
+            first_reused_tag(&[]),
+            None,
+            "an empty registry has no repeat"
+        );
+        let distinct = tag_entries(&[(0, "A = 0"), (1, "B = 1"), (7, "C = 7")]);
+        assert_eq!(first_reused_tag(&distinct), None);
+    }
+
+    #[test]
+    fn first_reused_tag_names_the_later_entry_of_a_repeat() {
+        let non_adjacent = tag_entries(&[(0, "A = 0"), (1, "B = 1"), (0, "C = 0")]);
+        assert_eq!(first_reused_tag(&non_adjacent), Some("C = 0"));
+
+        let adjacent = tag_entries(&[(3, "A = 3"), (3, "B = 3")]);
+        assert_eq!(first_reused_tag(&adjacent), Some("B = 3"));
     }
 
     /// step-1 (task-2289): `remap_cell` rewrites every occurrence of a target
