@@ -109,7 +109,7 @@ fn insert_completed_event(db_path: &Path, task_id: &str) {
 
 /// Extract the JSON findings array from binary stderr.
 ///
-/// The binary writes git diagnostic messages (from `RealGitOps::run_or_warn`)
+/// The binary writes git diagnostic messages (from `RealGitOps::run_warned`)
 /// to stderr BEFORE writing the JSON array. Those messages start with
 /// "reify-audit: " and appear on lines before the `[` that opens the JSON.
 ///
