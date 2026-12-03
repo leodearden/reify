@@ -6,7 +6,7 @@
 |---|---|
 | PRD | `docs/prds/v0_6/dimensioned-construction-strictness.md`, leaf ζ₄ (docs-truth 4 of 4) |
 | Task | #6915 |
-| Branch | `task/6915`. BEFORE at `90ff274f39` (`Merge task/5767 into main`, the merge-base). FIRST PASS at `HEAD` after the SKILL.md bullet landed. FINAL at `628fbd5079`, the commit "docs(units, parameters, structures chunks): route the construction-boundary goals to dimensioned_construction.ri". Branch shas are pre-rebase; the subject identifies the commit after a rebase. |
+| Branch | `task/6915`. BEFORE at `90ff274f39` (`Merge task/5767 into main`, the merge-base). FIRST PASS at `HEAD`, which was `5392f09032`, the commit "docs(reify-design skill): index dimensioned_construction.ri by intent" (plan step-3). SECOND PASS on an uncommitted working tree, between that commit and FINAL. FINAL at `628fbd5079`, the commit "docs(units, parameters, structures chunks): route the construction-boundary goals to dimensioned_construction.ri". Branch shas are pre-rebase; the subject identifies the commit after a rebase. |
 | Date | First pass 2026-12-02 23:57 UTC; final walk 2026-12-03 00:02 UTC |
 | Acceptance kind | `manual`: this committed transcript is the acceptance |
 | Instrument | `git grep -n -i -E '<pattern>' <rev> -- $S` |
@@ -40,7 +40,10 @@ dead-ending. So each query is judged on every surface it is expected to reach.
 ## Verdict table
 
 Evidence is given as heading or row anchors. Raw `file:line` appears only in
-the stdout blocks below, which are stamped with their sha.
+the stdout blocks below. The BEFORE and FINAL blocks are stamped with their
+sha. The FIRST PASS blocks are stamped `HEAD:`; the provenance row names the
+commit that was. The SECOND PASS block ran on an uncommitted working tree, so
+no sha reproduces it.
 
 | # | Goal phrase | Surfaces expected | Verdict | Evidence (anchor) |
 |---|---|---|---|---|
@@ -152,8 +155,9 @@ At the FIRST PASS (`HEAD`), Q3 hit the new INDEX row and SKILL bullet. Its
 chunk lines were BEFORE's, so the units chunk, parameters.md and structures.md
 all **missed** on (c).
 
-At the SECOND PASS, the working tree carried the units.md lead and an exemplar
-path on both pointers. structures.md then hit, because its rule paragraph and
+The SECOND PASS ran on an uncommitted working tree, so it is not reproducible
+from a sha. That tree carried the units.md lead and an exemplar path on both
+pointers. structures.md then hit, because its rule paragraph and
 its pointer share § *Instantiation*. parameters.md still **missed**:
 
 ```
