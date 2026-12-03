@@ -48,13 +48,15 @@
 //! the move and so have nothing to edit (§3(d) there).
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 // `NoopJCodemunchOps` is the library's: PDIAG is a purely structural lane
 // (the tree's listing plus working-tree reads) and never touches the
 // jcodemunch seam, but `AuditContext` requires the field.
-use reify_audit::{AuditContext, GitOps, NoopJCodemunchOps, RealGitOps};
+use reify_audit::ratchet_ledger::regenerator::enumerate_or_refuse;
+use reify_audit::{AuditContext, NoopJCodemunchOps, RealGitOps};
 
-fn main() {
+fn main() -> ExitCode {
     // Minimal arg parse: `--project-root <path>` (default "."). A bare first
     // positional argument is also accepted as the project root for convenience.
     let mut project_root = ".".to_string();
@@ -100,15 +102,15 @@ fn main() {
     let git = RealGitOps::new(root.clone());
     // Enumerated BEFORE anything reaches stdout, for the same truncation reason
     // as the `swept == 0` refusal below.
-    let tracked = git.ls_files().unwrap_or_else(|e| {
-        eprintln!(
-            "pdiag-baseline-gen: cannot enumerate the tree: {e} — refusing to emit a \
-             manifest that would truncate crates/reify-audit/pdiag-baseline.txt; run inside \
-             a git work-tree (--project-root {project_root:?}) whose `git ls-files` lists the \
-             tree"
-        );
-        std::process::exit(3);
-    });
+    let tracked = match enumerate_or_refuse(
+        "pdiag-baseline-gen",
+        &git,
+        &root,
+        "crates/reify-audit/pdiag-baseline.txt",
+    ) {
+        Ok(tracked) => tracked,
+        Err(refused) => return refused,
+    };
     // `conn`/`task_metadata` are inert placeholders the PDIAG lane never reads.
     let conn = rusqlite::Connection::open_in_memory()
         .expect("in-memory sqlite connection for AuditContext placeholder");
@@ -135,7 +137,7 @@ fn main() {
              header. Check that --project-root ({project_root:?}) points at the reify \
              worktree and that the swept scope still matches it."
         );
-        std::process::exit(3);
+        return ExitCode::from(3);
     }
 
     // Both halves — the census AND the `#` preamble plus row rendering — are
@@ -152,4 +154,5 @@ fn main() {
         "pdiag-baseline-gen: {swept} swept file(s), {} with rows, {sites} code-less site(s)",
         counts.len()
     );
+    ExitCode::SUCCESS
 }

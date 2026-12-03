@@ -71,13 +71,15 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 // `NoopJCodemunchOps` is the library's: `ptodo::check` never touches the
 // jcodemunch seam, but `AuditContext` requires the field.
 use reify_audit::kind::Kind;
-use reify_audit::{AuditContext, Finding, GitOps, NoopJCodemunchOps, RealGitOps, Subject};
+use reify_audit::ratchet_ledger::regenerator::enumerate_or_refuse;
+use reify_audit::{AuditContext, Finding, NoopJCodemunchOps, RealGitOps, Subject};
 
-fn main() {
+fn main() -> ExitCode {
     // Minimal arg parse: `--project-root <path>` (default "."). A bare first
     // positional argument is also accepted as the project root for convenience.
     let mut project_root = ".".to_string();
@@ -110,13 +112,15 @@ fn main() {
 
     let root = PathBuf::from(&project_root);
     let git = RealGitOps::new(root.clone());
-    let tracked = git.ls_files().unwrap_or_else(|e| {
-        eprintln!(
-            "ptodo-baseline-gen: cannot enumerate the tree: {e} — no baseline rendered; \
-             run inside a git work-tree whose `git ls-files` lists the tree"
-        );
-        std::process::exit(3);
-    });
+    let tracked = match enumerate_or_refuse(
+        "ptodo-baseline-gen",
+        &git,
+        &root,
+        "crates/reify-audit/ptodo-baseline.txt",
+    ) {
+        Ok(tracked) => tracked,
+        Err(refused) => return refused,
+    };
     // `ptodo::check` opens its own tasks DB via `tasks_db_path(project_root)`
     // (honoring REIFY_PTODO_TASKS_DB); `conn`/`task_metadata` here are inert
     // placeholders the PTODO lanes never read.
@@ -169,4 +173,5 @@ fn main() {
         stats.tasks_db.as_token()
     );
     eprintln!("ptodo-baseline-gen: {} fingerprint(s) emitted", fingerprints.len());
+    ExitCode::SUCCESS
 }

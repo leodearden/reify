@@ -4,7 +4,8 @@
 //! tree's enumeration, the shrink-only default against `--admit-new`,
 //! `--write`, and the exit-code contract. `ptodo-baseline-gen` and
 //! `pdiag-baseline-gen` keep their own argv but follow the same exit-code
-//! contract.
+//! contract, and refuse a tree they cannot enumerate through the same
+//! [`enumerate_or_refuse`].
 //!
 //! Without `--write`, stdout is the ledger and nothing else; diagnostics go
 //! to stderr. With `--write`, the ledger replaces the lane's file in place,
@@ -79,15 +80,9 @@ impl<R: Ord + Clone, E: fmt::Display> Regenerator<R, E> {
             return ExitCode::from(3);
         }
         let git = RealGitOps::new(args.project_root.clone());
-        let tracked = match git.ls_files() {
+        let tracked = match enumerate_or_refuse(self.name, &git, &args.project_root, self.ledger) {
             Ok(tracked) => tracked,
-            Err(e) => {
-                eprintln!(
-                    "{}: cannot enumerate the tree: {e} — nothing rendered over {}",
-                    self.name, self.ledger
-                );
-                return ExitCode::from(3);
-            }
+            Err(refused) => return refused,
         };
         // A ratchet lane is structural: the task DB and jcodemunch are never
         // read, but `AuditContext` requires both seams.
@@ -128,6 +123,26 @@ impl<R: Ord + Clone, E: fmt::Display> Regenerator<R, E> {
         );
         ExitCode::SUCCESS
     }
+}
+
+/// The tree's one enumeration, or every baseline generator's refusal of a tree
+/// `git ls-files` cannot list: exit 3, after `name` tells stderr that nothing
+/// was rendered over `target`. Call it before anything reaches stdout, since
+/// the documented redirect has already truncated `target`.
+pub fn enumerate_or_refuse(
+    name: &str,
+    git: &impl GitOps,
+    project_root: &Path,
+    target: &str,
+) -> Result<TrackedFiles, ExitCode> {
+    git.ls_files().map_err(|e| {
+        eprintln!(
+            "{name}: cannot enumerate the tree at {}: {e} — nothing rendered over {target}; \
+             run inside a git work-tree whose `git ls-files` lists the tree",
+            project_root.display()
+        );
+        ExitCode::from(3)
+    })
 }
 
 /// A ledger that exists but holds no byte, not even its header.
