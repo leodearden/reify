@@ -581,7 +581,10 @@ pub fn solve_elastic_static_trampoline(
     //   PressureLoad — magnitude on a box face (x_min … z_max) → a
     //                  PressureSpec, assembled via apply_traction_load into
     //                  the same f vector. A face the box lacks is not applied
-    //                  and carries a FeaPressureFaceUnresolved Warning.
+    //                  and carries a FeaPressureFaceUnresolved Warning. On a
+    //                  realized mesh the decoder refuses a PressureLoad
+    //                  (`LoadPath::ElasticRealized`; its owner is named in
+    //                  `stdlib_inputs::loads`), so that solve never receives one.
     //   Gravity      — ρ · magnitude · direction → body_force.
     //
     // All three compose: a scene may mix them in the same LoadCase.
@@ -589,8 +592,22 @@ pub fn solve_elastic_static_trampoline(
         material_density(&value_inputs[0])
             .map_err(|r| InputDecodeError::refused("ElasticMaterial", r))
     );
-    let loads: &[LoadSpec] =
-        &gate_or_fail!(decode_loads(&value_inputs[4], LoadPath::ElasticBox));
+    // The realized tet mesh, and the handle that carries it, are selected
+    // here so the decode knows which path it reads the loads for (task
+    // 4091/4092): the per-node boundary used for selector-resolved BCs rides
+    // on the SAME handle whose VolumeMesh drives the solve, so its node
+    // indices line up. See (6a) for how the solve consumes them.
+    let (realized_handle, provided_mesh) =
+        match realized_solver_mesh_with_handle(realization_inputs) {
+            Some((h, mesh)) => (Some(h), Some(mesh)),
+            None => (None, None),
+        };
+    let load_path = if provided_mesh.is_some() {
+        LoadPath::ElasticRealized
+    } else {
+        LoadPath::ElasticBox
+    };
+    let loads: &[LoadSpec] = &gate_or_fail!(decode_loads(&value_inputs[4], load_path));
     let ExtractedLoads {
         tip_force,
         pressures,
@@ -1004,15 +1021,8 @@ pub fn solve_elastic_static_trampoline(
     // arg, so `realization_inputs` is empty in production and `provided_mesh`
     // is always `None`; the consumption seam composes once a body arg is wired
     // downstream (2930 / P2=4092). The hand-built-handle contract is pinned by
-    // the in-crate `#[cfg(test)]` tests.
-    // task 4091/4092: select the realized tet mesh AND the handle that carries it
-    // — the per-node boundary used for selector-resolved BCs rides on the SAME
-    // handle whose VolumeMesh drives the solve, so its node indices line up.
-    let (realized_handle, provided_mesh) =
-        match realized_solver_mesh_with_handle(realization_inputs) {
-            Some((h, mesh)) => (Some(h), Some(mesh)),
-            None => (None, None),
-        };
+    // the in-crate `#[cfg(test)]` tests. `realized_handle` / `provided_mesh`
+    // were selected at (3), before the loads were decoded for their path.
 
     // task 4092: map each Load/Support `target` (already-resolved face handles)
     // onto the realized boundary → clamp/load node sets that supersede the
@@ -3189,8 +3199,10 @@ pub(crate) fn solve_cantilever_fea(
     // PressureLoad face tractions are accumulated into the same `f` vector.
     // An empty `pressures` slice is a no-op, preserving the existing tip-only
     // path. Box-face pressures resolve face selectors against the synthetic box's
-    // [0,L]×[0,W]×[0,H] extents, so they are SKIPPED on the realized path
-    // (task 4091 design_dec[2]); realized-path pressure assembly is #5313's.
+    // [0,L]×[0,W]×[0,H] extents, so they apply on the box only (task 4091
+    // design_dec[2]). The trampoline's load decode refuses a PressureLoad on
+    // a realized mesh (its owner is named in `stdlib_inputs::loads`), so the
+    // realized solve never receives one.
     if !realized {
         assemble_box_face_pressures(
             &mut f,

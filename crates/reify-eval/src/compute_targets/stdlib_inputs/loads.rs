@@ -93,6 +93,11 @@ const TRACTION_AND_BODY_FORCE_OWNER: u32 = 5800;
 /// Honouring PressureLoad and Gravity on the buckling column is owned by #7081.
 const BUCKLING_PRESSURE_AND_GRAVITY_OWNER: u32 = 7081;
 
+/// Applying PressureLoad on a realized mesh is owned by #5313. The box path
+/// resolves a pressure's face by box-face name against [0,L]×[0,W]×[0,H],
+/// which no realized mesh has.
+const REALIZED_PRESSURE_OWNER: u32 = 5313;
+
 /// Which load kinds each solver path honours: a kind `path` does not honour
 /// yet is refused, naming the live task that owns honouring it there.
 fn honoured_kind(path: LoadPath, kind: LoadKind) -> Result<AppliedKind, HonourOwner> {
@@ -102,9 +107,8 @@ fn honoured_kind(path: LoadPath, kind: LoadKind) -> Result<AppliedKind, HonourOw
         (LoadKind::Pressure | LoadKind::Gravity, LoadPath::BucklingColumn) => {
             owned_by(BUCKLING_PRESSURE_AND_GRAVITY_OWNER)
         }
-        (LoadKind::Pressure, LoadPath::ElasticBox | LoadPath::ElasticRealized) => {
-            Ok(AppliedKind::Pressure)
-        }
+        (LoadKind::Pressure, LoadPath::ElasticRealized) => owned_by(REALIZED_PRESSURE_OWNER),
+        (LoadKind::Pressure, LoadPath::ElasticBox) => Ok(AppliedKind::Pressure),
         (LoadKind::Gravity, LoadPath::ElasticBox | LoadPath::ElasticRealized) => {
             Ok(AppliedKind::Gravity)
         }
