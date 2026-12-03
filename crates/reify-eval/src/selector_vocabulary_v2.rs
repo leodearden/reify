@@ -23,8 +23,9 @@
 //!   - **Topological walks** (`adjacent_to_face`, `ancestor_faces_of_edge`,
 //!     `siblings_of_face`, `owner_body_of`) use new `GeometryQuery`
 //!     variants backed by OCCT FFI.
-//!   - **Edge-class filters** (`edges_bounding_faces_by_normal`) compose
-//!     `faces_by_normal` with the `ancestor_faces_of_edge` walk (task 5202).
+//!   - **Edge-class filters** (`edges_bounding_faces_by_normal`,
+//!     `edges_by_convexity`) build on the `ancestor_faces_of_edge` walk
+//!     (task 5202).
 //!
 //! Order discipline: every combinator and filter preserves the input
 //! encounter order with dedup-on-first-seen. This keeps selector
@@ -68,9 +69,11 @@
 
 use std::collections::HashSet;
 
+use reify_ir::value::EdgeConvexity;
 use reify_ir::{
-    EdgeCurveKind, FaceSurfaceKind, FeatureId, GeometryHandleId, GeometryKernel, GeometryQuery,
-    KernelHandle, KernelId, QueryError, TopologyAttributeTable, Value,
+    DEFAULT_CONTAINS_TOLERANCE_M, EdgeCurveKind, FaceSurfaceKind, FeatureId, GeometryHandleId,
+    GeometryKernel, GeometryQuery, KernelHandle, KernelId, QueryError, TopologyAttributeTable,
+    Value,
 };
 
 use crate::topology_selectors::{
@@ -1047,4 +1050,127 @@ pub fn edges_bounding_faces_by_normal<K: GeometryKernel + ?Sized>(
         }
     }
     Ok(out)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Edge-class filters (task 5202): concave_edges / convex_edges
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How far off the edge [`edges_by_convexity`] probes the parent's interior.
+const CONVEXITY_PROBE_OFFSET_M: f64 = 1e-4;
+
+/// Return the edges of the solid `parent` whose dihedral class is
+/// `convexity`, in canonical `extract_edges` order.
+///
+/// At a point `P` on the edge, with outward normals `n1`, `n2` of its two
+/// faces, `n1 − n2` is perpendicular to the dihedral bisector, and a direction
+/// perpendicular to the bisector leaves the solid's local wedge iff the
+/// interior angle is below π. So the edge is convex iff `P + ε·(n1 − n2)/|n1 − n2|`
+/// is outside the solid, concave iff it is inside. Edges whose faces meet
+/// within `angular_tol_rad` of tangent, and edges without exactly two ancestor
+/// faces (seams, free and non-manifold edges), belong to neither class.
+///
+/// Limits: `parent` must be a closed solid (the probe is a solid membership
+/// test), and a feature thinner than the 0.1 mm probe offset right beside the
+/// edge can misclassify it. Why a face-centroid sign test was not used: the
+/// task-5202 plan's convexity design decision.
+///
+/// # Errors
+///
+/// - `QueryFailed` if `angular_tol_rad` is not finite or outside `[0, π]`.
+/// - Every error of [`ancestor_faces_of_edge`] (including `extract_edges`) and
+///   of the per-edge `BoundingBox`, `ClosestPointOnShape`, `FaceNormalAt` and
+///   `Contains` queries, plus `QueryFailed` on a malformed reply.
+pub fn edges_by_convexity<K: GeometryKernel + ?Sized>(
+    kernel: &mut K,
+    parent: GeometryHandleId,
+    convexity: EdgeConvexity,
+    angular_tol_rad: f64,
+) -> Result<Vec<GeometryHandleId>, QueryError> {
+    validate_angular_tol("edges_by_convexity", angular_tol_rad, std::f64::consts::PI, "π")?;
+    let mut out = Vec::new();
+    for edge in kernel.extract_edges(parent)? {
+        let ancestors = ancestor_faces_of_edge(kernel, parent, edge)?;
+        let [face_a, face_b] = ancestors[..] else {
+            continue;
+        };
+        let class = classify_edge(kernel, parent, edge, [face_a, face_b], angular_tol_rad)?;
+        if class == Some(convexity) {
+            out.push(edge);
+        }
+    }
+    Ok(out)
+}
+
+/// The dihedral class of `edge` between `faces`, or `None` when they meet
+/// within `angular_tol_rad` of tangent. See [`edges_by_convexity`].
+fn classify_edge<K: GeometryKernel + ?Sized>(
+    kernel: &K,
+    parent: GeometryHandleId,
+    edge: GeometryHandleId,
+    faces: [GeometryHandleId; 2],
+    angular_tol_rad: f64,
+) -> Result<Option<EdgeConvexity>, QueryError> {
+    let p = point_on_edge(kernel, edge)?;
+    let n1 = outward_normal_at(kernel, faces[0], p)?;
+    let n2 = outward_normal_at(kernel, faces[1], p)?;
+    if dot3(n1, n2).clamp(-1.0, 1.0).acos() <= angular_tol_rad {
+        return Ok(None);
+    }
+    let Some(off_bisector) = normalize3([n1[0] - n2[0], n1[1] - n2[1], n1[2] - n2[2]]) else {
+        return Ok(None);
+    };
+    let probe = [0, 1, 2].map(|i| p[i] + CONVEXITY_PROBE_OFFSET_M * off_bisector[i]);
+    let inside = kernel.query(&GeometryQuery::Contains {
+        handle: parent,
+        px: probe[0],
+        py: probe[1],
+        pz: probe[2],
+        tolerance: DEFAULT_CONTAINS_TOLERANCE_M,
+    })?;
+    match inside {
+        Value::Bool(true) => Ok(Some(EdgeConvexity::Concave)),
+        Value::Bool(false) => Ok(Some(EdgeConvexity::Convex)),
+        other => Err(QueryError::QueryFailed(format!(
+            "edges_by_convexity: expected Value::Bool from Contains, got {other:?}"
+        ))),
+    }
+}
+
+/// A point on `edge`: the closest point to the centre of its bounding box.
+fn point_on_edge<K: GeometryKernel + ?Sized>(
+    kernel: &K,
+    edge: GeometryHandleId,
+) -> Result<[f64; 3], QueryError> {
+    let bbox = kernel.query(&GeometryQuery::BoundingBox(edge))?;
+    let mut centre = [0.0; 3];
+    for (c, axis) in centre.iter_mut().zip([b'x', b'y', b'z']) {
+        let (lo, hi) = parse_bbox_axis_extents(&bbox, axis)?;
+        *c = 0.5 * (lo + hi);
+    }
+    let closest = kernel.query(&GeometryQuery::ClosestPointOnShape {
+        handle: edge,
+        px: centre[0],
+        py: centre[1],
+        pz: centre[2],
+    })?;
+    parse_xyz_value(&closest, "ClosestPointOnShape")
+}
+
+fn outward_normal_at<K: GeometryKernel + ?Sized>(
+    kernel: &K,
+    face: GeometryHandleId,
+    p: [f64; 3],
+) -> Result<[f64; 3], QueryError> {
+    let reply = kernel.query(&GeometryQuery::FaceNormalAt {
+        handle: face,
+        px: p[0],
+        py: p[1],
+        pz: p[2],
+    })?;
+    normalize3(parse_xyz_value(&reply, "FaceNormalAt")?).ok_or_else(|| {
+        QueryError::QueryFailed(format!(
+            "FaceNormalAt({face:?}) returned a degenerate (near-zero) normal"
+        ))
+    })
 }

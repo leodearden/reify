@@ -1188,6 +1188,9 @@ fn resolve_leaf<K: GeometryKernel + ?Sized>(
                 kernel, handle, *dir, *tol_rad,
             )
         }
+        LeafQuery::ByConvexity { convexity, tol_rad } => {
+            crate::selector_vocabulary_v2::edges_by_convexity(kernel, handle, *convexity, *tol_rad)
+        }
         LeafQuery::All => match kind {
             SelectorKind::Face => kernel.extract_faces(handle),
             SelectorKind::Edge => kernel.extract_edges(handle),
@@ -1639,6 +1642,7 @@ pub(crate) fn region_query_capability(
         | LeafQuery::ByHeight { .. }
         | LeafQuery::ByParallel { .. }
         | LeafQuery::BoundaryOfFacesByNormal { .. }
+        | LeafQuery::ByConvexity { .. }
         | LeafQuery::ByPerpendicular { .. }
         | LeafQuery::BySurfaceKind(_)
         | LeafQuery::ByCurveKind(_)
@@ -1691,6 +1695,10 @@ pub(crate) fn region_selector_display_name(sv: &reify_ir::value::SelectorValue) 
         LeafQuery::BoundaryOfFacesByNormal { .. } => {
             format!("{kind_str}_bounding_faces_by_normal")
         }
+        LeafQuery::ByConvexity { convexity, .. } => match convexity {
+            reify_ir::value::EdgeConvexity::Convex => "convex_edges".to_string(),
+            reify_ir::value::EdgeConvexity::Concave => "concave_edges".to_string(),
+        },
         LeafQuery::ByPerpendicular { .. } => format!("{kind_str}_perpendicular_to"),
         LeafQuery::BySurfaceKind(_) => format!("{kind_str}_by_surface_kind"),
         LeafQuery::ByCurveKind(_) => format!("{kind_str}_by_curve_kind"),

@@ -458,8 +458,8 @@ impl GeometryHandleRef {
 ///
 /// `Named` / `All` accept any [`SelectorKind`].
 /// `ByNormal` / `ByArea` require [`SelectorKind::Face`].
-/// `ByLength` / `ByHeight` / `ByParallel` / `BoundaryOfFacesByNormal` require
-/// [`SelectorKind::Edge`].
+/// `ByLength` / `ByHeight` / `ByParallel` / `BoundaryOfFacesByNormal` /
+/// `ByConvexity` require [`SelectorKind::Edge`].
 /// `ByRole` requires the kind implied by its [`Role`] (MidSurfaceFace → Face,
 /// MidSurfaceEdge → Edge; any other role accepts any kind).
 #[derive(Clone, Debug, PartialEq)]
@@ -483,6 +483,10 @@ pub enum LeafQuery {
     /// An edge whose ancestor faces all lie in that region is interior to it
     /// and not selected.
     BoundaryOfFacesByNormal { dir: [f64; 3], tol_rad: f64 },
+    /// Select the edges of a solid whose dihedral class is `convexity`
+    /// (task 5202: `convex_edges` / `concave_edges`). Edges whose two faces
+    /// meet within `tol_rad` of tangent belong to neither class.
+    ByConvexity { convexity: EdgeConvexity, tol_rad: f64 },
     /// Select elements carrying a derived-geometry [`Role`] attribute in the
     /// realized body's `TopologyAttributeTable` (task 4536). The motivating
     /// case is `mid_surface(body)` → `ByRole(Role::MidSurfaceFace)`, which
@@ -538,6 +542,27 @@ pub enum LeafQuery {
     SplitByFeature(FeatureId),
 }
 
+/// Dihedral class of an edge between two faces of a solid (task 5202):
+/// convex where the solid's interior angle at the edge is below π, concave
+/// where it is above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeConvexity {
+    Convex,
+    Concave,
+}
+
+impl EdgeConvexity {
+    /// Frozen content-hash byte — an explicit per-variant discriminant, never
+    /// derived from `Debug` or declaration order, so a rename cannot change a
+    /// cached selector's hash (same contract as `Role::content_hash_bytes`).
+    fn content_hash_byte(self) -> u8 {
+        match self {
+            EdgeConvexity::Convex => 0,
+            EdgeConvexity::Concave => 1,
+        }
+    }
+}
+
 impl LeafQuery {
     /// The [`SelectorKind`] this query requires, or `None` if it accepts any kind.
     pub fn required_kind(&self) -> Option<SelectorKind> {
@@ -550,6 +575,7 @@ impl LeafQuery {
             | LeafQuery::ByHeight { .. }
             | LeafQuery::ByParallel { .. }
             | LeafQuery::BoundaryOfFacesByNormal { .. }
+            | LeafQuery::ByConvexity { .. }
             | LeafQuery::ByCurveKind(_) => Some(SelectorKind::Edge),
             // Attribute-role leaf (task 4536): the role implies the kind so
             // K1 kind-closure rejects e.g. an Edge selector carrying a
@@ -922,6 +948,14 @@ impl SelectorValue {
                     buf[9..17].copy_from_slice(&nan_bits(dir[1]).to_le_bytes());
                     buf[17..25].copy_from_slice(&nan_bits(dir[2]).to_le_bytes());
                     buf[25..33].copy_from_slice(&nan_bits(*tol_rad).to_le_bytes());
+                    ContentHash::of(&buf)
+                }
+                // Task 5202: fresh tag byte 16. FROZEN — never renumber.
+                LeafQuery::ByConvexity { convexity, tol_rad } => {
+                    let mut buf = [0u8; 10]; // 1 + 1 + 8
+                    buf[0] = 16;
+                    buf[1] = convexity.content_hash_byte();
+                    buf[2..10].copy_from_slice(&nan_bits(*tol_rad).to_le_bytes());
                     ContentHash::of(&buf)
                 }
             }
