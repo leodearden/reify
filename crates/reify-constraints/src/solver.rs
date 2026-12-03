@@ -2969,11 +2969,22 @@ mod tests {
 
     use crate::test_support::{
         CountingDispatch, as_constraints, cmp_ref_lit, fea_binding_problem,
-        joint_drive_dependent_cell_fixture, real_auto_param, real_lit, real_ref, scalar,
-        trial_model,
+        joint_drive_dependent_cell_fixture, real_auto_param, real_lit, real_ref, trial_model,
     };
 
     // ---- shared solver test helpers ----
+
+    /// Returns a `Value::Scalar` with the given `si_value` and `DimensionVector::LENGTH`.
+    /// `solutions_agree_*` and `build_perturbation_anchors_*` tests use `Type::length()`, so a
+    /// fixed-dimension helper avoids repeating the dimension on every call site.
+    fn scalar(v: f64) -> reify_ir::Value {
+        use reify_core::DimensionVector;
+        use reify_ir::Value;
+        Value::Scalar {
+            si_value: v,
+            dimension: DimensionVector::LENGTH,
+        }
+    }
 
     /// Returns a canonical single-param tuple: (`ValueCellId::new("Part","x")`, one-element
     /// `Vec<AutoParam>` with `Type::length()`, bounds `(0.0, 1.0)`, `free: false`).

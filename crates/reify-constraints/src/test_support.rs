@@ -25,19 +25,6 @@ pub(crate) fn trial_model<'a>(
     }
 }
 
-/// Returns a `Value::Scalar` with the given `si_value` and `DimensionVector::LENGTH`.
-/// `solutions_agree_*` and `build_perturbation_anchors_*` tests use `Type::length()`, so a
-/// fixed-dimension helper avoids repeating the dimension on every call site.
-#[cfg(test)]
-pub(crate) fn scalar(v: f64) -> reify_ir::Value {
-    use reify_core::DimensionVector;
-    use reify_ir::Value;
-    Value::Scalar {
-        si_value: v,
-        dimension: DimensionVector::LENGTH,
-    }
-}
-
 /// Dimensionless (`Real`) auto param with `bounds: None` — the production
 /// shape, where `effective_bounds` degrades to `(-1e6, 1e6)`.
 #[cfg(test)]
@@ -192,9 +179,9 @@ pub(crate) fn joint_drive_dependent_cell_fixture() -> (
     (auto_params, constraints, base, dependent_cells, objective)
 }
 
-// ---- ComputeDispatch hook tests (step-5 RED / step-6 GREEN, task #4880) ----
+// ---- ComputeDispatch hook fixture (task #4880) ----
 //
-// Hand-builds a single-param FEA-shaped problem: `stress(t) < LIMIT` where `stress`
+// `fea_binding_problem` hand-builds a single-param FEA-shaped problem: `stress(t) < LIMIT` where `stress`
 // is an `@optimized("test::stress")` stub whose body reduces to `Undef` (mirroring
 // what `solve_elastic_static` does with no dispatcher attached), plus `minimize t`.
 // A `CountingDispatch` mock resolves `"test::stress"` to `K / t`
