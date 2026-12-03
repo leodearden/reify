@@ -113,6 +113,18 @@ fn a_free_edge_whose_single_ancestor_faces_up_is_included() {
 }
 
 #[test]
+fn an_out_of_range_tolerance_names_the_selector_the_user_wrote() {
+    let (mut kernel, _) = solid_with_topology(&BOX_FACE_NORMALS, &BOX_EDGE_ANCESTORS);
+    for (dir, name) in [(UP, "top_edges"), ([0.0, 0.0, -1.0], "bottom_edges")] {
+        let got = edges_bounding_faces_by_normal(&mut kernel, PARENT, dir, 4.0);
+        assert!(
+            matches!(&got, Err(QueryError::QueryFailed(msg)) if msg.starts_with(name)),
+            "{name}: got {got:?}"
+        );
+    }
+}
+
+#[test]
 fn an_extract_edges_error_propagates() {
     let (kernel, _) = solid_with_topology(&BOX_FACE_NORMALS, &[]);
     let mut kernel = kernel.with_extract_edges_error(PARENT, QueryError::InvalidHandle(PARENT));
@@ -160,3 +172,4 @@ fn convexity_of_a_solid_without_edges_is_empty() {
         .expect("an edgeless solid resolves");
     assert!(got.is_empty());
 }
+

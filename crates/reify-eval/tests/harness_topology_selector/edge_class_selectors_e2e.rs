@@ -193,6 +193,47 @@ fn tray_pocket_edges_are_concave_and_its_inner_rim_is_convex() {
     assert_eq!(inner_rim, 4, "the inner rim loop at z = +15 mm is convex");
 }
 
+/// The 50×30×10 mm box with a 5° draft cut across the +X half of its top: a
+/// cutter whose underside runs through the top's centre line, tilted 5° about Y.
+/// The result is convex, so all of its 15 edges are, the crease at x = 0 between
+/// the flat and drafted halves of the top only 5° from tangent.
+fn box_with_drafted_top(kernel: &OcctKernelHandle) -> GeometryHandleId {
+    let b = plain_box(kernel);
+    let cutter = make(kernel, box_op(100.0, 100.0, 20.0));
+    let raised = make(kernel, GeometryOp::Translate { target: cutter, dx: 0.0, dy: 0.0, dz: 15.0 * MM });
+    let tilted = make(
+        kernel,
+        GeometryOp::RotateAround {
+            target: raised,
+            point: [0.0, 0.0, 5.0 * MM],
+            axis: [0.0, 1.0, 0.0],
+            angle_rad: 5.0 * ONE_DEG,
+        },
+    );
+    make(kernel, GeometryOp::Difference { left: b, right: tilted })
+}
+
+/// A shallow convex edge leaves the probe least room off the faces, and a probe
+/// read as on the boundary counts as inside: the crease must still read convex.
+#[test]
+fn a_five_degree_crease_on_a_boolean_result_is_convex() {
+    if skip_without_occt("a_five_degree_crease_on_a_boolean_result_is_convex") {
+        return;
+    }
+    let mut kernel = OcctKernelHandle::spawn();
+    let drafted = box_with_drafted_top(&kernel);
+
+    assert!(resolve_edges(&mut kernel, drafted, by_convexity(EdgeConvexity::Concave)).is_empty());
+    let convex = resolve_edges(&mut kernel, drafted, by_convexity(EdgeConvexity::Convex));
+    assert_eq!(convex.len(), 15, "every edge of the convex drafted box");
+    let crease = convex
+        .iter()
+        .map(|&e| bbox(&kernel, e))
+        .filter(|&b| flat_at(b, 5.0) && near(b[0], 0.0) && near(b[3], 0.0))
+        .count();
+    assert_eq!(crease, 1, "the 5° crease at x = 0, z = +5 mm is convex");
+}
+
 #[test]
 fn cylinder_rims_are_convex_and_its_seam_is_neither() {
     if skip_without_occt("cylinder_rims_are_convex_and_its_seam_is_neither") {
@@ -218,4 +259,31 @@ fn a_fully_filleted_box_has_no_convex_or_concave_edges() {
     let rounded = make(&kernel, GeometryOp::Fillet { target: b, edges, radius: Value::Real(1.0 * MM) });
     assert!(resolve_edges(&mut kernel, rounded, by_convexity(EdgeConvexity::Convex)).is_empty());
     assert!(resolve_edges(&mut kernel, rounded, by_convexity(EdgeConvexity::Concave)).is_empty());
+}
+
+/// Filleting a box's 4 vertical edges leaves top and bottom loops of 4 lines
+/// and 4 arcs, all convex, and the tangent seams of the round faces in neither
+/// class: the probe still classifies a fillet result.
+#[test]
+fn a_box_with_rounded_corners_keeps_its_two_loops_convex() {
+    if skip_without_occt("a_box_with_rounded_corners_keeps_its_two_loops_convex") {
+        return;
+    }
+    let mut kernel = OcctKernelHandle::spawn();
+    let b = plain_box(&kernel);
+    let vertical = resolve_edges(
+        &mut kernel,
+        b,
+        LeafQuery::ByParallel { axis: [0.0, 0.0, 1.0], tol_rad: ONE_DEG },
+    );
+    assert_eq!(vertical.len(), 4, "a box has 4 vertical edges");
+    let rounded = make(
+        &kernel,
+        GeometryOp::Fillet { target: b, edges: vertical, radius: Value::Real(2.0 * MM) },
+    );
+    assert!(resolve_edges(&mut kernel, rounded, by_convexity(EdgeConvexity::Concave)).is_empty());
+    let convex = resolve_edges(&mut kernel, rounded, by_convexity(EdgeConvexity::Convex));
+    assert_eq!(convex.len(), 16, "8 edges round the top face and 8 round the bottom");
+    assert_eq!(count_flat_at(&kernel, &convex, 5.0), 8, "the top loop at z = +5 mm");
+    assert_eq!(count_flat_at(&kernel, &convex, -5.0), 8, "the bottom loop at z = −5 mm");
 }
