@@ -5350,14 +5350,28 @@ pub enum DiagnosticCode {
     /// diagnostic's `candidates` list that structure's Geometry-typed members.
     ///
     /// Canonical message: `"<op>() argument <n> must be a geometry
-    /// expression, found <Type>"`; the sweep family names the slot role,
+    /// expression, found <Type>"`; a role-labelled slot names its role,
     /// `"<op>() <role> (argument <n>) must be a geometry expression, found
-    /// <Type>"`. The untyped form, without the `, found <Type>` suffix, is for
-    /// an operand whose type is not statically known and that did not lower
-    /// as geometry; a `Geometry`-typed operand never draws it.
+    /// <Type>"`. An operand whose type is not statically known is
+    /// `GeometryOperandUntyped` instead.
     ///
     /// Severity: Error.
     GeometryOperandNotGeometry,
+    /// Origin: `crates/reify-compiler/src/geometry_operand.rs` (task #5425,
+    /// PRD `docs/prds/v0_6/uniform-member-access.md` §5 C2), rendered for
+    /// both geometry-position consumers, like `GeometryOperandNotGeometry`.
+    ///
+    /// Emitted at COMPILE time when an operand in a geometry position has no
+    /// static type verdict (an unknown callee, a poisoned type, a path the
+    /// member resolver cannot type), did not lower as geometry, and no other
+    /// reporter said why. Distinct from `GeometryOperandNotGeometry`: no type
+    /// was found, so none is named; a `Geometry`-typed operand never draws it.
+    ///
+    /// Canonical message: `"<op>() argument <n> must be a geometry
+    /// expression"`; a role-labelled slot names its role, as above.
+    ///
+    /// Severity: Error.
+    GeometryOperandUntyped,
     /// Origin: `crates/reify-compiler/src/geometry_operand.rs` (task #5425,
     /// PRD `docs/prds/v0_6/uniform-member-access.md` §5 C2).
     ///

@@ -559,15 +559,21 @@ fn nested_sub_member_as_slot_operand_is_unsupported() {
 // enclosing consumer must not add a "not a geometry expression" rejection: the
 // operand is Geometry, and the real defect is reported elsewhere.
 
-/// No Error carries `GeometryOperandNotGeometry`, typed or untyped. (The
+/// No Error rejects an operand as not geometry, typed
+/// (`GeometryOperandNotGeometry`) or untyped (`GeometryOperandUntyped`). (The
 /// code-less [`assert_no_generic_sentence`] cannot see a coded rejection.)
 #[track_caller]
 fn assert_no_not_geometry_rejection(module: &CompiledModule) {
-    assert!(
-        errors_with_code(module, DiagnosticCode::GeometryOperandNotGeometry).is_empty(),
-        "no operand here is non-Geometry, got: {:?}",
-        messages(module)
-    );
+    for code in [
+        DiagnosticCode::GeometryOperandNotGeometry,
+        DiagnosticCode::GeometryOperandUntyped,
+    ] {
+        assert!(
+            errors_with_code(module, code).is_empty(),
+            "no operand here is non-Geometry, got {code:?} in: {:?}",
+            messages(module)
+        );
+    }
 }
 
 #[track_caller]

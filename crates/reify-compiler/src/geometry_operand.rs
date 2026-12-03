@@ -363,32 +363,24 @@ pub(crate) fn not_geometry_diagnostic(
     found: &Type,
     scope: &CompilationScope,
 ) -> Diagnostic {
-    not_geometry(
-        slot,
-        &format!(", found {found}"),
-        geometry_member_names(found, scope),
-    )
+    not_a_geometry_expression(slot, &format!(", found {found}"))
+        .with_candidates(geometry_member_names(found, scope))
+        .with_code(DiagnosticCode::GeometryOperandNotGeometry)
 }
 
 /// An operand that did not lower as geometry and whose type is not
-/// statically known (the legacy untyped form). When a consumer may report a
-/// failed lowering this way: [`GeometryOperand::has_no_static_verdict`].
+/// statically known. When a consumer may report a failed lowering this way:
+/// [`GeometryOperand::has_no_static_verdict`].
 pub(crate) fn untyped_not_geometry_diagnostic(slot: &GeometrySlot<'_>) -> Diagnostic {
-    not_geometry(slot, "", Vec::new())
+    not_a_geometry_expression(slot, "").with_code(DiagnosticCode::GeometryOperandUntyped)
 }
 
-fn not_geometry(
-    slot: &GeometrySlot<'_>,
-    found_suffix: &str,
-    candidates: Vec<String>,
-) -> Diagnostic {
+fn not_a_geometry_expression(slot: &GeometrySlot<'_>, found_suffix: &str) -> Diagnostic {
     Diagnostic::error(format!(
         "{} must be a geometry expression{found_suffix}",
         slot.describe()
     ))
     .with_label(DiagnosticLabel::new(slot.span, "not a geometry expression"))
-    .with_candidates(candidates)
-    .with_code(DiagnosticCode::GeometryOperandNotGeometry)
 }
 
 /// A Geometry-typed operand with no geometry-position lowering yet.
@@ -525,7 +517,7 @@ mod tests {
         InlineOps,
         /// An Error carrying this code.
         Coded(DiagnosticCode),
-        /// The untyped `GeometryOperandNotGeometry` form (no `found` type).
+        /// The untyped rejection, `GeometryOperandUntyped`.
         LegacyGeneric,
         /// An Error from a reporter that predates codes, by message fragment.
         LegacyReporter(&'static str),
@@ -734,10 +726,9 @@ structure def Test {{
 
         // Never mislabelled: only an operand with no static verdict may be
         // rejected without a type, so no other class may draw that form.
-        let untyped_rejection = errors.iter().any(|d| {
-            d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
-                && !d.message.contains(", found ")
-        });
+        let untyped_rejection = errors
+            .iter()
+            .any(|d| d.code == Some(DiagnosticCode::GeometryOperandUntyped));
         if untyped_rejection && class != GeometryOperandClass::Legacy {
             return Err(at(format!(
                 "untyped not-geometry rejection; errors {:?}",
@@ -753,10 +744,9 @@ structure def Test {{
                     && matches!(consumer_operand, Some(GeomRef::Step(i)) if *i + 1 < ops.len())
             }
             Expected::Coded(code) => errors.iter().any(|d| d.code == Some(*code)),
-            Expected::LegacyGeneric => errors.iter().any(|d| {
-                d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
-                    && !d.message.contains(", found ")
-            }),
+            Expected::LegacyGeneric => errors
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::GeometryOperandUntyped)),
             Expected::LegacyReporter(fragment) => {
                 errors.iter().any(|d| d.message.contains(fragment))
             }
