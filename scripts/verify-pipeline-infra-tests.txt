@@ -1213,6 +1213,9 @@ scripts/reify_verify/journal.py    tests/infra/test_verify_*.sh
 scripts/reify_verify/journal.py    tests/infra/test_verify_policy.sh
 scripts/reify_verify/confirm.py    tests/infra/test_verify_*.sh
 scripts/reify_verify/confirm.py    tests/infra/test_verify_policy.sh
+# B5's semaphore half (test_verify_policy.py's TestSemaphoreExemption) pins the lib's role contract
+# and its explicit --admission-exempt override, so an edit to the lib selects the policy wrapper too.
+scripts/lib_test_semaphore.sh    tests/infra/test_verify_policy.sh
 # Task 10341: the PRD-gate substrate guard is sourced by two wrappers and tested directly by a third.
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_substrate_guard.sh
 scripts/prd-gate-substrate-guard.sh    tests/infra/test_prd_gate_corpus.sh
