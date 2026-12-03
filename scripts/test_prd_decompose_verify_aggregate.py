@@ -197,18 +197,20 @@ class TestAggregateDroppedLeaves(unittest.TestCase):
         self.assertEqual(verdict["disposition"], "BLOCKS")
         self.assertIn(" (2 leaf(ves) dropped by pipeline errors)", verdict["summary"])
 
-    def test_a_short_leaf_results_names_the_gap(self):
+    def test_a_short_leaf_results_names_the_gap_and_counts_every_leaf_in_it(self):
         cases = (
             ("no null", [_synthesized("l0"), _synthesized("l1"), _synthesized("l2")],
-             ["<dropped-leaf:contract-violation:2>"]),
+             ["<dropped-leaf:contract-violation:2>"], 2),
             ("a null at 0", [None, _synthesized("l1"), _synthesized("l2")],
-             ["<dropped-leaf:0:l0>", "<dropped-leaf:contract-violation:2>"]),
+             ["<dropped-leaf:0:l0>", "<dropped-leaf:contract-violation:2>"], 3),
         )
-        for name, leaf_results, expected in cases:
+        for name, leaf_results, expected, dropped in cases:
             with self.subTest(case=name):
-                rc, blocking = self._blocking(_FIVE, leaf_results)
+                rc, verdict = _aggregate(_batch(_FIVE, leaf_results))
                 self.assertEqual(rc, 1)
-                self.assertEqual(blocking, expected)
+                self.assertEqual(verdict["blocking"], expected)
+                self.assertIn(f" ({dropped} leaf(ves) dropped by pipeline errors)",
+                              verdict["summary"])
 
     def test_blocking_lists_dropped_leaves_then_blocking_rows(self):
         leaf_results = [

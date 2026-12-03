@@ -911,11 +911,16 @@ def _labels_with(rows: Tuple[LeafDispositionRow, ...],
     return tuple(row.label for row in rows if row.disposition is disposition)
 
 
-def _summary(verdict: WorkflowVerdict, dropped: int) -> str:
-    """The one-line summary.  Even a PASS states how many leaves were probed."""
+def _summary(verdict: WorkflowVerdict) -> str:
+    """The one-line summary.  Even a PASS states how many leaves were probed.
+
+    Every leaf with no row was dropped, whether at its own index or past the
+    end of a short leaf_results.
+    """
     if verdict.leaves_total == 0:
         return "No leaves to verify."
     if verdict.disposition is BatchDisposition.BLOCKS:
+        dropped = verdict.leaves_total - len(verdict.leaf_dispositions)
         return (f"γ BLOCKS — {len(verdict.blocking)} premise(s)/leaf(ves) failed or dropped"
                 + (f" ({dropped} leaf(ves) dropped by pipeline errors)" if dropped > 0 else ""))
     if verdict.disposition is BatchDisposition.INCOMPLETE:
@@ -967,7 +972,7 @@ def aggregate(batch: AggregateInput) -> WorkflowVerdict:
         malformed_records=malformed_records,
         fixture_absent_records=fixture_absent_records,
     )
-    return dataclasses.replace(counted, summary=_summary(counted, len(dropped)))
+    return dataclasses.replace(counted, summary=_summary(counted))
 
 
 # ---------------------------------------------------------------------------
