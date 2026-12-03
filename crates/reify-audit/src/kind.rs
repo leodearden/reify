@@ -689,17 +689,8 @@ impl Kind {
             | Kind::PLineCite(_)
             | Kind::POldCoreHold(_) => PREFIXED,
             Kind::PDsSentinel => PREFIXED_LINE,
-            Kind::PTodo(kind) => match kind {
-                PtodoKind::Untracked
-                | PtodoKind::MalformedCite
-                | PtodoKind::PhantomTracking
-                | PtodoKind::BareIgnore
-                | PtodoKind::Orphaned
-                | PtodoKind::ParkedOnAnchor
-                | PtodoKind::UnknownId
-                | PtodoKind::GAllowOrphaned
-                | PtodoKind::GAllowUnknownId => PREFIXED_LINE,
-                PtodoKind::TaskCitesDeletedPath | PtodoKind::TaskCitesRenamedPath => PREFIXED,
+            Kind::PTodo(_) => Layout::Prefixed {
+                line: matches!(self.locus(), Locus::Line),
             },
         }
     }
