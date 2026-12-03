@@ -2326,5 +2326,50 @@ class TestMjsTopLevelArgs(unittest.TestCase, _MjsScenarioMixin):
         self.assertEqual(stringified_phases, [])
 
 
+# ---------------------------------------------------------------------------
+# B12 (PRD §6): normalizeLeaves through the public seam (task #4960)
+# ---------------------------------------------------------------------------
+
+class TestMjsLeafFanOut(unittest.TestCase, _MjsScenarioMixin):
+    """Workflow args have been observed arriving JSON-stringified.  A leaf
+    array must still fan out to one Enumerator call per leaf, not collapse into
+    one mega-leaf; only a string that is no JSON at all is one leaf, and that
+    degradation is logged.  (Undefined and blank args are refused before any
+    agent runs: TestMjsTopLevelArgs.)"""
+
+    _THREE_LEAVES = '[{ signal: "fan leaf 0" }, { signal: "fan leaf 1" }, { signal: "fan leaf 2" }]'
+
+    def _enumerate_calls(self, args_js):
+        calls = self._run_scenario_agent_calls(args_js, self.VERIFIED_RESPONSES)
+        return len(_role_prompts(calls, "enumerate"))
+
+    def _log(self, args_js):
+        return " ".join(self._run_scenario_logs(args_js, self.VERIFIED_RESPONSES))
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_a_stringified_leaf_array_fans_out_per_leaf(self):
+        args_js = f"JSON.stringify({self._THREE_LEAVES})"
+        self.assertEqual(self._enumerate_calls(args_js), 3)
+        self.assertNotIn("mega-leaf", self._log(args_js))
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_a_leaf_array_fans_out_per_leaf(self):
+        self.assertEqual(self._enumerate_calls(self._THREE_LEAVES), 3)
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_one_leaf_object_is_one_leaf(self):
+        args_js = '{ signal: "solo fan leaf" }'
+        self.assertEqual(self._enumerate_calls(args_js), 1)
+        self.assertNotIn("mega-leaf", self._log(args_js))
+
+    @unittest.skipUnless(_NODE_ON_PATH, "node not on PATH; skip .mjs scenario test")
+    def test_a_non_json_string_is_one_mega_leaf_and_says_so(self):
+        args_js = json.dumps("not valid json {[")
+        self.assertEqual(self._enumerate_calls(args_js), 1)
+        log = self._log(args_js)
+        self.assertIn("mega-leaf", log)
+        self.assertIn("fan-out is DEGRADED", log)
+
+
 if __name__ == "__main__":
     unittest.main()
