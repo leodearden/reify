@@ -9131,7 +9131,7 @@ impl TopologySelectorHelper {
     /// arg-shape resolution runs — non-matching arities fall through to
     /// `None` so the cell stays at the `Value::Undef` left by `eval_expr`.
     fn expected_arity(self) -> std::ops::RangeInclusive<usize> {
-        let exact = match self {
+        match self {
             TopologySelectorHelper::ClosestPoint
             | TopologySelectorHelper::IsOn
             | TopologySelectorHelper::AngleBetweenSurfaces
@@ -9151,8 +9151,7 @@ impl TopologySelectorHelper {
             | TopologySelectorHelper::Distance
             | TopologySelectorHelper::Intersects
             | TopologySelectorHelper::Split
-            // task 4119 δ: difference is binary; Union/Intersect are variadic
-            // (≥ 2) and answered before this match.
+            // task 4119 δ: difference is binary.
             | TopologySelectorHelper::Difference
             // task 4119 δ: Named-leaf ctors are arity 2 (geometry, name).
             | TopologySelectorHelper::Face
@@ -9165,35 +9164,33 @@ impl TopologySelectorHelper {
             | TopologySelectorHelper::EdgesByCurveKind
             // task 4831 (P3β): provenance leaf ctors are arity 2 (solid, f).
             | TopologySelectorHelper::CreatedByFeature
-            | TopologySelectorHelper::SplitByFeature => 2,
+            | TopologySelectorHelper::SplitByFeature => 2..=2,
             TopologySelectorHelper::Edges
             | TopologySelectorHelper::Faces
             | TopologySelectorHelper::MidSurface
             | TopologySelectorHelper::Length
             | TopologySelectorHelper::Perimeter
             // task 4368: All-leaf vertex ctor is arity 1 (geometry).
-            | TopologySelectorHelper::Vertices => 1,
+            | TopologySelectorHelper::Vertices => 1..=1,
             TopologySelectorHelper::FacesByNormal
             | TopologySelectorHelper::EdgesParallelTo
             | TopologySelectorHelper::EdgesAtHeight
             | TopologySelectorHelper::GeoEquiv
             // task 3523: perpendicular selectors share the (solid, dir, tol) shape.
             | TopologySelectorHelper::FacesPerpendicularTo
-            | TopologySelectorHelper::EdgesPerpendicularTo => 3,
+            | TopologySelectorHelper::EdgesPerpendicularTo => 3..=3,
             // task 3523: extremal selectors are arity 4 (solid, axis, sense, tol).
             TopologySelectorHelper::ExtremalByBbox
-            | TopologySelectorHelper::ExtremalByCentroid => 4,
-            TopologySelectorHelper::Union | TopologySelectorHelper::Intersect => {
-                return 2..=usize::MAX;
-            }
+            | TopologySelectorHelper::ExtremalByCentroid => 4..=4,
+            // task 4119 δ: union/intersect are variadic (≥ 2).
+            TopologySelectorHelper::Union | TopologySelectorHelper::Intersect => 2..=usize::MAX,
             // task 5202: edge-class sugar takes the solid and an optional tol.
             TopologySelectorHelper::TopEdges
             | TopologySelectorHelper::BottomEdges
             | TopologySelectorHelper::VerticalEdges
             | TopologySelectorHelper::ConcaveEdges
-            | TopologySelectorHelper::ConvexEdges => return 1..=2,
-        };
-        exact..=exact
+            | TopologySelectorHelper::ConvexEdges => 1..=2,
+        }
     }
 }
 
