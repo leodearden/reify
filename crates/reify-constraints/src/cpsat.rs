@@ -1642,16 +1642,40 @@ mod cpsat_test_fixtures {
         }
     }
 
-    /// An `Int` auto over the INCLUSIVE bound pair `[lo, hi]` —
-    /// `build_variable_domain` enumerates `lo..=hi`, so the domain has
+    /// `Int` autos `S.<member>`, each over the INCLUSIVE range `[lo, hi]` stated
+    /// the way a model states one — `member >= lo` and `member <= hi` — after
+    /// `constraints`, so the fixture's own constraint ids are unchanged.
+    /// `build_variable_domain` enumerates `lo..=hi`, so each domain has
     /// `hi - lo + 1` values.
-    pub(super) fn int_auto(member: &str, lo: i64, hi: i64) -> AutoParam {
-        AutoParam {
-            id: ValueCellId::new("S", member),
-            param_type: Type::Int,
-            bounds: Some((lo as f64, hi as f64)),
-            free: true,
+    pub(super) fn int_ranges(
+        ranges: &[(&str, i64, i64)],
+        mut constraints: Vec<(ConstraintNodeId, CompiledExpr)>,
+    ) -> (Vec<AutoParam>, Vec<(ConstraintNodeId, CompiledExpr)>) {
+        let mut autos = Vec::with_capacity(ranges.len());
+        for &(member, lo, hi) in ranges {
+            autos.push(unbounded_int_auto(member));
+            for (op, bound) in [(reify_ir::BinOp::Ge, lo), (reify_ir::BinOp::Le, hi)] {
+                let row = CompiledExpr::binop(
+                    op,
+                    iref(member),
+                    CompiledExpr::literal(Value::Int(bound), Type::Int),
+                    Type::Bool,
+                );
+                let id = ConstraintNodeId::new("S", constraints.len() as u32);
+                constraints.push((id, row));
+            }
         }
+        (autos, constraints)
+    }
+
+    /// [`problem`] over the `Int` autos of [`int_ranges`].
+    pub(super) fn int_problem(
+        ranges: &[(&str, i64, i64)],
+        constraints: Vec<(ConstraintNodeId, CompiledExpr)>,
+        dependent_cells: Vec<(ValueCellId, CompiledExpr)>,
+    ) -> ResolutionProblem {
+        let (auto_params, constraints) = int_ranges(ranges, constraints);
+        problem(auto_params, constraints, dependent_cells)
     }
 
     pub(super) fn bref(member: &str) -> CompiledExpr {
@@ -1767,7 +1791,7 @@ mod cpsat_test_fixtures {
     /// ("integer auto param … has no bounds; cannot enumerate domain"), and so
     /// the only way to reach the not-enumerable channel from a unit test.
     ///
-    /// Distinct from [`int_auto`] deliberately: the rejection is the subject
+    /// Distinct from [`int_ranges`] deliberately: the rejection is the subject
     /// under test, not an accident of a mis-built fixture, and a reader seeing
     /// this name at the call site knows which of `domain_spec`'s four `Err`
     /// arms is being exercised.
@@ -2075,8 +2099,8 @@ mod dependent_cell_forward_check_tests {
     #[test]
     fn an_int_domain_dependent_cell_prunes_across_multiple_abandoned_branches() {
         let build = |target: i64| {
-            problem(
-                vec![int_auto("n", 0, 5)],
+            int_problem(
+                &[("n", 0, 5)],
                 vec![(ConstraintNodeId::new("S", 0), eq_int(iref("f"), target))],
                 vec![(ValueCellId::new("S", "f"), mul_int(iref("n"), 2))],
             )
@@ -2140,8 +2164,8 @@ mod dependent_cell_forward_check_tests {
     /// reason: on two values a lagged read can coincide with the correct one.
     #[test]
     fn chained_dependent_cells_are_folded_in_stored_order_within_one_trial() {
-        let p = problem(
-            vec![int_auto("n", 0, 5)],
+        let p = int_problem(
+            &[("n", 0, 5)],
             vec![
                 (ConstraintNodeId::new("S", 0), eq_int(iref("g"), 7)),
                 (ConstraintNodeId::new("S", 1), eq_int(iref("f"), 6)),
@@ -2358,8 +2382,8 @@ mod dependent_cell_forward_check_tests {
     /// `Undef` there and cannot prune.
     #[test]
     fn a_deeper_cell_left_over_from_an_abandoned_branch_is_never_observed_at_a_shallower_depth() {
-        let p = problem(
-            vec![int_auto("n", 0, 3), int_auto("m", 0, 3)],
+        let p = int_problem(
+            &[("n", 0, 3), ("m", 0, 3)],
             vec![(ConstraintNodeId::new("S", 0), eq_int(iref("g"), 5))],
             vec![(ValueCellId::new("S", "g"), sum_int(iref("n"), iref("m")))],
         );
@@ -2387,8 +2411,8 @@ mod dependent_cell_forward_check_tests {
     /// `m` would come back with `n = 2`.
     #[test]
     fn a_cell_exact_since_a_shallower_depth_feeds_a_deeper_cell_in_the_same_chain() {
-        let p = problem(
-            vec![int_auto("n", 0, 5), int_auto("m", 0, 5)],
+        let p = int_problem(
+            &[("n", 0, 5), ("m", 0, 5)],
             vec![
                 (ConstraintNodeId::new("S", 0), eq_int(iref("g"), 7)),
                 (ConstraintNodeId::new("S", 1), eq_int(iref("f"), 4)),
@@ -2422,8 +2446,8 @@ mod dependent_cell_forward_check_tests {
     /// `n`'s depth alone, lets a stale `x` decide every leaf.
     #[test]
     fn cells_a_stored_order_pass_leaves_stale_are_re_derived_at_every_depth() {
-        let p = problem(
-            vec![int_auto("n", 0, 3), int_auto("m", 0, 1)],
+        let p = int_problem(
+            &[("n", 0, 3), ("m", 0, 1)],
             vec![(
                 ConstraintNodeId::new("S", 0),
                 eq_int(sum_int(iref("x"), iref("m")), 7),
@@ -2459,8 +2483,8 @@ mod dependent_cell_forward_check_tests {
     /// would end on the first's `d = 2n` and come back with `(2, 0)` alone.
     #[test]
     fn every_occurrence_of_a_duplicated_cell_is_re_derived_so_the_last_still_wins() {
-        let p = problem(
-            vec![int_auto("n", 0, 3), int_auto("m", 0, 1)],
+        let p = int_problem(
+            &[("n", 0, 3), ("m", 0, 1)],
             vec![(
                 ConstraintNodeId::new("S", 0),
                 eq_int(sum_int(iref("d"), iref("m")), 4),
@@ -2851,8 +2875,8 @@ mod solve_all_enumeration_tests {
     /// values a lagged read can coincide with the correct one.
     #[test]
     fn chained_dependent_cells_are_folded_in_stored_order_during_enumeration() {
-        let p = problem(
-            vec![int_auto("n", 0, 5)],
+        let p = int_problem(
+            &[("n", 0, 5)],
             vec![
                 (ConstraintNodeId::new("S", 0), eq_int(iref("g"), 7)),
                 (ConstraintNodeId::new("S", 1), eq_int(iref("f"), 6)),
@@ -2950,7 +2974,7 @@ mod solve_all_enumeration_tests {
     // to would be quietly deleted the first time CI got slow.
     // -----------------------------------------------------------------------
 
-    /// A budget far below the 6 nodes an unconstrained `int_auto("n", 0, 5)`
+    /// A budget far below the 6 nodes an otherwise unconstrained `n ∈ [0, 5]`
     /// visits, so truncation is unmistakable rather than marginal.
     const TRUNCATING_BUDGET: usize = 3;
 
@@ -2962,14 +2986,16 @@ mod solve_all_enumeration_tests {
     /// provably inert rather than accidentally slack.
     const INERT_BUDGET: usize = 1_000;
 
-    /// Six models and six nodes: `n ∈ 0..=5` with nothing constraining it.
+    /// Six models and six nodes: `n ∈ 0..=5` with nothing constraining it but
+    /// its own range rows.
     ///
-    /// Deliberately constraint-FREE so the node count and the model count
+    /// Deliberately free of any constraint that can prune (the range rows hold
+    /// at every point of the domain), so the node count and the model count
     /// coincide. That makes "how many solutions came back" a direct readout of
     /// "how many nodes the search was allowed", with no pruning in between to
     /// muddy which of the two the budget actually bounded.
     fn six_unconstrained_ints() -> ResolutionProblem {
-        problem(vec![int_auto("n", 0, 5)], Vec::new(), Vec::new())
+        int_problem(&[("n", 0, 5)], Vec::new(), Vec::new())
     }
 
     /// One model, and it is the LAST node the search reaches: `n ∈ 0..=5` with
@@ -2980,8 +3006,8 @@ mod solve_all_enumeration_tests {
     /// same EMPTY solution set a contradiction does — and only `complete` tells
     /// the two apart.
     fn only_solution_is_the_last_node() -> ResolutionProblem {
-        problem(
-            vec![int_auto("n", 0, 5)],
+        int_problem(
+            &[("n", 0, 5)],
             vec![(ConstraintNodeId::new("S", 0), eq_int(iref("n"), 5))],
             Vec::new(),
         )
@@ -3380,8 +3406,8 @@ mod unique_honesty_tests {
     /// guaranteed to bite after the model is collected rather than before.
     #[test]
     fn a_model_found_before_the_budget_bit_is_not_reported_as_unique() {
-        let p = problem(
-            vec![int_auto("n", 0, 5)],
+        let p = int_problem(
+            &[("n", 0, 5)],
             vec![(ConstraintNodeId::new("S", 0), eq_int(iref("n"), 0))],
             Vec::new(),
         );
@@ -3963,11 +3989,8 @@ mod solve_ranked_override_tests {
     /// carrier truncation is genuinely exercised, and cheap enough (20 nodes)
     /// that the node budget is nowhere near binding.
     fn twenty_ints(sense: ObjectiveSense) -> ResolutionProblem {
-        problem_with_objective(
-            vec![int_auto("n", 0, 19)],
-            Vec::new(),
-            ObjectiveSet::single(sense, iref("n")),
-        )
+        let (autos, constraints) = int_ranges(&[("n", 0, 19)], Vec::new());
+        problem_with_objective(autos, constraints, ObjectiveSet::single(sense, iref("n")))
     }
 
     /// The `S.n` of one candidate.

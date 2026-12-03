@@ -3011,7 +3011,7 @@ mod tests {
     }
 
     /// Returns a canonical single-param tuple: (`ValueCellId::new("Part","x")`, one-element
-    /// `Vec<AutoParam>` with `Type::length()`, bounds `(0.0, 1.0)`, `free: false`).
+    /// `Vec<AutoParam>` with `Type::length()`, `free: false`).
     /// Used by `solutions_agree_*` and `build_perturbation_anchors_*` tests that work with one parameter.
     fn test_param() -> (reify_core::ValueCellId, Vec<reify_ir::AutoParam>) {
         use reify_core::{Type, ValueCellId};
@@ -3020,21 +3020,51 @@ mod tests {
         let params = vec![AutoParam {
             id: id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.0, 1.0)),
+            bounds: None,
             free: false,
         }];
         (id, params)
     }
 
-    /// The pre-#5618 reflection box: each param's own [`super::effective_bounds`].
-    ///
-    /// Task #5618 made [`super::build_perturbation_anchors`]' box caller-supplied so
-    /// `verify_uniqueness` can reflect inside the CONSTRAINT-DERIVED region. The
-    /// `build_perturbation_anchors_*` fixtures below set explicit
-    /// `bounds: Some((0.0, 1.0))`, so this reproduces byte-for-byte the box they were
-    /// written against and their expected anchors are unchanged.
-    fn effective_bounds_box(params: &[reify_ir::AutoParam]) -> Vec<(f64, f64)> {
-        params.iter().map(super::effective_bounds).collect()
+    /// The reflection box the `build_perturbation_anchors_*` fixtures below were
+    /// written against: `(0.0, 1.0)` for every param, handed straight to
+    /// [`super::build_perturbation_anchors`]' caller-supplied box (task #5618).
+    fn unit_box(params: &[reify_ir::AutoParam]) -> Vec<(f64, f64)> {
+        vec![(0.0, 1.0); params.len()]
+    }
+
+    /// The box `lo <= id <= hi` written the way a model states one: two
+    /// constraints over constant operands, `entity` indices `first` and
+    /// `first + 1`, which the domain derivation reads as the auto's sides.
+    fn box_rows(
+        id: &reify_core::ValueCellId,
+        ty: reify_core::Type,
+        (lo, hi): (f64, f64),
+        entity: &str,
+        first: u32,
+    ) -> Vec<(reify_core::ConstraintNodeId, reify_ir::CompiledExpr)> {
+        use reify_ir::{BinOp, CompiledExpr, Value};
+        let dimension = reify_ir::dimension_of(&ty);
+        [(BinOp::Ge, lo), (BinOp::Le, hi)]
+            .into_iter()
+            .zip(first..)
+            .map(|((op, bound), index)| {
+                let operand = CompiledExpr::literal(
+                    Value::Scalar {
+                        si_value: bound,
+                        dimension,
+                    },
+                    ty.clone(),
+                );
+                let row = CompiledExpr::binop(
+                    op,
+                    CompiledExpr::value_ref(id.clone(), ty.clone()),
+                    operand,
+                    reify_core::Type::Bool,
+                );
+                (reify_core::ConstraintNodeId::new(entity, index), row)
+            })
+            .collect()
     }
 
     // ---- end shared solver test helpers ----
@@ -3133,13 +3163,13 @@ mod tests {
                 AutoParam {
                     id: param_x.clone(),
                     param_type: Type::length(),
-                    bounds: Some((0.0, 1.0)),
+                    bounds: None,
                     free: false,
                 },
                 AutoParam {
                     id: param_y.clone(),
                     param_type: Type::length(),
-                    bounds: Some((0.0, 1.0)),
+                    bounds: None,
                     free: false,
                 },
             ],
@@ -3195,7 +3225,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: param_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.0, 1.0)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![],
@@ -3272,7 +3302,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: param_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.0, 1.0)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![],
@@ -3333,7 +3363,7 @@ mod tests {
         solved_values.insert(id, scalar(0.25));
 
         let (perturbed, missing) =
-            build_perturbation_anchors(&params, &solved_values, &effective_bounds_box(&params));
+            build_perturbation_anchors(&params, &solved_values, &unit_box(&params));
 
         assert!(
             missing.is_empty(),
@@ -3364,7 +3394,7 @@ mod tests {
         let solved_values: HashMap<reify_core::ValueCellId, reify_ir::Value> = HashMap::new();
 
         let (perturbed, missing) =
-            build_perturbation_anchors(&params, &solved_values, &effective_bounds_box(&params));
+            build_perturbation_anchors(&params, &solved_values, &unit_box(&params));
 
         assert_eq!(missing, vec!["Part.x"], "expected Part.x in missing list");
         assert_eq!(perturbed.len(), 1);
@@ -3388,7 +3418,7 @@ mod tests {
         solved_values.insert(id, reify_ir::Value::Undef);
 
         let (perturbed, missing) =
-            build_perturbation_anchors(&params, &solved_values, &effective_bounds_box(&params));
+            build_perturbation_anchors(&params, &solved_values, &unit_box(&params));
 
         assert_eq!(
             missing,
@@ -3418,13 +3448,13 @@ mod tests {
             AutoParam {
                 id: param_x,
                 param_type: Type::length(),
-                bounds: Some((0.0, 1.0)),
+                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: param_y,
                 param_type: Type::length(),
-                bounds: Some((0.0, 1.0)),
+                bounds: None,
                 free: false,
             },
         ];
@@ -3432,7 +3462,7 @@ mod tests {
         let solved_values: HashMap<reify_core::ValueCellId, reify_ir::Value> = HashMap::new();
 
         let (perturbed, missing) =
-            build_perturbation_anchors(&params, &solved_values, &effective_bounds_box(&params));
+            build_perturbation_anchors(&params, &solved_values, &unit_box(&params));
 
         assert_eq!(
             missing.len(),
@@ -3474,7 +3504,7 @@ mod tests {
         solved_values.insert(id, scalar(0.75));
 
         let (perturbed, missing) =
-            build_perturbation_anchors(&params, &solved_values, &effective_bounds_box(&params));
+            build_perturbation_anchors(&params, &solved_values, &unit_box(&params));
 
         assert!(
             missing.is_empty(),
@@ -3775,13 +3805,13 @@ mod tests {
             AutoParam {
                 id: param_x.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.0, 1.0)),
+                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: param_y.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.0, 1.0)),
+                bounds: None,
                 free: false,
             },
         ];
@@ -4046,7 +4076,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![
@@ -4110,7 +4140,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![
@@ -4168,19 +4198,31 @@ mod tests {
         // Minimize thickness
         let objective = ObjectiveSet::single(ObjectiveSense::Minimize, thickness_ref);
 
+        // Start OUTSIDE the region, at 50.5mm: from a feasible start the
+        // objective parks at its seed (#6678), so this pins the search that
+        // walks in from an infeasible prior value to the bound.
+        let mut current_values = ValueMap::new();
+        current_values.insert(
+            thickness_id.clone(),
+            Value::Scalar {
+                si_value: 0.0505,
+                dimension: DimensionVector::LENGTH,
+            },
+        );
+
         let problem = ResolutionProblem {
             dependent_cells: Vec::new(),
             auto_params: vec![AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![
                 (ConstraintNodeId::new("Bracket", 0), ge_expr),
                 (ConstraintNodeId::new("Bracket", 1), lt_expr),
             ],
-            current_values: ValueMap::new(),
+            current_values,
             objective: Some(objective),
             functions: vec![].into(),
         };
@@ -4502,13 +4544,13 @@ mod tests {
                 AutoParam {
                     id: width_id.clone(),
                     param_type: Type::length(),
-                    bounds: Some((0.01, 1.0)),
+                    bounds: None,
                     free: true,
                 },
                 AutoParam {
                     id: height_id.clone(),
                     param_type: Type::length(),
-                    bounds: Some((0.01, 1.0)),
+                    bounds: None,
                     free: true,
                 },
             ],
@@ -4573,10 +4615,14 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.050)), // bounds: 1mm to 50mm
+                bounds: None,
                 free: true,
             }],
-            constraints: vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
+            constraints: [
+                vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
+                box_rows(&x_id, Type::length(), (0.001, 0.050), "Part", 1),
+            ]
+            .concat(),
             current_values: ValueMap::new(),
             objective: None,
             functions: vec![].into(),
@@ -4680,7 +4726,7 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.0, 0.010)),
+            bounds: None,
             free: false,
         }];
         let constraints = vec![(ConstraintNodeId::new("Part", 0), constraint)];
@@ -4751,7 +4797,7 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: Some((0.0, 0.010)),
+            bounds: None,
             free: false,
         }];
         let constraints = vec![(ConstraintNodeId::new("Part", 0), constraint)];
@@ -4894,7 +4940,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: true,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
@@ -4984,13 +5030,13 @@ mod tests {
                 AutoParam {
                     id: x_id,
                     param_type: Type::length(),
-                    bounds: Some((0.005, 0.100)),
+                    bounds: None,
                     free: false,
                 },
                 AutoParam {
                     id: y_id,
                     param_type: Type::length(),
-                    bounds: Some((0.002, 0.050)),
+                    bounds: None,
                     free: false,
                 },
             ],
@@ -5210,7 +5256,7 @@ mod tests {
     // ---- end multistart_points unit tests ----
 
     /// Verify that the optimizer converges near the lower bound when minimizing.
-    /// With auto param bounds [5mm, 100mm] and a trivially-satisfied constraint
+    /// With box constraints [5mm, 100mm] and a trivially-satisfied constraint
     /// (x > 1mm), minimizing x should drive it toward the 5mm lower bound,
     /// confirming convergence quality (result between 4mm and 8mm).
     ///
@@ -5231,7 +5277,7 @@ mod tests {
         let one_mm = literal(mm(1.0));
         let gt_expr = gt(x_ref.clone(), one_mm);
 
-        // Minimize x — with auto param bounds [5mm, 100mm], the minimum
+        // Minimize x — with box constraints [5mm, 100mm], the minimum
         // is at 5mm which is still above the 1mm constraint.
         let objective = ObjectiveSet::single(ObjectiveSense::Minimize, x_ref);
 
@@ -5243,10 +5289,14 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.005, 0.100)), // 5mm–100mm
+                bounds: None,
                 free: false,
             }],
-            constraints: vec![(cnid("Part", 0), gt_expr)],
+            constraints: [
+                vec![(cnid("Part", 0), gt_expr)],
+                box_rows(&x_id, Type::length(), (0.005, 0.100), "Part", 1),
+            ]
+            .concat(),
             current_values: current,
             objective: Some(objective),
             functions: vec![].into(),
@@ -5298,7 +5348,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: true,
             }],
             constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],
@@ -5341,13 +5391,13 @@ mod tests {
             AutoParam {
                 id: length_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 1.0)),
+                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: angle_id.clone(),
                 param_type: Type::angle(),
-                bounds: Some((0.0, std::f64::consts::TAU)),
+                bounds: None,
                 free: false,
             },
         ];
@@ -5455,7 +5505,7 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("Part", "length"),
             param_type: Type::length(),
-            bounds: Some((0.001, 1.0)),
+            bounds: None,
             free: false,
         }];
         // x has 2 elements but params has 1 — should panic
@@ -5510,7 +5560,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
@@ -5616,7 +5666,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), gt_expr)],
@@ -5825,7 +5875,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Part", 0), le_expr)],
@@ -5930,7 +5980,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
+                bounds: None,
                 // not testing uniqueness — MEASURED (#5711 pre-1): the
                 // objective is the constant 1e8 across the whole feasible
                 // region [0.001, 0.020] (plus the 0.020..0.022 buffer), so
@@ -6073,7 +6123,7 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::Int, // discrete — not Scalar
-            bounds: Some((-1e6, 1e6)),
+            bounds: None,
             free: true,
         }];
         let constraints = vec![
@@ -6562,7 +6612,7 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.0, 0.1)),
+                bounds: None,
                 free: false,
             }],
             constraints: vec![(cnid("Part", 0), gt_expr), (cnid("Part", 1), lt_expr)],

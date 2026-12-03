@@ -1077,62 +1077,6 @@ mod tests {
         );
     }
 
-    /// A BOUNDED `Int` auto behind a `Bool` derived cell stays `Logical` —
-    /// `let ok = n > 5; constraint ok == true`.
-    ///
-    /// `Type::is_numeric()` is `Int | Scalar`, so mirroring the classifier's
-    /// `ValueRef` arm verbatim would widen this component to `CrossDomain` and
-    /// route it to the FALLBACK slot. But the component is PURELY DISCRETE:
-    /// `build_variable_domain` enumerates `0..=10` natively, as it does the
-    /// `Bool` cell, so `Logical` is the routing that can actually solve it
-    /// while `DimensionalSolver` cannot enumerate the `Bool` side at all.
-    ///
-    /// This is the POSITIVE discriminator for `domain_of_auto`'s
-    /// `can_enumerate` probe: it is the only domain unit in this module whose
-    /// auto CP-SAT accepts but whose type is not `Bool`, so an implementation
-    /// that answered the routing question from the type alone
-    /// (`param_type.is_numeric()`, or a blanket `_ => Some(Dimensional)`)
-    /// turns exactly this one red.
-    ///
-    /// Read together with the three NEGATIVE siblings below, which pin that
-    /// every shape `build_variable_domain` REJECTS routes to the fallback.
-    /// Deliberately paired: this test alone would pass on a `_ => None`
-    /// catch-all, and the siblings alone would pass on `_ => Some(Dimensional)`.
-    #[test]
-    fn an_int_auto_behind_a_bool_cell_stays_logical() {
-        // Shares `bool_cell_over` with its three NEGATIVE siblings below (items
-        // are order-free inside a module, so the helper's later declaration is
-        // immaterial): identical scaffolding, so the ONLY thing that differs
-        // between the positive and negative cases is the auto itself.
-        let components = bool_cell_over(
-            AutoParam {
-                id: ValueCellId::new("S", "n"),
-                param_type: Type::Int,
-                bounds: Some((0.0, 10.0)),
-                free: true,
-            },
-            CompiledExpr::binop(
-                BinOp::Gt,
-                CompiledExpr::value_ref(ValueCellId::new("S", "n"), Type::Int),
-                CompiledExpr::literal(Value::Int(5), Type::Int),
-                Type::Bool,
-            ),
-        );
-
-        assert_eq!(
-            components[0].domain,
-            ConstraintDomain::Logical,
-            "a Bool derived cell over a BOUNDED Int auto is a purely discrete \
-             component and must route to the `Logical` slot, where \
-             `CpSatSolver::build_variable_domain` enumerates both the Bool cell \
-             and the Int domain natively. Getting `CrossDomain` means \
-             `domain_of_auto` stopped consulting `cpsat::can_enumerate` and \
-             widened on the type alone, which sends a component CP-SAT could \
-             have solved to the fallback `DimensionalSolver` — a solver that \
-             cannot enumerate the Bool side at all",
-        );
-    }
-
     /// The three NEGATIVE siblings of `an_int_auto_behind_a_bool_cell_stays_logical`.
     ///
     /// Each builds the SAME `let ok = <predicate over the auto>; constraint ok
@@ -1172,11 +1116,10 @@ mod tests {
 
     /// An UNBOUNDED `Int` auto behind a `Bool` cell must route to the FALLBACK.
     ///
-    /// Not a hypothetical shape: `build_auto_param_list`
-    /// (`reify-eval/src/engine_eval.rs`) hard-codes `bounds: None` for EVERY
-    /// auto param the engine produces, so this — not the bounded sibling above
-    /// — is what an engine-produced `Int` auto actually looks like by the time
-    /// it reaches decomposition. `build_variable_domain` answers
+    /// Not a hypothetical shape: a bound written inside the `Bool` cell's body
+    /// is not one the domain derivation reads, so an `Int` auto reached only
+    /// through such a cell is unbounded by the time it reaches decomposition.
+    /// `build_variable_domain` answers
     /// `Err("integer auto param … has no bounds; cannot enumerate domain")`.
     #[test]
     fn an_unbounded_int_auto_behind_a_bool_cell_goes_cross_domain() {
@@ -1207,8 +1150,11 @@ mod tests {
 
     /// An engine-shaped (`bounds: None`) `Int` auto that its component's
     /// constraints bound on both sides is enumerable, so routing contributes
-    /// nothing for it, exactly as for the explicitly bounded auto above; bound
-    /// on one side only, it stays `Dimensional`.
+    /// nothing for it; bound on one side only, it stays `Dimensional`. This is
+    /// the POSITIVE discriminator for `domain_of_auto`'s `can_enumerate` probe,
+    /// read together with the NEGATIVE siblings that pin every shape
+    /// `build_variable_domain` rejects routing to the fallback: they alone would
+    /// pass on `_ => Some(Dimensional)`, this alone on a `_ => None` catch-all.
     ///
     /// Asked of `domain_of_auto` directly because no component makes the
     /// answer visible: a constraint that bounds `n` reads it syntactically, so

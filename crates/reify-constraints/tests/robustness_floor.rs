@@ -392,7 +392,7 @@ fn money_objective_floor_holds_value_off_boundary() {
             // Bounds [1mm, 1.5mm]: seed = midpoint = 1.25mm (initially feasible under floor).
             // Without floor: optimizer converges to x=1mm (feasible, Gt residual≈0) → on boundary.
             // With floor:    x=1mm infeasible (floor residual=0.02mm) → fallback to seed 1.25mm.
-            bounds: Some((0.001, 0.0015)),
+            bounds: None,
             free: true,
         }],
         constraints: vec![(constraint_id("CostMinFloor", 0), constraint)],
@@ -483,8 +483,8 @@ fn non_money_objective_unchanged() {
     let problem = ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: a_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: Some((0.0, 0.1)), free: false },
-            AutoParam { id: b_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: Some((0.0, 0.1)), free: false },
+            AutoParam { id: a_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: None, free: false },
+            AutoParam { id: b_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: None, free: false },
         ],
         constraints: vec![
             (constraint_id("NonMoneyObjTest", 0), a_lt),

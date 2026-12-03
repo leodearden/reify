@@ -369,7 +369,7 @@ fn drift_fallback_returns_a_seed_that_passes_acceptance() {
         auto_params: vec![AutoParam {
             id: vcid(ENTITY, "x"),
             param_type: length.clone(),
-            bounds: Some((0.001, 0.1)),
+            bounds: None,
             free: true,
         }],
         constraints: numbered(vec![le(x(), literal(mm(20.0))), near_miss]),

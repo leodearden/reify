@@ -399,13 +399,13 @@ fn integer_constraint_sum_equals_10() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((0.0, 10.0)),
+                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((0.0, 10.0)),
+                bounds: None,
                 free: false,
             },
         ],
@@ -444,6 +444,21 @@ fn integer_constraint_sum_equals_10() {
 // step-13: all-different on 3 Int auto params
 // ---------------------------------------------------------------------------
 
+/// `lo <= Part.<member> <= hi` over an Int auto, written the way a model states
+/// a range: two constraints, numbered `first` and `first + 1`.
+fn int_range_rows(
+    member: &str,
+    lo: Value,
+    hi: Value,
+    first: u32,
+) -> Vec<(reify_core::ConstraintNodeId, reify_ir::CompiledExpr)> {
+    let member_ref = || value_ref_typed("Part", member, Type::Int);
+    vec![
+        (cnid("Part", first), ge(member_ref(), literal(lo))),
+        (cnid("Part", first + 1), le(member_ref(), literal(hi))),
+    ]
+}
+
 /// x, y, z in [1,3], all different → must be a permutation of {1,2,3}.
 #[test]
 fn all_different_3_ints() {
@@ -468,27 +483,33 @@ fn all_different_3_ints() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((1.0, 3.0)),
+                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((1.0, 3.0)),
+                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: z_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((1.0, 3.0)),
+                bounds: None,
                 free: false,
             },
         ],
-        constraints: vec![
-            (cnid("Part", 0), c1),
-            (cnid("Part", 1), c2),
-            (cnid("Part", 2), c3),
-        ],
+        constraints: [
+            vec![
+                (cnid("Part", 0), c1),
+                (cnid("Part", 1), c2),
+                (cnid("Part", 2), c3),
+            ],
+            int_range_rows("x", Value::Int(1), Value::Int(3), 3),
+            int_range_rows("y", Value::Int(1), Value::Int(3), 5),
+            int_range_rows("z", Value::Int(1), Value::Int(3), 7),
+        ]
+        .concat(),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
@@ -554,98 +575,52 @@ fn empty_problem_returns_solved_empty() {
 // step-19: integer overflow in build_variable_domain
 // ---------------------------------------------------------------------------
 
-/// Helper to create a minimal Int auto param problem with given bounds.
-fn make_int_problem_with_bounds(lo: f64, hi: f64) -> ResolutionProblem {
-    let x_id = vcid("Part", "x");
-    let x_ref = value_ref_typed("Part", "x", Type::Int);
-    // Trivial constraint: x >= 0 (just needs to be non-empty)
-    let constraint = ge(x_ref, literal(Value::Int(0)));
+/// An Int auto `Part.x` bounded by `x >= lo ∧ x <= hi`, the box written as the
+/// constraints a model states it with.
+fn make_int_problem_with_bounds(lo: Value, hi: Value) -> ResolutionProblem {
     ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![AutoParam {
-            id: x_id,
+            id: vcid("Part", "x"),
             param_type: Type::Int,
-            bounds: Some((lo, hi)),
+            bounds: None,
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: int_range_rows("x", lo, hi, 0),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
     }
 }
 
-/// Int auto param with bounds (NEG_INFINITY, INFINITY). Must NOT panic; must return NoProgress.
-#[test]
-fn int_domain_infinity_bounds_returns_error() {
-    let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(f64::NEG_INFINITY, f64::INFINITY);
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
-        }
-        other => panic!("expected NoProgress for infinite bounds, got {:?}", other),
-    }
-}
-
-/// Int auto param with bounds (-1e18, 1e18). Saturating cast gives near i64 extremes;
-/// hi_i - lo_i + 1 would overflow. Must NOT panic; must return NoProgress.
+/// Int auto param bounded by `x >= -1e18 ∧ x <= 1e18`: a span far past the
+/// enumeration budget. Must NOT panic; must return NoProgress.
 #[test]
 fn int_domain_large_finite_bounds_returns_error() {
     let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(-1e18, 1e18);
+    let problem = make_int_problem_with_bounds(
+        Value::Int(-1_000_000_000_000_000_000),
+        Value::Int(1_000_000_000_000_000_000),
+    );
     let result = solver.solve(&problem);
     match result {
         SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
+            assert!(reason.contains("too large"), "{reason}");
         }
         other => panic!("expected NoProgress for huge bounds, got {:?}", other),
     }
 }
 
-/// Int auto param with NaN lower bound. Must NOT panic; must return NoProgress.
-#[test]
-fn int_domain_nan_bound_returns_error() {
-    let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(f64::NAN, 10.0);
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
-        }
-        other => panic!("expected NoProgress for NaN bounds, got {:?}", other),
-    }
-}
-
-/// Int auto param with bounds (0, INFINITY). Only upper bound infinite.
-/// Must NOT panic; must return NoProgress.
-#[test]
-fn int_domain_positive_infinity_upper_returns_error() {
-    let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(0.0, f64::INFINITY);
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
-        }
-        other => panic!(
-            "expected NoProgress for infinite upper bound, got {:?}",
-            other
-        ),
-    }
-}
-
-/// Int auto param with bounds (-1e19, 1e19) — values outside i64 range entirely.
-/// Must NOT panic; must return NoProgress.
+/// Int auto param bounded by `x >= -1e19 ∧ x <= 1e19` — sides outside the i64
+/// range entirely. Must NOT panic; must return NoProgress.
 #[test]
 fn int_domain_exceeds_i64_range_returns_error() {
     let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(-1e19, 1e19);
+    let problem = make_int_problem_with_bounds(Value::Real(-1e19), Value::Real(1e19));
     let result = solver.solve(&problem);
     match result {
         SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
+            assert!(reason.contains("exceed i64 range"), "{reason}");
         }
         other => panic!(
             "expected NoProgress for out-of-range bounds, got {:?}",

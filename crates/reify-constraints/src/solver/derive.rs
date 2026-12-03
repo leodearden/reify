@@ -2736,29 +2736,6 @@ mod tests {
         );
     }
 
-    /// (d) An explicit `AutoParam.bounds` midpoint still wins over the derived
-    /// box — the derived arm is inserted BELOW it in the fall-through chain.
-    #[test]
-    fn extract_initial_point_explicit_bounds_still_win() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Seed", "q");
-        let mut param = real_auto_param(q.clone());
-        param.bounds = Some((10.0, 20.0));
-        let problem = seed_problem(
-            vec![param],
-            vec![
-                cmp_ref_lit(BinOp::Ge, &q, 1.0),
-                cmp_ref_lit(BinOp::Le, &q, 100.0),
-            ],
-            ValueMap::new(),
-        );
-        let seed = seed_of(&problem);
-        assert_eq!(
-            seed[0], 15.0,
-            "an explicit bounds midpoint must still win over the derived box"
-        );
-    }
-
     /// (e) No usable constraint → the fixed `0.01` fallback, verbatim as today.
     /// Covers an empty constraint list, an `Eq`-only list, and a multi-auto shape
     /// that no rule recognises.

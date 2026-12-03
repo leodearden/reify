@@ -515,11 +515,11 @@ mod tests {
         StrictBound::SteppedInside,
     ];
 
-    fn auto(param_type: Type, bounds: Option<(f64, f64)>) -> AutoParam {
+    fn auto(param_type: Type) -> AutoParam {
         AutoParam {
             id: ValueCellId::new("Part", "p"),
             param_type,
-            bounds,
+            bounds: None,
             free: false,
         }
     }
@@ -527,7 +527,7 @@ mod tests {
     fn named_auto(name: &str) -> AutoParam {
         AutoParam {
             id: ValueCellId::new("Part", name),
-            ..auto(Type::length(), None)
+            ..auto(Type::length())
         }
     }
 
@@ -561,7 +561,7 @@ mod tests {
     }
 
     fn domain(param_type: Type, lo: Option<Endpoint>, hi: Option<Endpoint>) -> ParamDomain {
-        ParamDomain::new(&auto(param_type, None), sides(lo, hi))
+        ParamDomain::new(&auto(param_type), sides(lo, hi))
     }
 
     fn real_domain(lo: Option<Endpoint>, hi: Option<Endpoint>) -> ParamDomain {
@@ -617,24 +617,16 @@ mod tests {
 
     #[test]
     fn an_unbounded_param_takes_its_dimension_default_box() {
-        assert_eq!(effective_bounds(&auto(Type::length(), None)), (1e-6, 10.0));
-        assert_eq!(effective_bounds(&auto(Type::angle(), None)), (-TAU, TAU));
+        assert_eq!(effective_bounds(&auto(Type::length())), (1e-6, 10.0));
+        assert_eq!(effective_bounds(&auto(Type::angle())), (-TAU, TAU));
         assert_eq!(
-            effective_bounds(&auto(Type::dimensionless_scalar(), None)),
+            effective_bounds(&auto(Type::dimensionless_scalar())),
             (-1e6, 1e6)
         );
         let mass = Type::Scalar {
             dimension: DimensionVector::MASS,
         };
-        assert_eq!(effective_bounds(&auto(mass, None)), (-1e6, 1e6));
-    }
-
-    #[test]
-    fn an_explicit_box_wins_over_the_dimension_default() {
-        assert_eq!(
-            effective_bounds(&auto(Type::length(), Some((0.25, 0.5)))),
-            (0.25, 0.5)
-        );
+        assert_eq!(effective_bounds(&auto(mass)), (-1e6, 1e6));
     }
 
     // ---- Sides: the merge and its tie rule ----

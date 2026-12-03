@@ -150,7 +150,7 @@ fn base_problem(t_id: &ValueCellId, objective: Option<ObjectiveSet>) -> Resoluti
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: Some((0.001, 0.005)),
+            bounds: None,
             free: true,
         }],
         constraints: vec![

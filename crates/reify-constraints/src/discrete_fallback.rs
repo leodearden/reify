@@ -80,28 +80,28 @@ mod tests {
 
     const ENTITY: &str = "S";
 
-    fn auto(member: &str, param_type: Type, bounds: Option<(f64, f64)>) -> AutoParam {
+    fn auto(member: &str, param_type: Type) -> AutoParam {
         AutoParam {
             id: vcid(ENTITY, member),
             param_type,
-            bounds,
+            bounds: None,
             free: true,
         }
     }
 
     fn bool_auto(member: &str) -> AutoParam {
-        auto(member, Type::Bool, None)
+        auto(member, Type::Bool)
     }
 
     fn real_auto(member: &str) -> AutoParam {
-        auto(member, Type::dimensionless_scalar(), Some((-100.0, 100.0)))
+        auto(member, Type::dimensionless_scalar())
     }
 
     /// An `Int` auto exactly as the engine's `build_auto_param_list` emits
     /// every one today: with no explicit box, so CP-SAT enumerates it only
     /// where the constraints bound it on both sides.
     fn engine_int_auto(member: &str) -> AutoParam {
-        auto(member, Type::Int, None)
+        auto(member, Type::Int)
     }
 
     fn bool_ref(member: &str) -> CompiledExpr {
