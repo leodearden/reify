@@ -5916,7 +5916,7 @@ fn compile_expr_guarded_with_expected_inner(
                         reify_ast::TypeExprKind::DimensionalOp { .. } => None,
                         reify_ast::TypeExprKind::IntegerLiteral(_) => None,
                         // Auto type-args cannot be used as lambda param types;
-                        // resolution semantics are deferred to task 3477/3558.
+                        // they are resolved only at sub-component call-sites (auto_type_param_phase.rs).
                         reify_ast::TypeExprKind::Auto { .. } => None,
                         // Qualified assoc-type refs cannot be used as lambda param types here;
                         // resolution deferred to task ιₑ.

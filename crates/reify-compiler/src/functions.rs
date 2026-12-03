@@ -1063,7 +1063,8 @@ pub(crate) fn compile_field(
             );
             Type::Error
         }
-        // Auto type-args cannot appear as a field domain type; resolution deferred to task 3477/3558.
+        // Auto type-args cannot appear as a field domain type; they are resolved only at
+        // sub-component call-sites (compile_builder/auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => {
             diagnostics.push(
                 Diagnostic::error(format!("unresolved field type: {}", field_def.domain_type))
@@ -1150,7 +1151,8 @@ pub(crate) fn compile_field(
             );
             Type::Error
         }
-        // Auto type-args cannot appear as a field codomain type; resolution deferred to task 3477/3558.
+        // Auto type-args cannot appear as a field codomain type; they are resolved only at
+        // sub-component call-sites (compile_builder/auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => {
             diagnostics.push(
                 Diagnostic::error(format!(
