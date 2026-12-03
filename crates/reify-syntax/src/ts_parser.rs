@@ -71,7 +71,7 @@ pub fn parse_with_prelude_enums<'a>(
     let root = tree.root_node();
 
     let mut lowering = Lowering::with_prelude_enums(source, prelude_enum_names);
-    lowering.lower_source_file(root);
+    let debris = lowering.lower_source_file(root);
 
     // INV-SF-7 (#7094): report member-list bodies where a member silently
     // absorbed the following line. All logic lives in `member_continuation`;
@@ -81,7 +81,7 @@ pub fn parse_with_prelude_enums<'a>(
         lowering.push_error(message, span);
     }
 
-    let backstop = fault_backstop(root, &lowering.errors.borrow());
+    let backstop = fault_backstop(root, &debris, &lowering.errors.borrow());
     lowering.errors.get_mut().extend(backstop);
     let errors = lowering.errors.into_inner();
     let safety_half =
@@ -566,7 +566,13 @@ impl<'a> Lowering<'a> {
 
     // ── Top-level lowering ──────────────────────────────────
 
-    fn lower_source_file(&mut self, node: tree_sitter::Node) {
+    /// Lower every top-level declaration of `node`, returning its recovery debris: the
+    /// non-extra children of an `ERROR` root that were not dispatched (empty for any other
+    /// root), which `fault_backstop` covers as one unit.
+    fn lower_source_file<'t>(
+        &mut self,
+        node: tree_sitter::Node<'t>,
+    ) -> Vec<tree_sitter::Node<'t>> {
         // First pass: collect enum names for disambiguation of member_access
         // vs EnumAccess in expressions, and the module-namespace bindings this
         // file's imports introduce. This enables order-independent declarations.
@@ -824,6 +830,7 @@ impl<'a> Lowering<'a> {
         if root_is_error {
             self.diagnose_error_root(node, &debris);
         }
+        debris
     }
 
     /// Diagnose an `ERROR` root once, after its declarations were dispatched, reading only

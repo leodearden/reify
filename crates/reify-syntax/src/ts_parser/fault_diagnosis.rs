@@ -365,7 +365,7 @@ pub(super) fn last_let_anchor_before(anchors: &[LetAnchor], before: usize) -> Op
 }
 
 /// The errors that make `errors` cover every CST fault under `root`: one for each faulty
-/// top-level unit that no element of `errors` touches, in source order.
+/// unit that no element of `errors` touches, in source order.
 ///
 /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), safety half: a
 /// subtree with an ERROR or MISSING node lowers to an AST that no longer matches its source,
@@ -373,40 +373,67 @@ pub(super) fn last_let_anchor_before(anchors: &[LetAnchor], before: usize) -> Op
 /// precise message; this guarantees the property for the ones it does not, rather than
 /// resting it on every lowering path remembering to check.
 ///
-/// A unit is a direct child of `root` with a fault, or `root` itself when it is an `ERROR`
-/// whose children are all clean (an unclosed body at end of input). At most one error per
-/// unit, located at its first fault, worded only by its kind: no source excerpt.
+/// `debris` is the lowering's undispatched children of an `ERROR` root (empty otherwise).
+/// The units are each faulty dispatched child of `root`; the faulty debris taken together,
+/// since the root diagnosis reads it as one region against one budget; and `root` itself
+/// when it faults and nothing else does (an unclosed body at end of input). At most one
+/// error per unit, located at its first fault, worded only by its kind: no source excerpt.
 pub(super) fn fault_backstop(
     root: tree_sitter::Node<'_>,
+    debris: &[tree_sitter::Node<'_>],
     errors: &[ParseError],
 ) -> Vec<ParseError> {
-    faulty_units(root)
+    faulty_units(root, debris)
         .into_iter()
-        .filter(|unit| !errors.iter().any(|e| touches(e.span, *unit)))
+        .filter(|unit| !errors.iter().any(|e| touches(e.span, unit.region)))
         .map(|unit| {
-            let anchor = first_error_or_missing_descendant(unit).unwrap_or(unit);
             ParseError::new(
-                format!("syntax error in {}", fault_context(unit.kind())),
-                SourceSpan::new(anchor.start_byte() as u32, anchor.end_byte() as u32),
+                format!("syntax error in {}", fault_context(unit.region.kind())),
+                SourceSpan::new(
+                    unit.anchor.start_byte() as u32,
+                    unit.anchor.end_byte() as u32,
+                ),
             )
         })
         .collect()
 }
 
-/// `root`'s direct children with a fault (see [`is_faulty`]), or `[root]` when none has one yet
-/// `root` does. For a non-`ERROR` root a fault always lies in some child, so that fallback is
-/// an `ERROR` root.
-fn faulty_units(root: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> {
-    let mut cursor = root.walk();
-    let children: Vec<_> = root
-        .children(&mut cursor)
-        .filter(|c| is_faulty(*c))
-        .collect();
-    if children.is_empty() && is_faulty(root) {
-        vec![root]
-    } else {
-        children
+/// One region of the tree that some error must touch, and the fault to report if none does.
+struct FaultUnit<'t> {
+    region: tree_sitter::Node<'t>,
+    anchor: tree_sitter::Node<'t>,
+}
+
+impl<'t> FaultUnit<'t> {
+    fn located_in(region: tree_sitter::Node<'t>, fault_in: tree_sitter::Node<'t>) -> Self {
+        let anchor = first_error_or_missing_descendant(fault_in).unwrap_or(fault_in);
+        FaultUnit { region, anchor }
     }
+}
+
+/// The units of [`fault_backstop`], in source order of their first fault.
+///
+/// The faulty debris is one unit whose region is the whole `ERROR` root: the root diagnosis
+/// spends one budget over it and dedupes across it, so any report it made covers every
+/// debris fault, including those it declined once the budget was spent.
+fn faulty_units<'t>(
+    root: tree_sitter::Node<'t>,
+    debris: &[tree_sitter::Node<'t>],
+) -> Vec<FaultUnit<'t>> {
+    let debris_ids = node_ids(debris);
+    let mut cursor = root.walk();
+    let mut units: Vec<_> = root
+        .children(&mut cursor)
+        .filter(|c| is_faulty(*c) && !debris_ids.contains(&c.id()))
+        .map(|c| FaultUnit::located_in(c, c))
+        .collect();
+    if let Some(&first) = debris.iter().find(|d| is_faulty(**d)) {
+        units.push(FaultUnit::located_in(root, first));
+    } else if units.is_empty() && is_faulty(root) {
+        units.push(FaultUnit::located_in(root, root));
+    }
+    units.sort_by_key(|unit| unit.anchor.start_byte());
+    units
 }
 
 /// Does `span` overlap or abut `node`? Inclusive at both ends, so a zero-width span (a
@@ -750,7 +777,7 @@ mod tests {
     #[test]
     fn fault_backstop_reports_a_silent_faulty_child_once_at_its_first_fault() {
         with_root("structure S<T: > { param x: Real = 1 }", |root| {
-            let backstop = fault_backstop(root, &[]);
+            let backstop = fault_backstop(root, &[], &[]);
             assert_eq!(
                 rendered(&backstop),
                 vec![("syntax error in structure definition".to_string(), 13, 14)],
@@ -762,7 +789,7 @@ mod tests {
     fn fault_backstop_reports_each_silent_faulty_child_in_source_order() {
         let source = "structure S<T: > { param x: Real = 1 }\ntrait T<X: > { param x: Real }";
         with_root(source, |root| {
-            let messages: Vec<_> = fault_backstop(root, &[])
+            let messages: Vec<_> = fault_backstop(root, &[], &[])
                 .into_iter()
                 .map(|e| e.message)
                 .collect();
@@ -797,7 +824,7 @@ mod tests {
                 ),
                 ("inside the unit", parse_error(start + 1, start + 2)),
             ] {
-                let backstop = fault_backstop(root, &[error]);
+                let backstop = fault_backstop(root, &[], &[error]);
                 assert!(
                     backstop.is_empty(),
                     "an error {what} must suppress the backstop, got {:?}",
@@ -805,7 +832,7 @@ mod tests {
                 );
             }
 
-            let backstop = fault_backstop(root, &[parse_error(0, 1)]);
+            let backstop = fault_backstop(root, &[], &[parse_error(0, 1)]);
             assert_eq!(
                 backstop.len(),
                 1,
@@ -824,7 +851,7 @@ mod tests {
                 "premise: exactly one faulty top-level child, an ERROR",
             );
             assert_eq!(
-                rendered(&fault_backstop(root, &[])),
+                rendered(&fault_backstop(root, &[], &[])),
                 vec![(
                     "syntax error in source file".to_string(),
                     units[0].start_byte() as u32,
@@ -846,8 +873,44 @@ mod tests {
             );
             let (start, end) = byte_range(root);
             assert_eq!(
-                rendered(&fault_backstop(root, &[])),
+                rendered(&fault_backstop(root, &[], &[])),
                 vec![("syntax error in source file".to_string(), start, end)],
+            );
+        });
+    }
+
+    /// Under an `ERROR` root the faulty debris is ONE unit spanning the root: any report the
+    /// root diagnosis made covers every debris fault, so faults it declined stay declined;
+    /// with no report at all, one error lands at the first debris fault.
+    #[test]
+    fn fault_backstop_covers_error_root_debris_as_one_unit() {
+        let source = "structure S {\n  param x: Real = 1\n  constraint x > 0 ) (\n    x < 10mm\n    x != 3mm ( (\n  let d = 1\n}\n";
+        with_root(source, |root| {
+            assert!(root.is_error(), "premise: the root is an ERROR");
+            let mut cursor = root.walk();
+            let debris: Vec<_> = root.children(&mut cursor).collect();
+            // `structure`, `{`, `constraint` and the rest are tokens, not declarations, so the
+            // lowering dispatches none of these children: all of them are debris.
+            let faulty: Vec<_> = debris.iter().copied().filter(|d| is_faulty(*d)).collect();
+            assert!(
+                faulty.len() >= 2,
+                "premise: several faulty debris children, got {:?}",
+                debris.iter().map(|d| d.kind()).collect::<Vec<_>>(),
+            );
+            let last = faulty.last().expect("premise: some debris faults");
+            let on_last = parse_error(last.start_byte(), last.end_byte());
+            assert!(
+                fault_backstop(root, &debris, &[on_last]).is_empty(),
+                "one report anywhere in the root covers all of its debris",
+            );
+            let first = first_error_or_missing_descendant(faulty[0]).unwrap_or(faulty[0]);
+            assert_eq!(
+                rendered(&fault_backstop(root, &debris, &[])),
+                vec![(
+                    "syntax error in source file".to_string(),
+                    first.start_byte() as u32,
+                    first.end_byte() as u32,
+                )],
             );
         });
     }
@@ -883,7 +946,7 @@ mod tests {
     #[test]
     fn fault_backstop_is_empty_on_a_clean_tree() {
         with_root("structure S { param x: Real = 1 }", |root| {
-            let backstop = fault_backstop(root, &[]);
+            let backstop = fault_backstop(root, &[], &[]);
             assert!(
                 backstop.is_empty(),
                 "a clean tree needs no backstop, got {:?}",

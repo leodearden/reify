@@ -34,12 +34,15 @@ fn cst_has_error(source: &str) -> bool {
     with_cst(source, |root| root.has_error())
 }
 
-/// Does some ERROR or MISSING node of `root`'s tree (the root included) contain `offset`,
-/// inclusive at both ends so a zero-width MISSING node counts?
+/// Does some ERROR or MISSING node strictly below `root` contain `offset`, inclusive at both
+/// ends so a zero-width MISSING node counts? The root is excluded: an ERROR root covers every
+/// offset, so counting it would make every row of an ERROR-root source look current.
 fn fault_node_covers(root: Node<'_>, offset: usize) -> bool {
-    let mut pending = vec![root];
+    let mut cursor = root.walk();
+    let mut pending: Vec<_> = root.children(&mut cursor).collect();
     while let Some(node) = pending.pop() {
-        if !node.has_error() {
+        // A lexer ERROR leaf has error cost 0, so `has_error()` alone would prune it.
+        if !(node.has_error() || node.is_error() || node.is_missing()) {
             continue;
         }
         if (node.is_error() || node.is_missing())
