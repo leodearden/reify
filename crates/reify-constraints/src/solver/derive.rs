@@ -521,8 +521,12 @@ pub(super) fn floor_sides(
 /// DOMAIN sets rather than its comparison (`sqrt(q) < 3` ⇒ `q >= 0`) is no
 /// strict bound, so where a [`LeafProbe`] can check the leaf, a side is open
 /// only if the model's evaluator rejects the strict leaf there. Any other leaf
-/// keeps its strictness on every side: at worst one ulp lost, the safe
-/// direction for every [`StrictBound`](crate::domain::StrictBound) policy.
+/// keeps its strictness on every side of a Real auto: at worst one ulp lost,
+/// the safe direction for the f64 seed and clamp policies
+/// ([`StrictBound`](crate::domain::StrictBound)). For an Int auto, an open side
+/// at an integer drops a whole integer from
+/// [`int_range`](crate::domain::ParamDomain::int_range), which CP-SAT needs as
+/// a superset, so [`integer_side_is_open`] decides that side alone.
 ///
 /// HC4 compiles order leaves through the same
 /// [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of) the slack and
@@ -548,10 +552,16 @@ fn derive_from_leaf(
     let mut probe = LeafProbe::of(leaf, &relation, ctx);
     let mut bounded = Vec::new();
     for (auto, (side, sides)) in bx.iter().zip(out.iter_mut()).enumerate() {
+        let integer = ctx.autos[auto].param_type == Type::Int;
         let mut edge = |value: f64, inward: fn(f64) -> f64| {
-            let (value, open) = match probe.as_mut() {
-                Some(probe) if probe.auto == auto => probe.settled_edge(value, inward),
-                _ => (value, relation.is_strict()),
+            let own_probe = probe.as_mut().filter(|probe| probe.auto == auto);
+            let (value, open) = if integer {
+                let open = integer_side_is_open(value, relation.is_strict(), own_probe);
+                (value, open)
+            } else if let Some(probe) = own_probe {
+                probe.settled_edge(value, inward)
+            } else {
+                (value, relation.is_strict())
             };
             let source = BoundSource::Constraint(source.clone());
             if open {
@@ -573,10 +583,33 @@ fn derive_from_leaf(
     bounded
 }
 
+/// Whether an Int auto's derived side at `value` is open, given whether its
+/// source leaf is `strict` and the leaf's probe for this auto, if any.
+///
+/// An open side at an integer `c` drops `c` from the auto's integer range, so
+/// it stands only where `probe` saw the evaluator reject the strict leaf at
+/// `c`. Without that evidence (no probe, or `c` outside `i64`) the side is
+/// closed: a superset is sound, because CP-SAT re-checks every leaf. A side at
+/// a non-integral value keeps the leaf's strictness, since the integer range
+/// is the same either way.
+fn integer_side_is_open(value: f64, strict: bool, probe: Option<&mut LeafProbe<'_>>) -> bool {
+    if !strict {
+        return false;
+    }
+    if value.fract() != 0.0 {
+        return true;
+    }
+    let in_i64 = (i64::MIN as f64..i64::MAX as f64).contains(&value);
+    match probe {
+        Some(probe) if in_i64 => !probe.holds_at(probe.op, value),
+        _ => false,
+    }
+}
+
 /// How many ulps [`LeafProbe::settled_edge`] may move a derived side.
 const SETTLE_MAX_STEPS: usize = 4;
 
-/// A fully compiled order leaf over ONE Scalar auto and no other moving
+/// A fully compiled order leaf over ONE Scalar or Int auto and no other moving
 /// quantity, evaluated by the model's own evaluator with that auto set to a
 /// trial value: what a derived side of the auto is settled onto and judged
 /// strict against. Owns one copy of the value map, in which each probe
@@ -587,8 +620,15 @@ struct LeafProbe<'p> {
     left: &'p CompiledExpr,
     right: &'p CompiledExpr,
     auto: usize,
-    dimension: DimensionVector,
+    kind: ProbeValue,
     values: ValueMap,
+}
+
+/// The kind of value a [`LeafProbe`] writes into its auto's slot.
+#[derive(Clone, Copy)]
+enum ProbeValue {
+    Scalar(DimensionVector),
+    Int,
 }
 
 impl<'p> LeafProbe<'p> {
@@ -605,8 +645,10 @@ impl<'p> LeafProbe<'p> {
             return None;
         }
         let auto = Self::single_auto(leaf, ctx)?;
-        let Type::Scalar { dimension } = &ctx.autos[auto].param_type else {
-            return None;
+        let kind = match &ctx.autos[auto].param_type {
+            Type::Scalar { dimension } => ProbeValue::Scalar(*dimension),
+            Type::Int => ProbeValue::Int,
+            _ => return None,
         };
         Some(Self {
             ctx,
@@ -614,7 +656,7 @@ impl<'p> LeafProbe<'p> {
             left,
             right,
             auto,
-            dimension: *dimension,
+            kind,
             values: ctx.values.clone(),
         })
     }
@@ -664,13 +706,15 @@ impl<'p> LeafProbe<'p> {
     /// evaluator with the auto at `value`; `false` for anything that does not
     /// evaluate to two numbers.
     fn holds_at(&mut self, op: BinOp, value: f64) -> bool {
-        self.values.insert(
-            self.ctx.autos[self.auto].id.clone(),
-            Value::Scalar {
+        let trial = match self.kind {
+            ProbeValue::Scalar(dimension) => Value::Scalar {
                 si_value: value,
-                dimension: self.dimension,
+                dimension,
             },
-        );
+            ProbeValue::Int => Value::Int(value as i64),
+        };
+        self.values
+            .insert(self.ctx.autos[self.auto].id.clone(), trial);
         let eval = ctx_with(&self.values, self.ctx.functions, self.ctx.dispatch);
         let side = |expr: &CompiledExpr| reify_expr::eval_expr(expr, &eval).as_f64();
         match (side(self.left), side(self.right)) {
