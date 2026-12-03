@@ -1425,6 +1425,8 @@ D_ROSTER=(
     test_test_run_semaphore.sh
     test_verify_env_ambient_isolation.sh
     test_verify_events.sh
+    test_verify_executor_contract.sh
+    test_verify_policy.sh
     test_verify_semaphore_e2e.sh
 )
 
@@ -1588,6 +1590,22 @@ D_ROSTER=(
 #   record fields only, never captured stderr, and it assembles the sentinel
 #   prefix at runtime. Kept static-only for the wall clock, as
 #   test_run_all_timing.sh is.
+#   test_verify_executor_contract.sh (task 9101) -- bucket pool; direct route
+#   through its `.py` sibling, which runs `lib_test_semaphore.sh --hold`
+#   against a private lock with REIFY_TEST_SEMAPHORE_WAIT=0 and forces a
+#   REAL deadline (exit 75) on every green run by holding the one slot with a
+#   contender. Measured CLEAN on the SITE channel: G scores 2 sites / 0
+#   unredirected -- Watched's Popen (stderr=PIPE) and the contended run
+#   (capture_output=True). CLEAN on the DESCRIPTION channel: the contended
+#   case's failure message carries the exit code only, never that run's
+#   captured stderr. Kept static-only: its value is the protocol, not
+#   contention.
+#   test_verify_policy.sh (task 9101) -- bucket pool; direct route through
+#   its `.py` sibling, whose TestSemaphoreExemption runs lib_test_semaphore.sh
+#   against a private lock with REIFY_TEST_SEMAPHORE_WAIT=0. Nothing contends
+#   that lock, so no deadline fires on a green run. Measured CLEAN on the
+#   SITE channel: G scores 1 site / 0 unredirected -- the single _run funnel
+#   (capture_output=True). Kept static-only for the same reason.
 #   test_verify_semaphore_e2e.sh -- bucket intra-run-serial (run-all-
 #   classification.manifest:56 -- mutates the invoking lane's own shared
 #   state: CoW target/, working-tree parser.c). Section D forks its members
@@ -3187,6 +3205,14 @@ G_MEMBERS=(
     # SIGTERM case runs run_all.sh through one diverted Popen; those two spawns
     # are therefore the sites -- see G_SCAN below.
     test_verify_events.sh
+    # DIRECT route via its `.py` sibling (task 9101): `lib_test_semaphore.sh
+    # --hold` runs through Watched's Popen and one subprocess.run, which are
+    # therefore the sites -- see G_SCAN below.
+    test_verify_executor_contract.sh
+    # DIRECT route via its `.py` sibling (task 9101): lib_test_semaphore.sh
+    # runs through the module's single _run funnel, a subprocess.run, which is
+    # therefore the site -- see G_SCAN below.
+    test_verify_policy.sh
     # DECLARED, NOT DERIVABLE, and this is the member Section G exists for. Its
     # capability route is F_WAIT_RE (`export REIFY_TEST_SEMAPHORE_WAIT="$wait"`
     # :528), but its deadline-capable INVOCATION is scripts/verify.sh -- and
@@ -3212,6 +3238,8 @@ G_SITE=(
     'subprocess\.run\('
     '"\$(SEM|OCCT|LIB)"'
     'subprocess\.Popen\('
+    'subprocess\.(run|Popen)\('
+    'subprocess\.(run|Popen)\('
     'subprocess\.(run|Popen)\('
     '"\$REPO_ROOT/scripts/verify\.sh"'
 )
@@ -3270,6 +3298,8 @@ G_SCAN=(
     ''
     test_verify_env_ambient_isolation.py
     test_verify_events.py
+    test_verify_executor_contract.py
+    test_verify_policy.py
     ''
 )
 

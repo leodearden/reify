@@ -145,7 +145,7 @@ class TestSemaphoreHolderArm(unittest.TestCase):
             capture_output=True,
             timeout=HANG_GUARD_SECS,
         )
-        self.assertEqual(proc.returncode, 75, proc.stderr)
+        self.assertEqual(proc.returncode, 75)
         self.assertEqual(proc.stdout, b"")
 
 
