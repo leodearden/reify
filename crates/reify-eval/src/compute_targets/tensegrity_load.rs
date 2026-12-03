@@ -39,13 +39,13 @@
 use reify_core::{Diagnostic, DimensionVector};
 use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, Value};
 use reify_solver_elastic::{
-    BarMember, BarSection, MemberKind, TensegrityLoadError, TensegrityLoadOptions,
-    TensegrityLoadSolve, tensegrity_load_analysis,
+    BarMember, BarSection, TensegrityLoadError, TensegrityLoadOptions, TensegrityLoadSolve,
+    tensegrity_load_analysis,
 };
 
 use super::tensegrity_crack::{
-    check_index, crack_dimensioned_scalar, crack_index_pairs, crack_loads, crack_nodes,
-    crack_scalar_list,
+    KernelTopology, crack_dimensioned_scalar, crack_loads, crack_node_index, crack_scalar_list,
+    crack_tensegrity,
 };
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
@@ -97,7 +97,12 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
         ));
     }
 
-    let (nodes, member_pairs, kinds) = crack_tensegrity(&value_inputs[0])?;
+    let KernelTopology {
+        nodes,
+        members: member_pairs,
+        kinds,
+        surfaces: _,
+    } = crack_tensegrity(&value_inputs[0], "tensegrity_load", CODE)?;
     let prestress = crack_forces(&value_inputs[1], "prestress")?;
     let youngs_modulus = crack_dimensioned_scalar(
         &value_inputs[2],
@@ -165,45 +170,11 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
 
 // ── input cracking ────────────────────────────────────────────────────────────
 //
-// Topology cracking (nodes, struts/cables index pairs, scalar/index validation)
-// is shared with the form-find trampoline via `super::tensegrity_crack`. The
-// crackers below are specific to this trampoline's load-analysis inputs
-// (dimensioned section scalars, per-node force vectors, support indices).
-
-/// Cracked Tensegrity topology: node coordinates, member index pairs in
-/// struts-then-cables order, and the matching per-member [`MemberKind`] tags.
-type CrackedTopology = (Vec<[f64; 3]>, Vec<(usize, usize)>, Vec<MemberKind>);
-
-/// Crack the Tensegrity StructureInstance into node coordinates plus members in
-/// struts-then-cables order with their matching [`MemberKind`] tags.
-fn crack_tensegrity(v: &Value) -> Result<CrackedTopology, String> {
-    let fields = match v {
-        Value::StructureInstance(d) if d.type_name == "Tensegrity" => &d.fields,
-        other => {
-            return Err(format!(
-                "E_TensegrityLoadInfeasible: tensegrity_load expected a Tensegrity structure, got {other:?}"
-            ));
-        }
-    };
-
-    let nodes = crack_nodes(fields.get(&"nodes".to_string()), CODE)?;
-    let n = nodes.len();
-    let struts = crack_index_pairs(fields.get(&"struts".to_string()), "struts", n, CODE)?;
-    let cables = crack_index_pairs(fields.get(&"cables".to_string()), "cables", n, CODE)?;
-
-    // Struts first, then cables — `prestress[i]` aligns with this order.
-    let mut members = Vec::with_capacity(struts.len() + cables.len());
-    let mut kinds = Vec::with_capacity(struts.len() + cables.len());
-    for pair in struts {
-        members.push(pair);
-        kinds.push(MemberKind::Strut);
-    }
-    for pair in cables {
-        members.push(pair);
-        kinds.push(MemberKind::Cable);
-    }
-    Ok((nodes, members, kinds))
-}
+// Topology cracking (the one Tensegrity decoder, and the node-index range check
+// for supports) is shared with the form-find trampoline via
+// `super::tensegrity_crack`. The crackers below are specific to this
+// trampoline's load-analysis inputs (dimensioned section scalars, per-node
+// force vectors, support indices).
 
 /// Crack a `List<Force>` into f64 newtons. Each entry must be FORCE-dimensioned
 /// (a bare `Real` is still accepted for ergonomics); a *dimensioned* `Scalar`
@@ -231,7 +202,7 @@ fn crack_supports(v: &Value, n: usize) -> Result<Vec<usize>, String> {
     let mut out = Vec::with_capacity(list.len());
     for (i, item) in list.iter().enumerate() {
         match item {
-            Value::Int(a) => out.push(check_index(*a, n, &format!("supports[{i}]"), CODE)?),
+            Value::Int(a) => out.push(crack_node_index(*a, n, &format!("supports[{i}]"), CODE)?),
             other => {
                 return Err(format!(
                     "E_TensegrityLoadInfeasible: supports[{i}] must be an integer node index, got {other:?}"

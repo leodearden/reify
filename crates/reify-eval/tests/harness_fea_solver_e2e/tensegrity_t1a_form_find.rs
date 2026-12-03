@@ -372,7 +372,7 @@ fn trampoline_out_of_range_anchor_index_is_failed() {
 }
 
 /// A `surfaces` triangle corner past the node array is likewise rejected by the
-/// trampoline's own range check (`crack_index_triples` → `check_index`) before
+/// trampoline's own range check (the Tensegrity decoder's `node_index`) before
 /// the kernel runs.
 ///
 /// CHARACTERIZATION, not a regression guard: this passes both before and after
@@ -399,7 +399,7 @@ fn trampoline_out_of_range_surface_index_is_failed() {
     // Assert the LOCATED text, not just the generic "out of range" tail: the
     // `Tensegrity.surfaces[i].{corner}` context prefix IS the property under
     // characterization, and a refactor that dropped it (say, passing a bare
-    // "surfaces" ctx to `check_index`) would still leave the tail intact.
+    // "surfaces" ctx to the out-of-range message) would still leave the tail intact.
     assert_failed_infeasible(
         call_form_find(&value_inputs),
         "Tensegrity.surfaces[0].2 index 99 is out of range 0..5",
@@ -613,7 +613,7 @@ fn trampoline_legacy_line_only_has_empty_surface_stresses() {
 /// (γ-b′) A line-only call whose OPTIONAL 4th `surface_stresses` slot is present
 /// but `Undef` must fall back to the line-only path — NOT fail. This pins the
 /// robustness amendment that made `run()` tolerate `Value::Undef` in
-/// `value_inputs[3]` the same way `crack_index_triples` tolerates a missing/Undef
+/// `value_inputs[3]` the same way the Tensegrity decoder tolerates a missing/Undef
 /// `surfaces` field. Without it, a legacy 3-arg caller whose default `[]` ever
 /// materialized as `Undef` (engine capture / default-padding) would fail with a
 /// spurious `E_FormFindInfeasible` instead of solving the line-only system.
