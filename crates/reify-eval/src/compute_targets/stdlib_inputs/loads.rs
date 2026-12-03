@@ -794,6 +794,32 @@ mod tests {
         }
     }
 
+    /// A realized mesh cannot apply a PressureLoad yet, so that path refuses
+    /// it naming the live owner, while the elastic box decodes it.
+    #[test]
+    fn a_pressure_load_is_refused_on_a_realized_mesh_naming_its_owner() {
+        let pressure = || {
+            pressure_load(
+                pascals(1.0e6),
+                named_target("x_max"),
+                normal_pressure_direction(),
+            )
+        };
+        let err = decode_loads(&Value::List(vec![pressure()]), LoadPath::ElasticRealized)
+            .expect_err("a realized mesh refuses the pressure");
+        assert!(
+            matches!(
+                &err.failure,
+                DecodeFailure::UnsupportedKind {
+                    kind,
+                    owner: Some(HonourOwner { task: 5313, .. }),
+                } if kind == "PressureLoad"
+            ),
+            "{err:?}"
+        );
+        assert!(decode(vec![pressure()]).is_ok(), "the elastic box decodes it");
+    }
+
     #[test]
     fn a_non_list_loads_is_a_wrong_shape() {
         let err = decode_loads(&point_load(newtons(1.0), down()), LoadPath::ElasticBox)

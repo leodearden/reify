@@ -9220,6 +9220,57 @@ mod tests {
         );
     }
 
+    /// A PressureLoad reaching a realized-mesh solve is refused, naming its
+    /// owner, rather than dropped; on the synthetic box the identical loads
+    /// solve.
+    #[test]
+    fn realized_solve_refuses_a_pressure_load_naming_its_owner() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, down, named_target, normal_pressure_direction, point_load,
+            pressure_load,
+        };
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[4] = Value::List(vec![
+            point_load(scalar(1000.0, DimensionVector::FORCE), down()),
+            pressure_load(
+                scalar(1.0e6, DimensionVector::PRESSURE),
+                named_target("x_max"),
+                normal_pressure_direction(),
+            ),
+        ]);
+        let realization_inputs =
+            [vm_read_handle(make_box_tet_volume_mesh([2.0, 0.5, 0.5], [2, 1, 1]))];
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &realization_inputs,
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        let diagnostic = assert_one_coded_error(
+            &outcome,
+            DiagnosticCode::FeaLoadKindUnsupported,
+            "PressureLoad",
+        );
+        assert!(
+            diagnostic.message.contains("#5313"),
+            "the message cites the owner: {:?}",
+            diagnostic.message
+        );
+
+        let control = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        assert!(
+            matches!(control, ComputeOutcome::Completed { .. }),
+            "the synthetic box applies the pressure, got {control:?}"
+        );
+    }
+
     /// A box size of another dimension is refused, never read as metres.
     #[test]
     fn trampoline_fails_a_wrong_dimension_box_size_with_the_dimensioned_arg_code() {
