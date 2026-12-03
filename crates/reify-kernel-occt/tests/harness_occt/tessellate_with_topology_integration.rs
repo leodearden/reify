@@ -133,25 +133,18 @@ struct Extracted {
     tessellated_triangles: usize,
 }
 
-/// One body for `OcctKernel`'s inherent methods and the trait's, which
-/// share names but no trait.
-macro_rules! extracted {
-    ($kernel:ident, $h:expr) => {
-        Extracted {
-            faces: $kernel.extract_faces($h).expect("extract_faces").len(),
-            edges: $kernel.extract_edges($h).expect("extract_edges").len(),
-            vertices: $kernel
-                .extract_vertices($h)
-                .expect("extract_vertices")
-                .len(),
-            tessellated_triangles: $kernel
-                .tessellate($h, TOLERANCE)
-                .expect("tessellate")
-                .indices
-                .len()
-                / 3,
-        }
-    };
+fn extracted(kernel: &mut OcctKernel, h: GeometryHandleId) -> Extracted {
+    Extracted {
+        faces: kernel.extract_faces(h).expect("extract_faces").len(),
+        edges: kernel.extract_edges(h).expect("extract_edges").len(),
+        vertices: kernel.extract_vertices(h).expect("extract_vertices").len(),
+        tessellated_triangles: kernel
+            .tessellate(h, TOLERANCE)
+            .expect("tessellate")
+            .indices
+            .len()
+            / 3,
+    }
 }
 
 fn body_direct(build: Fixture) -> (TessellatedBody, Extracted) {
@@ -163,7 +156,7 @@ fn body_built_by(
     build: impl FnOnce(&mut OcctKernel) -> GeometryHandleId,
 ) -> (TessellatedBody, Extracted) {
     let (mut kernel, h, body) = built(build);
-    (body, extracted!(kernel, h))
+    (body, extracted(&mut kernel, h))
 }
 
 /// The kernel holding the fixture `build` makes, the fixture's handle, and
@@ -237,8 +230,6 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted, expecte
         "{name}: every face ordinal is in range and owns a triangle"
     );
 
-    let touching = topology.faces_touching_each_node(mesh);
-    let vertex_nodes: BTreeSet<u32> = topology.vertices.iter().copied().collect();
     for (edge, path) in topology.edges.iter().enumerate() {
         if path.kind != EdgeKind::Regular {
             continue;
@@ -248,26 +239,13 @@ fn assert_bt1(name: &str, body: &TessellatedBody, extracted: &Extracted, expecte
             bounded == 2 || (!expected.closed && bounded == 1),
             "{name}: regular edge {edge} bounds {bounded} faces"
         );
-        let mut listed = path.faces.clone();
-        listed.sort_unstable();
-        for &node in path
-            .nodes
-            .iter()
-            .filter(|node| !vertex_nodes.contains(node))
-        {
-            assert_eq!(
-                touching.faces_of(node),
-                listed,
-                "{name}: regular edge {edge} node {node} is shared by exactly its faces"
-            );
-        }
     }
 
     assert!(mesh.normals.is_none(), "{name}: no normals");
     assert_eq!(
         topology.validate(mesh),
         Ok(()),
-        "{name}: topology validates"
+        "{name}: topology validates, so each regular edge's nodes are shared by exactly its faces"
     );
     if expected.closed
         && let Err(violation) = mesh.validate(0.0)
@@ -512,7 +490,8 @@ fn out_of_range_face_ordinal_on_a_real_body_is_named() {
     );
 }
 
-/// The path δ and ε consume: the actor handle behind the trait.
+/// The path δ and ε consume, the actor handle behind the trait, gives the
+/// body the direct kernel call gives.
 #[test]
 fn handle_trait_path_matches_direct_kernel() {
     let mut handle = OcctKernelHandle::spawn();
@@ -523,10 +502,26 @@ fn handle_trait_path_matches_direct_kernel() {
     ];
     for (name, build) in fixtures {
         let h = build(&mut |op: &GeometryOp| kernel.execute(op).expect("fixture op").id);
-        let body = kernel
+        let through_handle = kernel
             .tessellate_with_topology(h, TOLERANCE)
             .unwrap_or_else(|e| panic!("{name}: tessellate_with_topology through the handle: {e}"));
-        assert_bt1(name, &body, &extracted!(kernel, h), ONE_SOLID);
+        let (_, _, direct) = built(|kernel| build(&mut execute_on(kernel)));
+        assert_eq!(
+            through_handle.topology, direct.topology,
+            "{name}: the handle's topology is the direct kernel's"
+        );
+        assert_eq!(
+            through_handle.mesh.indices, direct.mesh.indices,
+            "{name}: the handle's triangles are the direct kernel's"
+        );
+        assert_eq!(
+            through_handle.mesh.vertices, direct.mesh.vertices,
+            "{name}: the handle's node positions are the direct kernel's"
+        );
+        assert_eq!(
+            through_handle.mesh.normals, direct.mesh.normals,
+            "{name}: the handle's normals are the direct kernel's"
+        );
     }
 
     let unknown = kernel.tessellate_with_topology(GeometryHandleId(999_999), TOLERANCE);

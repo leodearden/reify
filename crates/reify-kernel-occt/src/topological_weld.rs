@@ -540,8 +540,18 @@ mod tests {
         assert_eq!(shared.kind, EdgeKind::Regular);
         assert_eq!(shared.faces, vec![0, 1]);
         assert_eq!(shared.nodes.len(), 3);
-        let touching = body.topology.faces_touching_each_node(&body.mesh);
-        assert_eq!(touching.faces_of(shared.nodes[1]), [0, 1]);
+        let middle = shared.nodes[1];
+        let mut faces_at_middle: Vec<u32> = body
+            .mesh
+            .indices
+            .chunks_exact(3)
+            .zip(&body.topology.face_of_triangle)
+            .filter(|(corners, _)| corners.contains(&middle))
+            .map(|(_, &face)| face)
+            .collect();
+        faces_at_middle.sort_unstable();
+        faces_at_middle.dedup();
+        assert_eq!(faces_at_middle, [0, 1]);
 
         let mut vertex_nodes = body.topology.vertices.clone();
         vertex_nodes.sort_unstable();

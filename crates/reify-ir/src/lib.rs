@@ -69,8 +69,7 @@ pub use direction_decode::{
 };
 pub use boundary_attachment::{BoundaryAssociation, NodeAttachment};
 pub use geometry::boundary_topology::{
-    BoundaryTopology, EdgeKind, EdgePath, NodeFaceIncidence, TessellatedBody, TopologyBuildError,
-    TopologyInvariant,
+    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
 };
 pub use constraint::{
     AutoParam, ComputeDispatch, ComputeDispatchFailure, ComputeDispatchOutcome,
