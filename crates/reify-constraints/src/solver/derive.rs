@@ -2211,7 +2211,7 @@ mod tests {
     /// and the γ clamp steps one representable value INSIDE it (the closest value
     /// the exact comparison accepts). The mirrored `q < 5.0` pins the high side.
     #[test]
-    fn resolve_bounds_strict_side_policy_per_consumer() {
+    fn clamp_boxes_strict_side_policy_per_consumer() {
         use crate::domain::StrictBound;
         use reify_ir::BinOp;
         let q = reify_core::ValueCellId::new("Derive", "q");
@@ -2244,7 +2244,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                super::resolve_bounds(&params, &intervals, policy)[0],
+                table_from(&params, &intervals).clamp_boxes(policy)[0],
                 expected,
                 "{policy:?} {why}"
             );
@@ -2275,7 +2275,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                super::resolve_bounds(&params, &intervals, policy)[0],
+                table_from(&params, &intervals).clamp_boxes(policy)[0],
                 expected,
                 "{policy:?} {why}"
             );
@@ -2519,10 +2519,10 @@ mod tests {
         );
     }
 
-    /// (g) `resolve_bounds` composition: a derived side replaces the default
-    /// side, an absent side keeps the default.
+    /// (g) Clamp-box composition: a derived side replaces the default side, an
+    /// absent side keeps the default.
     #[test]
-    fn resolve_bounds_composes_per_side_with_defaults() {
+    fn clamp_boxes_compose_per_side_with_defaults() {
         use reify_ir::BinOp;
         let q = reify_core::ValueCellId::new("Derive", "q");
         let params = vec![real_auto_param(q.clone())];
@@ -2533,7 +2533,7 @@ mod tests {
         let lower_only = as_constraints(vec![cmp_ref_lit(BinOp::Ge, &q, 1.0)]);
         let iv = super::derive_param_intervals(&params, &lower_only, &[], &values, &[], None);
         assert_eq!(
-            super::resolve_bounds(&params, &iv, crate::domain::StrictBound::Dropped)[0],
+            table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (1.0, default_hi),
             "a derived low side replaces the default low; the absent high side keeps the default"
         );
@@ -2542,7 +2542,7 @@ mod tests {
         let upper_only = as_constraints(vec![cmp_ref_lit(BinOp::Le, &q, 100.0)]);
         let iv = super::derive_param_intervals(&params, &upper_only, &[], &values, &[], None);
         assert_eq!(
-            super::resolve_bounds(&params, &iv, crate::domain::StrictBound::Dropped)[0],
+            table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, 100.0),
             "a derived high side replaces the default high; the absent low side keeps the default"
         );
@@ -2550,7 +2550,7 @@ mod tests {
         // Neither.
         let iv = super::derive_param_intervals(&params, &[], &[], &values, &[], None);
         assert_eq!(
-            super::resolve_bounds(&params, &iv, crate::domain::StrictBound::Dropped)[0],
+            table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, default_hi),
             "no derived side → the default box verbatim"
         );
@@ -2562,7 +2562,7 @@ mod tests {
     /// lo 0.0102 > hi 0.0101) reporting `Infeasible` exactly as it does today,
     /// rather than clamping into a degenerate box.
     #[test]
-    fn resolve_bounds_empty_box_falls_back_wholesale() {
+    fn clamp_boxes_empty_box_falls_back_wholesale() {
         use reify_ir::BinOp;
         let q = reify_core::ValueCellId::new("Derive", "q");
         let params = vec![real_auto_param(q.clone())];
@@ -2576,7 +2576,7 @@ mod tests {
         ]);
         let iv = super::derive_param_intervals(&params, &inverted, &[], &values, &[], None);
         assert_eq!(
-            super::resolve_bounds(&params, &iv, crate::domain::StrictBound::Dropped)[0],
+            table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, default_hi),
             "an inverted composed box must fall back to the default bounds WHOLESALE"
         );
@@ -2588,7 +2588,7 @@ mod tests {
         ]);
         let iv = super::derive_param_intervals(&params, &degenerate, &[], &values, &[], None);
         assert_eq!(
-            super::resolve_bounds(&params, &iv, crate::domain::StrictBound::Dropped)[0],
+            table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, default_hi),
             "a zero-width composed box (!(lo < hi)) must fall back to the default bounds"
         );
@@ -2601,14 +2601,150 @@ mod tests {
         ]);
         let iv = super::derive_param_intervals(&params, &one_ulp_wide, &[], &values, &[], None);
         assert_eq!(
-            super::resolve_bounds(&params, &iv, crate::domain::StrictBound::Kept)[0],
+            table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Kept)[0],
             (1.0, 1.0_f64.next_up()),
             "the raw one-ULP-wide box is non-empty, so Kept must use it as-is"
         );
         assert_eq!(
-            super::resolve_bounds(&params, &iv, crate::domain::StrictBound::SteppedInside)[0],
+            table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::SteppedInside)[0],
             (default_lo, default_hi),
             "a box that inverts only after SteppedInside must fall back to the default bounds WHOLESALE"
+        );
+    }
+
+    /// The domain table of `params` over sides already derived for them,
+    /// refuted or not.
+    fn table_from(params: &[reify_ir::AutoParam], sides: &[Sides]) -> crate::domain::DomainTable {
+        crate::domain::DomainTable::new(params, sides.to_vec(), std::collections::HashSet::new())
+    }
+
+    // ---- floor narrowing of the domain table (#9267) ----
+
+    /// A Length literal, `v` in SI metres.
+    fn length_lit(v: f64) -> reify_ir::CompiledExpr {
+        reify_ir::CompiledExpr::literal(
+            reify_ir::Value::Scalar {
+                si_value: v,
+                dimension: reify_core::DimensionVector::LENGTH,
+            },
+            reify_core::Type::length(),
+        )
+    }
+
+    /// `l − r >= m`, the slack row `synthesise_floor_constraints` emits.
+    fn floor_row(
+        l: reify_ir::CompiledExpr,
+        r: reify_ir::CompiledExpr,
+        m: reify_ir::CompiledExpr,
+    ) -> reify_ir::CompiledExpr {
+        use reify_ir::{BinOp, CompiledExpr};
+        let ty = l.result_type.clone();
+        let slack = CompiledExpr::binop(BinOp::Sub, l, r, ty);
+        CompiledExpr::binop(BinOp::Ge, slack, m, reify_core::Type::Bool)
+    }
+
+    /// `problem`'s table narrowed by the per-leaf sides of the `floor` rows
+    /// alone.
+    fn floored_table(
+        problem: &ResolutionProblem,
+        floor: Vec<reify_ir::CompiledExpr>,
+    ) -> crate::domain::DomainTable {
+        let table = super::derive_domains(problem, None)
+            .expect("fixture integrity: the original constraints are not refuted");
+        let floor = as_constraints(floor);
+        let floor_sides = super::floor_sides(&floor, problem, &problem.current_values, None);
+        table.narrowed_by(&floor_sides)
+    }
+
+    /// (a) `q >= 1 ∧ q <= 100` floored by `q − 1 >= 0.02` and `100 − q >= 2`
+    /// clamps to the floored window (1.02, 98.0): the box a derivation over
+    /// the originals plus the floor composes.
+    #[test]
+    fn a_floored_table_clamps_to_the_floored_window() {
+        use crate::domain::StrictBound;
+        use reify_ir::BinOp;
+        let q = reify_core::ValueCellId::new("Derive", "q");
+        let problem = seed_problem(
+            vec![real_auto_param(q.clone())],
+            vec![
+                cmp_ref_lit(BinOp::Ge, &q, 1.0),
+                cmp_ref_lit(BinOp::Le, &q, 100.0),
+            ],
+            ValueMap::new(),
+        );
+        let narrowed = floored_table(
+            &problem,
+            vec![
+                floor_row(real_ref(&q), real_lit(1.0), real_lit(0.02)),
+                floor_row(real_lit(100.0), real_ref(&q), real_lit(2.0)),
+            ],
+        );
+        let (lo, hi) = narrowed.clamp_boxes(StrictBound::Dropped)[0];
+        assert!(
+            (lo - 1.02).abs() < 1e-12 && (hi - 98.0).abs() < 1e-12,
+            "expected the floored window (1.02, 98.0), got ({lo}, {hi})"
+        );
+    }
+
+    /// (b) A floor-EMPTY bracket: `x >= 10mm ∧ x <= 10.3mm` floored by margins
+    /// 0.2mm and 0.206mm crosses (≈10.2mm above ≈10.094mm). Narrowing is no
+    /// refutation — the floor is the solver's own construct, and the model is
+    /// feasible — so the auto keeps NO sides: it clamps to the base box and has
+    /// no seed box, which keeps the model reporting RobustnessFloorInfeasible.
+    #[test]
+    fn a_floor_that_crosses_the_sides_drops_them_without_refuting() {
+        use crate::domain::StrictBound;
+        use reify_ir::BinOp;
+        let x = reify_core::ValueCellId::new("Derive", "x");
+        let x_ref = || reify_ir::CompiledExpr::value_ref(x.clone(), reify_core::Type::length());
+        let problem = seed_problem(
+            vec![length_auto(x.clone())],
+            vec![
+                length_cmp(BinOp::Ge, &x, 0.010),
+                length_cmp(BinOp::Le, &x, 0.0103),
+            ],
+            ValueMap::new(),
+        );
+        let narrowed = floored_table(
+            &problem,
+            vec![
+                floor_row(x_ref(), length_lit(0.010), length_lit(0.0002)),
+                floor_row(length_lit(0.0103), x_ref(), length_lit(0.000206)),
+            ],
+        );
+        assert_eq!(
+            narrowed.clamp_boxes(StrictBound::Dropped)[0],
+            (1e-6, 10.0),
+            "crossed floored sides must fall back to the Length base box wholesale"
+        );
+        let domain = narrowed.get(0).expect("one entry per auto");
+        assert_eq!(
+            domain.seed_box(),
+            None,
+            "an auto with no sides has no seed box"
+        );
+        assert_eq!((domain.lo(), domain.hi()), (None, None));
+    }
+
+    /// (c) The γ clamp box (`SolveRegime::TradeoffBlend`): `t > 1mm ∧ t < 4mm`
+    /// steps each strict side one representable value inside.
+    #[test]
+    fn the_tradeoff_clamp_box_steps_strict_sides_inside() {
+        use crate::domain::StrictBound;
+        use reify_ir::BinOp;
+        let t = reify_core::ValueCellId::new("Derive", "t");
+        let problem = seed_problem(
+            vec![length_auto(t.clone())],
+            vec![
+                length_cmp(BinOp::Gt, &t, 0.001),
+                length_cmp(BinOp::Lt, &t, 0.004),
+            ],
+            ValueMap::new(),
+        );
+        let table = super::derive_domains(&problem, None).expect("1mm < t < 4mm is satisfiable");
+        assert_eq!(
+            table.clamp_boxes(StrictBound::SteppedInside)[0],
+            (0.001_f64.next_up(), 0.004_f64.next_down())
         );
     }
 
