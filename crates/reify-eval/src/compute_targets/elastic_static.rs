@@ -9094,42 +9094,30 @@ mod tests {
         );
     }
 
-    /// Guard (task 5083, PRD compute-fea-hardening D8): an unrecognized
-    /// `type_name` (e.g. typo'd `"PointLaod"`) is silently skipped, not
-    /// treated as a shape error (see PRD for the D8/D9 boundary rationale).
+    /// An unrecognised load `type_name` (a misspelt `"PointLaod"`) fails the
+    /// solve, coded and naming it, so no solve runs without that load.
     #[test]
-    fn extract_loads_unknown_type_name_is_silently_skipped() {
-        use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
-
-        let fields: PersistentMap<String, Value> = [("force".to_string(), Value::Real(1000.0))]
-            .into_iter()
-            .collect();
-        let unrecognized = Value::StructureInstance(Box::new(StructureInstanceData {
-            type_name: "PointLaod".to_string(), // typo — not a recognized load type
-            type_id: StructureTypeId(u32::MAX),
-            version: 0,
-            fields,
-        }));
-
-        let ExtractedLoads {
-            tip_force: tip,
-            pressures,
-            body_force: body,
-            ..
-        } = decode_and_collect_loads(&Value::List(vec![unrecognized]), 0.0).unwrap();
-        assert_eq!(
-            tip,
-            [0.0, 0.0, 0.0],
-            "unrecognized type_name must not contribute to tip_force"
+    fn trampoline_refuses_an_unknown_load_kind() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, down, point_load,
+        };
+        let force = || scalar(1000.0, DimensionVector::FORCE);
+        let mut value_inputs = shell9_valid_inputs();
+        value_inputs[4] = Value::List(vec![
+            structure("PointLaod", vec![("force", force()), ("direction", down())]),
+            point_load(force(), down()),
+        ]);
+        let outcome = solve_elastic_static_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
         );
-        assert!(
-            pressures.is_empty(),
-            "unrecognized type_name must not produce a PressureSpec"
-        );
-        assert_eq!(
-            body,
-            [0.0, 0.0, 0.0],
-            "unrecognized type_name must not contribute to body_force"
+        assert_one_coded_error(
+            &outcome,
+            DiagnosticCode::FeaLoadKindUnsupported,
+            "PointLaod",
         );
     }
 

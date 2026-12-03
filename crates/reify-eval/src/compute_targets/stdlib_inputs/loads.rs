@@ -737,17 +737,48 @@ mod tests {
         }
     }
 
-    /// Kept skips, owned by γ3 #5802: an unknown load kind and a
-    /// non-structure item are omitted.
+    /// A kind no stdlib load declares, a misspelt one included, fails the
+    /// whole decode naming it: a load is never dropped for being
+    /// unrecognised.
     #[test]
-    fn an_unknown_load_kind_or_non_structure_item_is_omitted() {
+    fn an_unknown_load_kind_is_an_unsupported_kind() {
+        let err = decode(vec![
+            structure("PointLaod", vec![("force", newtons(1.0))]),
+            point_load(newtons(7.0), down()),
+        ])
+        .expect_err("an unknown kind fails the decode");
         assert_eq!(
-            decode(vec![
-                structure("PointLaod", vec![("force", newtons(1.0))]),
-                Value::Real(1.0),
-                point_load(newtons(7.0), down()),
-            ]),
-            Ok(vec![point(7.0, [0.0, 0.0, -1.0])])
+            err,
+            InputDecodeError::new(
+                "Load",
+                None,
+                DecodeFailure::UnsupportedKind {
+                    kind: "PointLaod".into(),
+                },
+            )
+        );
+        assert_one_coded_error(
+            &err.into_failed(TARGET),
+            DiagnosticCode::FeaLoadKindUnsupported,
+            "PointLaod",
+        );
+    }
+
+    /// A defined item that is not a structure is no load: it fails the whole
+    /// decode. An `Undef` item is omitted instead, as
+    /// `a_load_with_any_unresolved_position_is_omitted_quietly` pins.
+    #[test]
+    fn a_non_structure_load_item_is_not_a_structure() {
+        let err = decode(vec![Value::Real(1.0), point_load(newtons(7.0), down())])
+            .expect_err("a non-structure item fails the decode");
+        assert_eq!(
+            err,
+            InputDecodeError::not_a_structure("Load", None, &Value::Real(1.0))
+        );
+        assert_one_coded_error(
+            &err.into_failed(TARGET),
+            DiagnosticCode::ComputeInputMalformed,
+            "Load",
         );
     }
 
