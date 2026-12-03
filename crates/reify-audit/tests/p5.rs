@@ -1429,6 +1429,82 @@ mod tests {
         );
     }
 
+    /// A claimed commit whose ancestry git did not answer is corroborated by
+    /// NEITHER diff. `main..<commit>` is the right delta only for a
+    /// non-ancestor; reading the unanswered fork as "not an ancestor" would let
+    /// the degenerate reverse-delta of later landings corroborate the claim,
+    /// silently, whatever it happens to name.
+    ///
+    /// The control differs only in that git ANSWERS "not an ancestor", where
+    /// `main..<commit>` IS the branch delta and must corroborate cleanly. The
+    /// declared file is tracked on main, so the uncorroborated claim falls to
+    /// the deliverable-presence rescue's Low rather than to a High.
+    #[test]
+    fn an_unanswered_ancestry_question_lets_neither_diff_corroborate() {
+        let sweep = |fail_ancestry: bool| {
+            let conn = seed_db();
+            insert_task_completed_event(&conn, "6345U");
+            let mut git = MockGitOps::new();
+            // Names the declared file, so it corroborates whenever it is read.
+            git.set_diff_changed_paths(
+                "main",
+                "unansweredsha",
+                vec!["crates/reify-x/src/landed.rs".to_string()],
+            );
+            git.set_path_tracked_on("main", "crates/reify-x/src/landed.rs", true);
+            git.set_log_grep("main", "6345U", vec![]);
+            if fail_ancestry {
+                git.fail(GitMethod::IsAncestor);
+            }
+            let mut task_metadata = HashMap::new();
+            task_metadata.insert(
+                "6345U".to_string(),
+                TaskMetadata {
+                    task_id: "6345U".to_string(),
+                    status: "done".to_string(),
+                    files: vec!["crates/reify-x/src/landed.rs".to_string()],
+                    done_provenance: Some(DoneProvenance {
+                        kind: Some("merged".to_string()),
+                        commit: Some("unansweredsha".to_string()),
+                        note: None,
+                    }),
+                    title: "A task whose claimed commit's ancestry git did not answer"
+                        .to_string(),
+                    prd: None,
+                    consumer_ref: None,
+                    audit_foundation: None,
+                    done_at: None,
+                    dependencies: vec![],
+                    has_old_core_release: false,
+                    has_deferred_watch: false,
+                    trigger_met: false,
+                },
+            );
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+                .with_tasks(task_metadata);
+            p5_phantom_done::check(&ctx)
+        };
+
+        let findings = sweep(true);
+        assert_eq!(
+            findings.len(),
+            1,
+            "an unanswered ancestry question must not let main..<commit> corroborate \
+             the claim; got {:?}",
+            findings
+        );
+        assert_eq!(findings[0].severity(), Severity::Low, "{:?}", findings[0]);
+
+        let findings = sweep(false);
+        assert!(
+            findings.is_empty(),
+            "a commit git answered is not an ancestor is corroborated by its \
+             main..<commit> branch delta; got {:?}",
+            findings
+        );
+    }
+
     /// A `log_grep` rescue must only fire on a commit that references the task
     /// id as a WHOLE NUMBER.
     ///

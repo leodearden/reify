@@ -791,8 +791,12 @@ fn try_task_referencing_commits(
 /// invariant LOCALLY asserts it via [`AncestryCache::prime`]; the only such
 /// caller is [`check_pre_done_landing`], where the whole candidate list is
 /// `log_grep`-derived and the fork cost is paid inside a held write lock.
+///
+/// An unanswered fork is cached as unanswered, so each consumer states its own
+/// policy for it: [`AncestryCache::is_ancestor_of_main`] reads it as
+/// not-an-ancestor, and [`changed_paths_for_claim`] as a delta git did not give.
 #[derive(Default)]
-struct AncestryCache(HashMap<String, bool>);
+struct AncestryCache(HashMap<String, Result<bool, GitError>>);
 
 impl AncestryCache {
     /// Record a known ancestry answer without forking.
@@ -803,18 +807,26 @@ impl AncestryCache {
     /// for a commit that is not on main. See the invariant named at the one
     /// call site in [`check_pre_done_landing`].
     fn prime(&mut self, commit: &str, is_ancestor: bool) {
-        self.0.insert(commit.to_string(), is_ancestor);
+        self.0.insert(commit.to_string(), Ok(is_ancestor));
+    }
+
+    /// Whether `commit` is an ancestor of [`MAIN_BASE`], `Err` when git did not
+    /// answer.
+    fn try_is_ancestor_of_main(
+        &mut self,
+        ctx: &AuditContext,
+        commit: &str,
+    ) -> Result<bool, GitError> {
+        self.0
+            .entry(commit.to_string())
+            .or_insert_with(|| ctx.git().is_ancestor(commit, MAIN_BASE))
+            .clone()
     }
 
     /// An unanswered fork reads as not-an-ancestor: the claimed commit being
     /// unreachable is the premise of a High, not a degraded read of one.
     fn is_ancestor_of_main(&mut self, ctx: &AuditContext, commit: &str) -> bool {
-        if let Some(&known) = self.0.get(commit) {
-            return known;
-        }
-        let answer = ctx.git().is_ancestor(commit, MAIN_BASE) == Ok(true);
-        self.0.insert(commit.to_string(), answer);
-        answer
+        self.try_is_ancestor_of_main(ctx, commit) == Ok(true)
     }
 }
 
@@ -832,14 +844,17 @@ impl AncestryCache {
 ///
 /// The ancestry answer goes through `ancestry` ([`AncestryCache`]) so a SHA
 /// tested by an earlier leg of the same `check_one` costs a map lookup rather
-/// than a second `git merge-base` fork. `Err` is the diff git did not give;
-/// each caller states what that means for its own verdict.
+/// than a second `git merge-base` fork. `Err` is the delta git did not give:
+/// either the diff failed, or the ancestry question went unanswered and so
+/// neither diff is known to be the right one — reading that as not-an-ancestor
+/// would hand an ancestor's caller the degenerate reverse delta above. Each
+/// caller states what `Err` means for its own verdict.
 fn changed_paths_for_claim(
     ctx: &AuditContext,
     commit: &str,
     ancestry: &mut AncestryCache,
 ) -> Result<Vec<String>, GitError> {
-    if ancestry.is_ancestor_of_main(ctx, commit) {
+    if ancestry.try_is_ancestor_of_main(ctx, commit)? {
         ctx.git().changed_paths_in_commit(commit)
     } else {
         // Pre-merge D-1 case: `<commit>` is an un-landed branch tip, so
@@ -889,6 +904,13 @@ fn changed_paths_for_claim(
 /// Every one of them still EMITS the finding, but as an advisory `Low` that
 /// cannot block the flip. The sweep's High verdicts follow the same rule
 /// through [`phantom_done_or_uncorroborated`].
+///
+/// A sibling's delta asks git one question here, its diff: the ancestry half
+/// is primed from the `log_grep` reachability invariant (see the call site
+/// below), so no `merge-base` fork is issued for a sibling. Were that priming
+/// dropped, an unanswered ancestry fork would still surface as
+/// [`changed_paths_for_claim`]'s `Err` and arm the advisory, never as the
+/// degenerate tree diff.
 ///
 /// The whole-repo [`main_base_resolves`] probe alone was not sufficient: it
 /// cannot distinguish a per-call failure from a genuine observation, so with
@@ -1473,8 +1495,9 @@ fn check_one(
     // kind="found_on_main" with no `commit` field (the work was discovered
     // on main rather than merged through), the primary check yields
     // "everything missing" and the sibling-rescue path takes over.
-    // A diff git did not give covers nothing: the claim is uncorroborated,
-    // which is this leg's premise rather than a degraded read of it.
+    // A delta git did not give (the diff, or the ancestry question choosing
+    // it) covers nothing: the claim is uncorroborated, which is this leg's
+    // premise rather than a degraded read of it.
     let primary_covered = match prov.commit.as_deref() {
         Some(commit) => changed_paths_for_claim(ctx, commit, &mut ancestry).unwrap_or_default(),
         None => Vec::new(),
