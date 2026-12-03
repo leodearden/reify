@@ -12,7 +12,7 @@ Every scenario runs `bash scripts/verify.sh`, then `/usr/bin/python3 -I -B
 scripts/verify.py`, in the shared clone. Each side gets its own scratch root,
 so a ledger or TMPDIR one side writes is never the other's input: the root
 holds a private TMPDIR, semaphore lock, ledger dir, sweep ledger, PSI
-dispatch file and stub log. Inputs both sides read (a pressure file, say)
+dispatch file, stub log and stub env file. Inputs both sides read (a pressure file, say)
 come from the scenario's setup, under one directory shared by both sides.
 verify.py alone runs through run_py the same way. launch starts one side and
 returns the running process, for a test that must signal it or know its pid;
@@ -79,6 +79,9 @@ PLANNING_INPUTS = frozenset(
 )
 _LIB_NAME = re.compile(r"(^lib_.*|.*-lib)\.sh$")
 EXECUTED_KINDS = ("cargo", "tool", "builtin")
+SWEEP_LEDGER = "background-sweeps.jsonl"
+LEDGER_DIR = "verify-ledger"
+STUB_ENV_FILE = "stub-env.log"
 
 Setup = Callable[[Path], Mapping[str, str | None] | None]
 
@@ -108,6 +111,21 @@ class Side:
     root: Path
     inputs: Path
 
+    @property
+    def sweep_ledger(self) -> Path:
+        """The REIFY_BACKGROUND_SWEEP_LEDGER this side's run appended to."""
+        return self.root / SWEEP_LEDGER
+
+    @property
+    def run_ledger(self) -> Path:
+        """The verify-runs.jsonl under this side's REIFY_VERIFY_LEDGER_DIR."""
+        return self.root / LEDGER_DIR / "verify-runs.jsonl"
+
+    @property
+    def stub_env(self) -> Path:
+        """The STUB_ENV_FILE this side's stubs append to, unless the scenario names another."""
+        return self.root / STUB_ENV_FILE
+
 
 @dataclass(frozen=True)
 class Pair:
@@ -123,10 +141,11 @@ def scenario_env(root: Path, overrides: Mapping[str, str | None]) -> dict:
     env = base_env(
         TMPDIR=str(tmpdir),
         REIFY_TEST_SEMAPHORE_LOCK=str(root / "test-semaphore.lock"),
-        REIFY_VERIFY_LEDGER_DIR=str(root / "verify-ledger"),
-        REIFY_BACKGROUND_SWEEP_LEDGER=str(root / "background-sweeps.jsonl"),
+        REIFY_VERIFY_LEDGER_DIR=str(root / LEDGER_DIR),
+        REIFY_BACKGROUND_SWEEP_LEDGER=str(root / SWEEP_LEDGER),
         REIFY_PSI_GATE_DISPATCH_FILE=str(root / "psi-dispatch"),
         STUB_LOG=str(root / "stub.log"),
+        STUB_ENV_FILE=str(root / STUB_ENV_FILE),
         REIFY_NEXTEST_PROBE_RETRY_SLEEP="0",
         **ADMISSION_OFF,
         **{knob: str(unpinned / knob.lower()) for knob in JOBSERVER_FIFO_KNOBS},
@@ -208,6 +227,23 @@ def run_many(scenarios, clone: Clone | None = None) -> list[tuple[Scenario, Pair
     with ThreadPoolExecutor(max_workers=CONCURRENT_SCENARIOS) as pool:
         pairs = list(pool.map(lambda s: run_both(s, clone), scenarios))
     return list(zip(scenarios, pairs))
+
+
+def run_many_inspected(
+    scenarios, inspect: Callable[[Side], object], clone: Clone | None = None
+) -> list[tuple[Pair, tuple[object, object]]]:
+    """run_both over independent scenarios, concurrently: each Pair, with what `inspect` read
+    from bash's files, then python's, while they were still on disk."""
+    scenarios = list(scenarios)
+    clone = the_clone() if clone is None else clone
+
+    def one(scenario):
+        seen = []
+        pair = run_both(scenario, clone, lambda ran: seen.extend((inspect(ran.bash), inspect(ran.py))))
+        return pair, tuple(seen)
+
+    with ThreadPoolExecutor(max_workers=CONCURRENT_SCENARIOS) as pool:
+        return list(pool.map(one, scenarios))
 
 
 @dataclass(frozen=True)

@@ -723,5 +723,28 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(returncode, 143, launched.finish().stderr)
 
 
+class TestRecordSeamsAreGates(unittest.TestCase):
+    """`--print-gates` lists the two seams the run records run, so verify-pipeline-guard.sh routes an edit to
+    either to the full gate (PRD D15)."""
+
+    SEAMS = ("scripts/lib_main_checkout.sh", "scripts/verify-ledger.py")
+
+    def test_print_gates_lists_both_record_seams(self):
+        gates = subprocess.run(
+            ["/usr/bin/python3", "-I", "-B", "scripts/verify.py", "--print-gates"],
+            cwd=REPO_ROOT,
+            env=base_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=HANG_GUARD_SECS,
+        )
+        self.assertEqual(gates.returncode, 0, gates.stderr)
+        listed = gates.stdout.splitlines()
+        for seam in self.SEAMS:
+            with self.subTest(seam=seam):
+                self.assertIn(seam, listed)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
