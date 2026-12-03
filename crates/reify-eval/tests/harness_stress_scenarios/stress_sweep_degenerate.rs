@@ -6,13 +6,14 @@
 //!   - negative_extrude_distance_is_valid: negative distance passes through (reverse direction)
 //!   - negative_revolve_angle_is_valid: negative angle passes through (clockwise rotation)
 //!   - loft_one_profile_rejected: compiler rejects loft with < 2 profiles
+//!   - loft_non_geometry_profiles_are_rejected_by_type: scalar profiles are typed rejections
 //!   - self_intersecting_path_sweep: kernel failure produces diagnostic
 //!   - sweep_degenerate_ri_parses: fixture parses and compiles without errors
 
 use std::f64::consts::PI;
 
 use reify_compiler::{CompiledGeometryOp, GeomRef, PrimitiveKind, SweepKind};
-use reify_core::{ModulePath, Severity, Type};
+use reify_core::{DiagnosticCode, ModulePath, Severity, Type};
 use reify_ir::{CompiledExpr, ExportFormat, GeometryOp};
 use reify_test_support::*;
 
@@ -392,18 +393,16 @@ fn loft_one_profile_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// task-1752: loft_non_geometry_profiles_silent_fallback
+// task-1752 / task #5425: loft_non_geometry_profiles_are_rejected_by_type
 // ---------------------------------------------------------------------------
 
 #[test]
-fn loft_non_geometry_profiles_silent_fallback() {
+fn loft_non_geometry_profiles_are_rejected_by_type() {
     // Compiling loft(x, y) where x and y are scalar params (not geometry)
-    // should silently fall back per profile (no diagnostic emitted), matching
-    // the geom_ref convention used by extrude/revolve/translate/etc.
-    // The op is still produced (with distinct GeomRef::Step indices per
-    // profile, so loft's "distinct cross-sections" semantics are preserved
-    // for downstream analysis), and no per-argument geometry-expression
-    // error is added.
+    // reports each profile as a coded GeometryOperandNotGeometry (task #5425,
+    // PRD docs/prds/v0_6/uniform-member-access.md C2) instead of the silent
+    // per-profile fallback task-1752 pinned. Filtered by code so the assertion
+    // is robust to unrelated diagnostics elsewhere in the pipeline.
     let source = r#"structure S {
     param x: Length = 5
     param y: Length = 10
@@ -412,27 +411,27 @@ fn loft_non_geometry_profiles_silent_fallback() {
     let parsed = reify_syntax::parse(source, ModulePath::single("test_loft_diag"));
     let compiled = reify_compiler::compile(&parsed);
 
-    // No per-argument geometry-expression diagnostics should be emitted by
-    // the loft fallback path. Filter by message content so the assertion is
-    // robust to unrelated diagnostics elsewhere in the pipeline.
-    let geom_expr_diags: Vec<_> = compiled
+    let typed: Vec<&str> = compiled
         .diagnostics
         .iter()
         .filter(|d| {
             d.severity == Severity::Error
-                && d.message.contains("must be a geometry expression")
-                && d.message.contains("loft()")
+                && d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
         })
+        .map(|d| d.message.as_str())
         .collect();
-    assert!(
-        geom_expr_diags.is_empty(),
-        "expected loft() to silently fall back for non-geometry args (no per-arg \
-         diagnostics), got: {:?}",
-        geom_expr_diags
+    assert_eq!(
+        typed.len(),
+        2,
+        "one typed rejection per profile, got: {:?}",
+        compiled
+            .diagnostics
             .iter()
             .map(|d| &d.message)
             .collect::<Vec<_>>()
     );
+    assert!(typed[0].starts_with("loft() argument 1 must be a geometry expression"));
+    assert!(typed[1].starts_with("loft() argument 2 must be a geometry expression"));
 }
 
 // ---------------------------------------------------------------------------

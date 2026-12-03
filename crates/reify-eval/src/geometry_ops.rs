@@ -1943,6 +1943,8 @@ pub(crate) fn compile_geometry_op_in(
                         )
                     })
             }
+            // TODO(#5426): per-instance lazy realization (PRD uniform-member-access M3) resolves this endpoint.
+            GeomRef::InstanceMember(m) => Err(instance_member_not_yet_realized(m)),
         }
     };
 
@@ -2440,7 +2442,21 @@ fn resolve_geom_ref_impl(
                     )
                 })
         }
+        // TODO(#5426): per-instance lazy realization (PRD uniform-member-access M3) resolves this endpoint.
+        reify_compiler::GeomRef::InstanceMember(m) => Err(instance_member_not_yet_realized(m)),
     }
+}
+
+/// The loud interim refusal for an instance geometry member: the compiler
+/// accepts it in geometry position, but nothing realizes it yet. An `Err`, so
+/// the caller reports exactly one Error — never a panic or a fabricated handle.
+fn instance_member_not_yet_realized(m: &reify_compiler::InstanceMemberRef) -> String {
+    format!(
+        "geometry member '{}' of let-constructed instance '{}' cannot be realized yet — \
+         instance geometry members are accepted in geometry position but not yet realized",
+        m.member,
+        m.instance_path.join(".")
+    )
 }
 
 // ── fn-type aliases ──────────────────────────────────────────────────────────

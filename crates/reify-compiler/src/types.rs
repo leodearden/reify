@@ -1934,6 +1934,23 @@ pub enum GeomRef {
     Step(usize),
     /// A sub-component's geometry output.
     Sub(String),
+    /// A geometry member of a `let`-constructed structure instance.
+    InstanceMember(InstanceMemberRef),
+}
+
+/// A geometry member read from a `let`-constructed structure instance
+/// (`c.body` for `let c = Cutter()`).
+///
+/// Produced by `geometry_operand` from `member_path::resolve_member_path`'s
+/// value receiver; realized per instance by PRD uniform-member-access M3.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InstanceMemberRef {
+    /// Binding path from the consuming entity to the instance: `["c"]` for
+    /// `c.body`, `["k", "cutter"]` for `k.cutter.body`.
+    pub instance_path: Vec<String>,
+    /// The concrete structure that declares `member`.
+    pub structure: String,
+    pub member: String,
 }
 
 /// A compiled unit — the public output representation in `CompiledModule`.

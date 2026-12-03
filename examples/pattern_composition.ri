@@ -58,7 +58,7 @@ structure def BaseElement {
 structure def PatternRow {
     param w : Length = 10mm
 
-    let row = linear_pattern_2d(w, dir(1, 0, 0), 5, 20mm, dir(0, 1, 0), 1, 0mm)
+    let row = linear_pattern_2d(box(w, w, w), dir(1, 0, 0), 5, 20mm, dir(0, 1, 0), 1, 0mm)
 }
 
 // ── 3. PatternCountZero ───────────────────────────────────────────────────────
@@ -68,7 +68,7 @@ structure def PatternRow {
 structure def PatternCountZero {
     param w : Length = 10mm
 
-    let empty_pattern = linear_pattern_2d(w, dir(1, 0, 0), 0, 20mm, dir(0, 1, 0), 0, 20mm)
+    let empty_pattern = linear_pattern_2d(box(w, w, w), dir(1, 0, 0), 0, 20mm, dir(0, 1, 0), 0, 20mm)
 }
 
 // ── 4. PatternCountOne ────────────────────────────────────────────────────────
@@ -78,7 +78,7 @@ structure def PatternCountZero {
 structure def PatternCountOne {
     param w : Length = 10mm
 
-    let single_pattern = linear_pattern_2d(w, dir(1, 0, 0), 1, 20mm, dir(0, 1, 0), 1, 20mm)
+    let single_pattern = linear_pattern_2d(box(w, w, w), dir(1, 0, 0), 1, 20mm, dir(0, 1, 0), 1, 20mm)
 }
 
 // ── 5. PatternGrid10x10 ───────────────────────────────────────────────────────
@@ -87,7 +87,7 @@ structure def PatternCountOne {
 structure def PatternGrid10x10 {
     param w : Length = 10mm
 
-    let grid = linear_pattern_2d(w, dir(1, 0, 0), 10, 20mm, dir(0, 1, 0), 10, 20mm)
+    let grid = linear_pattern_2d(box(w, w, w), dir(1, 0, 0), 10, 20mm, dir(0, 1, 0), 10, 20mm)
 }
 
 // ── 6. PatternComposed ────────────────────────────────────────────────────────
@@ -99,8 +99,8 @@ structure def PatternGrid10x10 {
 structure def PatternComposed {
     param w : Length = 10mm
 
-    let linear  = linear_pattern_2d(w, dir(1, 0, 0), 3, 20mm, dir(0, 1, 0), 3, 20mm)
-    let shifted = arbitrary_pattern(w, 10mm, 0mm, 0mm, 0mm, 20mm, 0mm)
+    let linear  = linear_pattern_2d(box(w, w, w), dir(1, 0, 0), 3, 20mm, dir(0, 1, 0), 3, 20mm)
+    let shifted = arbitrary_pattern(box(w, w, w), 10mm, 0mm, 0mm, 0mm, 20mm, 0mm)
 }
 
 // ── 7. BooleanFold ────────────────────────────────────────────────────────────
