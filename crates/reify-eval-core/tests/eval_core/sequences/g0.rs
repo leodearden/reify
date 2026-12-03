@@ -9,7 +9,9 @@
 //! otherwise, demanded one after the other in requests of their own, and
 //! solves met inside another solve's trials, which follow them or are
 //! deferred to the snapshot, and pairs of solves reading each other's
-//! unknowns through their views) in
+//! unknowns through their views, and probes, which log what each read
+//! through their views gave and whether it depended on that view's own
+//! substitution, a probe met inside another's trials included) in
 //! designs that may hold rings of waits and limit settings, with
 //! evaluations that may be given a paths budget, and requests left live on
 //! a snapshot an edit is then evaluated on, so that the new snapshot
