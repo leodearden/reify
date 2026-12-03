@@ -599,25 +599,27 @@ mod tests {
     }
 
     #[test]
-    fn point_checks_arity_and_quantity_slot_and_accepts_numeric_placeholders() {
+    fn point_checks_arity_and_quantity_slot_and_rejects_scalars() {
         let (length, mass, real) = (length(), mass(), real());
         let p3 = || Type::point3(length.clone());
         let reject = ArgVerdict::Reject(ParamFamily::Point);
         assert_rows(&[
             ("same arity and quantity", p3(), p3(), ArgVerdict::Accept),
             ("other arity", p3(), Type::point2(length.clone()), reject),
-            ("int placeholder", p3(), Type::Int, ArgVerdict::Accept),
+            ("int", p3(), Type::Int, reject),
+            ("scalar of another dimension", p3(), mass.clone(), reject),
             (
-                "dimensioned scalar placeholder",
+                "scalar of the point's own dimension",
                 p3(),
-                mass.clone(),
-                ArgVerdict::Accept,
+                length.clone(),
+                reject,
             ),
+            ("dimensionless scalar", p3(), real.clone(), reject),
             (
-                "scalar-param placeholder",
+                "scalar param: no binding of Q makes a scalar a point",
                 p3(),
                 Type::ScalarParam("Q".to_string()),
-                ArgVerdict::Accept,
+                reject,
             ),
             ("string arg", p3(), Type::String, reject),
             (
