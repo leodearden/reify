@@ -11,7 +11,7 @@
 use reify_audit::pdoccover_baseline::{
     BASELINE_HEADER, BASELINE_PATH, BaselineRow, parse_baseline, render_baseline,
 };
-use reify_audit::{AuditContext, MockJCodemunchOps, RealGitOps};
+use reify_audit::{AuditContext, GitOps, MockJCodemunchOps, RealGitOps, TrackedFiles};
 use reify_test_support::test_package;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -61,14 +61,18 @@ fn staged_fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-/// A `RealGitOps` context over `root` — PDOCCOVER reads only `ls_files` and
-/// the working tree, so the sqlite and jcodemunch seams are inert.
-fn with_ctx<R>(root: &Path, f: impl FnOnce(&AuditContext<'_>) -> R) -> R {
+/// A `RealGitOps` context over `root` and its `git ls-files` listing —
+/// PDOCCOVER reads only the listing and the working tree, so the sqlite and
+/// jcodemunch seams are inert.
+fn with_ctx<R>(root: &Path, f: impl FnOnce(&AuditContext<'_>, &TrackedFiles) -> R) -> R {
     let git = RealGitOps::new(root.to_path_buf());
+    let tracked = git
+        .ls_files()
+        .unwrap_or_else(|e| panic!("the fixture must be a tree git can list: {e}"));
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
-    f(&ctx)
+    f(&ctx, &tracked)
 }
 
 /// The real generator aimed at `root`. Sanitized directly: the program is a
@@ -118,15 +122,15 @@ fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// An empty index is what any git failure degrades to, so it must exit 3
-/// with NOTHING on stdout: the documented `… > pdoccover-baseline.txt` recipe
-/// has already truncated the ledger, and even a header-only render IS the wipe.
+/// A listing holding neither a registry nor a chunk must exit 3 with NOTHING
+/// on stdout: the documented `… > pdoccover-baseline.txt` recipe has already
+/// truncated the ledger, and even a header-only render IS the wipe.
 #[test]
 fn the_generator_refuses_a_degenerate_census() {
     if !git_available("the_generator_refuses_a_degenerate_census") {
         return;
     }
-    let dir = staged_fixture(&[]);
+    let dir = staged_fixture(&[("README.md", "# not a PDOCCOVER input\n")]);
 
     let out = run_generator(dir.path(), &[]);
 
@@ -136,6 +140,36 @@ fn the_generator_refuses_a_degenerate_census() {
         stderr_of(&out).contains(BASELINE_PATH),
         "the refusal must name the ledger it declined to overwrite; got:\n{}",
         stderr_of(&out)
+    );
+}
+
+/// A root git cannot enumerate exits 3 with NOTHING on stdout, and says so:
+/// the failure is the enumeration, not an empty census.
+#[test]
+fn the_generator_refuses_a_root_git_cannot_enumerate() {
+    if !git_available("the_generator_refuses_a_root_git_cannot_enumerate") {
+        return;
+    }
+    let not_a_repo = tempfile::tempdir().expect("tempdir");
+    write_file(
+        not_a_repo.path(),
+        UNITS,
+        "pub const GEOMETRY_FUNCTION_NAMES: &[&str] = &[\n    \"kept_op\",\n];\n",
+    );
+    write_file(not_a_repo.path(), CHUNK, "# Stdlib\n");
+
+    let out = run_generator(not_a_repo.path(), &[]);
+    let stderr = stderr_of(&out);
+
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
+    assert!(out.stdout.is_empty(), "got:\n{}", stdout_of(&out));
+    assert!(
+        stderr.contains("cannot enumerate the tree") && stderr.contains("ls-files"),
+        "stderr must name the enumeration failure; got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("registry census") && !stderr.contains("no tracked chunk"),
+        "a tree git could not list is not a degenerate census; got:\n{stderr}"
     );
 }
 
