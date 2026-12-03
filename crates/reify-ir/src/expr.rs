@@ -2271,20 +2271,17 @@ mod tests {
         assert_eq!(refs.len(), 4);
     }
 
-    /// Assert that every TAG_* constant carries the expected byte value.
-    ///
-    /// This test is the "red" step: it fails to compile until the 21 `TAG_*`
-    /// constants are defined (step 2).  Once they exist, the assertions lock
-    /// their values so no future edit can silently change the byte assigned to
-    /// a variant.
+    /// Pins every tag's byte: changing one shifts persisted content hashes (INV-6).
     #[test]
     fn tag_byte_constants_have_expected_values() {
         use super::{
-            TAG_AD_HOC_SELECTOR, TAG_BIN_OP, TAG_CONDITIONAL, TAG_DETERMINACY_PREDICATE,
-            TAG_FUNCTION_CALL, TAG_INDEX_ACCESS, TAG_LAMBDA, TAG_LIST_LITERAL, TAG_LITERAL,
-            TAG_MAP_LITERAL, TAG_MATCH, TAG_META_ACCESS, TAG_METHOD_CALL, TAG_OPTION_NONE,
-            TAG_OPTION_SOME, TAG_QUANTIFIER, TAG_RANGE_CONSTRUCTOR, TAG_REFLECTIVE_CELL_LIST,
-            TAG_SET_LITERAL, TAG_UN_OP, TAG_USER_FUNCTION_CALL, TAG_VALUE_REF, TAG_VARIANT_CTOR,
+            TAG_AD_HOC_SELECTOR, TAG_BIN_OP, TAG_CONDITIONAL, TAG_CROSS_SUB_GEOMETRY_REF,
+            TAG_DETERMINACY_PREDICATE, TAG_FUNCTION_CALL, TAG_INDEX_ACCESS, TAG_LAMBDA,
+            TAG_LIST_LITERAL, TAG_LITERAL, TAG_MAP_LITERAL, TAG_MATCH, TAG_META_ACCESS,
+            TAG_METHOD_CALL, TAG_OPTION_NONE, TAG_OPTION_SOME, TAG_PURPOSE_REFLECTIVE_AGGREGATION,
+            TAG_QUANTIFIER, TAG_RANGE_CONSTRUCTOR, TAG_REFLECTIVE_CELL_LIST, TAG_RESOLVE_SELECTOR,
+            TAG_SET_LITERAL, TAG_STRUCTURE_INSTANCE_CTOR, TAG_UN_OP, TAG_USER_FUNCTION_CALL,
+            TAG_VALUE_REF, TAG_VARIANT_CTOR,
         };
 
         assert_eq!(TAG_LITERAL, 0u8);
@@ -2307,9 +2304,13 @@ mod tests {
         assert_eq!(TAG_DETERMINACY_PREDICATE, 17u8);
         assert_eq!(TAG_RANGE_CONSTRUCTOR, 18u8);
         assert_eq!(TAG_AD_HOC_SELECTOR, 19u8);
+        assert_eq!(TAG_STRUCTURE_INSTANCE_CTOR, 20u8);
         assert_eq!(TAG_MATCH, 24u8);
+        assert_eq!(TAG_PURPOSE_REFLECTIVE_AGGREGATION, 25u8);
         // task-2458: new variant tag byte
         assert_eq!(TAG_REFLECTIVE_CELL_LIST, 26u8);
+        assert_eq!(TAG_CROSS_SUB_GEOMETRY_REF, 27u8);
+        assert_eq!(TAG_RESOLVE_SELECTOR, 28u8);
         assert_eq!(TAG_VARIANT_CTOR, 29u8);
 
         // Lock: constructing via the public API and reconstructing via TAG_*
@@ -2342,6 +2343,74 @@ mod tests {
             match_e.content_hash, expected_match,
             "match_expr hash must equal TAG_MATCH-based reconstruction"
         );
+    }
+
+    fn tag_entries(bytes_and_labels: &[(u8, &'static str)]) -> Vec<TagEntry> {
+        bytes_and_labels
+            .iter()
+            .map(|&(byte, label)| TagEntry { byte, label })
+            .collect()
+    }
+
+    #[test]
+    fn first_reused_tag_returns_none_for_distinct_bytes() {
+        assert_eq!(first_reused_tag(&[]), None, "an empty registry has no repeat");
+        let distinct = tag_entries(&[(0, "A = 0"), (1, "B = 1"), (7, "C = 7")]);
+        assert_eq!(first_reused_tag(&distinct), None);
+    }
+
+    #[test]
+    fn first_reused_tag_names_the_later_entry_of_a_repeat() {
+        let non_adjacent = tag_entries(&[(0, "A = 0"), (1, "B = 1"), (0, "C = 0")]);
+        assert_eq!(first_reused_tag(&non_adjacent), Some("C = 0"));
+
+        let adjacent = tag_entries(&[(3, "A = 3"), (3, "B = 3")]);
+        assert_eq!(first_reused_tag(&adjacent), Some("B = 3"));
+    }
+
+    #[test]
+    fn compiled_expr_tags_registry_covers_every_tag_once() {
+        let declared_tag_bytes = [
+            TAG_LITERAL,
+            TAG_VALUE_REF,
+            TAG_BIN_OP,
+            TAG_UN_OP,
+            TAG_FUNCTION_CALL,
+            TAG_CONDITIONAL,
+            TAG_USER_FUNCTION_CALL,
+            TAG_LAMBDA,
+            TAG_LIST_LITERAL,
+            TAG_SET_LITERAL,
+            TAG_MAP_LITERAL,
+            TAG_INDEX_ACCESS,
+            TAG_METHOD_CALL,
+            TAG_QUANTIFIER,
+            TAG_OPTION_SOME,
+            TAG_OPTION_NONE,
+            TAG_META_ACCESS,
+            TAG_DETERMINACY_PREDICATE,
+            TAG_RANGE_CONSTRUCTOR,
+            TAG_AD_HOC_SELECTOR,
+            TAG_STRUCTURE_INSTANCE_CTOR,
+            TAG_MATCH,
+            TAG_PURPOSE_REFLECTIVE_AGGREGATION,
+            TAG_REFLECTIVE_CELL_LIST,
+            TAG_CROSS_SUB_GEOMETRY_REF,
+            TAG_RESOLVE_SELECTOR,
+            TAG_VARIANT_CTOR,
+        ];
+        assert_eq!(
+            first_reused_tag(COMPILED_EXPR_TAGS),
+            None,
+            "every CompiledExpr tag byte must be distinct"
+        );
+        assert_eq!(
+            COMPILED_EXPR_TAGS.len(),
+            declared_tag_bytes.len(),
+            "the registry must hold exactly one entry per TAG_* constant"
+        );
+        let registered_bytes: Vec<u8> = COMPILED_EXPR_TAGS.iter().map(|tag| tag.byte).collect();
+        assert_eq!(registered_bytes, declared_tag_bytes);
     }
 
     /// step-1 (task-2289): `remap_cell` rewrites every occurrence of a target
