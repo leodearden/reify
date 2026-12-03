@@ -943,7 +943,7 @@ pub(crate) fn try_emit_cross_sub_geometry(
 ///   `ValueCellDecl` into the parent template once all entities are compiled, and
 ///   the M3 solver resolves it against the parent's constraints.
 ///
-/// Note: `geometry.rs::try_resolve_cross_sub_geom_ref` still uses the combined
+/// Note: `geometry_operand.rs::try_resolve_cross_sub_geom_ref` still uses the combined
 /// `sub_member_is_cross_sub_geometry_or_forward_declared` predicate for GeomRef::Sub
 /// resolution; only the value-ref path (this function) distinguishes the two cases.
 fn try_resolve_cross_sub_geometry_value_ref(
@@ -4820,7 +4820,7 @@ fn compile_expr_guarded_with_expected_inner(
                             // (engine_build.rs) populates the matching
                             // compound-key `named_steps["<sub>.<member>"]`
                             // entry, and the parallel `GeomRef::Sub` produced
-                            // by `geometry.rs::try_resolve_cross_sub_geom_ref`
+                            // by `geometry_operand.rs::try_resolve_cross_sub_geom_ref`
                             // resolves through it.
                             if let Some(e) =
                                 try_resolve_cross_sub_geometry_value_ref(scope, sub_name, member)

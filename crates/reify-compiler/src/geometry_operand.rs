@@ -339,6 +339,65 @@ fn by_static_type(ty: Type) -> GeometryOperand {
     }
 }
 
+// ─────────── legacy `self.<sub>.<member>` predicates ───────────
+
+/// Match the two-level `self.<sub>.<member>` MemberAccess AST shape.
+///
+/// Returns `Some((sub_name, member))` when `expr` is exactly
+/// `MemberAccess { object: MemberAccess { object: Ident("self"), member: sub }, member }`;
+/// `None` for any other shape (bare ident, one-level member access, indexed
+/// access, etc.). Callers apply their own filters on top: the
+/// `collection_sub_names` check in [`try_resolve_cross_sub_geom_ref`], and
+/// the classifier's collection-sub deferral.
+fn match_self_sub_member(expr: &reify_ast::Expr) -> Option<(&str, &str)> {
+    if let reify_ast::ExprKind::MemberAccess { object, member } = &expr.kind
+        && let reify_ast::ExprKind::MemberAccess {
+            object: inner_obj,
+            member: sub_name,
+        } = &object.kind
+        && let reify_ast::ExprKind::Ident(self_name) = &inner_obj.kind
+        && self_name == "self"
+    {
+        Some((sub_name.as_str(), member.as_str()))
+    } else {
+        None
+    }
+}
+
+/// Recognise the cross-sub geometry pattern `self.<sub>.<member>` where
+/// `<sub>` is a non-collection sub of the current entity AND `<member>` is a
+/// geometry realisation on the sub's child template (per
+/// `scope.sub_realization_names[sub].contains(member)`).
+///
+/// On a match, returns `Some(GeomRef::Sub(format!("{}.{}", sub, member)))`.
+/// The compound key `"<sub>.<member>"` is the eval-side handshake: the engine
+/// populates `named_steps["<sub>.<member>"]` with the child template's named
+/// realisation handle before processing the parent's ops (see
+/// `engine_build.rs` cross-template threading, task 3441). Returns `None` for
+/// every other shape.
+///
+/// Collection-sub accesses (e.g. `bolts[0].body`, `self.bolts.body`) are
+/// **not** recognised here; collection-sub geometry composition is deferred
+/// past v0.1 because per-instance handles would require per-element realisation.
+/// The parallel value-level diagnostic continues to fire in `expr.rs` at the
+/// two collection-sub call sites.
+pub(crate) fn try_resolve_cross_sub_geom_ref(
+    expr: &reify_ast::Expr,
+    scope: &CompilationScope<'_>,
+) -> Option<GeomRef> {
+    if let Some((sub_name, member)) = match_self_sub_member(expr)
+        && !scope.collection_sub_names.contains(sub_name)
+    {
+        // Single source of truth shared with
+        // `expr.rs::try_resolve_cross_sub_geometry_value_ref` (task 3455) — the
+        // value-ref / GeomRef::Sub handshake stays in lockstep by construction.
+        if scope.sub_member_is_cross_sub_geometry_or_forward_declared(sub_name, member) {
+            return Some(GeomRef::Sub(format!("{}.{}", sub_name, member)));
+        }
+    }
+    None
+}
+
 // ─────────────────────────── rendering ───────────────────────────
 
 /// The geometry position a rejected operand occupies.
