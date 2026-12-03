@@ -1368,6 +1368,27 @@ mod tests {
             assert_eq!(back, finding);
         }
 
+        /// A pattern whose own kinds record an unexamined detector is never
+        /// dispatched, so nothing can record it unexamined and the wire
+        /// refuses the claim.
+        #[test]
+        fn an_unexamined_record_pattern_has_no_dispatcher_unexamined_kind() {
+            let mut value = to_value(&Finding::run_level(
+                Kind::Unexamined {
+                    pattern: Pattern::PManifestCite,
+                },
+                Severity::High,
+                "PCITE examined nothing this run",
+            ));
+            value["pattern"] = json!("PDeadCodeUnexamined");
+            let error = rejection(value);
+            assert!(
+                error.contains("pdeadcodeunexamined")
+                    && error.contains("has no kind \"unexamined\""),
+                "{error}"
+            );
+        }
+
         #[test]
         fn a_kind_token_outside_its_pattern_is_rejected_naming_both() {
             let mut value = to_value(&ratchet_at_path());
