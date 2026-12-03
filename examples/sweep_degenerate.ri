@@ -6,7 +6,7 @@
 structure def ValidExtrude {
     param profile : Length = 5mm
     param distance : Length = 10mm
-    let result = extrude(profile, distance)
+    let result = extrude(circle(profile), distance)
 }
 
 structure def ValidRevolveFullTurn {
@@ -17,15 +17,16 @@ structure def ValidRevolveFullTurn {
     param ax : Real = 0.0
     param ay : Real = 0.0
     param az : Real = 1.0
-    let result = revolve_full(profile, point3(ox, oy, oz), dir(ax, ay, az))
+    let result = revolve_full(circle(profile), point3(ox, oy, oz), dir(ax, ay, az))
 }
 
 structure def ValidLoftThreeProfiles {
     param p1 : Length = 5mm
     param p2 : Length = 10mm
     param p3 : Length = 15mm
-    let s1 = extrude(p1, p1)
-    let s2 = extrude(p2, p2)
-    let s3 = extrude(p3, p3)
-    let result = loft(s1, s2, s3)
+    let result = loft(
+        circle(p1),
+        translate(circle(p2), 0mm, 0mm, 10mm),
+        translate(circle(p3), 0mm, 0mm, 20mm)
+    )
 }

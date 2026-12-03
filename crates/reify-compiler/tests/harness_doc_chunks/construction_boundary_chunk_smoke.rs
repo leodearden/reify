@@ -1,0 +1,402 @@
+//! Truth checks for the construction-boundary rule — a value fills a slot
+//! declared with a dimension only when it has that dimension — as units.md's
+//! `## The Construction Boundary` section, parameters.md and structures.md
+//! state it.
+//!
+//! Each surface carries exactly one ```` ```reify-invalid ```` fence: a
+//! complete module whose offending lines end in a `// <CodeName>: <why>`
+//! annotation. [`check_surface`] compiles that fence and holds it to a
+//! per-line BIJECTION with the real compiler: every Error lands on a line whose
+//! annotation names that Error's [`DiagnosticCode`], every line naming one of
+//! [`DOCUMENTED_CODES`] receives exactly one Error, and a line naming none must
+//! be clean. So the code each documented position reports is read off the
+//! compiler line by line rather than restated from memory, and an unannotated
+//! line proves the accepted side (an `Int` at a `Real` slot).
+//!
+//! # What is NOT established
+//!
+//! - **No prose is pinned.** Only the fence info strings, the section heading
+//!   and the code names inside `//` annotations are read.
+//! - **`reify check` exit codes are not observed.** This harness compiles
+//!   in-process and never runs the binary.
+//! - **Point / Vector / Matrix / Tensor / Field quantity slots are out of
+//!   scope.** The rule documented here is about scalar slots.
+
+use std::collections::HashSet;
+
+use reify_core::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
+use reify_test_support::{compile_source_with_stdlib, errors_only};
+
+use crate::chunk_io::{UNITS_CHUNK_PATH, chunk_label, read_chunk, read_chunk_file, report};
+use crate::chunk_markdown::{section_body, tagged_fence_bodies};
+use crate::module_compile::{ModuleCompile, compile_module};
+
+/// The code each construction position reports for a value of the wrong
+/// dimension (PRD docs/prds/v0_6/dimensioned-construction-strictness.md D4-8):
+/// a constructor field, a `param` default, an annotated `let`, and a
+/// `constraint def` argument.
+const DOCUMENTED_CODES: [DiagnosticCode; 4] = [
+    DiagnosticCode::ArgTypeMismatch,
+    DiagnosticCode::ParamDefaultTypeMismatch,
+    DiagnosticCode::LetAnnotationTypeMismatch,
+    DiagnosticCode::ConstraintArgTypeMismatch,
+];
+
+/// The heading line that opens units.md's statement of the rule.
+const UNITS_SECTION: &str = "## The Construction Boundary";
+
+/// [`UNITS_SECTION`]'s title, as failure messages name the section.
+fn units_section_title() -> &'static str {
+    UNITS_SECTION.trim_start_matches("## ")
+}
+
+/// The ```` ```reify ```` fences units.md's section carries: the four-position
+/// "spelled right" module and the two-spelling compound-quantity module.
+const SECTION_REIFY_FENCES: usize = 2;
+
+/// The [`DOCUMENTED_CODES`] named, as whole identifier tokens, in the text
+/// after `line`'s first `//`.
+///
+/// Whole tokens, because `ArgTypeMismatch` is a substring of
+/// `ConstraintArgTypeMismatch`.
+fn codes_named_on(line: &str) -> Vec<DiagnosticCode> {
+    let Some((_, comment)) = line.split_once("//") else {
+        return Vec::new();
+    };
+    let tokens: HashSet<&str> = comment
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    DOCUMENTED_CODES
+        .into_iter()
+        .filter(|code| tokens.contains(format!("{code:?}").as_str()))
+        .collect()
+}
+
+/// What the per-line bijection described in the module doc found in one
+/// surface's ```` ```reify-invalid ```` fence.
+struct SurfaceCheck {
+    /// Every way the fence breaks the bijection; empty when it holds.
+    violations: Vec<String>,
+    /// The code of every Error the bijection attributed to a fence line.
+    emitted: HashSet<DiagnosticCode>,
+}
+
+/// Compiles the ```` ```reify-invalid ```` fence `body` of surface `label` and
+/// holds its Errors to the per-line bijection ([`check_bijection`]).
+///
+/// Panics unless `body` parses and is rejected by the compile layer: a fence
+/// that compiles clean or does not parse demonstrates no construction error.
+fn check_surface(label: &str, body: &str) -> SurfaceCheck {
+    match compile_module(body) {
+        ModuleCompile::SemanticErrors(_) => {}
+        ModuleCompile::ParseRejected(messages) => panic!(
+            "{label}: the ```reify-invalid fence does not parse, so it demonstrates no \
+             construction error:\n{}",
+            ModuleCompile::rendered(&messages)
+        ),
+        ModuleCompile::Clean => panic!(
+            "{label}: the ```reify-invalid fence compiles clean, so it demonstrates no \
+             construction error"
+        ),
+    }
+    check_bijection(label, body, &errors_only(&compile_source_with_stdlib(body)))
+}
+
+/// Holds `errors`, the Errors compiling `body` produced, to the per-line
+/// bijection with `body`'s `//` annotations.
+///
+/// An Error with no code, or whose primary label does not start inside `body`,
+/// is a violation of its own: no line can answer for it.
+fn check_bijection(label: &str, body: &str, errors: &[&Diagnostic]) -> SurfaceCheck {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut received: Vec<Vec<DiagnosticCode>> = vec![Vec::new(); lines.len()];
+    let mut violations = Vec::new();
+    for error in errors {
+        let start = error
+            .labels
+            .first()
+            .map(|label| label.span.start as usize)
+            .filter(|&start| start < body.len());
+        match (error.code, start) {
+            (Some(code), Some(start)) => {
+                received[body[..start].matches('\n').count()].push(code);
+            }
+            _ => violations.push(format!(
+                "{label}: an Error carries no code or no primary label inside the fence, so \
+                 no line can answer for it: code {:?}, labels {:?}, message `{}`",
+                error.code, error.labels, error.message
+            )),
+        }
+    }
+
+    for (index, (line, seen)) in lines.iter().zip(&received).enumerate() {
+        let named = codes_named_on(line);
+        let bijective =
+            (named.is_empty() && seen.is_empty()) || (named.len() == 1 && *seen == named);
+        if !bijective {
+            violations.push(format!(
+                "{label}, fence line {}: `{}`\n    the compiler reported {seen:?}; the \
+                 annotation names {named:?}. Each annotated line must receive exactly one \
+                 Error carrying the one code it names, and an unannotated line none.",
+                index + 1,
+                line.trim()
+            ));
+        }
+    }
+    SurfaceCheck {
+        violations,
+        emitted: received.into_iter().flatten().collect(),
+    }
+}
+
+/// The body of the one ```` ```reify-invalid ```` fence in `markdown`.
+fn single_invalid_fence(markdown: &str, label: &str) -> String {
+    let mut fences = tagged_fence_bodies(markdown, "reify-invalid", label);
+    assert_eq!(
+        fences.len(),
+        1,
+        "{label} must carry exactly one ```reify-invalid fence demonstrating the \
+         construction-boundary rule; found {}",
+        fences.len()
+    );
+    fences.remove(0)
+}
+
+/// Holds the ```` ```reify-invalid ```` fence of surface `label` to the
+/// bijection, and requires it to emit every code in `required`, so the
+/// surface keeps demonstrating the positions it is there to show.
+fn assert_surface(label: &str, fence: &str, required: &[DiagnosticCode]) {
+    let SurfaceCheck {
+        violations,
+        emitted,
+    } = check_surface(label, fence);
+    report(
+        &format!("construction-boundary rejections in {label}"),
+        &violations,
+    );
+
+    let missing: Vec<DiagnosticCode> = required
+        .iter()
+        .copied()
+        .filter(|code| !emitted.contains(code))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{label}: the ```reify-invalid fence must demonstrate {required:?}; no line emits \
+         {missing:?}"
+    );
+}
+
+/// [`assert_surface`] over the one ```` ```reify-invalid ```` fence of the
+/// chunk named `stem`, read whole.
+fn assert_whole_chunk_surface(stem: &str, required: &[DiagnosticCode]) {
+    let label = chunk_label(stem);
+    let fence = single_invalid_fence(&read_chunk_file(stem), &label);
+    assert_surface(&label, &fence, required);
+}
+
+fn units_section() -> String {
+    section_body(
+        &read_chunk(UNITS_CHUNK_PATH),
+        UNITS_SECTION,
+        UNITS_CHUNK_PATH,
+        units_section_title(),
+    )
+}
+
+fn units_section_label() -> String {
+    format!("{UNITS_CHUNK_PATH} § {}", units_section_title())
+}
+
+// ---------------------------------------------------------------------------
+// Real-chunk tests.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn units_construction_boundary_rejections_carry_the_codes_they_name() {
+    let label = units_section_label();
+    let fence = single_invalid_fence(&units_section(), &label);
+    assert_surface(&label, &fence, &DOCUMENTED_CODES);
+}
+
+#[test]
+fn units_construction_boundary_spelled_right_compiles_clean() {
+    let label = units_section_label();
+    let fences = tagged_fence_bodies(&units_section(), "reify", &label);
+    assert_eq!(
+        fences.len(),
+        SECTION_REIFY_FENCES,
+        "{label} must carry {SECTION_REIFY_FENCES} ```reify fences (the four positions \
+         spelled right, and the two compound-quantity spellings); found {}",
+        fences.len()
+    );
+    for (index, fence) in fences.iter().enumerate() {
+        if let Some(messages) = compile_module(fence).rejection() {
+            panic!(
+                "{label}, ```reify fence #{}: documented as spelled right but rejected:\n{}",
+                index + 1,
+                ModuleCompile::rendered(&messages)
+            );
+        }
+    }
+}
+
+/// What parameters.md's fence must keep showing: a `param` default, and a value
+/// set in a `sub` block — the chunk's "Setting Parameters" form.
+const PARAMETERS_REQUIRED_CODES: &[DiagnosticCode] = &[
+    DiagnosticCode::ParamDefaultTypeMismatch,
+    DiagnosticCode::ArgTypeMismatch,
+];
+
+#[test]
+fn parameters_chunk_rejections_carry_the_codes_they_name() {
+    assert_whole_chunk_surface("parameters", PARAMETERS_REQUIRED_CODES);
+}
+
+/// What structures.md's fence must keep showing: a `param` default, and a
+/// `sub` block field or constructor argument — the chunk's "Instantiation"
+/// form.
+const STRUCTURES_REQUIRED_CODES: &[DiagnosticCode] = &[
+    DiagnosticCode::ParamDefaultTypeMismatch,
+    DiagnosticCode::ArgTypeMismatch,
+];
+
+#[test]
+fn structures_chunk_rejections_carry_the_codes_they_name() {
+    assert_whole_chunk_surface("structures", STRUCTURES_REQUIRED_CODES);
+}
+
+// ---------------------------------------------------------------------------
+// Hermetic controls — synthetic sources only.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn codes_named_on_matches_whole_tokens_only() {
+    assert_eq!(
+        codes_named_on("constraint MinWall(w: 3) // ConstraintArgTypeMismatch"),
+        vec![DiagnosticCode::ConstraintArgTypeMismatch],
+        "`ArgTypeMismatch` inside `ConstraintArgTypeMismatch` is not a name of its own"
+    );
+    assert!(
+        codes_named_on("let ArgTypeMismatch = 1 // fine").is_empty(),
+        "text before the first `//` is code, not annotation"
+    );
+    assert_eq!(
+        codes_named_on("let s = S(a: 1) // ArgTypeMismatch: a bare number"),
+        vec![DiagnosticCode::ArgTypeMismatch]
+    );
+}
+
+#[test]
+fn check_surface_accepts_a_correctly_annotated_module() {
+    let check = check_surface(
+        "control",
+        "structure def Plate {\n    param width : Length = 50 // ParamDefaultTypeMismatch\n}\n",
+    );
+    assert!(check.violations.is_empty(), "{:#?}", check.violations);
+    assert_eq!(
+        check.emitted,
+        HashSet::from([DiagnosticCode::ParamDefaultTypeMismatch]),
+        "the one Error's code must be reported as emitted"
+    );
+}
+
+#[test]
+fn check_surface_reports_a_line_annotated_with_the_wrong_code() {
+    let violations = check_surface(
+        "control",
+        "structure def Plate {\n    param width : Length = 50 // ArgTypeMismatch\n}\n",
+    )
+    .violations;
+    assert!(
+        violations.iter().any(|v| v.contains("fence line 2")),
+        "a line naming the wrong code must be reported: {violations:#?}"
+    );
+}
+
+#[test]
+fn check_surface_reports_an_annotated_line_that_compiles_clean() {
+    let violations = check_surface(
+        "control",
+        "structure def Plate {\n    param width : Length = 50mm // ParamDefaultTypeMismatch\n    \
+         param depth : Length = 50 // ParamDefaultTypeMismatch\n}\n",
+    )
+    .violations;
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert!(
+        violations[0].contains("fence line 2"),
+        "the clean annotated line must be the one reported: {violations:#?}"
+    );
+}
+
+#[test]
+fn check_surface_reports_an_error_on_an_unannotated_line() {
+    let violations = check_surface(
+        "control",
+        "structure def Plate {\n    param width : Length = 50 // ParamDefaultTypeMismatch\n    \
+         param depth : Length = 60\n}\n",
+    )
+    .violations;
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert!(
+        violations[0].contains("fence line 3"),
+        "the unannotated line that errs must be the one reported: {violations:#?}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "compiles clean")]
+fn check_surface_refuses_a_fence_that_compiles_clean() {
+    check_surface(
+        "control",
+        "structure def Plate {\n    param width : Length = 50mm\n}\n",
+    );
+}
+
+#[test]
+#[should_panic(expected = "does not parse")]
+fn check_surface_refuses_a_fence_that_does_not_parse() {
+    check_surface(
+        "control",
+        "structure def Plate {\n    param width : Length = 50 // ParamDefaultTypeMismatch\n",
+    );
+}
+
+/// The compiler gives no synthetic source an uncoded construction Error or one
+/// labelled outside its own text, so these Errors are built by hand.
+#[test]
+fn check_bijection_reports_an_error_no_line_can_answer_for() {
+    let body = "structure def Plate {\n    param width : Length = 50mm\n}\n";
+    let past_end = u32::try_from(body.len()).expect("a short control body");
+    let uncoded = Diagnostic::error("an Error with no code")
+        .with_label(DiagnosticLabel::new(SourceSpan::new(0, 9), "here"));
+    let unlabelled = Diagnostic::error("an Error with no label")
+        .with_code(DiagnosticCode::ParamDefaultTypeMismatch);
+    let outside = Diagnostic::error("an Error labelled past the fence")
+        .with_code(DiagnosticCode::ParamDefaultTypeMismatch)
+        .with_label(DiagnosticLabel::new(
+            SourceSpan::new(past_end, past_end + 2),
+            "elsewhere",
+        ));
+    for error in [uncoded, unlabelled, outside] {
+        let check = check_bijection("control", body, &[&error]);
+        assert_eq!(
+            check.violations.len(),
+            1,
+            "`{}` must be the one violation: {:#?}",
+            error.message,
+            check.violations
+        );
+        assert!(
+            check.violations[0].contains("no line can answer for it"),
+            "`{}` must be reported as unattributable: {:#?}",
+            error.message,
+            check.violations
+        );
+        assert!(
+            check.emitted.is_empty(),
+            "`{}` was attributed to no line, so its code is not emitted",
+            error.message
+        );
+    }
+}

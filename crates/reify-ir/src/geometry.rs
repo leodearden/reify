@@ -1,3 +1,5 @@
+pub mod boundary_topology;
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -5,6 +7,7 @@ use reify_core::hash::ContentHash;
 use crate::boundary_attachment::BoundaryAssociation;
 use crate::dense_sdf::{DenseSdfGrid, ImplicitOptions};
 use crate::value::{SampledField, Value};
+use boundary_topology::{TessellatedBody, TopologyBuildError};
 
 pub use crate::geometry_id::{
     AxisSign, CapKind, DerivedKind, EdgeCurveKind, FaceSurfaceKind, FeatureId, FeatureIdParseError,
@@ -3985,6 +3988,18 @@ pub enum GeometryError {
         /// One concrete offender illustrating `invariant`.
         witness: MeshWitness,
     },
+    /// A kernel could not build a valid
+    /// [`TessellatedBody`]: its
+    /// triangulations could not be welded, or the welded value violated the
+    /// topology side-channel contract. `reify-ir` cannot know which kernel
+    /// built the value, so the kernel-aware wiring site attaches the kernel
+    /// name.
+    TopologyBuildFailed {
+        /// Name of the kernel that built the offending body (e.g. `"occt"`).
+        kernel: &'static str,
+        /// What failed, naming the offending ordinals.
+        error: TopologyBuildError,
+    },
 }
 
 impl fmt::Display for GeometryError {
@@ -4011,6 +4026,11 @@ impl fmt::Display for GeometryError {
                      {invariant:?} ({counts:?}, witness: {witness:?})"
                 )
             }
+            GeometryError::TopologyBuildFailed { kernel, error } => write!(
+                f,
+                "kernel '{kernel}' could not build a tessellated body satisfying the \
+                 topology side-channel contract: {error}"
+            ),
         }
     }
 }
@@ -4542,6 +4562,36 @@ pub trait GeometryKernel: Send + Sync {
     /// obligations. A [`ValidatedMesh`] is the proof-carrying witness that
     /// these obligations held.
     fn tessellate(&self, handle: GeometryHandleId, tolerance: f64) -> Result<Mesh, TessError>;
+
+    /// Tessellate a handle into a topologically welded mesh paired with the
+    /// face, edge, vertex and solid identity of its parts.
+    ///
+    /// The body's mesh is welded through each edge's polygon on its faces,
+    /// not by distance, and carries no normals. Ordinals are
+    /// `TopExp::MapShapes` positions — the order `extract_faces/edges/vertices`
+    /// follow — and no handles are stored. The returned value has passed
+    /// [`BoundaryTopology::validate`](boundary_topology::BoundaryTopology::validate).
+    /// Contract: `docs/prds/v0_6/meshing-service.md` §5 C1–C2.
+    ///
+    /// Errors: [`GeometryError::TopologyBuildFailed`] when the kernel's
+    /// triangulations and edge polygons cannot be welded, or the welded value
+    /// fails `validate`. A body with an edge on more than two faces (a
+    /// shared-face compsolid, a non-manifold shell) fails `validate` with
+    /// `Invalid(EdgeFaceCountOutOfRange)`. A failure inside the kernel's own
+    /// meshing or topology read, before the weld sees its output, is
+    /// [`GeometryError::OperationFailed`].
+    ///
+    /// Default: unsupported.
+    fn tessellate_with_topology(
+        &self,
+        _handle: GeometryHandleId,
+        _tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        Err(GeometryError::OperationFailed(format!(
+            "{} does not tessellate with topology",
+            std::any::type_name::<Self>()
+        )))
+    }
 
     /// Extract the unique edges of a shape, storing each as a new handle.
     ///

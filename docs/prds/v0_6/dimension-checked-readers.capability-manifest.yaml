@@ -570,13 +570,15 @@ tasks:
       (type_compat.rs:1155, :1194-1200). Committed fixture tests/prd-gate/fixtures/dcr_fn_force_param_already_rejects.ri
       gives EXIT 1 on BOTH `reify eval` and `reify check` — "no matching overload
       for scale_load(Scalar[m])". RESOLVED by amendment H1: ι targets `envelope_critical_load`
-      instead.'
+      instead. CORRECTED 2026-12-02 by #10972: #5498 folded solver_buckling_fns.ri
+      into solver_buckling.ri (9894c72938), so delivered_check.paths now names crates/reify-compiler/stdlib/solver_buckling.ri,
+      where the param sits in pub fn critical_load; pattern and expect unchanged.'
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: 'reference_load : Force'
       paths:
-      - crates/reify-compiler/stdlib/solver_buckling_fns.ri
+      - crates/reify-compiler/stdlib/solver_buckling.ri
       expect: present
   - name: envelope_critical_load-is-a-bare-eval_builtin-with-no-overload-gate
     binding: grep — `envelope_critical_load` is defined at crates/reify-stdlib/src/fea.rs:1455
@@ -846,8 +848,8 @@ tasks:
       - docs/reify-stdlib-reference.md
       expect: absent
   - name: thermal_conductivity-is-NOT-declared-only
-    binding: FALSIFIES PRD §2.4 correction 2. `crates/reify-compiler/stdlib/structural_physical.ri:150
-      constraint thermal_conductivity > 0W/(m*K)` is a live DSL reader. The claim
+    binding: FALSIFIES PRD §2.4 correction 2. `trait ThermallyConductive` (crates/reify-compiler/stdlib/structural_physical.ri)
+      carries `constraint thermal_conductivity > 0W/(m*K)`, a live DSL reader. The claim
       is true only when scoped to Rust/host readers. `shear_modulus` (materials_mechanical.ri:100)
       and `thermal_expansion` (materials_thermal.ri:41) ARE genuinely reader-free;
       `cte` does not exist as an identifier anywhere.
@@ -1009,7 +1011,7 @@ tasks:
     binding: 'MEASURED at decompose: `shear_modulus` (crates/reify-compiler/stdlib/materials_mechanical.ri:100)
       and `thermal_expansion` (crates/reify-compiler/stdlib/materials_thermal.ri:41)
       have ZERO production readers repo-wide. `thermal_conductivity` does NOT belong
-      here (structural_physical.ri:150 reads it in a constraint), and `yield_stress`
+      here (trait ThermallyConductive in structural_physical.ri reads it in a constraint), and `yield_stress`
       does not either (7 flexure readers).'
     verdict: PASS
     delivered_check:

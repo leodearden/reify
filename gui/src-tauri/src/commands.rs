@@ -1044,12 +1044,18 @@ pub fn open_file_engine_impl(
     load_initial_file_impl(engine, Path::new(&canonical))
 }
 
-/// [`open_file_engine_impl`] as a queued snapshot.
+/// [`open_file_engine_impl`] as a queued snapshot: the canonical path the
+/// opened session holds, plus the request that opens it, in the same shape as
+/// [`begin_initial_file_load`]'s `(canonical, ticket)`.
 pub fn open_file_evaluation(
     engine: Arc<Mutex<EngineSession>>,
     path: String,
-) -> EvalRequest<PublishedState> {
-    EvalRequest::snapshot(move || open_file_engine_impl(&engine, &path))
+) -> (PathBuf, EvalRequest<PublishedState>) {
+    let canonical = crate::path_key::canonicalize_document_key(&path);
+    (
+        PathBuf::from(&canonical),
+        EvalRequest::snapshot(move || open_file_engine_impl(&engine, &canonical)),
+    )
 }
 
 /// The ONE load-and-resolve body behind both file-open entry points: the

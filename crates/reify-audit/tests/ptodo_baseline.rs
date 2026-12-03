@@ -46,7 +46,7 @@
 //! Regenerating the baseline — use the canonical generator
 //! (`src/bin/ptodo-baseline-gen.rs`), DB-absent, in any worktree. It is the
 //! SINGLE source of truth: it maps `ptodo::check` findings through the SAME
-//! `ptodo::fingerprint` the ratchet uses, so generation and the ratchet check
+//! `Finding::fingerprint` the ratchet uses, so generation and the ratchet check
 //! can never drift (PRD §6.6). Do NOT hand-derive fingerprints with `sed`/`jq`.
 //!   ```text
 //!   REIFY_PTODO_TASKS_DB=/dev/null/tasks.db \
@@ -105,8 +105,8 @@ fn check_baseline_line(line: &str) -> Result<(), String> {
         return Err("empty kind field".to_string());
     }
     if fp_text.is_empty() {
-        // The no-colon fingerprint() branch emits exactly this shape; rejecting it
-        // here is what keeps such a finding out of the committed baseline.
+        // An all-whitespace detail fingerprints to exactly this shape; rejecting
+        // it here is what keeps such a finding out of the committed baseline.
         return Err("empty text field".to_string());
     }
     if !STRUCTURAL_KINDS.contains(&fp_kind) {
@@ -271,7 +271,7 @@ fn validate_rejects_wrong_field_count() {
 
 #[test]
 fn validate_rejects_empty_text_field() {
-    // Exactly the shape the no-colon fingerprint() branch emits — it must be
+    // Exactly the shape an all-whitespace detail fingerprints to — it must be
     // rejected so such a finding can never silently enter the baseline.
     assert!(validate_baseline_content("crates/x/y.rs :: untracked :: \n").is_err());
 }

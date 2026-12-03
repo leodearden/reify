@@ -314,6 +314,396 @@ fn a_ring_through_a_body_declared_child_leaves_its_declarer_off_the_ring() {
     }
 }
 
+/// The space of the step `ScopeFirst` and `ChildWithX` declare their
+/// child at.
+const RUN_DECLARED: Space = Space::Named("test.children.run_declared");
+
+/// The step `ScopeFirst` and `ChildWithX` declare their child at.
+fn declared_step() -> Step {
+    Step::new(RUN_DECLARED, StepKey::Name("c".into()))
+}
+
+/// The members of the scope `ScopeFirst` declares: m, a cell over the
+/// constant 7.
+fn seven() -> Members {
+    toy::members([("m", toy::cell_over([toy::constant(7)]))])
+}
+
+/// Declares, at `declared_step`, a scope whose members are `seven`, and
+/// reads it; then answers the i64 at "x" plus one. A failure or absence of
+/// either read is its answer.
+struct ScopeFirst;
+
+impl Kind for ScopeFirst {
+    type Out = i64;
+    const ID: KindId = KindId("test.scope_first");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let scope = Declaration::new(toy::Scope::ID)
+            .bind("members", Binding::Constant(toy::input_of(seven())));
+        match cx.child::<Members>(declared_step(), scope).await {
+            Outcome::Value(_) => {}
+            Outcome::Failure(failure) => return Produced::Outcome(Outcome::Failure(failure)),
+            Outcome::Absent => return Produced::Outcome(Outcome::Absent),
+        }
+        Produced::Outcome(match cx.read::<i64>(&Ref::binding("x")).await {
+            Outcome::Value(x) => Outcome::of(*x + 1),
+            other => other,
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// Answers the i64 at "y", or 0 where that read fails.
+struct OrZero;
+
+impl Kind for OrZero {
+    type Out = i64;
+    const ID: KindId = KindId("test.or_zero");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        Produced::Outcome(match cx.read::<i64>(&Ref::binding("y")).await {
+            Outcome::Failure(_) => Outcome::of(0),
+            other => other,
+        })
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// Declares, at `declared_step`, an `OrZero` given its own "y", and reads
+/// that child and the i64 at "x" in one read; answers their sum, or the
+/// first failure or absence.
+struct ChildWithX;
+
+impl Kind for ChildWithX {
+    type Out = i64;
+    const ID: KindId = KindId("test.child_with_x");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let child = Declaration::new(OrZero::ID).bind("y", Binding::Passed(Ref::binding("y")));
+        let wanted = [
+            Wanted::child(declared_step(), child),
+            Wanted::Ref(Ref::binding("x")),
+        ];
+        let mut sum = 0;
+        for read in cx.read_all::<i64>(&wanted).await {
+            match read {
+                Outcome::Value(value) => sum += *value,
+                other => return Produced::Outcome(other),
+            }
+        }
+        Produced::Outcome(Outcome::of(sum))
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+fn with_run_declared() -> Core {
+    toy::with_calls()
+        .kind::<ScopeFirst>()
+        .and_then(|builder| builder.kind::<OrZero>())
+        .and_then(|builder| builder.kind::<ChildWithX>())
+        .expect("kinds of the test's own")
+        .build()
+}
+
+/// The inputs of R/P, a `ScopeFirst` whose "x" is its sibling X, declared
+/// `x`, beside `others`.
+fn scope_first(
+    x: Declaration,
+    others: impl IntoIterator<Item = (InputKey, Input)>,
+) -> Vec<(InputKey, Input)> {
+    let p = Declaration::new(ScopeFirst::ID).bind("x", toy::sibling(&["X"]));
+    scope_r([("P", p), ("X", x)], others)
+}
+
+/// On one core, asks for the member m of R/P's scope child c before P is
+/// asked for and after; on another, only after. On both, P answers
+/// `declarer`, and c and m their own values each time.
+fn a_member_below_a_run_declared_child_answers_alike(
+    inputs: impl Fn() -> Vec<(InputKey, Input)>,
+    declarer: Answer<i64>,
+) {
+    let p = toy::below("R", &["P"]);
+    let c = p.child(declared_step());
+    let m = c.child(Step::named("m"));
+    for asked_before in [true, false] {
+        let mut core = with_run_declared();
+        let snapshot = core.snapshot(inputs());
+        if asked_before {
+            assert_eq!(i64s(&mut core, &snapshot, &[&m]), [value(7)]);
+        }
+        assert_eq!(
+            i64s(&mut core, &snapshot, &[&p]),
+            std::slice::from_ref(&declarer),
+            "m asked before: {asked_before}"
+        );
+        let answers = toy::answers_to(&mut core, &snapshot, &[&m, &c]);
+        assert_eq!(
+            (
+                answers[0].clone().downcast::<i64>(),
+                answers[1].clone().downcast::<Members>(),
+            ),
+            (value(7), Answer::Final(Outcome::of(seven()))),
+            "m asked before: {asked_before}"
+        );
+    }
+}
+
+#[test]
+fn a_member_below_a_body_declared_child_answers_alike_whether_asked_before_or_after_its_declarer_ends_on_a_ring()
+ {
+    let ring = || scope_first(toy::cell_over([toy::sibling(&["P"])]), []);
+    a_member_below_a_run_declared_child_answers_alike(ring, failure(Failure::Cycle));
+}
+
+#[test]
+fn a_member_below_a_body_declared_child_answers_alike_whether_asked_before_or_after_its_declarer_fails()
+ {
+    let dividing = || {
+        scope_first(
+            toy::divided(toy::cell(&["one"]), toy::input("zero")),
+            [toy::named("one", 1_i64), toy::named("zero", 0_i64)],
+        )
+    };
+    let division_by_zero = failure(Failure::OfKind {
+        kind: Cell::ID,
+        code: toy::DIVISION_BY_ZERO,
+    });
+    a_member_below_a_run_declared_child_answers_alike(dividing, division_by_zero);
+}
+
+/// The inputs of R/P, a `ChildWithX` whose "x" is X, a cell over P, a ring,
+/// and whose "y" is Y, which with Z makes a second ring.
+fn two_rings() -> Vec<(InputKey, Input)> {
+    let p = Declaration::new(ChildWithX::ID)
+        .bind("x", toy::sibling(&["X"]))
+        .bind("y", toy::sibling(&["Y"]));
+    let over = |sibling: &str| toy::cell_over([toy::sibling(&[sibling])]);
+    scope_r(
+        [
+            ("P", p),
+            ("X", over("P")),
+            ("Y", over("Z")),
+            ("Z", over("Y")),
+        ],
+        [],
+    )
+}
+
+#[test]
+fn a_child_declared_by_the_read_its_declarer_awaited_when_it_ended_on_a_ring_answers_alike_in_either_order()
+ {
+    let p = toy::below("R", &["P"]);
+    let c = p.child(declared_step());
+    for c_first in [true, false] {
+        let mut core = with_run_declared();
+        let snapshot = core.snapshot(two_rings());
+        let (first, second) = if c_first { (&c, &p) } else { (&p, &c) };
+        let firstly = i64s(&mut core, &snapshot, &[first]);
+        let secondly = i64s(&mut core, &snapshot, &[second]);
+        let (at_c, at_p) = if c_first {
+            (firstly, secondly)
+        } else {
+            (secondly, firstly)
+        };
+        assert_eq!(
+            (at_c, at_p),
+            (vec![value(0)], vec![failure(Failure::Cycle)]),
+            "c asked first: {c_first}"
+        );
+    }
+}
+
+/// Answers the sum of the i64s at "k", "o" and "y", read in one read, a
+/// failure counting as zero; absent where one is absent.
+struct SumOrZero;
+
+impl Kind for SumOrZero {
+    type Out = i64;
+    const ID: KindId = KindId("test.sum_or_zero");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let wanted = ["k", "o", "y"].map(|name| Wanted::Ref(Ref::binding(name)));
+        let mut sum = 0;
+        for read in cx.read_all::<i64>(&wanted).await {
+            match read {
+                Outcome::Value(value) => sum += *value,
+                Outcome::Failure(_) => {}
+                Outcome::Absent => return Produced::Outcome(Outcome::Absent),
+            }
+        }
+        Produced::Outcome(Outcome::of(sum))
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+/// Reads the i64 at "offset"; then declares, at `declared_step`, a
+/// `SumOrZero` given its own "k" and "y" and that offset as a constant
+/// "o", and reads that child and the i64 at "x" in one read; answers their
+/// sum, or the first failure or absence.
+struct OffsetChildWithX;
+
+impl Kind for OffsetChildWithX {
+    type Out = i64;
+    const ID: KindId = KindId("test.offset_child_with_x");
+    const VERSION: u32 = 1;
+
+    async fn run(cx: &Cx) -> Produced<i64> {
+        let offset = match cx.read::<i64>(&Ref::binding("offset")).await {
+            Outcome::Value(offset) => *offset,
+            other => return Produced::Outcome(other),
+        };
+        let child = Declaration::new(SumOrZero::ID)
+            .bind("k", Binding::Passed(Ref::binding("k")))
+            .bind("o", Binding::Constant(toy::input_of(offset)))
+            .bind("y", Binding::Passed(Ref::binding("y")));
+        let wanted = [
+            Wanted::child(declared_step(), child),
+            Wanted::Ref(Ref::binding("x")),
+        ];
+        let mut sum = 0;
+        for read in cx.read_all::<i64>(&wanted).await {
+            match read {
+                Outcome::Value(value) => sum += *value,
+                other => return Produced::Outcome(other),
+            }
+        }
+        Produced::Outcome(Outcome::of(sum))
+    }
+
+    fn content(out: &i64) -> Option<Hash128> {
+        Some(out.content())
+    }
+}
+
+fn with_late_child_under_trials() -> Core {
+    toy::with_solve()
+        .kind::<OrZero>()
+        .and_then(|builder| builder.kind::<SumOrZero>())
+        .and_then(|builder| builder.kind::<OffsetChildWithX>())
+        .expect("kinds of the test's own")
+        .build()
+}
+
+/// The inputs of a toy solve over k, tried at 1 to 6 in order, whose
+/// constraints are the members named `constraints`. R/P is an
+/// `OffsetChildWithX` given the input "offset" = `offset`, on a ring with
+/// X; P's child c reads Y, on a ring with Z. The constraint c0 reads P,
+/// and c1 reads c, k + `offset`. Under each trial P reads the offset, which
+/// does not depend on k, before declaring c. Offset 0 solves k = 1, and
+/// offset -4 solves k = 4.
+fn solve_over_a_child_of_an_offset_reader(
+    constraints: &[&str],
+    offset: i64,
+) -> Vec<(InputKey, Input)> {
+    let p = Declaration::new(OffsetChildWithX::ID)
+        .bind("offset", toy::input("offset"))
+        .bind("k", toy::sibling(&["k"]))
+        .bind("x", toy::sibling(&["X"]))
+        .bind("y", toy::sibling(&["Y"]));
+    let candidates = (1..=6).map(|k| vec![toy::Part::Int(k)]);
+    let p_s_child = Binding::Declarer(vec![Step::named("P"), declared_step()]);
+    let over = |sibling: &str| toy::cell_over([toy::sibling(&[sibling])]);
+    let solve = toy::solve(
+        toy::input("problem"),
+        [toy::sibling(&["k"])],
+        constraints
+            .iter()
+            .map(|constraint| toy::sibling(&[constraint])),
+    );
+    scope_r(
+        [
+            ("solve", solve),
+            ("k", toy::solved_int(toy::sibling(&["solve"]), 0)),
+            ("P", p),
+            ("X", over("P")),
+            ("Y", over("Z")),
+            ("Z", over("Y")),
+            (
+                "c0",
+                Declaration::new(OrZero::ID).bind("y", toy::sibling(&["P"])),
+            ),
+            ("c1", toy::cell_over([p_s_child])),
+        ],
+        [
+            toy::named(
+                "problem",
+                toy::problem(candidates, constraints.len() as u64),
+            ),
+            toy::named("offset", offset),
+        ],
+    )
+}
+
+/// Solves `solve_over_a_child_of_an_offset_reader` over `constraints` at
+/// offset 0, where P's child runs `child_runs` times, then at offset -4 on
+/// the same core, which must answer as a fresh core does and run the solve
+/// again: the offset P read before declaring the child that c1 depended on
+/// changed, and P, which did not depend on k, left nothing that holds it.
+fn a_stored_solve_over_a_child_of_an_offset_reader_is_not_found_after_an_edit_to_the_offset(
+    constraints: &[&str],
+    child_runs: u64,
+) {
+    let k = toy::below("R", &["k"]);
+    let mut core = with_late_child_under_trials();
+    let snapshot = core.snapshot(solve_over_a_child_of_an_offset_reader(constraints, 0));
+    assert_eq!(i64s(&mut core, &snapshot, &[&k]), [value(1)]);
+    assert_eq!(core.counters().body_runs(toy::Solve::ID), 1);
+    assert_eq!(
+        core.counters().body_runs(SumOrZero::ID),
+        child_runs,
+        "the runs of P's child under the trial k = 1: the precondition of this case"
+    );
+
+    let edited = solve_over_a_child_of_an_offset_reader(constraints, -4);
+    let snapshot = core.snapshot(edited.clone());
+    let answer = i64s(&mut core, &snapshot, &[&k]);
+    let mut fresh = with_late_child_under_trials();
+    let fresh_snapshot = fresh.snapshot(edited);
+    assert_eq!(answer, i64s(&mut fresh, &fresh_snapshot, &[&k]));
+    assert_eq!(answer, [value(4)]);
+    assert_eq!(core.counters().body_runs(toy::Solve::ID), 2);
+}
+
+/// c1 alone reads P's child: P runs only to declare it, and is dropped as
+/// it does, so the child runs once, as P declared it.
+#[test]
+fn a_stored_solve_is_not_found_after_an_edit_to_what_a_child_s_declarer_read_before_it_was_dropped_declaring_it()
+ {
+    a_stored_solve_over_a_child_of_an_offset_reader_is_not_found_after_an_edit_to_the_offset(
+        &["c1"],
+        1,
+    );
+}
+
+/// c0 reads P first: P answers "cycle" while its child still waits on Y,
+/// and the child, unanswered, is dropped, so c0 holds at 0. c1 then asks
+/// for the child, which runs again after P ended, as P declared it.
+#[test]
+fn a_stored_solve_is_not_found_after_an_edit_to_what_a_child_s_declarer_read_before_it_ended_on_a_ring()
+ {
+    a_stored_solve_over_a_child_of_an_offset_reader_is_not_found_after_an_edit_to_the_offset(
+        &["c0", "c1"],
+        2,
+    );
+}
+
 /// The inputs of R/P, a call whose one site [1] declares a cell given the
 /// call's sum, five, plus one.
 fn one_child() -> Vec<(InputKey, Input)> {

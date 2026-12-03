@@ -170,6 +170,34 @@ shapes! {
     /// A final answer the debug mode re-derived from its snapshot's index
     /// (check 3 of PRD 5.5), so a run shows check 3 ran.
     AnswerRederived,
+    /// A read through a probe's view of a declared node that did not depend
+    /// on the view's own substitution.
+    ViewReadDidNotDepend,
+    /// A read through a probe's view of a child a call's run declared before
+    /// the run first depended on the substitution, the call itself having
+    /// depended.
+    ViewReadChildDeclaredBeforeRunDepended,
+    /// A read through a probe's view of a child a call's run declared once
+    /// the call depended on the substitution, by its declaration or by what
+    /// its run had reached.
+    ViewReadChildDeclaredAfterRunDepended,
+    /// A read through a probe's view answering a failure.
+    ViewReadFailure,
+    /// A read through a probe's view answering absent.
+    ViewReadAbsent,
+    /// A read through a probe's view of a node that read a passed binding
+    /// and depended on the substitution, though its declaration did not.
+    ViewReadArgumentOnTrial,
+    /// A read through a probe's view of an opener its trial deferred to the
+    /// state the probe runs in, answered with no failure.
+    ViewReadDeferredOpener,
+    /// A read through the view of a probe that ran trials inside another
+    /// probe's trial, which depended on the outer substitution and not on
+    /// the inner probe's own.
+    NestedViewReadDependedOnlyOnOuter,
+    /// A read through the view of a probe that ran trials inside another
+    /// probe's trial, which depended on the inner probe's own substitution.
+    NestedViewReadDependedOnOwn,
 }
 
 /// What a run reached.

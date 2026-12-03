@@ -4,6 +4,7 @@ mod claude_bridge_tests;
 mod command_line_tests;
 mod commands_tests;
 mod constraint_recheck_tests;
+mod curated_selector_load_paths_tests;
 mod debug_boundary_tests;
 mod debug_server_admission_tests;
 mod debug_server_slot_fixtures;

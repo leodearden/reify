@@ -1264,10 +1264,10 @@ structure def Fixture {
 | `Real` (dimensionless scalar) | `Int` | legal |
 | dimensioned scalar, e.g. `Length` | a quantity of the same dimension (`5mm`) | legal |
 | dimensioned scalar | a bare `Int`/`Real`, or a quantity of another dimension | illegal; the message adds a hint such as "pass a dimensioned Length literal such as `1m`" |
-| `VectorN<Q>` | a vector of arity `N`, or a rank-1 tensor | legal. A dimensionless vector is accepted at any `Q` (`vec3(1, 2, 3)` at `Vector3<Length>`); a dimensioned vector must match `Q` (`vec3(1kg, 2kg, 3kg)` at `Vector3<Length>` is illegal) |
+| `VectorN<Q>` | a vector of arity `N`, or a rank-1 tensor | legal when its quantity matches `Q`: `vec3(1kg, 2kg, 3kg)` at `Vector3<Length>` is illegal. A dimensionless vector (`vec3(0, 1, 0)`, `vec3(0.0, 1.0, 0.0)`) is legal only at `Q = Dimensionless` / `Real`; at `Vector3<Length>` it is illegal: write dimensioned components (`vec3(0mm, 1mm, 0mm)`) for a position or displacement, or declare a `Direction` field and pass `dir(x, y, z)` |
 | `VectorN<Q>` | another arity, or a non-vector | illegal |
 | `PointN<Q>` | a point | same arity and quantity rule as `VectorN<Q>`: a `point2(...)` at `Point3<Length>` is illegal |
-| `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, a scalar, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked |
+| `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, a scalar, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked. A matrix, tensor or vector argument's quantity must match `Q` as for `VectorN<Q>`: `matrix([[1.0, 0.0], [0.0, 1.0]])` at `Matrix<2, 2, Length>` is illegal |
 | `Field<D, C>` | a field value or a lambda | legal; anything else is illegal |
 | enum `E` | a value of `E` (generic arguments are not compared) | legal |
 | enum `E` | a value of another enum, or a non-enum | illegal |

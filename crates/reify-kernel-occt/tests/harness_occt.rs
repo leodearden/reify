@@ -136,6 +136,8 @@ mod sweep_pose_guard_integration;
 mod sweep_with_history_integration;
 #[path = "harness_occt/tessellate_sphere_nondegenerate_integration.rs"]
 mod tessellate_sphere_nondegenerate_integration;
+#[path = "harness_occt/tessellate_with_topology_integration.rs"]
+mod tessellate_with_topology_integration;
 #[path = "harness_occt/topology_cache_observability.rs"]
 mod topology_cache_observability;
 #[path = "harness_occt/topology_selectors_integration.rs"]

@@ -52,6 +52,120 @@ param delta_t  : TemperatureDiff = 20degC      // Difference: 20 K
 - `Temperature - Temperature → TemperatureDiff` (valid)
 - `Temperature + Temperature` → type error
 
+## The Construction Boundary
+
+A value may fill a slot declared with a dimension only when its own type has the **same**
+dimension. A `Length` slot (`Scalar[m]`) takes `50mm`, and nothing that is not a length. Four
+kinds of value are rejected there:
+
+- **a bare number** — it is dimensionless. It is not "mm by default": there is no default unit
+  system;
+- **bare `0`** — it is not special-cased;
+- **a quantity of another dimension** — `2.7kg` at a `Density` slot;
+- **a non-scalar** — `"light"`.
+
+This is a rule, not a style preference. Each one is a compile error, so `reify check` exits 1.
+
+| Position | Rejected example | Code |
+|---|---|---|
+| constructor field (call argument or `sub` block field) | `Steel(density: 7850)` | `ArgTypeMismatch` |
+| `param` default | `param width : Length = 50` | `ParamDefaultTypeMismatch` |
+| annotated `let` | `let wall : Length = 0` | `LetAnnotationTypeMismatch` |
+| `constraint def` argument | `constraint MinWall(w: 3)` | `ConstraintArgTypeMismatch` |
+
+Spelled right, at every position:
+
+```reify
+structure def Steel {
+    param density   : Density  = 7850kg/m^3
+    param max_speed : Velocity = 300mm/s
+}
+
+constraint def MinWall {
+    param w : Length
+    w > 0mm
+}
+
+structure def Bracket {
+    param width : Length = 50mm
+    param ratio : Real   = 1.0
+    let wall    : Length = 2mm
+    let steel = Steel(density: 7900kg/m^3, max_speed: 250mm/s)
+    sub base : Steel { density = 7800kg/m^3 }
+    constraint MinWall(w: wall)
+}
+```
+
+A `Real` slot is dimensionless, so it takes a bare number, an `Int` included.
+
+Spelled bare, each offending line naming the code it reports:
+
+```reify-invalid
+structure def Steel {
+    param density   : Density  = 7850kg/m^3
+    param max_speed : Velocity = 300mm/s
+}
+
+constraint def MinWall {
+    param w : Length
+    w > 0mm
+}
+
+structure def Bracket {
+    param width : Length = 50              // ParamDefaultTypeMismatch: a bare number
+    param ratio : Real   = 1               // a Real slot is dimensionless, so this is fine
+    let wall    : Length = 0               // LetAnnotationTypeMismatch: bare 0 is not special-cased
+    let steel = Steel(density: 7850)       // ArgTypeMismatch: a bare number
+    let alloy = Steel(density: 2.7kg)      // ArgTypeMismatch: another dimension
+    let foam  = Steel(density: "light")    // ArgTypeMismatch: not a scalar
+    sub base : Steel { max_speed = 300 }   // ArgTypeMismatch: a sub block field
+    constraint MinWall(w: 3)               // ConstraintArgTypeMismatch
+}
+```
+
+The rule is about scalar slots. A `Point3`, `Vector3`, `Matrix`, `Tensor` or `Field` slot checks
+its quantity by its own convention, stated once in `crates/reify-core/src/ty.rs` ("Point / Vector
+quantity-slot convention").
+
+### Writing a compound quantity: two spellings
+
+The compound-unit literal — `300mm/s`, `7850kg/m^3`, `2000mm/s^2` — is the standard spelling, and
+it works in every structure position above. It needs the unit registry, though, and a `fn` body
+and a `fn` parameter default compile without one, whatever the module imports. There it is an
+error: `compound unit expression requires a unit registry in scope`. Write the compositional form
+instead, `300.0 * 1mm / 1s`: the same value, the same type. The stdlib's own constants are `fn`s
+written this way: `STANDARD_GRAVITY()` is `9.80665 * 1m / (1s * 1s)`.
+
+```reify
+fn rapid_speed() -> Velocity { 300.0 * 1mm / 1s }
+
+fn feed_or(v : Velocity = 50.0 * 1mm / 1s) -> Velocity { v }
+
+structure def Gantry {
+    param travel : Velocity     = rapid_speed()
+    param feed   : Velocity     = feed_or()
+    param cruise : Velocity     = 250mm/s
+    param accel  : Acceleration = 2000mm/s^2
+}
+```
+
+<!-- SYNC: what verifies this section. One cite per line, written whole.
+  every rejection reports the code its annotation names, and all four positions are shown —
+    PINNED by
+    construction_boundary_chunk_smoke.rs::units_construction_boundary_rejections_carry_the_codes_they_name
+  an Int at a Real slot is accepted — PINNED by that same test only while the reify-invalid
+    fence keeps its unannotated `param ratio : Real = 1` line, which must compile clean; nothing
+    requires the line to stay, and the spelled-right fence writes `1.0`
+  each rejection makes `reify check` exit 1 — UNPINNED at the CLI seam: the chunk tests compile
+    in-process and never run the binary. Measured 2026-12-02 with a release build of the warm
+    base: exit 1 on this section's reify-invalid fence (7 errors) and on those of parameters.md
+    and structures.md (3 each). Re-verify before relying on it.
+  both spelled-right modules compile clean — PINNED by
+    construction_boundary_chunk_smoke.rs::units_construction_boundary_spelled_right_compiles_clean
+  a compound literal is an error in a fn body and a fn parameter default, which the chunk tests
+    never compile — PINNED by
+    crates/reify-compiler/tests/harness_units/ri_literal_roundtrip.rs::compound_literals_do_not_compile_in_a_fn_body_or_fn_param_default -->
+
 ## Dimensioned Geometry Arguments
 
 Geometry constructors take **dimensioned** lengths. At a length-semantic argument position — a box's

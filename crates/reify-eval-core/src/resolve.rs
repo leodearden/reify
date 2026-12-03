@@ -1,9 +1,9 @@
-//! Which place a read names, and what a path below an answered node is
-//! (contract 2.1, 7.1-7.4).
+//! Which place a read names, and what a path is declared as (contract
+//! 2.1, 7.1-7.4).
 
 use crate::content::Content;
 use crate::declaration::{Binding, Declaration};
-use crate::index::{Entry, Index};
+use crate::index::{Declared, Entry, Index};
 use crate::input::{Input, InputKey};
 use crate::kinds::Kinds;
 use crate::outcome::Outcome;
@@ -69,11 +69,44 @@ pub(crate) fn target<'a>(
     }
 }
 
-/// What the child at `step` below a node answered `entry` is: the
-/// declaration its kind gives for that step; absent where it gives none,
-/// where the node is absent, or where its value is not of its kind's `Out`,
-/// as only a supposed value can be; the node's failure where it failed
-/// (design decision).
+/// What a path below a node is declared as in a state.
+pub(crate) enum DeclaredBelow {
+    /// A child a running body or lookup declared: as that run declared
+    /// it, however the run ends (contract 7.1).
+    ByRun(Declared),
+    /// Any other path: as its parent's answer gives it at its step, with
+    /// that answer's dependence, under a child a running body declared if
+    /// the parent is at or under one.
+    ByParent(Declared<Outcome<Declaration>>),
+}
+
+/// What the path at `path`, at `step` below `parent`, is declared as in
+/// `index`; none where no run declared it and its parent is unanswered.
+pub(crate) fn declared_below(
+    path: PathId,
+    parent: PathId,
+    step: &Step,
+    index: &Index,
+    kinds: &Kinds,
+) -> Option<DeclaredBelow> {
+    if let Some(declared) = index.declared_by_run(path) {
+        return Some(DeclaredBelow::ByRun(declared.clone()));
+    }
+    let parent = index.entry(parent)?;
+    let declaration = declaration_of(step, parent, kinds);
+    Some(DeclaredBelow::ByParent(Declared {
+        read: declared_content(&declaration),
+        declaration,
+        dependence: parent.dependence,
+        under_declared_child: parent.under_declared_child,
+    }))
+}
+
+/// What the child at `step` below a node answered `entry` is, where no run
+/// declared it: the declaration its kind gives for that step; absent where
+/// it gives none, where the node is absent, or where its value is not of
+/// its kind's `Out`, as only a supposed value can be; the node's failure
+/// where it failed (design decision).
 pub(crate) fn declaration_of(step: &Step, entry: &Entry, kinds: &Kinds) -> Outcome<Declaration> {
     match (&entry.outcome, &entry.declaration) {
         (Outcome::Failure(failure), _) => Outcome::Failure(failure.clone()),

@@ -138,7 +138,7 @@ dimensioned. The precedent that the target type works end-to-end is
    (`materials_mechanical.ri:100`) and **`thermal_expansion`** (`materials_thermal.ri:41`).
    **`thermal_conductivity` is not one of them** (corrected by ο): the name is declared at two
    independent sites that differ. `ThermallyConductive.thermal_conductivity`
-   (`structural_physical.ri:148`) has a **live DSL reader** — `structural_physical.ri:150`
+   (`structural_physical.ri`) has a **live DSL reader** — the `ThermallyConductive` trait body
    carries `constraint thermal_conductivity > 0W/(m*K)` — so for that site the zero-reader
    claim holds only when scoped to **Rust/host** readers.
    `ThermallyCharacterized.thermal_conductivity` (`materials_thermal.ri:39`) is a separate
@@ -738,8 +738,8 @@ waiver. No G7 waivers are required.
   tracked (ο), not built here; there is no thermal or orthotropic-shear solver to consume them.
 - **A Rust/host consumer for `thermal_conductivity`** — not built here for the same reason (no
   thermal solver), but it is *not* declared-only and so is deliberately absent from the ο
-  register: `ThermallyConductive.thermal_conductivity` already has a live DSL reader at
-  `structural_physical.ri:150` (§2.4 correction 2).
+  register: `ThermallyConductive.thermal_conductivity` already has a live DSL reader,
+  its own `constraint thermal_conductivity > 0W/(m*K)` in `structural_physical.ri` (§2.4 correction 2).
 - **The `trait Analysis.yield_strength` vs `trait Strong.yield_strength` name collision** —
   flagged for the naming-convergence program.
 

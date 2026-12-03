@@ -1,5 +1,5 @@
 use reify_core::hash::ContentHash;
-use reify_ir::{AttributeHistory, DenseSdfGrid, ElementOrderTag, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, ImplicitOptions, KernelAttributeHook, Mesh, QueryError, SampledField, TessError, Value, VolumeMesh, VoxelResolution};
+use reify_ir::{AttributeHistory, DenseSdfGrid, ElementOrderTag, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, ImplicitOptions, KernelAttributeHook, Mesh, QueryError, SampledField, TessError, TessellatedBody, Value, VolumeMesh, VoxelResolution};
 
 /// A single-kernel holder that wraps an optional geometry kernel.
 ///
@@ -123,6 +123,19 @@ impl GeometryKernel for SingleKernelHolder {
             None => Err(TessError::TessellationFailed(
                 "no geometry kernel registered".to_string(),
             )),
+        }
+    }
+
+    fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        match self.kernel.as_ref() {
+            Some(k) => k.tessellate_with_topology(handle, tolerance),
+            None => Err(GeometryError::OperationFailed(Self::type_named_message(
+                "does not tessellate with topology",
+            ))),
         }
     }
 

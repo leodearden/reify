@@ -4,9 +4,12 @@
 
 mod case;
 mod charge;
+mod dependence;
 mod design;
 mod expected;
 mod faulty;
+mod faulty_probe;
+mod flag_shapes;
 mod fresh;
 mod g0;
 mod generator;
@@ -17,6 +20,7 @@ mod nested_shapes;
 mod order;
 mod print;
 mod printed_faulty_cell;
+mod probe_draws;
 mod reach;
 mod reduce;
 mod reference;

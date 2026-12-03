@@ -60,6 +60,16 @@ CODE_VIEW_CASES = [
     ("fn f<'a>(x: &'a str) -> &'static str {", "fn f<'a>(x: &'a str) -> &'static str {"),
     ("'outer: loop { break 'outer; }", "'outer: loop { break 'outer; }"),
     ("foo(); // trailing {", "foo(); "),
+    (
+        'assert!(render_error().contains("expected }"));',
+        'assert!(render_error().contains(""));',
+    ),
+    (
+        "let end = rest.find([',', '}']).unwrap_or(rest.len());",
+        "let end = rest.find(['', '']).unwrap_or(rest.len());",
+    ),
+    ("a /* } */ b", "a  b"),
+    ("struct P<'a, 'b> {", "struct P<'a, 'b> {"),
 ]
 
 PRODUCTION_VIEW_FIXTURE = """\
@@ -120,7 +130,8 @@ SPLIT_CFG_MOD = (
     "    fn inner() {}\n"
     "}\n"
 )
-COMPOUND_ATTRS = [
+BARE_ITEM_TEST_GATES = [
+    "#[cfg(test)]",
     '#[cfg(any(test, feature = "test-support"))]',
     "#[cfg(all(test, has_occt))]",
 ]
@@ -128,7 +139,58 @@ BARE_ITEM_TEMPLATES = [
     ("{attr}\nuse std::cmp::Ordering;\npub fn after() {{\n    body();\n}}\n", [1, 2, 3, 4, 5]),
     ("{attr} use std::cmp::Ordering;\npub fn after() {{\n    body();\n}}\n", [1, 2, 3, 4]),
 ]
-PROD_MOD_BODY = "    fn prod_marker() { x.partial_cmp(&y).unwrap() }\n}\nfn after() {}\n"
+GATE_SPELLED_IN_STRINGS = """\
+pub const SCAFFOLD: [&str; 2] = [
+    "#[cfg(test)]",
+    "mod tests {",
+];
+
+pub fn after() {
+    body();
+}
+"""
+INTERPOSED_LINE_MODS = [
+    (
+        '#[cfg(any(test, feature = "test-support"))]\n'
+        "// G-allow: fixture\n"
+        "pub mod test_support {\n"
+        "    fn inner() {}\n"
+        "}\n"
+        "pub fn after() {}\n"
+    ),
+    (
+        "#[cfg(all(test, has_gmsh))]\n"
+        "#[allow(clippy::needless_range_loop)]\n"
+        "mod tests {\n"
+        "    fn inner() {}\n"
+        "}\n"
+        "pub fn after() {}\n"
+    ),
+]
+INTERPOSED_LINE_VISIBLE = [1, 2, 6]
+EVERY_HOSTILE_SHAPE_IN_ONE_MOD = """\
+pub fn nothing() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_hostile_shape_at_once() {
+        assert_eq!(render(), "{ open brace in a string");
+        let close = '}';
+        let source = r#"pub structure Bolt {
+    diameter: 5mm
+"#;
+        /* } */
+        /* { */
+        if "// not a comment".starts_with("//") {
+            assert!(source.is_empty() || close == '}');
+        }
+    }
+}
+pub fn after() {}
+"""
+EVERY_HOSTILE_SHAPE_VISIBLE = [1, 2, 3, EVERY_HOSTILE_SHAPE_IN_ONE_MOD.count("\n")]
+PROD_MOD_BODY ="    fn prod_marker() { x.partial_cmp(&y).unwrap() }\n}\nfn after() {}\n"
 SELF_TERMINATING_MOD_CASES = [
     ("#[cfg(test)]\nmod tests;\nmod production_mod {\n" + PROD_MOD_BODY, [1, 2, 3, 4, 5, 6]),
     ("#[cfg(test)]\nmod tests;\n\nmod production_mod {\n" + PROD_MOD_BODY, [1, 2, 3, 4, 5, 6, 7]),
@@ -140,6 +202,15 @@ SELF_TERMINATING_MOD_CASES = [
 ARMING_MATRIX = (
     [(attr, ARMED_VISIBLE) for attr in ARMING_ATTRS]
     + [(attr, UNARMED_VISIBLE) for attr in NON_ARMING_ATTRS]
+)
+SKIPPER_DECISION_CASES = (
+    [(text, INTERPOSED_LINE_VISIBLE) for text in INTERPOSED_LINE_MODS]
+    + [
+        (template.format(attr=attr), expected)
+        for template, expected in BARE_ITEM_TEMPLATES
+        for attr in BARE_ITEM_TEST_GATES
+    ]
+    + [(EVERY_HOSTILE_SHAPE_IN_ONE_MOD, EVERY_HOSTILE_SHAPE_VISIBLE)]
 )
 
 
@@ -220,6 +291,12 @@ class TestCrossLineState(unittest.TestCase):
             lines_of(result),
             ["0|x ", "1|", "1| y", '0|let s = "', "1|", '1|";'],
         )
+
+    def test_a_multi_line_raw_string_state_carries_across_lines(self):
+        text = 'let source = r#"pub structure Bolt {\n    diameter: 5mm\n"#;\nx {\n'
+        result = run_lexer('{ code = _strip_line($0); print carried_in "|" code }', text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(lines_of(result), ['0|let source = r#"', "1|", '1|"#;', "0|x {"])
 
 
 class TestOpenState(unittest.TestCase):
@@ -327,12 +404,28 @@ class TestTestModuleArming(TempDirCase):
             with self.subTest(template=template):
                 self.assertEqual(self.visible_lines(template), expected)
 
-    def test_a_compound_gate_on_a_non_mod_item_does_not_arm(self):
+    def test_a_test_gate_on_a_non_mod_item_does_not_arm(self):
         for template, expected in BARE_ITEM_TEMPLATES:
-            for attr in COMPOUND_ATTRS:
+            for attr in BARE_ITEM_TEST_GATES:
                 with self.subTest(template=template, attr=attr):
                     text = template.format(attr=attr)
                     self.assertEqual(self.visible_lines(text), expected)
+
+    def test_a_gate_and_mod_spelled_inside_strings_do_not_arm(self):
+        line_count = GATE_SPELLED_IN_STRINGS.count("\n")
+        self.assertEqual(
+            self.visible_lines(GATE_SPELLED_IN_STRINGS), list(range(1, line_count + 1))
+        )
+
+    def test_a_comment_or_attribute_line_before_the_mod_keeps_the_gate_armed(self):
+        for text in INTERPOSED_LINE_MODS:
+            with self.subTest(text=text):
+                self.assertEqual(self.visible_lines(text), INTERPOSED_LINE_VISIBLE)
+
+    def test_every_hostile_shape_inside_one_armed_mod_stays_skipped(self):
+        self.assertEqual(
+            self.visible_lines(EVERY_HOSTILE_SHAPE_IN_ONE_MOD), EVERY_HOSTILE_SHAPE_VISIBLE
+        )
 
 
 class TestSourcingIsSideEffectFree(TempDirCase):
@@ -379,15 +472,25 @@ class TestPortability(TempDirCase):
         self.assertEqual(mawk.stdout, default.stdout)
         self.assertEqual([int(n) for n in lines_of(mawk)], PRODUCTION_VIEW_VISIBLE)
 
+    def assert_view_agrees_under_mawk(self, text, expected):
+        path = self.write("portability.rs", text)
+        default = run_view("{ print FNR }", path)
+        mawk = run_view("{ print FNR }", path, env=self.mawk_env)
+        self.assertEqual(mawk.returncode, 0, mawk.stderr)
+        self.assertEqual(mawk.stdout, default.stdout)
+        self.assertEqual([int(n) for n in lines_of(mawk)], expected)
+
     def test_arming_matrix_agrees_under_mawk(self):
         for attr, expected in ARMING_MATRIX:
             with self.subTest(attr=attr):
-                path = self.write("arming.rs", GATED_MOD_TEMPLATE.format(attr=attr))
-                default = run_view("{ print FNR }", path)
-                mawk = run_view("{ print FNR }", path, env=self.mawk_env)
-                self.assertEqual(mawk.returncode, 0, mawk.stderr)
-                self.assertEqual(mawk.stdout, default.stdout)
-                self.assertEqual([int(n) for n in lines_of(mawk)], expected)
+                self.assert_view_agrees_under_mawk(
+                    GATED_MOD_TEMPLATE.format(attr=attr), expected
+                )
+
+    def test_keep_armed_and_disarm_decisions_agree_under_mawk(self):
+        for text, expected in SKIPPER_DECISION_CASES:
+            with self.subTest(text=text):
+                self.assert_view_agrees_under_mawk(text, expected)
 
     def test_the_shim_really_selects_mawk(self):
         result = subprocess.run(

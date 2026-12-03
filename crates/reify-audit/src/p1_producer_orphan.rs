@@ -45,11 +45,12 @@
 //! When the FIRST of those per-symbol guards eats a task's entire symbol list,
 //! zero findings means "examined nothing", not "corpus clean", so
 //! [`unexamined_sweep_breadcrumb`] annotates it on stderr.
+//!
+//! [`Pattern::P1TaskUnexamined`]: crate::Pattern::P1TaskUnexamined
 
 use crate::caller_lookup::CallerLookups;
-use crate::{
-    AuditContext, ChangedSymbol, EvidenceRef, Finding, JCodemunchCallFailed, Pattern, Severity,
-};
+use crate::kind::{Kind, UnexaminedScope};
+use crate::{AuditContext, ChangedSymbol, EvidenceRef, Finding, JCodemunchCallFailed, Severity};
 use std::collections::HashSet;
 
 /// 14-day grace window. `f-infra-design.md` §5 P1 line 83 specifies a
@@ -188,11 +189,11 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
 /// `task_id` `age` seconds ago: Medium only strictly past the grace window
 /// (design §5 P1 line 83, ">14 days"), Low at the boundary and inside it.
 fn orphan_finding(task_id: &str, symbol: &ChangedSymbol, age: i64) -> Finding {
-    let (severity, summary) = if age > GRACE_WINDOW_SECS {
+    let (severity, detail) = if age > GRACE_WINDOW_SECS {
         (
             Severity::Medium,
             format!(
-                "producer-orphan: public symbol `{}` introduced by done task {} \
+                "public symbol `{}` introduced by done task {} \
                  at {}:{}; {} days past done-flip (beyond the 14-day grace window)",
                 symbol.name,
                 task_id,
@@ -205,22 +206,15 @@ fn orphan_finding(task_id: &str, symbol: &ChangedSymbol, age: i64) -> Finding {
         (
             Severity::Low,
             format!(
-                "producer-orphan: public symbol `{}` introduced by done task {} \
+                "public symbol `{}` introduced by done task {} \
                  at {}:{}; within the 14-day grace window; log only \
                  (per f-infra-design.md §5 P1)",
                 symbol.name, task_id, symbol.file, symbol.line
             ),
         )
     };
-    Finding {
-        pattern: Pattern::P1ProducerOrphan,
-        severity,
-        task_id: task_id.to_string(),
-        summary,
-        evidence: vec![EvidenceRef::File {
-            path: symbol.file.clone(),
-        }],
-    }
+    Finding::for_task(Kind::P1ProducerOrphan, severity, task_id, detail)
+        .with_evidence(EvidenceRef::File { path: symbol.file.clone() })
 }
 
 /// The finding for a done task P1 could not examine because its
@@ -236,18 +230,17 @@ fn task_unexamined(
     until_sha: &str,
     failure: &JCodemunchCallFailed,
 ) -> Finding {
-    Finding {
-        pattern: Pattern::P1TaskUnexamined,
-        severity: Severity::Low,
-        task_id: task_id.to_string(),
-        summary: format!(
-            "task-unexamined: P1 could not examine done task {task_id}: the \
+    Finding::for_task(
+        Kind::P1TaskUnexamined(UnexaminedScope::Task),
+        Severity::Low,
+        task_id,
+        format!(
+            "P1 could not examine done task {task_id}: the \
              {since_sha}..{until_sha} query failed ({failure}); zero \
              producer-orphan findings for this task are not a clean result \
              — re-run once jcodemunch answers"
         ),
-        evidence: vec![],
-    }
+    )
 }
 
 /// The finding for a done task some of whose symbols P1 could not examine
@@ -267,12 +260,12 @@ fn symbols_unexamined(
     lookups: &CallerLookups,
 ) -> Option<Finding> {
     let skipped = lookups.skipped()?;
-    Some(Finding {
-        pattern: Pattern::P1TaskUnexamined,
-        severity: Severity::Low,
-        task_id: task_id.to_string(),
-        summary: format!(
-            "task-unexamined: P1 could not examine {count} symbol(s) of done \
+    let finding = Finding::for_task(
+        Kind::P1TaskUnexamined(UnexaminedScope::Task),
+        Severity::Low,
+        task_id,
+        format!(
+            "P1 could not examine {count} symbol(s) of done \
              task {task_id} from {since_sha}..{until_sha} ({names}): \
              {first_failure}; zero producer-orphan findings for them are not a \
              clean result — re-run once jcodemunch answers",
@@ -280,26 +273,24 @@ fn symbols_unexamined(
             names = skipped.names,
             first_failure = skipped.first_failure,
         ),
-        evidence: skipped.evidence,
-    })
+    );
+    Some(finding.with_all_evidence(skipped.evidence))
 }
 
 /// The finding for a run in which P1 had no usable jcodemunch session at all,
-/// so it examined no task: `reason` says why. Low, run-level (empty
-/// `task_id`, as for the corpus-level detectors), and worded so that the
-/// run's lack of producer-orphan findings cannot be read as a clean result.
+/// so it examined no task: `reason` says why. Low, about the whole run (as
+/// for the corpus-level detectors), and worded so that the run's lack of
+/// producer-orphan findings cannot be read as a clean result.
 pub fn run_unexamined(reason: &str) -> Finding {
-    Finding {
-        pattern: Pattern::P1TaskUnexamined,
-        severity: Severity::Low,
-        task_id: String::new(),
-        summary: format!(
-            "task-unexamined: P1 ran without jcodemunch this run ({reason}); zero \
+    Finding::run_level(
+        Kind::P1TaskUnexamined(UnexaminedScope::Run),
+        Severity::Low,
+        format!(
+            "P1 ran without jcodemunch this run ({reason}); zero \
              producer-orphan findings are not a clean result — re-run once \
              jcodemunch answers"
         ),
-        evidence: vec![],
-    }
+    )
 }
 
 /// Returns a `reify-audit:` prefixed stderr breadcrumb when every symbol this

@@ -16,9 +16,10 @@
 
 mod puntested {
 
+use reify_audit::kind::Kind;
 use reify_audit::{
     AuditContext, EvidenceRef, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity, UntestedSymbol, puntested,
+    Severity, Subject, UntestedSymbol, puntested,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -30,10 +31,22 @@ fn untested(
     reached: bool,
     confidence: f64,
 ) -> UntestedSymbol {
+    untested_at(symbol_id, name, file, 1, reached, confidence)
+}
+
+fn untested_at(
+    symbol_id: &str,
+    name: &str,
+    file: &str,
+    line: usize,
+    reached: bool,
+    confidence: f64,
+) -> UntestedSymbol {
     UntestedSymbol {
         symbol_id: symbol_id.to_string(),
         name: name.to_string(),
         file: file.to_string(),
+        line,
         reached,
         confidence,
     }
@@ -49,19 +62,20 @@ mod tests {
     /// - exactly 1 finding
     /// - pattern == PUntested
     /// - severity == Low
-    /// - task_id is empty (repo-wide, not task-scoped)
+    /// - the finding is about the symbol's file
     /// - summary contains name, file, "0.75", and "not reached"
-    /// - evidence == vec![EvidenceRef::File { path: sym.file }]
+    /// - evidence is the symbol's line and name in that file
     #[test]
     fn untested_symbol_yields_finding() {
         let conn = Connection::open_in_memory().expect("open in-memory sqlite");
         let git = MockGitOps::new();
         let mut jc = MockJCodemunchOps::new();
 
-        jc.set_untested_symbols(vec![untested(
+        jc.set_untested_symbols(vec![untested_at(
             "reify-core::solver::legacy_relax",
             "legacy_relax",
             "crates/reify-core/src/solver.rs",
+            42,
             false,
             0.75,
         )]);
@@ -78,39 +92,52 @@ mod tests {
         );
 
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PUntested, "pattern must be PUntested");
-        assert_eq!(f.severity, Severity::Low, "severity must be Low");
-        assert!(
-            f.task_id.is_empty(),
-            "PUNTESTED findings must have empty task_id; got {:?}",
-            f.task_id
+        assert_eq!(f.pattern(), Pattern::PUntested, "pattern must be PUntested");
+        assert_eq!(f.severity(), Severity::Low, "severity must be Low");
+        assert_eq!(
+            f.subject_key(),
+            "crates/reify-core/src/solver.rs",
+            "a PUNTESTED finding is about the symbol's file"
         );
+        assert_eq!(f.kind(), Kind::PUntested);
+        assert_eq!(f.subject(), &Subject::Path("crates/reify-core/src/solver.rs".to_string()));
 
         assert!(
-            f.summary.contains("legacy_relax"),
+            f.summary().contains("legacy_relax"),
             "summary must contain symbol name; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("crates/reify-core/src/solver.rs"),
+            f.summary().contains("crates/reify-core/src/solver.rs"),
             "summary must contain file path; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("0.75"),
+            f.summary().contains("0.75"),
             "summary must contain confidence '0.75'; got: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("not reached"),
+            f.summary().contains("not reached"),
             "summary must contain 'not reached'; got: {}",
-            f.summary
+            f.summary()
         );
 
         assert_eq!(
-            f.evidence,
-            vec![EvidenceRef::File { path: "crates/reify-core/src/solver.rs".to_string() }],
-            "evidence must be a single EvidenceRef::File pointing at the symbol's file"
+            f.evidence(),
+            [EvidenceRef::FileLine {
+                path: "crates/reify-core/src/solver.rs".to_string(),
+                line: 42,
+                symbol: Some("legacy_relax".to_string()),
+            }],
+            "evidence must be the symbol's line and name in its file"
+        );
+        assert_eq!(f.line(), Some(42));
+        assert_eq!(
+            f.summary(),
+            "`legacy_relax` in crates/reify-core/src/solver.rs is not reached by any test \
+             — confidence 0.75 (static test-reachability, not runtime coverage; advisory)",
+            "the summary is the text it was before the finding was located"
         );
     }
 
@@ -185,9 +212,9 @@ mod tests {
             findings
         );
         assert!(
-            findings[0].summary.contains("above_fn"),
+            findings[0].summary().contains("above_fn"),
             "surviving finding must name the above-floor symbol; got: {}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 
@@ -224,12 +251,11 @@ mod tests {
             findings
         );
 
-        assert!(
-            findings[0].evidence.iter().any(|e| {
-                matches!(e, EvidenceRef::File { path } if path == "crates/reify-x/src/live.rs")
-            }),
-            "surviving finding must cite live.rs; got {:?}",
-            findings[0].evidence
+        assert_eq!(
+            findings[0].subject_key(),
+            "crates/reify-x/src/live.rs",
+            "the surviving finding must be about live.rs; got {:?}",
+            findings[0]
         );
     }
 
@@ -254,15 +280,17 @@ mod tests {
             "a failed query must yield exactly one finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PUntestedUnexamined, "got {f:?}");
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
-        assert_eq!(f.task_id, "", "PUNTESTED is repo-wide; got {f:?}");
+        assert_eq!(f.pattern(), Pattern::PUntestedUnexamined, "got {f:?}");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.subject_key(), "", "the failed query is about the whole run; got {f:?}");
+        assert_eq!(f.kind(), Kind::PUntestedUnexamined);
+        assert_eq!(f.subject(), &Subject::Run);
         for needle in ["get_untested_symbols", TIMEOUT] {
             assert!(
-                f.summary.contains(needle),
+                f.summary().contains(needle),
                 "the summary must carry {needle:?} (the failed tool and the \
                  failure); got {:?}",
-                f.summary
+                f.summary()
             );
         }
     }

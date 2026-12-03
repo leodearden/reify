@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use reify_eval_core::{Declaration, Failure, Step};
 
 use super::design::{Decl, ModelPath, Part, Problem, Site, ToyKind, Val};
+use crate::probe::Log;
 use crate::toy;
 
 /// What a path answers: the kind of the node declared there, if any, and
@@ -37,6 +38,7 @@ pub enum Out {
     Calls(Vec<Site>),
     Problem(Problem),
     Solution(Vec<Part>),
+    Log(Log),
 }
 
 /// Why a path has no answer in this snapshot.
@@ -88,6 +90,7 @@ impl Out {
             Out::Calls(_) => type_name::<toy::Calls>(),
             Out::Problem(_) => type_name::<toy::Problem>(),
             Out::Solution(_) => type_name::<toy::Solution>(),
+            Out::Log(_) => type_name::<Log>(),
         }
     }
 }

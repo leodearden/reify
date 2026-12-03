@@ -41,7 +41,8 @@
 //!
 //! Reference: `docs/prds/dimensionless-scalar-sentinel-stampout.md` §8/§10.
 
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::Kind;
+use crate::{AuditContext, Finding, Severity};
 
 // -----------------------------------------------------------------------
 // Path scope
@@ -196,17 +197,14 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
             continue;
         };
         for (line_no, line_text) in scan_content(&content) {
-            findings.push(Finding {
-                pattern: Pattern::PDsSentinel,
-                severity: Severity::Medium,
-                task_id: path.clone(),
-                summary: format!(
-                    "ds-sentinel: line {}: {}",
-                    line_no,
-                    line_text.trim()
-                ),
-                evidence: vec![EvidenceRef::File { path: path.clone() }],
-            });
+            findings.push(Finding::at_line(
+                Kind::PDsSentinel,
+                Severity::Medium,
+                path.clone(),
+                line_no,
+                None,
+                line_text.trim(),
+            ));
         }
     }
 

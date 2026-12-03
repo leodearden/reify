@@ -30,6 +30,7 @@
 //! filtering) without a real git repo, a real runs.db, or a real jcodemunch
 //! MCP server.
 
+pub mod kind;
 pub mod p5_phantom_done;
 pub mod p2_consumer_stub;
 pub mod p1_producer_orphan;
@@ -92,8 +93,9 @@ pub use jcodemunch_ops::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use jcodemunch_ops::MockJCodemunchOps;
+pub use kind::Pattern;
 pub use model::{
-    AuditContext, DoneProvenance, EvidenceRef, Finding, Pattern, Severity, TaskMetadata,
+    AuditContext, DoneProvenance, EvidenceRef, Finding, Severity, Subject, TaskMetadata,
 };
 
 // -----------------------------------------------------------------------

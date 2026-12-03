@@ -388,6 +388,9 @@ bump the THROUGHPUT-COUNTS sentinel in-diff.
   resolution-unification β lands (its `compile_program` is the surface that lists the
   units).
 - **θ — Fold `modal_mechanism_fns`** *(leaf)*. Modules: stdlib .ri. Signal: #10. Deps: ζ.
+  The fold would have closed the cycle std.modal.analysis → std.kinematic → std.trajectory →
+  std.modal.analysis (esc-5499-1); θ cut it by re-homing `JointValue` from std.trajectory to
+  std.kinematic, after which std.kinematic imports nothing and `Vec3` stays in std.trajectory.
 
 **N3 — strict-by-default (gated on resolution-unification P2 + μ)**
 

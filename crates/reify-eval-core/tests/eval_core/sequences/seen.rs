@@ -8,6 +8,7 @@ use reify_eval_core::{Answer, Declaration, Erased, Failure, Outcome, OutsideFail
 
 use super::design::core_members;
 use super::expected::{Expect, Out};
+use crate::probe::Log;
 use crate::toy;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +31,8 @@ pub enum Seen {
     },
     /// The candidate a solve found.
     Solution(Vec<toy::Part>),
+    /// A probe's log: each read's outcome and flag.
+    Log(Log),
     /// A value of a type no toy kind produces, by its type's name.
     Other(&'static str),
 }
@@ -62,6 +65,7 @@ impl Seen {
             Expect::Value(Out::Solution(parts)) => {
                 Seen::Solution(parts.iter().map(|part| part.to_core()).collect())
             }
+            Expect::Value(Out::Log(log)) => Seen::Log(log.clone()),
         }
     }
 
@@ -86,6 +90,8 @@ impl Seen {
             }
         } else if let Some(solution) = any.downcast_ref::<toy::Solution>() {
             Seen::Solution(solution.0.clone())
+        } else if let Some(log) = any.downcast_ref::<Log>() {
+            Seen::Log(log.clone())
         } else {
             Seen::Other(<Erased as Value>::type_name(value))
         }

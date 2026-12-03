@@ -4715,10 +4715,9 @@ mod queued_requests {
         let canonical = std::fs::canonicalize(&path).expect("canonicalize");
         let rig = ManualQueue::new();
 
-        let ticket = rig.queue.submit(open_file_evaluation(
-            fresh_engine(),
-            path.to_string_lossy().into_owned(),
-        ));
+        let (_, request) =
+            open_file_evaluation(fresh_engine(), path.to_string_lossy().into_owned());
+        let ticket = rig.queue.submit(request);
         rig.executor.run_pending();
 
         let published = settled(ticket).expect("the open should succeed");
@@ -4734,6 +4733,38 @@ mod queued_requests {
         }
         assert_eq!(rig.observer.deltas().len(), 1);
         assert_eq!(published_width(&rig.observer), mm("80"));
+    }
+
+    #[test]
+    fn a_queued_file_open_names_the_canonical_path_the_session_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("sub")).expect("create sub/");
+        bracket_file(&dir);
+        let spelled = dir.path().join("sub").join("..").join("bracket.ri");
+        let engine = fresh_engine();
+        let rig = ManualQueue::new();
+
+        let (watched, request) =
+            open_file_evaluation(Arc::clone(&engine), spelled.to_string_lossy().into_owned());
+        let ticket = rig.queue.submit(request);
+        rig.executor.run_pending();
+        settled(ticket).expect("the open should succeed");
+
+        assert_eq!(
+            watched,
+            std::fs::canonicalize(&spelled).expect("canonicalize")
+        );
+        let held = crate::engine_lock::with_engine_lock(&engine, |session| {
+            session
+                .canonical_file_path()
+                .map(std::path::Path::to_path_buf)
+        })
+        .expect("engine lock");
+        assert_eq!(
+            Some(watched),
+            held,
+            "the returned path must be the one the opened session holds"
+        );
     }
 
     #[test]
@@ -4912,11 +4943,10 @@ mod queued_requests {
         let observer = Arc::new(RecordingObserver::default());
         let queue = EvalQueue::on_engine_lane(Arc::new(Mutex::new(None)), observer.clone());
 
+        let (_, request) =
+            open_file_evaluation(fresh_engine(), path.to_string_lossy().into_owned());
         let published = queue
-            .submit(open_file_evaluation(
-                fresh_engine(),
-                path.to_string_lossy().into_owned(),
-            ))
+            .submit(request)
             .await
             .expect("the open should succeed");
 

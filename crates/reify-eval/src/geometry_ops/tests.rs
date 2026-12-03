@@ -12340,6 +12340,85 @@
         );
     }
 
+    fn instance_member_ref_c_body() -> reify_compiler::GeomRef {
+        reify_compiler::GeomRef::InstanceMember(reify_compiler::InstanceMemberRef {
+            instance_path: vec!["c".into()],
+            structure: "Cutter".into(),
+            member: "body".into(),
+        })
+    }
+
+    fn assert_instance_member_not_yet_realized(
+        result: Result<reify_ir::GeometryOp, String>,
+        diagnostics: &[Diagnostic],
+    ) {
+        let err_msg =
+            result.expect_err("an InstanceMember endpoint must fail loudly until realized");
+        for needle in ["'body'", "'c'", "let-constructed instance"] {
+            assert!(
+                err_msg.contains(needle),
+                "error should name {needle}, got: {err_msg:?}"
+            );
+        }
+        assert!(
+            diagnostics.is_empty(),
+            "no diagnostic at origin — the caller converts the Err, got: {diagnostics:?}"
+        );
+    }
+
+    /// Task #5425 (PRD uniform-member-access β): the compiler now accepts a
+    /// let-instance geometry member in geometry position. Until per-instance
+    /// realization lands (#5426 γ) the closure resolver in
+    /// `compile_geometry_op` must reject it with an Err, never a panic or a
+    /// fabricated handle (D9).
+    #[test]
+    fn compile_geometry_op_instance_member_ref_returns_err_no_warning() {
+        use reify_compiler::{BooleanOp, CompiledGeometryOp, GeomRef};
+
+        let op = CompiledGeometryOp::Boolean {
+            op: BooleanOp::Difference,
+            left: GeomRef::Step(0),
+            right: instance_member_ref_c_body(),
+        };
+        let step_handles = vec![GeometryHandleId(5)];
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        let result = compile_geometry_op(
+            &op,
+            &ValueMap::new(),
+            &step_handles,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut diagnostics,
+        );
+        assert_instance_member_not_yet_realized(result, &diagnostics);
+    }
+
+    /// The fn-table twin of the closure resolver (`resolve_geom_ref_impl`,
+    /// reached through the sweep family) must carry the same loud arm.
+    #[test]
+    fn compile_geometry_op_instance_member_ref_in_a_loft_profile_returns_err_no_warning() {
+        use reify_compiler::{CompiledGeometryOp, GeomRef, SweepKind};
+
+        let op = CompiledGeometryOp::Sweep {
+            kind: SweepKind::Loft,
+            profiles: vec![GeomRef::Step(0), instance_member_ref_c_body()],
+            args: vec![],
+        };
+        let step_handles = vec![GeometryHandleId(5)];
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        let result = compile_geometry_op(
+            &op,
+            &ValueMap::new(),
+            &step_handles,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut diagnostics,
+        );
+        assert_instance_member_not_yet_realized(result, &diagnostics);
+    }
+
     /// Contract test (task 4142, Cluster A RED): compile_geometry_op resolves
     /// GeomRef::Sub via `KernelHandle.id`, ignoring `KernelHandle.kernel`.
     ///

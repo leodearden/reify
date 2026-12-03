@@ -44,14 +44,11 @@
 
 use crate::old_core_hold::{HOLD_LIST_PATH, HeldShare, HoldList};
 use crate::task_rows::is_terminal_status;
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity, TaskMetadata};
+use crate::kind::{Kind, PoldCoreKind};
+use crate::{AuditContext, EvidenceRef, Finding, Severity, TaskMetadata};
 use std::collections::HashMap;
 use std::fmt;
 
-const HOLD_MISSED: &str = "hold-missed";
-const HOLD_MISSED_REGISTRATION_ONLY: &str = "hold-missed-registration-only";
-const HOLDER_STATE: &str = "holder-state";
-const HOLD_LIST_INVALID: &str = "hold-list-invalid";
 const HOLD_NOTE: &str = "docs/notes/old-evaluation-core-hold.md";
 
 /// The list fault alone, or the holder's state followed by every missed task
@@ -66,12 +63,7 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
         .values()
         .filter_map(|task| missed_finding(&list, task))
         .collect();
-    missed.sort_by_key(|f| {
-        (
-            f.task_id.parse::<u64>().unwrap_or(u64::MAX),
-            f.task_id.clone(),
-        )
-    });
+    missed.sort_by_cached_key(|f| f.subject().sort_key());
     holder_finding(&list, tasks)
         .into_iter()
         .chain(missed)
@@ -88,16 +80,15 @@ fn load_hold_list(ctx: &AuditContext) -> Result<HoldList, Finding> {
 }
 
 fn list_fault(reason: String) -> Finding {
-    Finding {
-        pattern: Pattern::POldCoreHold,
-        severity: Severity::High,
-        task_id: HOLD_LIST_PATH.to_string(),
-        summary: format!(
-            "{HOLD_LIST_INVALID}: {reason}; POLDCORE checked no task this run, \
+    Finding::at_path(
+        Kind::POldCoreHold(PoldCoreKind::HoldListInvalid),
+        Severity::High,
+        HOLD_LIST_PATH,
+        format!(
+            "{reason}; POLDCORE checked no task this run, \
              so the absence of other findings is not a clean result"
         ),
-        evidence: vec![list_evidence()],
-    }
+    )
 }
 
 fn list_evidence() -> EvidenceRef {
@@ -155,16 +146,18 @@ fn holder_finding(list: &HoldList, tasks: &HashMap<String, TaskMetadata>) -> Opt
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ");
-    Some(Finding {
-        pattern: Pattern::POldCoreHold,
-        severity: Severity::High,
-        task_id: holder.to_string(),
-        summary: format!(
-            "{HOLDER_STATE}: holder #{holder} {defects}; while it stands the hold can \
-             release every held task. Restore it per {HOLD_NOTE}"
-        ),
-        evidence: vec![list_evidence()],
-    })
+    Some(
+        Finding::for_task(
+            Kind::POldCoreHold(PoldCoreKind::HolderState),
+            Severity::High,
+            holder,
+            format!(
+                "holder #{holder} {defects}; while it stands the hold can \
+                 release every held task. Restore it per {HOLD_NOTE}"
+            ),
+        )
+        .with_evidence(list_evidence()),
+    )
 }
 
 /// An open task, not the holder, that is neither held by a direct edge nor
@@ -186,31 +179,31 @@ fn missed_finding(list: &HoldList, task: &TaskMetadata) -> Option<Finding> {
         return None;
     }
     let (kind, severity) = if held.iter().all(|f| list.is_registration_only(f)) {
-        (HOLD_MISSED_REGISTRATION_ONLY, Severity::Low)
+        (PoldCoreKind::HoldMissedRegistrationOnly, Severity::Low)
     } else {
-        (HOLD_MISSED, Severity::High)
+        (PoldCoreKind::HoldMissed, Severity::High)
     };
     let id = &task.task_id;
     let holder = list.holder_id();
-    Some(Finding {
-        pattern: Pattern::POldCoreHold,
-        severity,
-        task_id: id.clone(),
-        summary: format!(
-            "{kind}: #{id} '{title}' lists held old-core files {files} ({k} of {n} \
-             non-test files) with no dependency on holder #{holder} and no \
-             metadata.old_core_release; hold it with add_dependency({id}, {holder}), \
-             or release it per {HOLD_NOTE}",
-            title = task.title,
-            files = held.join(", "),
-            k = held.len(),
-            n = non_test,
-        ),
-        evidence: vec![
-            EvidenceRef::MetadataFiles {
-                entries: held.iter().map(|f| f.to_string()).collect(),
-            },
-            list_evidence(),
-        ],
-    })
+    Some(
+        Finding::for_task(
+            Kind::POldCoreHold(kind),
+            severity,
+            id,
+            format!(
+                "#{id} '{title}' lists held old-core files {files} ({k} of {n} \
+                 non-test files) with no dependency on holder #{holder} and no \
+                 metadata.old_core_release; hold it with add_dependency({id}, {holder}), \
+                 or release it per {HOLD_NOTE}",
+                title = task.title,
+                files = held.join(", "),
+                k = held.len(),
+                n = non_test,
+            ),
+        )
+        .with_evidence(EvidenceRef::MetadataFiles {
+            entries: held.iter().map(|f| f.to_string()).collect(),
+        })
+        .with_evidence(list_evidence()),
+    )
 }

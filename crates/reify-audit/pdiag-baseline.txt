@@ -46,8 +46,7 @@ crates/reify-compiler/src/entity.rs 48
 crates/reify-compiler/src/expr.rs 63
 crates/reify-compiler/src/forall_elaborate.rs 2
 crates/reify-compiler/src/functions.rs 10
-crates/reify-compiler/src/geometry.rs 17
-crates/reify-compiler/src/geometry_boolean.rs 1
+crates/reify-compiler/src/geometry.rs 16
 crates/reify-compiler/src/geometry_modify.rs 4
 crates/reify-compiler/src/guards.rs 7
 crates/reify-compiler/src/ice.rs 1

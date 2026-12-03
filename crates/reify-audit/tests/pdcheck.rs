@@ -15,9 +15,10 @@ mod common;
 mod pdcheck {
 
 use common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
+use reify_audit::kind::{Kind, PdeliveredCheckKind};
 use reify_audit::{
     AuditContext, EvidenceRef, Finding, GitCommit, GitOps, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity,
+    Severity, Subject,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,7 +71,7 @@ fn check_names(findings: &[Finding]) -> Vec<String> {
     findings
         .iter()
         .map(|f| {
-            f.evidence
+            f.evidence()
                 .iter()
                 .find_map(|e| match e {
                     EvidenceRef::DeliveredCheck { check_name, .. } => Some(check_name.clone()),
@@ -193,48 +194,53 @@ fn unsatisfiable_row_with_rename_target_emits_high_finding() {
 
     assert_eq!(findings.len(), 1, "expected exactly one finding; got {findings:?}");
     let f = &findings[0];
-    assert_eq!(f.pattern, Pattern::PDeliveredCheckPath, "pattern: {f:?}");
+    assert_eq!(f.pattern(), Pattern::PDeliveredCheckPath, "pattern: {f:?}");
     assert_eq!(
-        f.severity,
+        f.severity(),
         Severity::High,
         "an unsatisfiable expect=present row blocks every dependent forever: {f:?}"
     );
-    assert_eq!(f.task_id, "5778", "task_id: {f:?}");
+    assert_eq!(f.subject_key(), "5778", "task_id: {f:?}");
+    assert_eq!(
+        f.kind(),
+        Kind::PDeliveredCheckPath(PdeliveredCheckKind::UnsatisfiablePath),
+    );
+    assert_eq!(f.subject(), &Subject::Task("5778".to_string()));
     assert!(
-        f.summary.starts_with("delivered-check-unsatisfiable-path:"),
+        f.summary().starts_with("delivered-check-unsatisfiable-path:"),
         "summary must lead with the kind prefix: {}",
-        f.summary
+        f.summary()
     );
-    assert!(f.summary.contains("5778"), "summary must name the task: {}", f.summary);
+    assert!(f.summary().contains("5778"), "summary must name the task: {}", f.summary());
     assert!(
-        f.summary.contains("angle-spec-absent-today"),
+        f.summary().contains("angle-spec-absent-today"),
         "summary must name the check row: {}",
-        f.summary
+        f.summary()
     );
-    assert!(f.summary.contains(DEAD), "summary must name the dead path: {}", f.summary);
+    assert!(f.summary().contains(DEAD), "summary must name the dead path: {}", f.summary());
 
     assert!(
-        f.evidence.iter().any(|e| matches!(
+        f.evidence().iter().any(|e| matches!(
             e,
             EvidenceRef::DeliveredCheck { check_name, paths }
                 if check_name == "angle-spec-absent-today" && paths == &vec![DEAD.to_string()]
         )),
         "evidence must carry the row's name and paths: {:?}",
-        f.evidence
+        f.evidence()
     );
     assert!(
-        f.evidence
+        f.evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::File { path } if path == LIVE)),
         "evidence must carry the rename target as the repair hint: {:?}",
-        f.evidence
+        f.evidence()
     );
     assert!(
-        f.evidence
+        f.evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::Commit { sha, .. } if sha == "abc123")),
         "evidence must carry the last-touching commit: {:?}",
-        f.evidence
+        f.evidence()
     );
 }
 
@@ -263,24 +269,24 @@ fn deleted_path_yields_the_same_kind_without_a_rename_hint() {
 
     assert_eq!(findings.len(), 1, "expected exactly one finding; got {findings:?}");
     let f = &findings[0];
-    assert_eq!(f.pattern, Pattern::PDeliveredCheckPath);
-    assert_eq!(f.severity, Severity::High);
+    assert_eq!(f.pattern(), Pattern::PDeliveredCheckPath);
+    assert_eq!(f.severity(), Severity::High);
     assert!(
-        f.summary.starts_with("delivered-check-unsatisfiable-path:"),
+        f.summary().starts_with("delivered-check-unsatisfiable-path:"),
         "kind must not split on rename-vs-delete: {}",
-        f.summary
+        f.summary()
     );
     assert!(
-        f.evidence
+        f.evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::Commit { sha, .. } if sha == "dead99")),
         "evidence must carry the commit: {:?}",
-        f.evidence
+        f.evidence()
     );
     assert!(
-        !f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { .. })),
+        !f.evidence().iter().any(|e| matches!(e, EvidenceRef::File { .. })),
         "a deleted path has no rename target to advertise: {:?}",
-        f.evidence
+        f.evidence()
     );
 }
 
@@ -310,9 +316,9 @@ fn rename_target_absent_from_tracked_is_not_advertised() {
     assert_eq!(findings.len(), 1, "expected exactly one finding; got {findings:?}");
     let f = &findings[0];
     assert!(
-        !f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { .. })),
+        !f.evidence().iter().any(|e| matches!(e, EvidenceRef::File { .. })),
         "a rename target absent from the tracked set must not be advertised: {:?}",
-        f.evidence
+        f.evidence()
     );
 }
 
@@ -368,21 +374,26 @@ fn vacuous_absent_row_emits_medium_finding() {
 
     assert_eq!(findings.len(), 1, "expected exactly one finding; got {findings:?}");
     let f = &findings[0];
-    assert_eq!(f.pattern, Pattern::PDeliveredCheckPath);
+    assert_eq!(f.pattern(), Pattern::PDeliveredCheckPath);
     assert_eq!(
-        f.severity,
+        f.severity(),
         Severity::Medium,
         "a vacuous check is a silent hole, not an outage: {f:?}"
     );
+    assert_eq!(
+        f.kind(),
+        Kind::PDeliveredCheckPath(PdeliveredCheckKind::VacuousAbsentPath),
+    );
+    assert_eq!(f.subject(), &Subject::Task("5790".to_string()));
     assert!(
-        f.summary.starts_with("delivered-check-vacuous-absent-path:"),
+        f.summary().starts_with("delivered-check-vacuous-absent-path:"),
         "summary must lead with the vacuous kind prefix: {}",
-        f.summary
+        f.summary()
     );
     assert!(
-        f.summary.contains("bare-angle-resolver-retired"),
+        f.summary().contains("bare-angle-resolver-retired"),
         "summary must name the check row: {}",
-        f.summary
+        f.summary()
     );
 }
 
@@ -411,7 +422,7 @@ fn findings_are_sorted_by_numeric_task_id_then_check_name() {
     git.set_last_commit_for_path(DEAD, mock_commit("abc123", "relocate arg_acceptance"));
 
     let first = resolve(&conn, &git, &tracked(&[LIVE]));
-    let ids: Vec<&str> = first.iter().map(|f| f.task_id.as_str()).collect();
+    let ids: Vec<&str> = first.iter().map(|f| f.subject_key()).collect();
     assert_eq!(ids, ["20", "20", "100", "100"], "task ids must sort numerically: {ids:?}");
     assert_eq!(
         check_names(&first),
@@ -448,7 +459,7 @@ fn a_target_task_id_narrows_the_sweep_to_that_task() {
     );
 
     let narrowed = resolve_for(&conn, &git, &tracked, Some("5778"));
-    let ids: Vec<&str> = narrowed.iter().map(|f| f.task_id.as_str()).collect();
+    let ids: Vec<&str> = narrowed.iter().map(|f| f.subject_key()).collect();
     assert_eq!(ids, ["5778"], "only the targeted task may be reported: {ids:?}");
 }
 
@@ -599,8 +610,8 @@ fn check_resolves_the_lane_against_the_default_db_path() {
 
     let findings = reify_audit::pdcheck::check(&ctx);
     assert_eq!(findings.len(), 1, "expected the seeded row to be flagged; got {findings:?}");
-    assert_eq!(findings[0].severity, Severity::High);
-    assert!(findings[0].summary.starts_with("delivered-check-unsatisfiable-path:"));
+    assert_eq!(findings[0].severity(), Severity::High);
+    assert!(findings[0].summary().starts_with("delivered-check-unsatisfiable-path:"));
 }
 
 }

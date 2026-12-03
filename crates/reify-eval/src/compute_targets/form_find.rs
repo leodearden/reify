@@ -67,13 +67,13 @@ use reify_core::{Diagnostic, DimensionVector};
 use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, Value};
 use reify_solver_elastic::{
     ForceDensityInputError, ForceDensitySpec, FormDefect, FormFindError, FormFindSolve,
-    FreeFormError, GroupSpecDefect, MemberKind, RealInput, SpectrumError,
-    form_find_anchored_surfaces, form_find_free, form_find_free_surfaces,
+    FreeFormError, GroupSpecDefect, RealInput, SpectrumError, form_find_anchored_surfaces,
+    form_find_free, form_find_free_surfaces,
 };
 use std::borrow::Cow;
 
 use super::tensegrity_crack::{
-    check_index, crack_dimensionless_list, crack_index_pairs, crack_index_triples, crack_nodes,
+    KernelTopology, crack_dimensionless_list, crack_node_index, crack_tensegrity,
 };
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
@@ -134,7 +134,12 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
         ));
     }
 
-    let (nodes, members, kinds, surfaces) = crack_tensegrity(&value_inputs[0])?;
+    let KernelTopology {
+        nodes,
+        members,
+        kinds,
+        surfaces,
+    } = crack_tensegrity(&value_inputs[0], "form_find", CODE)?;
     let q = crack_reals(&value_inputs[1], "force_densities")?;
     let anchors = crack_anchors(&value_inputs[2], nodes.len())?;
 
@@ -147,11 +152,11 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
     // lengths (SurfaceCountMismatch).
     //
     // A present-but-`Undef` 4th slot is treated as empty (line-only), mirroring
-    // how `crack_index_triples` tolerates a missing/Undef `surfaces` field. This
-    // keeps the optional surface path symmetric: if engine capture/default-padding
-    // ever materializes `value_inputs[3]` as `Value::Undef`, legacy 3-arg callers
-    // fall back to the line-only solve instead of failing with a spurious
-    // E_FormFindInfeasible.
+    // how the Tensegrity decoder reads a missing/Undef `surfaces` field as no
+    // surfaces. This keeps the optional surface path symmetric: if engine
+    // capture/default-padding ever materializes `value_inputs[3]` as
+    // `Value::Undef`, legacy 3-arg callers fall back to the line-only solve
+    // instead of failing with a spurious E_FormFindInfeasible.
     let surface_stresses = if value_inputs.len() >= 4 && !matches!(value_inputs[3], Value::Undef) {
         crack_reals(&value_inputs[3], "surface_stresses")?
     } else {
@@ -174,57 +179,10 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
 
 // ── input cracking ────────────────────────────────────────────────────────────
 //
-// Topology cracking (nodes, struts/cables index pairs, scalar/index validation)
-// is shared with the tensegrity-load trampoline via `super::tensegrity_crack`.
+// Topology cracking (the one Tensegrity decoder, and the node-index range check
+// for anchors) is shared with the load trampolines via `super::tensegrity_crack`.
 // The crackers below are specific to this trampoline's form-find inputs
 // (anchors, force-density reals, group ids / reference group).
-
-/// Cracked Tensegrity topology: node coordinates, member index pairs in
-/// struts-then-cables order, the matching per-member [`MemberKind`] tags, and the
-/// surface triangle corner index-triples (empty on a line-only tensegrity).
-type CrackedTopology = (
-    Vec<[f64; 3]>,
-    Vec<(usize, usize)>,
-    Vec<MemberKind>,
-    Vec<(usize, usize, usize)>,
-);
-
-/// Crack the Tensegrity StructureInstance into node coordinates, members in
-/// struts-then-cables order with their matching [`MemberKind`] tags, and surface
-/// triangles. Every member and surface index is range-checked here so the kernel
-/// never indexes out of bounds. `surfaces` is the γ membrane connectivity source
-/// (read from the structure, not supplied as a call argument); a missing/empty
-/// `surfaces` field yields an empty triangle list — the line-only path.
-fn crack_tensegrity(v: &Value) -> Result<CrackedTopology, String> {
-    let fields = match v {
-        Value::StructureInstance(d) if d.type_name == "Tensegrity" => &d.fields,
-        other => {
-            return Err(format!(
-                "E_FormFindInfeasible: form_find expected a Tensegrity structure, got {other:?}"
-            ));
-        }
-    };
-
-    let nodes = crack_nodes(fields.get(&"nodes".to_string()), CODE)?;
-    let n = nodes.len();
-    let struts = crack_index_pairs(fields.get(&"struts".to_string()), "struts", n, CODE)?;
-    let cables = crack_index_pairs(fields.get(&"cables".to_string()), "cables", n, CODE)?;
-    // Surface connectivity (γ / NFDM). Missing field ⇒ empty ⇒ line-only.
-    let surfaces = crack_index_triples(fields.get(&"surfaces".to_string()), "surfaces", n, CODE)?;
-
-    // Struts first, then cables — `force_densities[i]` aligns with this order.
-    let mut members = Vec::with_capacity(struts.len() + cables.len());
-    let mut kinds = Vec::with_capacity(struts.len() + cables.len());
-    for pair in struts {
-        members.push(pair);
-        kinds.push(MemberKind::Strut);
-    }
-    for pair in cables {
-        members.push(pair);
-        kinds.push(MemberKind::Cable);
-    }
-    Ok((nodes, members, kinds, surfaces))
-}
 
 /// Crack a `List<Int>` of node indices (the anchors), range-checked against `n`.
 fn crack_anchors(v: &Value, n: usize) -> Result<Vec<usize>, String> {
@@ -239,7 +197,7 @@ fn crack_anchors(v: &Value, n: usize) -> Result<Vec<usize>, String> {
     let mut out = Vec::with_capacity(list.len());
     for (i, item) in list.iter().enumerate() {
         match item {
-            Value::Int(a) => out.push(check_index(*a, n, &format!("anchors[{i}]"), CODE)?),
+            Value::Int(a) => out.push(crack_node_index(*a, n, &format!("anchors[{i}]"), CODE)?),
             other => {
                 return Err(format!(
                     "E_FormFindInfeasible: anchors[{i}] must be an integer node index, got {other:?}"
@@ -463,7 +421,12 @@ fn run_free(value_inputs: &[Value]) -> Result<Value, String> {
         ));
     }
 
-    let (nodes, members, kinds, surfaces) = crack_tensegrity(&value_inputs[0])?;
+    let KernelTopology {
+        nodes,
+        members,
+        kinds,
+        surfaces,
+    } = crack_tensegrity(&value_inputs[0], "form_find", CODE)?;
     let raw_group_ids = crack_group_ids(&value_inputs[1])?;
     let seed_ratios = crack_reals(&value_inputs[2], "seed_ratios")?;
     let reference_group = crack_usize(&value_inputs[3], "reference_group")?;

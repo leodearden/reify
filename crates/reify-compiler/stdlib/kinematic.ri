@@ -9,6 +9,7 @@
 // joints, and top-level container types.
 //
 // Surface:
+//   - type JointValue = Real           (per-joint generalized-coordinate scalar)
 //   - trait Joint                      (root marker — every joint kind conforms)
 //   - trait DrivingJoint : Joint       (marker — independent-motion-variable joints)
 //   - structure def Prismatic          : DrivingJoint (axis : Direction,
@@ -35,8 +36,7 @@
 //   - structure def Snapshot           (free_values, is_singular)
 //   - structure def SweepDim           (joint, range, steps)
 //
-// Dependencies, imported below: `std.trajectory` (the `Vec3` and `JointValue`
-// aliases).
+// Dependencies: none (why JointValue lives here: docs/prds/v0_6/stdlib-namespace.md §8 θ).
 //
 // Encoding notes:
 //   1. `Joint` is an empty root marker trait. `DrivingJoint` refines it
@@ -50,20 +50,29 @@
 //   3. Field types use only prelude-resolvable types. PRD §7.1 ideal types that
 //      are not yet surface types (Range<T>, bare Point3, Joint, Body, JointParent,
 //      LoopClosureRecord, BodySnapshot, ConvergenceReport) are represented with
-//      Real / alias (Vec3, JointValue) / Map<String,_> placeholders + TODO comments.
+//      Real / alias (JointValue) / Map<String,_> placeholders + TODO comments.
 //      Same convention as dynamics.ri (`mechanism : Real // TODO(mechanism-type)`). // ptodo:allow type-placeholder; no live owner (future type-system PRD)
 //      Field tightening rides a future joints/bodies→typed-StructureInstance
 //      migration that PRD §7.1 currently REJECTS (note 1; esc-3845-91 ratified
 //      Value::Map) and that no task yet owns — NOT the rejected SIR-α
 //      joint-promotion.
-//   4. `Vec3<Q>` (= `Vector3<Q>`, parametric since task #4794) resolves because
-//      kinematic.ri is registered after std.trajectory. `JointValue` (= Real alias)
-//      likewise. The joint axis fields are `Direction`, not `Vec3` — see the
-//      direction-field note above the joint structures.
+//   4. `JointValue` (= Real alias) is declared below, and JacobianColumn spells
+//      its fields with the builtin `Vector3<Dimensionless>`, so nothing here
+//      needs an import. The joint axis fields are `Direction`, not a vector —
+//      see the direction-field note above the joint structures.
 
 module std.kinematic
 
-import std.trajectory
+// ── Type aliases ──────────────────────────────────────────────────────────────
+
+// JointValue: per-joint scalar — position / velocity / acceleration depending
+// on the call-site. Currently aliased to `Real`; retargeting this line
+// propagates the type tightening to every consumer without touching any
+// structure_def body.
+//
+// TODO(joint-value-type): retarget to the kinematic-completion PRD's // ptodo:allow type-placeholder; no live owner (future type-system PRD)
+// `JointValue` (likely `Scalar<...>` or a struct) when that PRD lands.
+pub type JointValue = Real
 
 // ── Joint root marker trait ───────────────────────────────────────────────────
 
@@ -310,12 +319,12 @@ structure def Twist { }
 //   prismatic column (q : Length) — angular is rad/m,   linear is m/m
 //
 // Reify has no dimension-arithmetic type parameters to express `Vector3<Length/Q>`,
-// so the components are carried unit-tagless and declared `Vec3<Dimensionless>`.
+// so the components are carried unit-tagless and declared `Vector3<Dimensionless>`.
 // That is exactly what the runtime emits: measured, every arm — prismatic,
 // revolute, screw, gear, rack_and_pinion, cylindrical — yields a bare untagged
 // `vec(...)` on both components. The declaration states what is CARRIED; this
-// comment carries what it MEANS. (`Vec3` bare would be false: it is
-// `Vector3<Length>`, trajectory.ri.)
+// comment carries what it MEANS. (A concrete dimension such as
+// `Vector3<Length>` would be false for at least one joint kind above.)
 //
 // Why this is a separate structure from `Twist`. `Twist` is being narrowed to
 // `angular : Vector3<Angle>` (task 6080) and `linear : Vector3<Length>`
@@ -331,8 +340,8 @@ structure def Twist { }
 // either way. Closing that means changing the signature's SHAPE, which is owned
 // by the builtin-signature-registry work, not by this nominal-name split.
 structure def JacobianColumn {
-    param angular : Vec3<Dimensionless> // dpose/dq rotational part (rad/rad or rad/m)
-    param linear  : Vec3<Dimensionless> // dpose/dq translational part (m/rad or m/m)
+    param angular : Vector3<Dimensionless> // dpose/dq rotational part (rad/rad or rad/m)
+    param linear  : Vector3<Dimensionless> // dpose/dq translational part (m/rad or m/m)
 }
 
 // ── Top-level kinematic types ─────────────────────────────────────────────────
@@ -401,7 +410,7 @@ structure def Mechanism {
 // Snapshot — a single kinematic configuration of a Mechanism (PRD §7.1).
 //
 //   free_values  : List<JointValue>  — per-DOF generalized coordinates
-//                                      (`pub type JointValue = Real`, trajectory.ri)
+//                                      (`pub type JointValue = Real`, above)
 //   is_singular  : Bool              — true if the configuration is at a singularity
 structure def Snapshot {
     param free_values : List<JointValue>

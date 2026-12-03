@@ -109,6 +109,8 @@ pub use boolean_parallelism::{
 };
 #[cfg(has_occt)]
 mod step_document;
+#[cfg(has_occt)]
+mod topological_weld;
 #[cfg(all(has_occt, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub use step_document::xstep_cascade_unit_for_test;
@@ -175,11 +177,19 @@ mod types;
 pub use types::Curvature;
 pub use types::Transform3;
 #[cfg(has_occt)]
+mod history;
+#[cfg(has_occt)]
 mod history_decode;
 #[cfg(has_occt)]
 mod op_args;
 #[cfg(has_occt)]
 mod queries;
+#[cfg(has_occt)]
+mod query;
+#[cfg(has_occt)]
+mod execute;
+#[cfg(all(has_occt, feature = "test-fixtures"))]
+mod fixtures;
 #[cfg(has_occt)]
 mod handle;
 #[cfg(has_occt)]
@@ -190,8 +200,6 @@ mod shape_store;
 use shape_store::{ReprPolicy, ShapeStore, SubShapeKind};
 #[cfg(has_occt)]
 mod sweep_pose;
-#[cfg(has_occt)]
-use sweep_pose::validate_sweep_pose;
 // `reify_mesh_morph::Projector` impl over `OcctKernel`. Gated on
 // `feature = "mesh-morph"` so adapters keep the dep-direction-inverted
 // layering (see `Cargo.toml`); also `has_occt` because the impl requires the
@@ -218,37 +226,7 @@ mod stubs;
 pub use stubs::{OcctKernel, OcctKernelHandle, TopologyCacheBuildCounts};
 
 #[cfg(has_occt)]
-use history_decode::{
-    decode_boolean_history, decode_local_feature_history, decode_loft_history, decode_sweep_history,
-};
-
-#[cfg(has_occt)]
-use op_args::{
-    AXIS_MAG_SQ_MIN, extract_f64, extract_length_f64, validate_all_positive_finite,
-    validate_extrude_distance, validate_loft_profile_count, validate_pipe_start_tangent,
-    validate_positive_finite, validate_revolve_params, validate_uv_finite,
-};
-
-#[cfg(has_occt)]
-use reify_ir::{BOX_DIMENSIONS_MUST_BE_FINITE_POSITIVE, BRepKind, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, SPHERE_RADIUS_MUST_BE_FINITE_POSITIVE, StepSchema, TessError, ThreeMfOptions, Value, WarmStartable, write_3mf, write_stl_binary};
-#[cfg(has_occt)]
-use reify_ir::UnitVec3;
-
-#[cfg(has_occt)]
-/// Encode a `Point3` as the JSON string `{"x":_,"y":_,"z":_}` used by centroid-style queries.
-///
-/// Both the `Centroid` and `CenterOfMass` query arms return their result in this format.
-/// Routing both through this single helper makes it structurally impossible for the two arms
-/// to drift apart — the bit-equality invariant documented in the `CenterOfMass`
-/// doc-comment in `reify-types::geometry` ("the result is identical to
-/// `Centroid(handle)`") is upheld by construction rather than by convention.
-///
-/// This helper exists specifically because two query arms must produce identical output;
-/// it is not a general-purpose JSON encoder. Other query arms (e.g. `BoundingBox`) keep
-/// their inline `format!` because no such cross-arm equality contract applies to them.
-fn centroid_json(p: ffi::ffi::Point3) -> String {
-    format!("{{\"x\":{},\"y\":{},\"z\":{}}}", p.x, p.y, p.z)
-}
+use reify_ir::{BRepKind, ExportError, ExportFormat, ExportOptions, ExportWarning, GeometryError, GeometryHandle, GeometryHandleId, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, StepSchema, TessError, ThreeMfOptions, Value, WarmStartable, write_3mf, write_stl_binary};
 
 // --- BRepAlgoAPI history records (v0.2 persistent-naming-v2, task 2590) ---
 //
@@ -277,14 +255,6 @@ pub struct OcctKernel {
 // Note: OcctKernel is !Send + !Sync because cxx::UniquePtr<OcctShape> is !Send.
 // Use OcctKernelHandle for cross-thread usage — it communicates with a dedicated
 // OS thread that owns the kernel.
-
-/// What an `execute` arm yields: a new shape to store under its policy, or a
-/// handle a delegate already stored.
-#[cfg(has_occt)]
-enum ArmOutcome {
-    New(cxx::UniquePtr<ffi::ffi::OcctShape>, ReprPolicy),
-    Stored(GeometryHandle),
-}
 
 #[cfg(has_occt)]
 impl OcctKernel {
@@ -410,42 +380,7 @@ impl OcctKernel {
         &mut self,
         op: &reify_ir::GeometryOp,
     ) -> Result<Vec<GeometryHandleId>, GeometryError> {
-        let (target, plane_origin, plane_normal) = match op {
-            reify_ir::GeometryOp::Split {
-                target,
-                plane_origin,
-                plane_normal,
-            } => (*target, *plane_origin, *plane_normal),
-            other => {
-                return Err(GeometryError::OperationFailed(format!(
-                    "execute_split called with non-Split op: {}",
-                    other.kind_name()
-                )));
-            }
-        };
-        let [ox, oy, oz] = plane_origin;
-        let [nx, ny, nz] = plane_normal;
-        // Collect UniquePtr<OcctShape> pieces in a scope that ends the
-        // shared borrow of the store before we insert into it.
-        let materialized: Vec<cxx::UniquePtr<ffi::ffi::OcctShape>> = {
-            let shape = self.store.get(target)?;
-            let vec = ffi::ffi::split_shape(shape, ox, oy, oz, nx, ny, nz)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            let len = ffi::ffi::shape_vec_len(&vec);
-            let mut buf = Vec::with_capacity(len);
-            for i in 0..len {
-                let sub = ffi::ffi::shape_vec_at(&vec, i)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                buf.push(sub);
-            }
-            buf
-        };
-        let mut ids = Vec::with_capacity(materialized.len());
-        for sub in materialized {
-            let h = self.store.insert(sub, ReprPolicy::Fixed(BRepKind::Solid))?;
-            ids.push(h.id);
-        }
-        Ok(ids)
+        execute::execute_split(&mut self.store, op)
     }
 
     /// Assemble N placed product solids into a single `TopoDS_Compound` handle
@@ -467,27 +402,7 @@ impl OcctKernel {
         &mut self,
         handles: &[GeometryHandleId],
     ) -> Result<GeometryHandle, GeometryError> {
-        if handles.is_empty() {
-            return Err(GeometryError::OperationFailed(
-                "make_compound: handles slice must not be empty".into(),
-            ));
-        }
-        // Build the OcctShapeVec while holding a shared borrow of the store.
-        // shape_vec_push copies each TopoDS_Shape into the vec — the copy is a
-        // thin handle increment. The vec itself is a fresh allocation separate
-        // from the store, so there is no aliasing conflict.
-        let compound_result = {
-            let mut vec = ffi::ffi::new_shape_vec();
-            for &id in handles {
-                let shape = self.store.get(id)?;
-                ffi::ffi::shape_vec_push(vec.pin_mut(), shape);
-            }
-            // All shapes pushed; the shared borrow of the store ends here.
-            ffi::ffi::make_compound(&vec)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?
-        };
-        self.store
-            .insert(compound_result, ReprPolicy::Fixed(BRepKind::Compound))
+        execute::make_compound(&mut self.store, handles)
     }
 
     /// Fuse N shapes into a single body in ONE OCCT boolean pass (task 5213,
@@ -509,28 +424,7 @@ impl OcctKernel {
         &mut self,
         handles: &[GeometryHandleId],
     ) -> Result<GeometryHandle, GeometryError> {
-        if handles.is_empty() {
-            return Err(GeometryError::OperationFailed(
-                "fuse_all: handles slice must not be empty".into(),
-            ));
-        }
-        // Gather the argument shapes into a fresh OcctShapeVec while holding a
-        // shared borrow of the store; the borrow ends before we insert.
-        let fused = {
-            let mut vec = ffi::ffi::new_shape_vec();
-            for &id in handles {
-                let shape = self.store.get(id)?;
-                ffi::ffi::shape_vec_push(vec.pin_mut(), shape);
-            }
-            ffi::ffi::fuse_all(&vec).map_err(|e| GeometryError::OperationFailed(e.to_string()))?
-        };
-        // The single-element path is an identity passthrough of the sole
-        // input shape (any kind), so it keeps that input's classification.
-        let policy = match handles {
-            [only] => ReprPolicy::Inherit(*only),
-            _ => ReprPolicy::Classify,
-        };
-        self.store.insert(fused, policy)
+        execute::fuse_all(&mut self.store, handles)
     }
 
     /// Test whether two shapes are intersecting (non-positive minimum distance).
@@ -553,9 +447,7 @@ impl OcctKernel {
         a: GeometryHandleId,
         b: GeometryHandleId,
     ) -> Result<bool, QueryError> {
-        let s1 = self.store.get(a)?;
-        let s2 = self.store.get(b)?;
-        ffi::ffi::shapes_intersect(s1, s2).map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::shapes_intersect(&self.store, a, b)
     }
 
     /// Probe whether two shapes interfere after pre-composing `t_rel` into the
@@ -572,9 +464,7 @@ impl OcctKernel {
         b: GeometryHandleId,
         t_rel: &crate::Transform3,
     ) -> Result<bool, QueryError> {
-        let s1 = self.store.get(a)?;
-        let s2 = self.store.get(b)?;
-        queries::interferes_with_transform(s1, s2, t_rel)
+        query::interferes_with_transform(&self.store, a, b, t_rel)
     }
 
     /// Minimum BREP distance between two shapes via BRepExtrema_DistShapeShape.
@@ -591,9 +481,7 @@ impl OcctKernel {
         a: GeometryHandleId,
         b: GeometryHandleId,
     ) -> Result<f64, QueryError> {
-        let s1 = self.store.get(a)?;
-        let s2 = self.store.get(b)?;
-        ffi::ffi::min_clearance(s1, s2).map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::min_clearance(&self.store, a, b)
     }
 
     /// Minimum BREP distance between two shapes after pre-composing `t_rel`
@@ -610,9 +498,7 @@ impl OcctKernel {
         b: GeometryHandleId,
         t_rel: &crate::Transform3,
     ) -> Result<f64, QueryError> {
-        let s1 = self.store.get(a)?;
-        let s2 = self.store.get(b)?;
-        queries::distance_with_transform(s1, s2, t_rel)
+        query::distance_with_transform(&self.store, a, b, t_rel)
     }
 
     /// Apply the rigid transform `t` to the shape identified by `handle`,
@@ -639,20 +525,7 @@ impl OcctKernel {
         handle: GeometryHandleId,
         t: &crate::Transform3,
     ) -> Result<GeometryHandleId, GeometryError> {
-        self.store_transformed(handle, t).map(|stored| stored.id)
-    }
-
-    /// [`Self::apply_transform_to_handle`], returning the whole stored handle.
-    fn store_transformed(
-        &mut self,
-        source: GeometryHandleId,
-        t: &crate::Transform3,
-    ) -> Result<GeometryHandle, GeometryError> {
-        let shape = self.store.get(source)?;
-        let props = ffi::ffi::Transform3Props::from(t);
-        let new_shape = ffi::ffi::apply_transform_to_shape(shape, &props)
-            .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-        self.store.insert(new_shape, ReprPolicy::Inherit(source))
+        execute::store_transformed(&mut self.store, handle, t).map(|stored| stored.id)
     }
 
     /// Test whether two stored shapes share the same underlying `TShape`
@@ -671,9 +544,7 @@ impl OcctKernel {
         a: GeometryHandleId,
         b: GeometryHandleId,
     ) -> Result<bool, GeometryError> {
-        let shape_a = self.store.get(a)?;
-        let shape_b = self.store.get(b)?;
-        Ok(ffi::ffi::shapes_share_tshape(shape_a, shape_b))
+        query::shapes_share_tshape(&self.store, a, b)
     }
 
     /// Return the closest point on the shape identified by `handle` to the
@@ -709,10 +580,7 @@ impl OcctKernel {
         py: f64,
         pz: f64,
     ) -> Result<[f64; 3], QueryError> {
-        let s = self.store.get(handle)?;
-        let p = ffi::ffi::closest_point_on_shape(s, px, py, pz)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-        Ok([p.x, p.y, p.z])
+        query::closest_point_on_shape(&self.store, handle, px, py, pz)
     }
 
     /// Read the geometric position of the `TopoDS_Vertex` named by `handle`
@@ -728,10 +596,7 @@ impl OcctKernel {
     /// `TopoDS_Vertex` or the OCCT call fails. Return type is `[f64; 3]` for
     /// the same stub-build reason as `closest_point_on_shape`.
     pub fn vertex_point(&self, handle: GeometryHandleId) -> Result<[f64; 3], QueryError> {
-        let s = self.store.get(handle)?;
-        let p =
-            ffi::ffi::vertex_point(s).map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-        Ok([p.x, p.y, p.z])
+        query::vertex_point(&self.store, handle)
     }
 
     /// Angle between the outward normals of the two faces (in radians),
@@ -764,9 +629,7 @@ impl OcctKernel {
         face_a: GeometryHandleId,
         face_b: GeometryHandleId,
     ) -> Result<f64, QueryError> {
-        let s1 = self.store.get(face_a)?;
-        let s2 = self.store.get(face_b)?;
-        ffi::ffi::surface_angle(s1, s2).map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::surface_angle(&self.store, face_a, face_b)
     }
 
     /// Unit outward normal at the parametric point `(u, v)` on `face`.
@@ -792,11 +655,7 @@ impl OcctKernel {
         u: f64,
         v: f64,
     ) -> Result<[f64; 3], QueryError> {
-        let s = self.store.get(handle)?;
-        validate_uv_finite(u, v)?;
-        let p = ffi::ffi::surface_normal_at(s, u, v)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-        Ok([p.x, p.y, p.z])
+        query::surface_normal_at(&self.store, handle, u, v)
     }
 
     /// Outward unit normal of a face at the Cartesian world-space point
@@ -826,10 +685,7 @@ impl OcctKernel {
         py: f64,
         pz: f64,
     ) -> Result<[f64; 3], QueryError> {
-        let s = self.store.get(handle)?;
-        let p = ffi::ffi::surface_normal_at_point(s, px, py, pz)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-        Ok([p.x, p.y, p.z])
+        query::surface_normal_at_point(&self.store, handle, px, py, pz)
     }
 
     /// Gaussian, mean, and principal curvatures at the parametric point
@@ -860,18 +716,7 @@ impl OcctKernel {
         u: f64,
         v: f64,
     ) -> Result<Curvature, QueryError> {
-        let s = self.store.get(handle)?;
-        validate_uv_finite(u, v)?;
-        let c =
-            ffi::ffi::curvature_at(s, u, v).map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-        Ok(Curvature {
-            gaussian: c.gaussian,
-            mean: c.mean,
-            kappa_min: c.kappa_min,
-            kappa_max: c.kappa_max,
-            dir_min: [c.dir_min.x, c.dir_min.y, c.dir_min.z],
-            dir_max: [c.dir_max.x, c.dir_max.y, c.dir_max.z],
-        })
+        query::curvature_at(&self.store, handle, u, v)
     }
 
     /// Signed curvature of an edge at the closest point on the edge's underlying
@@ -896,14 +741,7 @@ impl OcctKernel {
         py: f64,
         pz: f64,
     ) -> Result<f64, QueryError> {
-        let s = self.store.get(handle)?;
-        if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
-            return Err(QueryError::QueryFailed(
-                "curve_curvature_at: query point coordinates must be finite".into(),
-            ));
-        }
-        ffi::ffi::curve_curvature_at(s, px, py, pz)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::curve_curvature_at(&self.store, handle, px, py, pz)
     }
 
     /// Test whether the query point `(px, py, pz)` lies on the BREP boundary
@@ -948,9 +786,7 @@ impl OcctKernel {
         pz: f64,
         tolerance: f64,
     ) -> Result<bool, QueryError> {
-        let s = self.store.get(handle)?;
-        ffi::ffi::point_on_shape(s, px, py, pz, tolerance)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::point_on_shape(&self.store, handle, px, py, pz, tolerance)
     }
 
     /// Test whether `(px, py, pz)` is inside or on the boundary of the closed
@@ -977,9 +813,7 @@ impl OcctKernel {
         pz: f64,
         tolerance: f64,
     ) -> Result<bool, QueryError> {
-        let s = self.store.get(handle)?;
-        ffi::ffi::contains_solid(s, px, py, pz, tolerance)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::contains(&self.store, handle, px, py, pz, tolerance)
     }
 
     /// Test whether shapes `left` and `right` are geometrically equivalent
@@ -1002,10 +836,7 @@ impl OcctKernel {
         right: GeometryHandleId,
         tolerance: f64,
     ) -> Result<bool, QueryError> {
-        let s_left = self.store.get(left)?;
-        let s_right = self.store.get(right)?;
-        ffi::ffi::geo_equiv_topo_sample(s_left, s_right, tolerance, reify_ir::DEFAULT_GEO_EQUIV_SAMPLE_COUNT)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::geo_equiv(&self.store, left, right, tolerance)
     }
 
     /// Fuse `left` and `right` via `BRepAlgoAPI_Fuse` and return the
@@ -1034,17 +865,7 @@ impl OcctKernel {
         left: GeometryHandleId,
         right: GeometryHandleId,
     ) -> Result<(GeometryHandle, BooleanOpHistoryRecords), GeometryError> {
-        // Run the FFI call inside a scope that drops the shared borrow of the
-        // store before we insert into it.
-        let (result_shape, records) = {
-            let l = self.store.get(left)?;
-            let r = self.store.get(right)?;
-            let history = ffi::ffi::boolean_fuse_with_history(l, r)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_boolean_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
+        history::boolean_fuse_with_history(&mut self.store, left, right)
     }
 
     /// Run `BRepAlgoAPI_Cut` on `left` and `right` (left − right), capturing
@@ -1065,15 +886,7 @@ impl OcctKernel {
         left: GeometryHandleId,
         right: GeometryHandleId,
     ) -> Result<(GeometryHandle, BooleanOpHistoryRecords), GeometryError> {
-        let (result_shape, records) = {
-            let l = self.store.get(left)?;
-            let r = self.store.get(right)?;
-            let history = ffi::ffi::boolean_cut_with_history(l, r)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_boolean_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
+        history::boolean_cut_with_history(&mut self.store, left, right)
     }
 
     /// Run `BRepAlgoAPI_Common` on `left` and `right` (A ∩ B), capturing
@@ -1094,71 +907,7 @@ impl OcctKernel {
         left: GeometryHandleId,
         right: GeometryHandleId,
     ) -> Result<(GeometryHandle, BooleanOpHistoryRecords), GeometryError> {
-        let (result_shape, records) = {
-            let l = self.store.get(left)?;
-            let r = self.store.get(right)?;
-            let history = ffi::ffi::boolean_common_with_history(l, r)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_boolean_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
-    }
-
-    /// Shared body for `fillet_with_history` and `chamfer_with_history`.
-    ///
-    /// Looks up `shape_id`, calls `build` to run the OCCT algorithm and obtain a
-    /// `LocalFeatureOpHistory`, decodes all six record buffers, then registers the
-    /// result shape under its classified `BRepKind`.  Error mapping (cxx exceptions →
-    /// `GeometryError::OperationFailed`) is handled here so public callers stay
-    /// concise.
-    ///
-    /// `build` receives `&OcctShape` (borrowed from `self`).  The closure must
-    /// return the raw `Result` from the cxx bridge so that the error type's
-    /// `Display` impl can be used to produce a descriptive `OperationFailed`
-    /// message.  Because the `UniquePtr<LocalFeatureOpHistory>` returned by
-    /// `build` does not borrow from the `OcctShape`, the shared borrow of the
-    /// store ends as soon as `build` returns, allowing the subsequent insert
-    /// to take it mutably.
-    fn run_local_feature_with_history<F, E>(
-        &mut self,
-        shape_id: GeometryHandleId,
-        build: F,
-    ) -> Result<(GeometryHandle, LocalFeatureOpHistoryRecords), GeometryError>
-    where
-        F: FnOnce(
-            &ffi::ffi::OcctShape,
-        ) -> Result<cxx::UniquePtr<ffi::ffi::LocalFeatureOpHistory>, E>,
-        E: std::fmt::Display,
-    {
-        // DEFENSE-IN-DEPTH (task 2821 / esc-2655-26 #4): `BRepFilletAPI_MakeFillet`
-        // and `BRepFilletAPI_MakeChamfer` iterate parent edges of ONE solid; a
-        // Face / Edge / Wire / Shell / Compound input would either fail inside
-        // OCCT or fillet a multi-body aggregate. The result is Classify-stamped.
-        //
-        // REACH: every fillet/chamfer entry point — `execute`'s all-edges and
-        // curated arms and each `*_with_history` variant — runs through this one
-        // guard. A disjoint `union(a, b)` classifies as `BRepKind::Compound`, and
-        // a transform inherits its input's repr (`ReprPolicy::Inherit`), so
-        // `fillet(translate(union(a, b)))` is rejected like `fillet(union(a, b))`.
-        // Pinned by `repr_policy_table.rs`'s D5 block and
-        // `occt_repr_policy_fixtures_e2e.rs`.
-        match self.store.repr_of(shape_id)? {
-            BRepKind::Solid => {}
-            other => {
-                return Err(GeometryError::OperationFailed(format!(
-                    "local-feature operation requires a BRepKind::Solid input shape, got {other:?}"
-                )));
-            }
-        }
-        let (result_shape, records) = {
-            let shape = self.store.get(shape_id)?;
-            let history =
-                build(shape).map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_local_feature_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
+        history::boolean_common_with_history(&mut self.store, left, right)
     }
 
     /// Apply `BRepFilletAPI_MakeFillet` to every edge of `shape_id` with the
@@ -1175,10 +924,7 @@ impl OcctKernel {
         shape_id: GeometryHandleId,
         radius: f64,
     ) -> Result<(GeometryHandle, LocalFeatureOpHistoryRecords), GeometryError> {
-        validate_positive_finite(radius, "fillet radius")?;
-        self.run_local_feature_with_history(shape_id, |shape| {
-            ffi::ffi::make_fillet_with_history(shape, radius)
-        })
+        history::fillet_with_history(&mut self.store, shape_id, radius)
     }
 
     /// Apply `BRepFilletAPI_MakeFillet` to ONLY the `edges` of `shape_id` (a
@@ -1206,23 +952,7 @@ impl OcctKernel {
         radius: f64,
         edges: &[GeometryHandleId],
     ) -> Result<(GeometryHandle, LocalFeatureOpHistoryRecords), GeometryError> {
-        validate_positive_finite(radius, "fillet radius")?;
-        if edges.is_empty() {
-            return Err(GeometryError::OperationFailed(
-                "fillet_edges_with_history: edge selection must be non-empty \
-                 (the all-edges path is fillet_with_history)"
-                    .into(),
-            ));
-        }
-        let edge_indices = self.store.indices_of(
-            shape_id,
-            Some(edges),
-            SubShapeKind::Edge,
-            "fillet_edges_with_history",
-        )?;
-        self.run_local_feature_with_history(shape_id, |shape| {
-            ffi::ffi::make_fillet_edges_with_history(shape, radius, &edge_indices)
-        })
+        history::fillet_edges_with_history(&mut self.store, shape_id, radius, edges)
     }
 
     /// Apply `BRepOffsetAPI_DraftAngle` to a curated subset of faces of
@@ -1243,21 +973,7 @@ impl OcctKernel {
         plane: GeometryHandleId,
         faces: &[GeometryHandleId],
     ) -> Result<GeometryHandle, GeometryError> {
-        if faces.is_empty() {
-            return Err(GeometryError::OperationFailed(
-                "draft_faces: face selection must be non-empty \
-                 (the all-faces path uses draft_shape / empty faces vec)"
-                    .into(),
-            ));
-        }
-        let face_indices =
-            self.store.indices_of(target, Some(faces), SubShapeKind::Face, "draft_faces")?;
-        let shape = self.store.get(target)?;
-        let plane_shape = self.store.get(plane)?;
-        let result_shape =
-            ffi::ffi::draft_faces_shape(shape, angle_rad, plane_shape, &face_indices)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-        self.store.insert(result_shape, ReprPolicy::Classify)
+        execute::draft_faces(&mut self.store, target, angle_rad, plane, faces)
     }
 
     /// Apply `BRepOffsetAPI_MakeThickSolid` to the curated face subset
@@ -1281,23 +997,7 @@ impl OcctKernel {
         thickness: f64,
         faces: &[GeometryHandleId],
     ) -> Result<GeometryHandle, GeometryError> {
-        if faces.is_empty() {
-            return Err(GeometryError::OperationFailed(
-                "shell_solid_faces: face selection must be non-empty \
-                 (the all-faces path uses shell_shape / numeric faces_to_remove)"
-                    .into(),
-            ));
-        }
-        let face_indices = self.store.indices_of(
-            target,
-            Some(faces),
-            SubShapeKind::Face,
-            "shell_solid_faces",
-        )?;
-        let shape = self.store.get(target)?;
-        let result_shape = ffi::ffi::shell_shape(shape, thickness, &face_indices)
-            .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-        self.store.insert(result_shape, ReprPolicy::Classify)
+        execute::shell_solid_faces(&mut self.store, target, thickness, faces)
     }
 
     /// Apply `BRepFilletAPI_MakeChamfer` to every edge of `shape_id` with the
@@ -1314,10 +1014,7 @@ impl OcctKernel {
         shape_id: GeometryHandleId,
         distance: f64,
     ) -> Result<(GeometryHandle, LocalFeatureOpHistoryRecords), GeometryError> {
-        validate_positive_finite(distance, "chamfer distance")?;
-        self.run_local_feature_with_history(shape_id, |shape| {
-            ffi::ffi::make_chamfer_with_history(shape, distance)
-        })
+        history::chamfer_with_history(&mut self.store, shape_id, distance)
     }
 
     /// Apply `BRepFilletAPI_MakeChamfer` to ONLY the selected `edges` of
@@ -1337,23 +1034,7 @@ impl OcctKernel {
         distance: f64,
         edges: &[GeometryHandleId],
     ) -> Result<(GeometryHandle, LocalFeatureOpHistoryRecords), GeometryError> {
-        validate_positive_finite(distance, "chamfer distance")?;
-        if edges.is_empty() {
-            return Err(GeometryError::OperationFailed(
-                "chamfer_edges_with_history: edge selection must be non-empty \
-                 (the all-edges path is chamfer_with_history)"
-                    .into(),
-            ));
-        }
-        let edge_indices = self.store.indices_of(
-            shape_id,
-            Some(edges),
-            SubShapeKind::Edge,
-            "chamfer_edges_with_history",
-        )?;
-        self.run_local_feature_with_history(shape_id, |shape| {
-            ffi::ffi::make_chamfer_edges_with_history(shape, distance, &edge_indices)
-        })
+        history::chamfer_edges_with_history(&mut self.store, shape_id, distance, edges)
     }
 
     /// Apply `BRepFilletAPI_MakeChamfer` with ASYMMETRIC setbacks (`d1` on one
@@ -1380,20 +1061,7 @@ impl OcctKernel {
         d2: f64,
         edges: &[GeometryHandleId],
     ) -> Result<(GeometryHandle, LocalFeatureOpHistoryRecords), GeometryError> {
-        validate_positive_finite(d1, "chamfer d1")?;
-        validate_positive_finite(d2, "chamfer d2")?;
-        // Empty selection = all edges, enumerated so the back-compat holds
-        // without a dedicated all-edges FFI.
-        let selection = (!edges.is_empty()).then_some(edges);
-        let edge_indices = self.store.indices_of(
-            shape_id,
-            selection,
-            SubShapeKind::Edge,
-            "chamfer_asymmetric_edges_with_history",
-        )?;
-        self.run_local_feature_with_history(shape_id, |shape| {
-            ffi::ffi::make_chamfer_asymmetric_edges_with_history(shape, d1, d2, &edge_indices)
-        })
+        history::chamfer_asymmetric_edges_with_history(&mut self.store, shape_id, d1, d2, edges)
     }
 
     /// Extrude `profile` along the +Z direction by `distance` metres via
@@ -1416,15 +1084,7 @@ impl OcctKernel {
         profile_id: GeometryHandleId,
         distance: f64,
     ) -> Result<(GeometryHandle, SweepOpHistoryRecords), GeometryError> {
-        validate_extrude_distance(distance, "extrude")?;
-        let (result_shape, records) = {
-            let profile_shape = self.store.get(profile_id)?;
-            let history = ffi::ffi::make_prism_with_history(profile_shape, 0.0, 0.0, distance)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_sweep_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
+        history::extrude_with_history(&mut self.store, profile_id, distance)
     }
 
     /// Revolve `profile` about the axis with origin `axis_origin` and
@@ -1456,24 +1116,13 @@ impl OcctKernel {
         axis_dir: [f64; 3],
         angle_rad: f64,
     ) -> Result<(GeometryHandle, SweepOpHistoryRecords), GeometryError> {
-        validate_revolve_params(axis_origin, axis_dir, angle_rad)?;
-        let (result_shape, records) = {
-            let profile_shape = self.store.get(profile_id)?;
-            let history = ffi::ffi::make_revolve_with_history(
-                profile_shape,
-                axis_origin[0],
-                axis_origin[1],
-                axis_origin[2],
-                axis_dir[0],
-                axis_dir[1],
-                axis_dir[2],
-                angle_rad,
-            )
-            .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_sweep_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
+        history::revolve_with_history(
+            &mut self.store,
+            profile_id,
+            axis_origin,
+            axis_dir,
+            angle_rad,
+        )
     }
 
     /// Sweep `profile` along `path` (a wire) via `BRepOffsetAPI_MakePipe`,
@@ -1506,21 +1155,14 @@ impl OcctKernel {
     /// sweeping.
     ///
     /// Part of v0.2 persistent-naming-v2 (task 5b / #2619, step-4).
+    ///
+    /// [`validate_sweep_pose`]: sweep_pose::validate_sweep_pose
     pub fn sweep_with_history(
         &mut self,
         profile_id: GeometryHandleId,
         path_id: GeometryHandleId,
     ) -> Result<(GeometryHandle, SweepOpHistoryRecords), GeometryError> {
-        let (result_shape, records) = {
-            let profile_shape = self.store.get(profile_id)?;
-            let path_shape = self.store.get(path_id)?;
-            validate_sweep_pose(profile_shape, path_shape)?;
-            let history = ffi::ffi::make_pipe_with_history(profile_shape, path_shape)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_sweep_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
+        history::sweep_with_history(&mut self.store, profile_id, path_id)
     }
 
     /// Loft through `profile_ids` (>= 2 wire profiles) via
@@ -1551,24 +1193,7 @@ impl OcctKernel {
         &mut self,
         profile_ids: &[GeometryHandleId],
     ) -> Result<(GeometryHandle, LoftOpHistoryRecords), GeometryError> {
-        validate_loft_profile_count(profile_ids.len())?;
-        let (result_shape, records) = {
-            // Build an OcctShapeVec from the profile handles. Reuses the
-            // same `new_shape_vec` / `shape_vec_push` builder pattern as
-            // the non-history `loft_profiles` arm of `execute`.
-            let mut vec = ffi::ffi::new_shape_vec();
-            for &pid in profile_ids {
-                let shape = self.store.get(pid)?;
-                ffi::ffi::shape_vec_push(vec.pin_mut(), shape);
-            }
-            // is_solid hard-coded to `true` to match `GeometryOp::Loft`'s
-            // contract; the FFI exposes the flag for forward-compatibility.
-            let history = ffi::ffi::make_loft_with_history(&vec, true)
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-            decode_loft_history(history)
-        };
-        let handle = self.store.insert(result_shape, ReprPolicy::Classify)?;
-        Ok((handle, records))
+        history::loft_with_history(&mut self.store, profile_ids)
     }
 }
 
@@ -1580,1127 +1205,9 @@ impl Default for OcctKernel {
 }
 
 #[cfg(has_occt)]
-/// Inherent methods — same bodies as the former `GeometryKernel` impl.
-/// Called directly by the kernel thread in `OcctKernelHandle`.
 impl OcctKernel {
     pub fn execute(&mut self, op: &GeometryOp) -> Result<GeometryHandle, GeometryError> {
-        let outcome = match op {
-            GeometryOp::Box {
-                size_x,
-                size_y,
-                size_z,
-            } => {
-                let x = extract_length_f64(size_x, op, "size_x")?;
-                let y = extract_length_f64(size_y, op, "size_y")?;
-                let z = extract_length_f64(size_z, op, "size_z")?;
-                validate_all_positive_finite(&[x, y, z], BOX_DIMENSIONS_MUST_BE_FINITE_POSITIVE)?;
-                let built = ffi::ffi::make_box(x, y, z)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::Cylinder { radius, height } => {
-                let r = extract_length_f64(radius, op, "radius")?;
-                let h = extract_length_f64(height, op, "height")?;
-                validate_positive_finite(r, "cylinder radius")?;
-                validate_positive_finite(h, "cylinder height")?;
-                let built = ffi::ffi::make_cylinder(r, h)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::Sphere { radius } => {
-                let r = extract_length_f64(radius, op, "radius")?;
-                validate_all_positive_finite(&[r], SPHERE_RADIUS_MUST_BE_FINITE_POSITIVE)?;
-                let built = ffi::ffi::make_sphere(r)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::Tube {
-                outer_r,
-                inner_r,
-                height,
-            } => {
-                let outer = extract_length_f64(outer_r, op, "outer_r")?;
-                let inner = extract_length_f64(inner_r, op, "inner_r")?;
-                let h = extract_length_f64(height, op, "height")?;
-                validate_positive_finite(outer, "tube outer radius")?;
-                validate_positive_finite(inner, "tube inner radius")?;
-                validate_positive_finite(h, "tube height")?;
-                // Both values are already validated finite+positive above,
-                // so `>=` is unambiguous here (no NaN possible).
-                if inner >= outer {
-                    return Err(GeometryError::OperationFailed(
-                        "tube inner radius must be strictly less than outer radius".into(),
-                    ));
-                }
-                // Compose: outer cylinder - inner cylinder via boolean_cut.
-                // Reuses validated FFI primitives rather than adding a
-                // bespoke C++ wrapper (mirrors ExtrudeSymmetric pattern).
-                let outer_shape = ffi::ffi::make_cylinder(outer, h)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                let inner_shape = ffi::ffi::make_cylinder(inner, h)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                let built = ffi::ffi::boolean_cut(&outer_shape, &inner_shape)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::Cone {
-                bottom_radius,
-                top_radius,
-                height,
-            } => {
-                let bottom_r = extract_length_f64(bottom_radius, op, "bottom_radius")?;
-                let top_r = extract_length_f64(top_radius, op, "top_radius")?;
-                let h = extract_length_f64(height, op, "height")?;
-                if !(bottom_r.is_finite() && bottom_r >= 0.0) {
-                    return Err(GeometryError::OperationFailed(
-                        "cone bottom_radius must be finite and non-negative".into(),
-                    ));
-                }
-                if !(top_r.is_finite() && top_r >= 0.0) {
-                    return Err(GeometryError::OperationFailed(
-                        "cone top_radius must be finite and non-negative".into(),
-                    ));
-                }
-                if bottom_r == 0.0 && top_r == 0.0 {
-                    return Err(GeometryError::OperationFailed(
-                        "cone both radii are zero — degenerate line, at least one radius must be positive".into(),
-                    ));
-                }
-                validate_positive_finite(h, "cone height")?;
-                let built = ffi::ffi::make_cone(bottom_r, top_r, h)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::Wedge {
-                width,
-                depth,
-                height,
-                top_width,
-            } => {
-                let w = extract_length_f64(width, op, "width")?;
-                let d = extract_length_f64(depth, op, "depth")?;
-                let h = extract_length_f64(height, op, "height")?;
-                let ltx = extract_length_f64(top_width, op, "top_width")?;
-                validate_positive_finite(w, "wedge width")?;
-                validate_positive_finite(d, "wedge depth")?;
-                validate_positive_finite(h, "wedge height")?;
-                if !(ltx.is_finite() && ltx >= 0.0) {
-                    return Err(GeometryError::OperationFailed(
-                        "wedge top_width must be finite and non-negative".into(),
-                    ));
-                }
-                let built = ffi::ffi::make_wedge(w, d, h, ltx)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::Torus {
-                major_radius,
-                minor_radius,
-            } => {
-                let major = extract_length_f64(major_radius, op, "major_radius")?;
-                let minor = extract_length_f64(minor_radius, op, "minor_radius")?;
-                validate_positive_finite(major, "torus major radius")?;
-                validate_positive_finite(minor, "torus minor radius")?;
-                // Both values are already validated finite+positive above,
-                // so `>=` is unambiguous here (no NaN possible). A minor radius
-                // at or beyond the major radius is a self-intersecting torus.
-                if minor >= major {
-                    return Err(GeometryError::OperationFailed(
-                        "torus minor radius must be strictly less than major radius".into(),
-                    ));
-                }
-                let built = ffi::ffi::make_torus(major, minor)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::HalfSpace {
-                px,
-                py,
-                pz,
-                nx,
-                ny,
-                nz,
-            } => {
-                let px = extract_length_f64(px, op, "px")?;
-                let py = extract_length_f64(py, op, "py")?;
-                let pz = extract_length_f64(pz, op, "pz")?;
-                // not length-semantic: dimensionless unit-normal component, not a length.
-                let nx = extract_f64(nx)?;
-                // not length-semantic: dimensionless unit-normal component, not a length.
-                let ny = extract_f64(ny)?;
-                // not length-semantic: dimensionless unit-normal component, not a length.
-                let nz = extract_f64(nz)?;
-                // Validate that the normal is non-zero (gp_Dir requires it).
-                let norm_sq = nx * nx + ny * ny + nz * nz;
-                if !norm_sq.is_finite() || norm_sq == 0.0 {
-                    return Err(GeometryError::OperationFailed(
-                        "half_space normal must be a non-zero finite vector".into(),
-                    ));
-                }
-                let built = ffi::ffi::make_half_space(px, py, pz, nx, ny, nz)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Fixed(BRepKind::Solid))
-            }
-            GeometryOp::Union { left, right } => {
-                let l = self.store.get(*left)?;
-                let r = self.store.get(*right)?;
-                let fused = ffi::ffi::boolean_fuse(l, r)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(fused, ReprPolicy::Classify)
-            }
-            GeometryOp::Difference { left, right } => {
-                let l = self.store.get(*left)?;
-                let r = self.store.get(*right)?;
-                let cut = ffi::ffi::boolean_cut(l, r)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(cut, ReprPolicy::Classify)
-            }
-            GeometryOp::Intersection { left, right } => {
-                let l = self.store.get(*left)?;
-                let r = self.store.get(*right)?;
-                let common = ffi::ffi::boolean_common(l, r)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(common, ReprPolicy::Classify)
-            }
-            GeometryOp::Fillet {
-                target,
-                edges,
-                radius,
-            } => {
-                let r = extract_length_f64(radius, op, "radius")?;
-                // Empty `edges` = all edges (2-arg back-compat). Neither
-                // primitive's history is surfaced through execute().
-                let handle = if edges.is_empty() {
-                    self.fillet_with_history(*target, r)?.0
-                } else {
-                    self.fillet_edges_with_history(*target, r, edges)?.0
-                };
-                ArmOutcome::Stored(handle)
-            }
-            GeometryOp::Chamfer {
-                target,
-                edges,
-                distance,
-            } => {
-                let d = extract_length_f64(distance, op, "distance")?;
-                // Empty `edges` = all edges (2-arg back-compat). Neither
-                // primitive's history is surfaced through execute().
-                let handle = if edges.is_empty() {
-                    self.chamfer_with_history(*target, d)?.0
-                } else {
-                    self.chamfer_edges_with_history(*target, d, edges)?.0
-                };
-                ArmOutcome::Stored(handle)
-            }
-            GeometryOp::ChamferAsymmetric {
-                target,
-                edges,
-                d1,
-                d2,
-            } => {
-                let d1 = extract_length_f64(d1, op, "d1")?;
-                let d2 = extract_length_f64(d2, op, "d2")?;
-                // Asymmetric chamfer always routes to the per-edge primitive
-                // (empty `edges` = all-edges, enumerated inside the kernel
-                // wrapper). The history is captured for the persistent-naming
-                // seam but not surfaced through execute().
-                let (handle, _history) =
-                    self.chamfer_asymmetric_edges_with_history(*target, d1, d2, edges)?;
-                ArmOutcome::Stored(handle)
-            }
-            GeometryOp::Translate { target, dx, dy, dz } => {
-                let shape = self.store.get(*target)?;
-                if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "translate components must be finite values: dx={dx}, dy={dy}, dz={dz}"
-                    )));
-                }
-                let built = ffi::ffi::translate_shape(shape, *dx, *dy, *dz)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Inherit(*target))
-            }
-            GeometryOp::Rotate {
-                target,
-                axis,
-                angle_rad,
-            } => {
-                let shape = self.store.get(*target)?;
-                if !axis[0].is_finite()
-                    || !axis[1].is_finite()
-                    || !axis[2].is_finite()
-                    || !angle_rad.is_finite()
-                {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "rotate parameters must be finite values: axis=[{}, {}, {}], angle_rad={}",
-                        axis[0], axis[1], axis[2], angle_rad
-                    )));
-                }
-                let mag_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-                if mag_sq < AXIS_MAG_SQ_MIN {
-                    return Err(GeometryError::OperationFailed(
-                        "rotation axis must not be zero-length".into(),
-                    ));
-                }
-                let built = ffi::ffi::rotate_shape(shape, axis[0], axis[1], axis[2], *angle_rad)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Inherit(*target))
-            }
-            GeometryOp::LinearPattern {
-                target,
-                direction,
-                count,
-                spacing,
-            } => {
-                let shape = self.store.get(*target)?;
-                let sp = extract_length_f64(spacing, op, "spacing")?;
-                if *count == 0 {
-                    return Err(GeometryError::OperationFailed(
-                        "linear pattern count must be >= 1".into(),
-                    ));
-                }
-                let built = ffi::ffi::linear_pattern(
-                    shape,
-                    direction[0],
-                    direction[1],
-                    direction[2],
-                    *count as u32,
-                    sp,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::CircularPattern {
-                target,
-                axis_origin,
-                axis_dir,
-                count,
-                angle,
-            } => {
-                let shape = self.store.get(*target)?;
-                // not length-semantic: ANGLE, not LENGTH — PRD 3's surface, not this one.
-                let total_angle = extract_f64(angle)?;
-                if *count == 0 {
-                    return Err(GeometryError::OperationFailed(
-                        "circular pattern count must be >= 1".into(),
-                    ));
-                }
-                let built = ffi::ffi::circular_pattern(
-                    shape,
-                    axis_origin[0],
-                    axis_origin[1],
-                    axis_origin[2],
-                    axis_dir[0],
-                    axis_dir[1],
-                    axis_dir[2],
-                    *count as u32,
-                    total_angle,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::Mirror {
-                target,
-                plane_origin,
-                plane_normal,
-            } => {
-                let shape = self.store.get(*target)?;
-                // Validate plane normal is non-zero
-                let mag_sq = plane_normal[0] * plane_normal[0]
-                    + plane_normal[1] * plane_normal[1]
-                    + plane_normal[2] * plane_normal[2];
-                if !plane_normal[0].is_finite()
-                    || !plane_normal[1].is_finite()
-                    || !plane_normal[2].is_finite()
-                {
-                    return Err(GeometryError::OperationFailed(
-                        "mirror plane normal must be a finite non-zero vector".into(),
-                    ));
-                }
-                if mag_sq < AXIS_MAG_SQ_MIN {
-                    return Err(GeometryError::OperationFailed(
-                        "mirror plane normal must not be zero-length".into(),
-                    ));
-                }
-                let built = ffi::ffi::mirror_shape(
-                    shape,
-                    plane_origin[0],
-                    plane_origin[1],
-                    plane_origin[2],
-                    plane_normal[0],
-                    plane_normal[1],
-                    plane_normal[2],
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Inherit(*target))
-            }
-            GeometryOp::Loft { profiles } => {
-                validate_loft_profile_count(profiles.len())?;
-                let mut vec = ffi::ffi::new_shape_vec();
-                for &pid in profiles {
-                    let shape = self.store.get(pid)?;
-                    ffi::ffi::shape_vec_push(vec.pin_mut(), shape);
-                }
-                let built = ffi::ffi::loft_profiles(&vec)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::Draft {
-                target,
-                faces,
-                angle,
-                plane,
-            } => {
-                // not length-semantic: ANGLE, not LENGTH — PRD 3's surface, not this one.
-                // The magnitude taken is SI RADIANS and crosses to the FFI
-                // unconverted; this line is where the dimension tag is
-                // discarded. Contract: `GeometryOp::Draft.angle` (INV-AD-4).
-                let angle_rad = extract_f64(angle)?;
-                if faces.is_empty() {
-                    // 3-arg / empty-selection back-compat: draft ALL draftable
-                    // faces (unchanged path). Shape stored after the match.
-                    let shape = self.store.get(*target)?;
-                    let plane_shape = self.store.get(*plane)?;
-                    let built = ffi::ffi::draft_shape(shape, angle_rad, plane_shape)
-                        .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                    ArmOutcome::New(built, ReprPolicy::Classify)
-                } else {
-                    // Curated per-face selection: draft only the chosen faces,
-                    // stored history-free by `draft_faces`.
-                    ArmOutcome::Stored(self.draft_faces(*target, angle_rad, *plane, faces)?)
-                }
-            }
-            GeometryOp::Thicken { target, offset } => {
-                let shape = self.store.get(*target)?;
-                let off = extract_length_f64(offset, op, "offset")?;
-                let built = ffi::ffi::thicken_shape(shape, off)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::OffsetCurve {
-                target,
-                distance,
-                reference,
-                direction,
-            } => {
-                let dist = extract_length_f64(distance, op, "distance")?;
-                // Dispatch the three overloads on
-                // (reference, direction): a reference surface (overload 2) wins
-                // over a direction (overload 3); neither → planar offset
-                // (overload 1).
-                let result = {
-                    let shape = self.store.get(*target)?;
-                    match (reference, direction) {
-                        (Some(ref_id), _) => {
-                            let ref_shape = self.store.get(*ref_id)?;
-                            ffi::ffi::make_offset_curve_on_surface(shape, dist, ref_shape)
-                        }
-                        (None, Some(dir)) => ffi::ffi::make_offset_curve_directional(
-                            shape, dist, dir[0], dir[1], dir[2],
-                        ),
-                        (None, None) => ffi::ffi::make_offset_curve(shape, dist),
-                    }
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?
-                };
-                ArmOutcome::New(result, ReprPolicy::Fixed(BRepKind::Wire))
-            }
-            GeometryOp::ZoneSlab { target, width } => {
-                let shape = self.store.get(*target)?;
-                let w = extract_length_f64(width, op, "width")?;
-                let built = ffi::ffi::zone_slab_shape(shape, w)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::OffsetSolid { target, distance } => {
-                let shape = self.store.get(*target)?;
-                let d = extract_length_f64(distance, op, "distance")?;
-                let built = ffi::ffi::offset_solid_shape(shape, d)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::OffsetSurface { target, distance } => {
-                let shape = self.store.get(*target)?;
-                let d = extract_length_f64(distance, op, "distance")?;
-                let out = ffi::ffi::make_offset_surface(shape, d)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                // `BRepKind::Face` assumes a single-face input/result, true
-                // for every current DSL surface producer. See
-                // `make_offset_surface`'s header doc comment (occt_wrapper.h)
-                // for the shell-input caveat this would need if that ever
-                // changes.
-                ArmOutcome::New(out, ReprPolicy::Fixed(BRepKind::Face))
-            }
-            GeometryOp::Shell {
-                target,
-                thickness,
-                faces_to_remove,
-                open_face_handles,
-            } => {
-                let th = extract_length_f64(thickness, op, "thickness")?;
-                // Curated-handle path (shell_open): open_face_handles is
-                // non-empty → delegate to shell_solid_faces, mirroring the
-                // Draft execute arm's curated dispatch.
-                if !open_face_handles.is_empty() {
-                    ArmOutcome::Stored(self.shell_solid_faces(*target, th, open_face_handles)?)
-                } else {
-                    // Legacy numeric path: faces_to_remove 0-based indices → FFI.
-                    let shape = self.store.get(*target)?;
-                    let face_indices: Vec<u32> =
-                        faces_to_remove.iter().map(|&i| i as u32).collect();
-                    let built = ffi::ffi::shell_shape(shape, th, &face_indices)
-                        .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                    ArmOutcome::New(built, ReprPolicy::Classify)
-                }
-            }
-            GeometryOp::Scale { target, factor } => {
-                let shape = self.store.get(*target)?;
-                if !factor.is_finite() || *factor == 0.0 {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "scale factor must be finite and non-zero, got {factor}"
-                    )));
-                }
-                let built = ffi::ffi::scale_shape(shape, *factor, 0.0, 0.0, 0.0)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Inherit(*target))
-            }
-            GeometryOp::RotateAround {
-                target,
-                point,
-                axis,
-                angle_rad,
-            } => {
-                let shape = self.store.get(*target)?;
-                if !point[0].is_finite()
-                    || !point[1].is_finite()
-                    || !point[2].is_finite()
-                    || !axis[0].is_finite()
-                    || !axis[1].is_finite()
-                    || !axis[2].is_finite()
-                    || !angle_rad.is_finite()
-                {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "rotate_around parameters must be finite: point={:?}, axis={:?}, angle={}",
-                        point, axis, angle_rad
-                    )));
-                }
-                let mag_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-                if mag_sq < AXIS_MAG_SQ_MIN {
-                    return Err(GeometryError::OperationFailed(
-                        "rotate_around axis must not be zero-length".into(),
-                    ));
-                }
-                let built = ffi::ffi::rotate_around_shape(
-                    shape, point[0], point[1], point[2], axis[0], axis[1], axis[2], *angle_rad,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Inherit(*target))
-            }
-            GeometryOp::ApplyTransform {
-                target,
-                rotation,
-                translation,
-            } => {
-                // Validate the 4 quaternion components and 3 translation
-                // components are finite. Unit-quaternion enforcement lives in
-                // the C++ helper `build_trsf` (called via FFI) — surfacing it
-                // here would just duplicate the check; the kernel error path
-                // already returns a "quaternion"-tagged message for |q|≠1.
-                if !rotation[0].is_finite()
-                    || !rotation[1].is_finite()
-                    || !rotation[2].is_finite()
-                    || !rotation[3].is_finite()
-                    || !translation[0].is_finite()
-                    || !translation[1].is_finite()
-                    || !translation[2].is_finite()
-                {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "apply_transform parameters must be finite: rotation={:?}, translation={:?}",
-                        rotation, translation
-                    )));
-                }
-                let t = crate::Transform3 {
-                    qw: rotation[0],
-                    qx: rotation[1],
-                    qy: rotation[2],
-                    qz: rotation[3],
-                    tx: translation[0],
-                    ty: translation[1],
-                    tz: translation[2],
-                };
-                ArmOutcome::Stored(self.store_transformed(*target, &t)?)
-            }
-            GeometryOp::AffineApply {
-                target,
-                linear,
-                translation,
-            } => {
-                let shape = self.store.get(*target)?;
-                let all_finite = linear.iter().all(|row| row.iter().all(|c| c.is_finite()))
-                    && translation.iter().all(|c| c.is_finite());
-                if !all_finite {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "affine_apply parameters must be finite: linear={:?}, translation={:?}",
-                        linear, translation
-                    )));
-                }
-                let built = ffi::ffi::gtransform_shape(
-                    shape,
-                    linear[0][0],
-                    linear[0][1],
-                    linear[0][2],
-                    linear[1][0],
-                    linear[1][1],
-                    linear[1][2],
-                    linear[2][0],
-                    linear[2][1],
-                    linear[2][2],
-                    translation[0],
-                    translation[1],
-                    translation[2],
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Inherit(*target))
-            }
-            GeometryOp::ScaleNonUniform { target, sx, sy, sz } => {
-                let shape = self.store.get(*target)?;
-                if !sx.is_finite()
-                    || !sy.is_finite()
-                    || !sz.is_finite()
-                    || *sx == 0.0
-                    || *sy == 0.0
-                    || *sz == 0.0
-                {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "scale factors must be finite and non-zero, got sx={sx}, sy={sy}, sz={sz}"
-                    )));
-                }
-                let built = ffi::ffi::gtransform_shape(
-                    shape, *sx, 0.0, 0.0, 0.0, *sy, 0.0, 0.0, 0.0, *sz, 0.0, 0.0, 0.0,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Inherit(*target))
-            }
-            GeometryOp::Extrude { profile, distance } => {
-                let dist = extract_length_f64(distance, op, "distance")?;
-                validate_extrude_distance(dist, "extrude")?;
-                let profile_shape = self.store.get(*profile)?;
-                let built = ffi::ffi::make_prism(profile_shape, 0.0, 0.0, dist)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::Revolve {
-                profile,
-                axis_origin,
-                axis_dir,
-                angle_rad,
-            } => {
-                validate_revolve_params(*axis_origin, *axis_dir, *angle_rad)?;
-                let profile_shape = self.store.get(*profile)?;
-                let built = ffi::ffi::make_revolve(
-                    profile_shape,
-                    axis_origin[0],
-                    axis_origin[1],
-                    axis_origin[2],
-                    axis_dir[0],
-                    axis_dir[1],
-                    axis_dir[2],
-                    *angle_rad,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::Sweep { profile, path } => {
-                let profile_shape = self.store.get(*profile)?;
-                let path_shape = self.store.get(*path)?;
-                validate_sweep_pose(profile_shape, path_shape)?;
-                let shape = ffi::ffi::make_pipe(profile_shape, path_shape)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Classify)
-            }
-            GeometryOp::Pipe { path, radius } => {
-                let r = extract_length_f64(radius, op, "radius")?;
-                validate_positive_finite(r, "pipe radius")?;
-                let path_shape = self.store.get(*path)?;
-                // Orient the circular profile onto the path's start frame: build
-                // the circle at the wire's start point with its plane normal
-                // aligned to the start-tangent, then sweep. This supports paths
-                // with ANY finite start-tangent (not just +Z).
-                let t = ffi::ffi::wire_start_tangent(path_shape)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                // Copy the tangent components before the by-value validate guard
-                // consumes `t` (Point3 is not Copy).
-                let (tx, ty, tz) = (t.x, t.y, t.z);
-                validate_pipe_start_tangent(t)?;
-                let p = ffi::ffi::wire_start_point(path_shape)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                let circle_shape =
-                    ffi::ffi::make_oriented_circle_face(r, p.x, p.y, p.z, tx, ty, tz)
-                        .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                let built = ffi::ffi::make_pipe(&circle_shape, path_shape)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::ExtrudeSymmetric { profile, distance } => {
-                let dist = extract_length_f64(distance, op, "distance")?;
-                validate_extrude_distance(dist, "extrude_symmetric")?;
-                // Compose: prism the profile by the full distance, then
-                // translate by -distance/2 along the extrusion axis so the
-                // resulting solid's centroid (in z) aligns with the
-                // profile's centroid. This reuses the validated make_prism
-                // + translate_shape FFI calls rather than adding a bespoke
-                // C++ wrapper.
-                let profile_shape = self.store.get(*profile)?;
-                let prism = ffi::ffi::make_prism(profile_shape, 0.0, 0.0, dist)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                let built = ffi::ffi::translate_shape(&prism, 0.0, 0.0, -dist / 2.0)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::ExtrudeInfinite { profile, axis, both } => {
-                let [dx, dy, dz] = *axis;
-                // DEFENSE-IN-DEPTH: the eval producer already validates these; this
-                // catches any direct-FFI or test-bypassed paths.
-                if !(dx.is_finite() && dy.is_finite() && dz.is_finite()) {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "extrude_infinite axis components must be finite: [{dx}, {dy}, {dz}]"
-                    )));
-                }
-                let mag_sq = dx * dx + dy * dy + dz * dz;
-                if mag_sq < AXIS_MAG_SQ_MIN {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "extrude_infinite axis has zero/degenerate magnitude \
-                         (mag_sq={mag_sq}); axis must be non-zero"
-                    )));
-                }
-                let profile_shape = self.store.get(*profile)?;
-                let built = ffi::ffi::make_prism_infinite(profile_shape, dx, dy, dz, *both)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            // No Rust-side argument validation, unlike the LoftGuided / Pipe /
-            // ExtrudeInfinite neighbours: `make_pipe_shell` in
-            // cpp/occt_wrapper.{h,cpp} owns all three contracts — the section
-            // profile's, and the path's and guide's wire-ness — and raises a
-            // ContractViolation naming the offending argument and type.
-            GeometryOp::SweepGuided {
-                profile,
-                path,
-                guide,
-            } => {
-                let profile_shape = self.store.get(*profile)?;
-                let path_shape = self.store.get(*path)?;
-                let guide_shape = self.store.get(*guide)?;
-                let shape = ffi::ffi::make_pipe_shell(profile_shape, path_shape, guide_shape)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Classify)
-            }
-            GeometryOp::LoftGuided { profiles, guides } => {
-                if profiles.len() < 2 {
-                    return Err(GeometryError::OperationFailed(
-                        "loft_guided requires at least 2 profiles".into(),
-                    ));
-                }
-                if guides.is_empty() {
-                    return Err(GeometryError::OperationFailed(
-                        "loft_guided requires at least 1 guide".into(),
-                    ));
-                }
-                let mut profile_vec = ffi::ffi::new_shape_vec();
-                for &pid in profiles {
-                    let shape = self.store.get(pid)?;
-                    ffi::ffi::shape_vec_push(profile_vec.pin_mut(), shape);
-                }
-                let mut guide_vec = ffi::ffi::new_shape_vec();
-                for &gid in guides {
-                    let shape = self.store.get(gid)?;
-                    ffi::ffi::shape_vec_push(guide_vec.pin_mut(), shape);
-                }
-                let shape = ffi::ffi::loft_guided_profiles(&profile_vec, &guide_vec)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Classify)
-            }
-            GeometryOp::LineSegment {
-                x1,
-                y1,
-                z1,
-                x2,
-                y2,
-                z2,
-            } => {
-                crate::floor_constants::line_segment_rust_guard(x2 - x1, y2 - y1, z2 - z1)
-                    .map_err(GeometryError::OperationFailed)?;
-                let shape = ffi::ffi::make_line_wire(*x1, *y1, *z1, *x2, *y2, *z2)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Wire))
-            }
-            GeometryOp::Arc {
-                center,
-                radius,
-                start_angle,
-                end_angle,
-                axis,
-            } => {
-                validate_positive_finite(*radius, "arc radius")?;
-                let mag_sq = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
-                if mag_sq < AXIS_MAG_SQ_MIN {
-                    return Err(GeometryError::OperationFailed(
-                        "arc axis must not be zero-length".into(),
-                    ));
-                }
-                let shape = ffi::ffi::make_arc_wire(
-                    center[0],
-                    center[1],
-                    center[2],
-                    *radius,
-                    *start_angle,
-                    *end_angle,
-                    axis[0],
-                    axis[1],
-                    axis[2],
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Wire))
-            }
-            GeometryOp::Helix {
-                radius,
-                pitch,
-                height,
-            } => {
-                validate_positive_finite(*radius, "helix radius")?;
-                validate_positive_finite(*pitch, "helix pitch")?;
-                validate_positive_finite(*height, "helix height")?;
-                let shape = ffi::ffi::make_helix_wire(*radius, *pitch, *height)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Wire))
-            }
-            GeometryOp::InterpCurve { points } => {
-                if points.len() < 2 {
-                    return Err(GeometryError::OperationFailed(
-                        "interp_curve requires at least 2 points".into(),
-                    ));
-                }
-                let coords: Vec<f64> = points.iter().flat_map(|p| p.iter().copied()).collect();
-                let shape = ffi::ffi::make_interp_curve(&coords, points.len())
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Wire))
-            }
-            GeometryOp::BezierCurve { control_points } => {
-                if control_points.len() < 2 {
-                    return Err(GeometryError::OperationFailed(
-                        "bezier_curve requires at least 2 control points".into(),
-                    ));
-                }
-                let coords: Vec<f64> = control_points
-                    .iter()
-                    .flat_map(|p| p.iter().copied())
-                    .collect();
-                let shape = ffi::ffi::make_bezier_curve(&coords, control_points.len())
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Wire))
-            }
-            GeometryOp::NurbsCurve {
-                control_points,
-                weights,
-                knots,
-                degree,
-            } => {
-                if control_points.len() < 2 {
-                    return Err(GeometryError::OperationFailed(
-                        "nurbs_curve requires at least 2 control points".into(),
-                    ));
-                }
-                if *degree < 1 {
-                    return Err(GeometryError::OperationFailed(
-                        "nurbs_curve degree must be >= 1".into(),
-                    ));
-                }
-                if weights.len() != control_points.len() {
-                    return Err(GeometryError::OperationFailed(
-                        "nurbs_curve: weights count must equal control points count".into(),
-                    ));
-                }
-                if knots.is_empty() {
-                    return Err(GeometryError::OperationFailed(
-                        "nurbs_curve: knots vector must not be empty".into(),
-                    ));
-                }
-                let expected_knots = control_points.len() + degree + 1;
-                if knots.len() != expected_knots {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "nurbs_curve: expected {} knots (n_points + degree + 1), got {}",
-                        expected_knots,
-                        knots.len(),
-                    )));
-                }
-                let coords: Vec<f64> = control_points
-                    .iter()
-                    .flat_map(|p| p.iter().copied())
-                    .collect();
-                let shape = ffi::ffi::make_nurbs_curve(
-                    &coords,
-                    control_points.len(),
-                    weights,
-                    knots,
-                    *degree as i32,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Wire))
-            }
-            GeometryOp::LinearPattern2D {
-                target,
-                direction1,
-                count1,
-                spacing1,
-                direction2,
-                count2,
-                spacing2,
-            } => {
-                let shape = self.store.get(*target)?;
-                let sp1 = extract_length_f64(spacing1, op, "spacing1")?;
-                let sp2 = extract_length_f64(spacing2, op, "spacing2")?;
-                // Validate direction vectors are finite (NaN/Inf would cause
-                // undefined OCCT behavior).  Consistent with Mirror arm.
-                if !direction1[0].is_finite()
-                    || !direction1[1].is_finite()
-                    || !direction1[2].is_finite()
-                {
-                    return Err(GeometryError::OperationFailed(
-                        "linear_pattern_2d direction1 must contain finite values".into(),
-                    ));
-                }
-                if !direction2[0].is_finite()
-                    || !direction2[1].is_finite()
-                    || !direction2[2].is_finite()
-                {
-                    return Err(GeometryError::OperationFailed(
-                        "linear_pattern_2d direction2 must contain finite values".into(),
-                    ));
-                }
-                if *count1 == 0 {
-                    return Err(GeometryError::OperationFailed(
-                        "linear_pattern_2d count1 must be >= 1".into(),
-                    ));
-                }
-                if *count2 == 0 {
-                    return Err(GeometryError::OperationFailed(
-                        "linear_pattern_2d count2 must be >= 1".into(),
-                    ));
-                }
-                let built = ffi::ffi::linear_pattern_2d(
-                    shape,
-                    direction1[0],
-                    direction1[1],
-                    direction1[2],
-                    *count1 as u32,
-                    sp1,
-                    direction2[0],
-                    direction2[1],
-                    direction2[2],
-                    *count2 as u32,
-                    sp2,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::ArbitraryPattern { target, transforms } => {
-                let shape = self.store.get(*target)?;
-                if transforms.is_empty() {
-                    return Err(GeometryError::OperationFailed(
-                        "arbitrary_pattern requires at least one transform".into(),
-                    ));
-                }
-                // Stride-7 per-instance rigid transform: [qw,qx,qy,qz,tx,ty,tz].
-                // An identity quaternion ([1,0,0,0]) reproduces the pre-4168
-                // pure-translation behavior exactly (see `build_trsf` on the
-                // C++ side).
-                let flat_transforms: Vec<f64> = transforms
-                    .iter()
-                    .flat_map(|(rotation, translation)| {
-                        [
-                            rotation[0],
-                            rotation[1],
-                            rotation[2],
-                            rotation[3],
-                            translation[0],
-                            translation[1],
-                            translation[2],
-                        ]
-                    })
-                    .collect();
-                let num_transforms = transforms.len() as u32;
-                let built = ffi::ffi::arbitrary_pattern(shape, &flat_transforms, num_transforms)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(built, ReprPolicy::Classify)
-            }
-            GeometryOp::RectangleProfile { width, height } => {
-                let w = extract_length_f64(width, op, "width")?;
-                let h = extract_length_f64(height, op, "height")?;
-                validate_positive_finite(w, "rectangle_profile width")?;
-                validate_positive_finite(h, "rectangle_profile height")?;
-                let shape = ffi::ffi::make_rectangle_face(w, h, 0.0)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Face))
-            }
-            GeometryOp::CircleProfile { radius } => {
-                let r = extract_length_f64(radius, op, "radius")?;
-                validate_positive_finite(r, "circle_profile radius")?;
-                let shape = ffi::ffi::make_circle_face(r, 0.0)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Face))
-            }
-            GeometryOp::PolygonProfile { points } => {
-                if points.len() < 3 {
-                    return Err(GeometryError::OperationFailed(
-                        "polygon_profile requires at least 3 vertices".into(),
-                    ));
-                }
-                // Flatten Vec<[f64; 2]> → Vec<f64> for the FFI (mirrors InterpCurve at lib.rs:2742).
-                let coords: Vec<f64> = points.iter().flat_map(|p| p.iter().copied()).collect();
-                let shape = ffi::ffi::make_polygon_face(&coords, points.len(), 0.0)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Face))
-            }
-            GeometryOp::EllipseProfile { semi_major, semi_minor } => {
-                let a = extract_length_f64(semi_major, op, "semi_major")?;
-                let b = extract_length_f64(semi_minor, op, "semi_minor")?;
-                validate_positive_finite(a, "ellipse_profile semi_major")?;
-                validate_positive_finite(b, "ellipse_profile semi_minor")?;
-                let shape = ffi::ffi::make_ellipse_face(a, b, 0.0)
-                    .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Face))
-            }
-            GeometryOp::NurbsSurface {
-                control_points,
-                weights,
-                u_knots,
-                v_knots,
-                u_degree,
-                v_degree,
-            } => {
-                let n_u = control_points.len();
-                if n_u < 2 {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "{} nurbs_surface: control_points grid must have at least 2 rows, got {n_u}",
-                        crate::floor_constants::RUST_GUARD_MARKER
-                    )));
-                }
-                let n_v = control_points[0].len();
-                if n_v < 2 {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "{} nurbs_surface: control_points grid must have at least 2 columns, got {n_v}",
-                        crate::floor_constants::RUST_GUARD_MARKER
-                    )));
-                }
-                for (i, row) in control_points.iter().enumerate() {
-                    if row.len() != n_v {
-                        return Err(GeometryError::OperationFailed(format!(
-                            "{} nurbs_surface: control_points row {i} has {} columns, expected {n_v}",
-                            crate::floor_constants::RUST_GUARD_MARKER,
-                            row.len()
-                        )));
-                    }
-                }
-                if weights.len() != n_u {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "{} nurbs_surface: weights has {} rows, expected {n_u}",
-                        crate::floor_constants::RUST_GUARD_MARKER,
-                        weights.len()
-                    )));
-                }
-                for (i, wrow) in weights.iter().enumerate() {
-                    if wrow.len() != n_v {
-                        return Err(GeometryError::OperationFailed(format!(
-                            "{} nurbs_surface: weights row {i} has {} columns, expected {n_v}",
-                            crate::floor_constants::RUST_GUARD_MARKER,
-                            wrow.len()
-                        )));
-                    }
-                }
-                if *u_degree < 1 {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "{} nurbs_surface: u_degree must be >= 1, got {u_degree}",
-                        crate::floor_constants::RUST_GUARD_MARKER
-                    )));
-                }
-                if *v_degree < 1 {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "{} nurbs_surface: v_degree must be >= 1, got {v_degree}",
-                        crate::floor_constants::RUST_GUARD_MARKER
-                    )));
-                }
-                let expected_u_knots = n_u + u_degree + 1;
-                if u_knots.len() != expected_u_knots {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "{} nurbs_surface: expected {expected_u_knots} u_knots \
-                         (n_u={n_u} + u_degree={u_degree} + 1), got {}",
-                        crate::floor_constants::RUST_GUARD_MARKER,
-                        u_knots.len()
-                    )));
-                }
-                let expected_v_knots = n_v + v_degree + 1;
-                if v_knots.len() != expected_v_knots {
-                    return Err(GeometryError::OperationFailed(format!(
-                        "{} nurbs_surface: expected {expected_v_knots} v_knots \
-                         (n_v={n_v} + v_degree={v_degree} + 1), got {}",
-                        crate::floor_constants::RUST_GUARD_MARKER,
-                        v_knots.len()
-                    )));
-                }
-                for (i, row) in control_points.iter().enumerate() {
-                    for (j, pt) in row.iter().enumerate() {
-                        if !pt[0].is_finite() || !pt[1].is_finite() || !pt[2].is_finite() {
-                            return Err(GeometryError::OperationFailed(format!(
-                                "{} nurbs_surface: control_points[{i}][{j}] contains non-finite value",
-                                crate::floor_constants::RUST_GUARD_MARKER
-                            )));
-                        }
-                    }
-                }
-                let pole_coords: Vec<f64> = control_points
-                    .iter()
-                    .flat_map(|row| row.iter().flat_map(|p| p.iter().copied()))
-                    .collect();
-                let flat_weights: Vec<f64> = weights
-                    .iter()
-                    .flat_map(|row| row.iter().copied())
-                    .collect();
-                let shape = ffi::ffi::make_nurbs_surface(
-                    &pole_coords,
-                    n_u,
-                    n_v,
-                    &flat_weights,
-                    u_knots,
-                    v_knots,
-                    *u_degree as i32,
-                    *v_degree as i32,
-                )
-                .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-                ArmOutcome::New(shape, ReprPolicy::Fixed(BRepKind::Face))
-            }
-            // Split is a multi-output topology selector; it cannot return a
-            // single GeometryHandle. Callers must use execute_split() instead.
-            GeometryOp::Split { .. } => {
-                return Err(GeometryError::OperationFailed(
-                    "GeometryOp::Split is multi-output; use execute_split() instead of execute()"
-                        .into(),
-                ));
-            }
-            // Surface is a Mesh-repr terminal anchor fed by a Voxel→Mesh
-            // conversion edge (PRD docs/prds/v0_3/voxel-to-mesh-surfacing.md
-            // C-1); it must never reach OcctKernel::execute(). A permanent
-            // defensive Err, not a todo!() — reaching this arm is a
-            // dispatcher bug, not unfinished work.
-            GeometryOp::Surface { .. } => {
-                return Err(GeometryError::OperationFailed(
-                    "GeometryOp::Surface is a Mesh-repr terminal anchor fed by a Voxel→Mesh \
-                     conversion edge; it must not reach OcctKernel::execute() — see PRD C-1"
-                        .into(),
-                ));
-            }
-        };
-        match outcome {
-            ArmOutcome::New(shape, policy) => self.store.insert(shape, policy),
-            ArmOutcome::Stored(handle) => Ok(handle),
-        }
+        execute::execute(&mut self.store, op)
     }
 
     /// The one op-to-history lowering: execute `op` and return the attribute
@@ -2717,74 +1224,7 @@ impl OcctKernel {
         &mut self,
         op: &GeometryOp,
     ) -> Result<(GeometryHandle, AttributeHistory), GeometryError> {
-        match op {
-            GeometryOp::Extrude { profile, distance } => {
-                let d = extract_length_f64(distance, op, "distance")?;
-                self.extrude_with_history(*profile, d)
-                    .map(|(h, recs)| (h, AttributeHistory::Extrude(recs)))
-            }
-            GeometryOp::Revolve {
-                profile,
-                axis_origin,
-                axis_dir,
-                angle_rad,
-            } => self
-                .revolve_with_history(*profile, *axis_origin, *axis_dir, *angle_rad)
-                .map(|(h, recs)| (h, AttributeHistory::Revolve(recs))),
-            GeometryOp::Sweep { profile, path } => self
-                .sweep_with_history(*profile, *path)
-                .map(|(h, recs)| (h, AttributeHistory::Sweep(recs))),
-            GeometryOp::Loft { profiles } => self
-                .loft_with_history(profiles)
-                .map(|(h, recs)| (h, AttributeHistory::Loft(recs))),
-            GeometryOp::Union { left, right } => self
-                .boolean_fuse_with_history(*left, *right)
-                .map(|(h, recs)| (h, AttributeHistory::Boolean(recs))),
-            GeometryOp::Difference { left, right } => self
-                .boolean_cut_with_history(*left, *right)
-                .map(|(h, recs)| (h, AttributeHistory::Boolean(recs))),
-            GeometryOp::Intersection { left, right } => self
-                .boolean_common_with_history(*left, *right)
-                .map(|(h, recs)| (h, AttributeHistory::Boolean(recs))),
-            GeometryOp::Fillet {
-                target,
-                edges,
-                radius,
-            } => {
-                let r = extract_length_f64(radius, op, "radius")?;
-                let lowered = if edges.is_empty() {
-                    self.fillet_with_history(*target, r)
-                } else {
-                    self.fillet_edges_with_history(*target, r, edges)
-                };
-                lowered.map(|(h, recs)| (h, AttributeHistory::LocalFeature(recs)))
-            }
-            GeometryOp::Chamfer {
-                target,
-                edges,
-                distance,
-            } => {
-                let d = extract_length_f64(distance, op, "distance")?;
-                let lowered = if edges.is_empty() {
-                    self.chamfer_with_history(*target, d)
-                } else {
-                    self.chamfer_edges_with_history(*target, d, edges)
-                };
-                lowered.map(|(h, recs)| (h, AttributeHistory::LocalFeature(recs)))
-            }
-            GeometryOp::ChamferAsymmetric {
-                target,
-                edges,
-                d1,
-                d2,
-            } => {
-                let d1 = extract_length_f64(d1, op, "d1")?;
-                let d2 = extract_length_f64(d2, op, "d2")?;
-                self.chamfer_asymmetric_edges_with_history(*target, d1, d2, edges)
-                    .map(|(h, recs)| (h, AttributeHistory::LocalFeature(recs)))
-            }
-            _ => self.execute(op).map(|h| (h, AttributeHistory::None)),
-        }
+        execute::execute_with_history(&mut self.store, op)
     }
 
     /// A shape's volume together with which arm produced it.
@@ -2809,355 +1249,11 @@ impl OcctKernel {
         &self,
         id: GeometryHandleId,
     ) -> Result<VolumeMeasurement, QueryError> {
-        let shape = self.store.get(id)?;
-        ffi::ffi::query_volume_measurement(shape)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::volume_measurement(&self.store, id)
     }
 
     pub fn query(&self, query: &GeometryQuery) -> Result<Value, QueryError> {
-        match query {
-            GeometryQuery::Volume(id) => {
-                let shape = self.store.get(*id)?;
-                let vol = ffi::ffi::query_volume(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Real(vol))
-            }
-            GeometryQuery::SurfaceArea(id) => {
-                let shape = self.store.get(*id)?;
-                let area = ffi::ffi::query_area(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Real(area))
-            }
-            GeometryQuery::Centroid(id) => {
-                // Dispatch by stored BRepKind so an extracted Face handle
-                // (no enclosed volume — `query_centroid`'s VolumeProperties
-                // path would default to the origin) routes through the
-                // surface-area centroid. Every other repr (Solid, Compound,
-                // Wire, Edge, Shell, …) keeps the legacy volume-based path,
-                // preserving existing semantics validated by tests like
-                // `center_of_mass_on_non_solid_wire_returns_origin`
-                // (`tests/harness_occt_kernel/mass_properties.rs`) and
-                // `sweep_guided_orientation_differs_from_plain_sweep`
-                // (`tests/harness_occt_measurement/sweep_guided_integration.rs`).
-                let shape = self.store.get(*id)?;
-                let pt = if self.store.repr_of(*id)? == BRepKind::Face {
-                    ffi::ffi::query_face_centroid(shape)
-                        .map_err(|e| QueryError::QueryFailed(e.to_string()))?
-                } else {
-                    ffi::ffi::query_centroid(shape)
-                        .map_err(|e| QueryError::QueryFailed(e.to_string()))?
-                };
-                // Return centroid as a JSON string since Value has no tuple variant
-                Ok(Value::String(centroid_json(pt)))
-            }
-            GeometryQuery::BoundingBox(id) => {
-                let shape = self.store.get(*id)?;
-                let bb = ffi::ffi::query_bbox(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::String(format!(
-                    "{{\"xmin\":{},\"ymin\":{},\"zmin\":{},\"xmax\":{},\"ymax\":{},\"zmax\":{}}}",
-                    bb.xmin, bb.ymin, bb.zmin, bb.xmax, bb.ymax, bb.zmax
-                )))
-            }
-            GeometryQuery::Distance { from, to } => {
-                let s1 = self.store.get(*from)?;
-                let s2 = self.store.get(*to)?;
-                let dist = ffi::ffi::query_distance(s1, s2)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Real(dist))
-            }
-            GeometryQuery::MomentOfInertia { handle, axis } => {
-                let shape = self.store.get(*handle)?;
-                let moi = ffi::ffi::query_moment_of_inertia(shape, axis[0], axis[1], axis[2])
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Real(moi))
-            }
-            // For uniform-density solids, the center of mass equals the geometric centroid.
-            // density is intentionally ignored here (see GeometryQuery::CenterOfMass doc).
-            GeometryQuery::CenterOfMass { handle, density: _ } => {
-                let shape = self.store.get(*handle)?;
-                let pt = ffi::ffi::query_centroid(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::String(centroid_json(pt)))
-            }
-            GeometryQuery::InertiaTensor { handle, density } => {
-                let shape = self.store.get(*handle)?;
-                let t = ffi::ffi::query_inertia_tensor(shape, *density)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::List(vec![
-                    Value::List(vec![
-                        Value::Real(t.m11),
-                        Value::Real(t.m12),
-                        Value::Real(t.m13),
-                    ]),
-                    Value::List(vec![
-                        Value::Real(t.m21),
-                        Value::Real(t.m22),
-                        Value::Real(t.m23),
-                    ]),
-                    Value::List(vec![
-                        Value::Real(t.m31),
-                        Value::Real(t.m32),
-                        Value::Real(t.m33),
-                    ]),
-                ]))
-            }
-            GeometryQuery::AdjacentFaces { shape, face_index } => {
-                let s = self.store.get(*shape)?;
-                let idx_u32: u32 = (*face_index).try_into().map_err(|_| {
-                    QueryError::QueryFailed(format!(
-                        "adjacent_faces: face_index {} exceeds u32::MAX",
-                        face_index
-                    ))
-                })?;
-                let neighbors = ffi::ffi::adjacent_faces(s, idx_u32)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::List(
-                    neighbors
-                        .into_iter()
-                        .map(|i| Value::Int(i as i64))
-                        .collect(),
-                ))
-            }
-            GeometryQuery::SharedEdges {
-                shape,
-                face_a,
-                face_b,
-            } => {
-                let s = self.store.get(*shape)?;
-                let a_u32: u32 = (*face_a).try_into().map_err(|_| {
-                    QueryError::QueryFailed(format!(
-                        "shared_edges: face_a {} exceeds u32::MAX",
-                        face_a
-                    ))
-                })?;
-                let b_u32: u32 = (*face_b).try_into().map_err(|_| {
-                    QueryError::QueryFailed(format!(
-                        "shared_edges: face_b {} exceeds u32::MAX",
-                        face_b
-                    ))
-                })?;
-                let edges = ffi::ffi::shared_edges(s, a_u32, b_u32)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::List(
-                    edges.into_iter().map(|i| Value::Int(i as i64)).collect(),
-                ))
-            }
-            GeometryQuery::IsWatertight(id) => {
-                let shape = self.store.get(*id)?;
-                let v = ffi::ffi::is_watertight(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Bool(v))
-            }
-            GeometryQuery::IsManifold(id) => {
-                let shape = self.store.get(*id)?;
-                let v = ffi::ffi::is_manifold(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Bool(v))
-            }
-            GeometryQuery::IsOrientable(id) => {
-                let shape = self.store.get(*id)?;
-                let v = ffi::ffi::is_orientable(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Bool(v))
-            }
-            GeometryQuery::IsClosed(id) => {
-                let shape = self.store.get(*id)?;
-                let v = ffi::ffi::is_closed(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Bool(v))
-            }
-            GeometryQuery::IsConnected(id) => {
-                let shape = self.store.get(*id)?;
-                let v = ffi::ffi::is_connected(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Bool(v))
-            }
-            GeometryQuery::IsBounded(id) => {
-                let shape = self.store.get(*id)?;
-                let v = ffi::ffi::is_bounded(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Bool(v))
-            }
-            GeometryQuery::EdgeLength(id) => {
-                let shape = self.store.get(*id)?;
-                let len = ffi::ffi::query_edge_length(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::Real(len))
-            }
-            GeometryQuery::EdgeTangent(id) => {
-                let shape = self.store.get(*id)?;
-                let t = ffi::ffi::query_edge_tangent(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                // Encode as the same JSON-string format as Centroid /
-                // FaceNormal so downstream filters share a single parse
-                // routine.
-                Ok(Value::String(format!(
-                    "{{\"x\":{},\"y\":{},\"z\":{}}}",
-                    t.x, t.y, t.z
-                )))
-            }
-            GeometryQuery::FaceNormal(id) => {
-                let [x, y, z] = self.face_outward_unit_normal(*id)?;
-                // Encode as the same JSON-string format as Centroid so
-                // downstream filters share a single parse routine.
-                Ok(Value::String(format!("{{\"x\":{x},\"y\":{y},\"z\":{z}}}")))
-            }
-            GeometryQuery::FaceSurfaceKind(id) => {
-                let shape = self.store.get(*id)?;
-                // FFI returns a canonical name string from OCCT's GeomAbs_*
-                // enumeration (`"Plane"` / `"Cylinder"` / …). Decoded
-                // downstream by `FaceSurfaceKind::try_from_str` in
-                // `selector_vocabulary_v2::faces_by_surface_kind`.
-                let name = ffi::ffi::face_surface_kind(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::String(name))
-            }
-            GeometryQuery::EdgeCurveKind(id) => {
-                let shape = self.store.get(*id)?;
-                // FFI returns a canonical name string from OCCT's GeomAbs_*
-                // enumeration (`"Line"` / `"Circle"` / …). Decoded
-                // downstream by `EdgeCurveKind::try_from_str` in
-                // `selector_vocabulary_v2::edges_by_curve_kind`.
-                let name = ffi::ffi::edge_curve_kind(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::String(name))
-            }
-            GeometryQuery::AncestorFacesOfEdge { shape, edge_index } => {
-                let s = self.store.get(*shape)?;
-                let idx_u32: u32 = (*edge_index).try_into().map_err(|_| {
-                    QueryError::QueryFailed(format!(
-                        "ancestor_faces_of_edge: edge_index {} exceeds u32::MAX",
-                        edge_index
-                    ))
-                })?;
-                let parents = ffi::ffi::ancestor_faces_of_edge(s, idx_u32)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::List(
-                    parents.into_iter().map(|i| Value::Int(i as i64)).collect(),
-                ))
-            }
-            GeometryQuery::OwnerBody(id) => {
-                // Look up the recorded parent populated inside
-                // `extract_edges` / `extract_faces`. Handles produced
-                // directly by `execute` (i.e. body handles) have no
-                // recorded parent and surface as QueryFailed.
-                let parent = self.store.parent_of(*id).ok_or_else(|| {
-                    QueryError::QueryFailed(format!(
-                        "owner_body: handle {id:?} has no recorded parent (was extract_edges / extract_faces called?)"
-                    ))
-                })?;
-                Ok(Value::Int(parent.0 as i64))
-            }
-            GeometryQuery::ClosestPointOnShape { handle, px, py, pz } => {
-                // Reuse the direct-method wrapper for InvalidHandle / QueryFailed
-                // surfacing, then re-encode the [f64; 3] as JSON-Point3 so the wire
-                // format matches Centroid / FaceNormal / EdgeTangent — the
-                // eval-side dispatcher reuses `parse_xyz_value` on this string.
-                let [x, y, z] = self.closest_point_on_shape(*handle, *px, *py, *pz)?;
-                Ok(Value::String(format!("{{\"x\":{x},\"y\":{y},\"z\":{z}}}")))
-            }
-            GeometryQuery::PointOnShape {
-                handle,
-                px,
-                py,
-                pz,
-                tolerance,
-            } => self
-                .point_on_shape(*handle, *px, *py, *pz, *tolerance)
-                .map(Value::Bool),
-            GeometryQuery::Contains {
-                handle,
-                px,
-                py,
-                pz,
-                tolerance,
-            } => self
-                .contains(*handle, *px, *py, *pz, *tolerance)
-                .map(Value::Bool),
-            GeometryQuery::GeoEquiv {
-                left,
-                right,
-                tolerance,
-            } => self.geo_equiv(*left, *right, *tolerance).map(Value::Bool),
-            GeometryQuery::SurfaceAngle { face_a, face_b } => {
-                self.surface_angle(*face_a, *face_b).map(Value::Real)
-            }
-            GeometryQuery::FaceNormalAt { handle, px, py, pz } => {
-                let [x, y, z] = self.surface_normal_at_point(*handle, *px, *py, *pz)?;
-                Ok(Value::String(format!("{{\"x\":{x},\"y\":{y},\"z\":{z}}}")))
-            }
-            // KGQ-μ: curve curvature at a world point — implementation added by step-4.
-            GeometryQuery::CurveCurvatureAt { handle, px, py, pz } => {
-                self.curve_curvature_at(*handle, *px, *py, *pz).map(Value::Real)
-            }
-            // KGQ-μ: surface principal curvatures at (u,v) — returns nested
-            // Value::List [[kappa_max, 0.0], [0.0, kappa_min]] (InertiaTensor wire format).
-            GeometryQuery::SurfaceCurvatureAt { handle, u, v } => {
-                let c = self.curvature_at(*handle, *u, *v)?;
-                // Diagonal principal-curvature matrix: trace/2 = mean H, det = Gaussian K.
-                // Encoding: outer List of rows, each row a List of Values.
-                let row0 = Value::List(vec![Value::Real(c.kappa_max), Value::Real(0.0)]);
-                let row1 = Value::List(vec![Value::Real(0.0), Value::Real(c.kappa_min)]);
-                Ok(Value::List(vec![row0, row1]))
-            }
-            // ζ / C4: PROMOTE measure_mesh_deviation into a repr-gated query.
-            // Composes the two existing primitives without touching ffi.rs:
-            //   1. tessellate `actual` at the variant's deflection tolerance
-            //   2. measure_mesh_deviation(nominal, &actual_mesh)
-            // Both methods are &self; the composition is clean and promotion-only.
-            GeometryQuery::MaxDeviation {
-                actual,
-                nominal,
-                tolerance,
-            } => {
-                let actual_mesh = self
-                    .tessellate(*actual, *tolerance)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                let dev = self.measure_mesh_deviation(*nominal, &actual_mesh)?;
-                Ok(Value::Real(dev))
-            }
-            // ε: analytic-datum projection. ShapeStore::get → ffi → compose the
-            // projected datum Value per the GeomAbs `kind` byte. Edge +
-            // tolerance dispatch land in steps 4 and 10.
-            GeometryQuery::FaceAnalyticDatum(id) => {
-                let shape = self.store.get(*id)?;
-                let d = ffi::ffi::face_analytic_datum(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                analytic_surface_datum_to_value(&d)
-            }
-            GeometryQuery::EdgeAnalyticDatum(id) => {
-                let shape = self.store.get(*id)?;
-                let d = ffi::ffi::edge_analytic_datum(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                analytic_curve_datum_to_value(&d)
-            }
-            GeometryQuery::ShapeLocalTolerance(id) => {
-                let shape = self.store.get(*id)?;
-                let tol = ffi::ffi::shape_local_tolerance(shape)
-                    .map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-                Ok(Value::length(tol))
-            }
-        }
-    }
-
-    /// Outward unit normal at the centroid of `face` as a typed `[f64; 3]`.
-    ///
-    /// Single source of truth shared by the `GeometryQuery::FaceNormal`
-    /// production arm and the `face_outward_unit_normal_for_test` shim, so
-    /// the equivalence is structural rather than enforced by a cross-check
-    /// test.
-    ///
-    /// # Errors
-    ///
-    /// - `QueryError::InvalidHandle` — if the handle is unknown.
-    /// - `QueryError::QueryFailed` — if the shape is not a face, has no
-    ///   underlying surface, or yields a degenerate normal.
-    fn face_outward_unit_normal(&self, id: GeometryHandleId) -> Result<[f64; 3], QueryError> {
-        let s = self.store.get(id)?;
-        let p =
-            ffi::ffi::query_face_normal(s).map_err(|e| QueryError::QueryFailed(e.to_string()))?;
-        Ok([p.x, p.y, p.z])
+        query::query(&self.store, query)
     }
 
     /// Store the `body_index`-th solid of a STEP `product` as a Solid handle.
@@ -3297,20 +1393,21 @@ impl OcctKernel {
     }
 
     pub fn tessellate(&self, handle: GeometryHandleId, tolerance: f64) -> Result<Mesh, TessError> {
+        query::tessellate(&self.store, handle, tolerance)
+    }
+
+    /// [`GeometryKernel::tessellate_with_topology`](reify_ir::GeometryKernel::tessellate_with_topology)
+    /// for this kernel: OCCT reads the triangulations and edge polygons,
+    /// `topological_weld` joins them.
+    pub fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<reify_ir::TessellatedBody, GeometryError> {
         let shape = self.store.get(handle)?;
-
-        let result = ffi::ffi::tessellate_shape(shape, tolerance)
-            .map_err(|e| TessError::TessellationFailed(e.to_string()))?;
-
-        Ok(Mesh {
-            vertices: result.vertices,
-            indices: result.indices,
-            normals: if result.normals.is_empty() {
-                None
-            } else {
-                Some(result.normals)
-            },
-        })
+        let raw = ffi::ffi::tessellate_shape_with_topology(shape, tolerance)
+            .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
+        topological_weld::tessellated_body(raw)
     }
 
     /// Sampled max facet-chord deviation (SI metres) of `mesh` from the exact
@@ -3331,105 +1428,8 @@ impl OcctKernel {
         handle: GeometryHandleId,
         mesh: &Mesh,
     ) -> Result<f64, QueryError> {
-        let shape = self.store.get(handle)?;
-
-        let tess_result = ffi::ffi::TessResult {
-            vertices: mesh.vertices.clone(),
-            indices: mesh.indices.clone(),
-            normals: Vec::new(), // normals unused by the metric
-        };
-
-        ffi::ffi::measure_mesh_deviation(shape, &tess_result)
-            .map_err(|e| QueryError::QueryFailed(e.to_string()))
+        query::measure_mesh_deviation(&self.store, handle, mesh)
     }
-}
-
-/// Compose the projected datum [`Value`] from an `AnalyticSurfaceDatum` FFI
-/// record (geometric-relations ε `FaceAnalyticDatum` dispatch).
-///
-/// The `kind` byte — set in `occt_wrapper.cpp::face_analytic_datum` — selects
-/// the Value variant: `0` Plane → [`Value::Plane`], `1` Cylinder / `2` Cone →
-/// [`Value::Axis`], `3` Sphere → centre [`Value::Point`]. Origin components are
-/// SI-metre lengths ([`Value::length`]); the direction / normal is a
-/// dimensionless unit [`Value::Direction`]. The two encodings MUST agree — see
-/// the kind-byte table in the C++ source.
-#[cfg(has_occt)]
-fn analytic_surface_datum_to_value(
-    d: &ffi::ffi::AnalyticSurfaceDatum,
-) -> Result<Value, QueryError> {
-    let origin = Value::Point(vec![
-        Value::length(d.origin.x),
-        Value::length(d.origin.y),
-        Value::length(d.origin.z),
-    ]);
-    // Minted only inside the Plane/Axis arms: the Sphere arm's direction is zero.
-    let direction = || analytic_direction(&d.direction, d.kind, "face_analytic_datum");
-    match d.kind {
-        0 => Ok(Value::Plane {
-            origin: Box::new(origin),
-            normal: Box::new(direction()?),
-        }),
-        1 | 2 => Ok(Value::Axis {
-            origin: Box::new(origin),
-            direction: Box::new(direction()?),
-        }),
-        3 => Ok(origin),
-        other => Err(QueryError::QueryFailed(format!(
-            "face_analytic_datum: unknown surface-datum kind byte {other}"
-        ))),
-    }
-}
-
-/// Compose the projected datum [`Value`] from an `AnalyticCurveDatum` FFI
-/// record (geometric-relations ε `EdgeAnalyticDatum` dispatch).
-///
-/// All three analytic curve kinds — `0` Line, `1` Circle, `2` Ellipse (set in
-/// `occt_wrapper.cpp::edge_analytic_datum`) — project to a [`Value::Axis`]: the
-/// infinite line for a line, the centre + circle/ellipse axis for an arc.
-/// Origin components are SI-metre lengths; the direction is a dimensionless
-/// unit [`Value::Direction`]. Radius / major+minor ride in the FFI scalars and
-/// are not part of the projected Axis.
-#[cfg(has_occt)]
-fn analytic_curve_datum_to_value(
-    d: &ffi::ffi::AnalyticCurveDatum,
-) -> Result<Value, QueryError> {
-    let origin = Value::Point(vec![
-        Value::length(d.origin.x),
-        Value::length(d.origin.y),
-        Value::length(d.origin.z),
-    ]);
-    match d.kind {
-        // Line (0) / Circle (1) / Ellipse (2) all project to an Axis datum.
-        0..=2 => Ok(Value::Axis {
-            origin: Box::new(origin),
-            direction: Box::new(analytic_direction(
-                &d.direction,
-                d.kind,
-                "edge_analytic_datum",
-            )?),
-        }),
-        other => Err(QueryError::QueryFailed(format!(
-            "edge_analytic_datum: unknown curve-datum kind byte {other}"
-        ))),
-    }
-}
-
-/// The unit [`Value::Direction`] of an analytic datum record returned by the
-/// FFI `query`, or `QueryFailed` naming `query` and the `kind` byte when the
-/// direction is degenerate. Call it only for a kind that carries a direction.
-#[cfg(has_occt)]
-fn analytic_direction(
-    direction: &ffi::ffi::Point3,
-    kind: u8,
-    query: &str,
-) -> Result<Value, QueryError> {
-    UnitVec3::from_vector([direction.x, direction.y, direction.z])
-        .map(Value::Direction)
-        .map_err(|fault| {
-            QueryError::QueryFailed(format!(
-                "{query}: kind {kind} datum has no unit direction: {fault}"
-            ))
-        })
 }
 
 /// Stateless across warm starts: there is no state to capture or restore.
@@ -3460,19 +1460,6 @@ impl WarmStartable for OcctKernel {
 /// real isolation comes from the cfg gate above.
 #[cfg(all(has_occt, feature = "test-fixtures"))]
 impl OcctKernel {
-    /// Store a fixture shape under a stated kind. A `Fixed` policy always names
-    /// its kind, so the insert cannot fail.
-    fn insert_fixture(
-        &mut self,
-        shape: cxx::UniquePtr<ffi::ffi::OcctShape>,
-        kind: BRepKind,
-    ) -> GeometryHandleId {
-        self.store
-            .insert(shape, ReprPolicy::Fixed(kind))
-            .expect("a Fixed policy names its kind")
-            .id
-    }
-
     /// Run the FULL production STEP export — same mutex, same
     /// `wrap_occt_call("export_step")` label, same INV-AD-4 plane-angle
     /// refusal guard — with exactly one fault injected into the transferred
@@ -3497,9 +1484,7 @@ impl OcctKernel {
         schema: &str,
         fault: StepGuardFault,
     ) -> Result<StepGuardProbeResult, ExportError> {
-        let shape = self.store.get(handle)?;
-        ffi::ffi::export_step_with_injected_fault_for_test(shape, schema, fault)
-            .map_err(|e| ExportError::FormatError(e.to_string()))
+        fixtures::export_step_with_injected_fault(&self.store, handle, schema, fault)
     }
 
     /// The same injected export, REPORTING the guard's finding in
@@ -3535,9 +1520,7 @@ impl OcctKernel {
         schema: &str,
         fault: StepGuardFault,
     ) -> Result<StepGuardProbeResult, ExportError> {
-        let shape = self.store.get(handle)?;
-        ffi::ffi::step_guard_probe_for_test(shape, schema, fault)
-            .map_err(|e| ExportError::FormatError(e.to_string()))
+        fixtures::step_guard_probe(&self.store, handle, schema, fault)
     }
 
     /// Outward unit normal at the centroid of `face` as a typed `[f64; 3]`.
@@ -3560,7 +1543,7 @@ impl OcctKernel {
         &self,
         face: GeometryHandleId,
     ) -> Result<[f64; 3], QueryError> {
-        self.face_outward_unit_normal(face)
+        query::face_outward_unit_normal(&self.store, face)
     }
 
     /// Create a circle face at the given z-height via the OCCT FFI and store
@@ -3570,16 +1553,12 @@ impl OcctKernel {
     /// going through the production `GeometryOp` API, which has no standalone
     /// face constructor.
     pub fn store_circle_face_for_test(&mut self, radius: f64, z: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_circle_face(radius, z)
-            .expect("make_circle_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::circle_face(&mut self.store, radius, z)
     }
 
     /// Create a circle wire of `radius` at height `z` and store it as a `BRepKind::Wire`.
     pub fn store_circle_wire_for_test(&mut self, radius: f64, z: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_circle_wire(radius, z)
-            .expect("make_circle_wire should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Wire)
+        fixtures::circle_wire(&mut self.store, radius, z)
     }
 
     /// Create an open cylindrical lateral face and store it as a `BRepKind::Face`.
@@ -3588,24 +1567,19 @@ impl OcctKernel {
         radius: f64,
         height: f64,
     ) -> GeometryHandleId {
-        let shape = ffi::ffi::make_cylindrical_face(radius, height)
-            .expect("make_cylindrical_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::cylindrical_face(&mut self.store, radius, height)
     }
 
     /// Store the EMPTY `TopoDS_Compound` fixture as a `BRepKind::Compound`.
     pub fn store_empty_compound_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_empty_compound_for_test()
-            .expect("make_empty_compound_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Compound)
+        fixtures::empty_compound(&mut self.store)
     }
 
     /// Store a non-null `OcctShape` wrapping null topology; `ShapeStore::get` refuses it on
     /// every read, whatever its kind. Stamped `BRepKind::Solid`, the kind its tests
     /// always stored it as.
     pub fn store_null_topology_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_null_shape_for_test();
-        self.insert_fixture(shape, BRepKind::Solid)
+        fixtures::null_topology(&mut self.store)
     }
 
     /// Create a `width × height` rectangular face centered at the origin in
@@ -3618,9 +1592,7 @@ impl OcctKernel {
     /// constructor — see `crates/reify-kernel-occt/src/lib.rs` `store_*_for_test`
     /// section docstring for the rationale.
     pub fn store_rect_face_for_test(&mut self, width: f64, height: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_rect_face(width, height, 0.0, 0.0, 0.0)
-            .expect("make_rect_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::rect_face(&mut self.store, width, height)
     }
 
     /// Create a `width × height` rectangular face in the XZ plane centered
@@ -3642,13 +1614,7 @@ impl OcctKernel {
         cy: f64,
         cz: f64,
     ) -> GeometryHandleId {
-        let face = ffi::ffi::make_rect_face(width, height, 0.0, 0.0, 0.0)
-            .expect("make_rect_face should succeed in test fixture");
-        let rotated = ffi::ffi::rotate_shape(&face, 1.0, 0.0, 0.0, std::f64::consts::FRAC_PI_2)
-            .expect("rotate_shape should succeed in test fixture");
-        let translated = ffi::ffi::translate_shape(&rotated, cx, cy, cz)
-            .expect("translate_shape should succeed in test fixture");
-        self.insert_fixture(translated, BRepKind::Face)
+        fixtures::rect_face_at(&mut self.store, width, height, cx, cy, cz)
     }
 
     /// Create a triangular face in the plane Y=cy with vertices
@@ -3670,9 +1636,7 @@ impl OcctKernel {
         z3: f64,
         cy: f64,
     ) -> GeometryHandleId {
-        let shape = ffi::ffi::make_triangle_face(x1, z1, x2, z2, x3, z3, cy)
-            .expect("make_triangle_face should succeed in test fixture");
-        self.insert_fixture(shape, BRepKind::Face)
+        fixtures::triangle_face_at(&mut self.store, x1, z1, x2, z2, x3, z3, cy)
     }
 
     /// Build a non-manifold compound (3 faces sharing 1 edge) and store it.
@@ -3681,9 +1645,7 @@ impl OcctKernel {
     /// `conformance_integration` tests to verify that `IsManifold` returns `false`
     /// when an edge has 3+ incident faces.
     pub fn store_nonmanifold_compound_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_nonmanifold_compound_for_test()
-            .expect("make_nonmanifold_compound_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Compound)
+        fixtures::nonmanifold_compound(&mut self.store)
     }
 
     /// Build a malformed solid (10×10×10 mm box missing one face) and store it.
@@ -3692,9 +1654,7 @@ impl OcctKernel {
     /// `false`, exercising the analyzer branch of `is_watertight` (as opposed to
     /// the shape-type guard branch). Used by `conformance_integration` tests.
     pub fn store_malformed_solid_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_malformed_solid_for_test()
-            .expect("make_malformed_solid_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Solid)
+        fixtures::malformed_solid(&mut self.store)
     }
 
     /// Build a non-orientable shell (2 faces using a shared edge with the same
@@ -3704,9 +1664,7 @@ impl OcctKernel {
     /// found) for this shell, so `is_orientable` returns `false`. Used by
     /// `conformance_integration` tests.
     pub fn store_nonorientable_shell_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_nonorientable_shell_for_test()
-            .expect("make_nonorientable_shell_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Shell)
+        fixtures::nonorientable_shell(&mut self.store)
     }
 
     /// Extract the closed shell of a 10×10×10 mm box and store it.
@@ -3716,9 +1674,7 @@ impl OcctKernel {
     /// `is_orientable`). Used by `conformance_integration` tests to exercise
     /// the `TopAbs_SHELL` guard arm in `is_watertight`.
     pub fn store_closed_shell_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_closed_shell_for_test()
-            .expect("make_closed_shell_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Shell)
+        fixtures::closed_shell(&mut self.store)
     }
 
     /// Build a closed, non-manifold shell and store it.
@@ -3736,9 +1692,7 @@ impl OcctKernel {
     /// Manifold). The C++ fixture validates the closed-non-manifold topology via
     /// a defensive structural self-check.
     pub fn store_closed_nonmanifold_shell_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_closed_nonmanifold_shell_for_test()
-            .expect("make_closed_nonmanifold_shell_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Shell)
+        fixtures::closed_nonmanifold_shell(&mut self.store)
     }
 
     /// Build a single straight edge along the X axis and store it.
@@ -3747,8 +1701,7 @@ impl OcctKernel {
     /// `conformance_integration` tests to exercise the `TopAbs_EDGE`
     /// short-circuit path in `is_watertight`.
     pub fn store_edge_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_edge_for_test().expect("make_edge_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Edge)
+        fixtures::edge(&mut self.store)
     }
 
     /// Build a single vertex at the origin and store it.
@@ -3757,8 +1710,7 @@ impl OcctKernel {
     /// `conformance_integration` tests to exercise the `TopAbs_VERTEX`
     /// short-circuit path in `is_watertight`.
     pub fn store_vertex_for_test(&mut self) -> GeometryHandleId {
-        let shape = ffi::ffi::make_vertex_for_test().expect("make_vertex_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Vertex)
+        fixtures::vertex(&mut self.store)
     }
 
     /// Build a single vertex at `(x, y, z)` and store it.
@@ -3768,9 +1720,7 @@ impl OcctKernel {
     /// verification in `tests/vertex_point_integration.rs`).
     // G-allow: task #3535 (done) vertex_point FFI test fixture; permanent integration-test support only (no production consumer intended)
     pub fn store_vertex_at_for_test(&mut self, x: f64, y: f64, z: f64) -> GeometryHandleId {
-        let shape = ffi::ffi::make_vertex_at_for_test(x, y, z)
-            .expect("make_vertex_at_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Vertex)
+        fixtures::vertex_at(&mut self.store, x, y, z)
     }
 
     /// Build a CompSolid containing one 10×10×10 mm box solid and store it.
@@ -3779,9 +1729,7 @@ impl OcctKernel {
     /// passes the shape-type guard in `is_watertight` and reaches
     /// `BRepCheck_Analyzer::IsValid()`. Used by `conformance_integration` tests.
     pub fn store_compsolid_for_test(&mut self) -> GeometryHandleId {
-        let shape =
-            ffi::ffi::make_compsolid_for_test().expect("make_compsolid_for_test should succeed");
-        self.insert_fixture(shape, BRepKind::Compound)
+        fixtures::compsolid(&mut self.store)
     }
 
     /// Apply a rotation+translation placement to `src_handle`'s shape using
@@ -3808,16 +1756,17 @@ impl OcctKernel {
         dy: f64,
         dz: f64,
     ) -> GeometryHandleId {
-        let src = self
-            .store
-            .get(src_handle)
-            .expect("store_placed_for_test: src_handle must be valid");
-        let placed =
-            ffi::ffi::apply_test_placement_for_test(src, ax, ay, az, angle_rad, dx, dy, dz)
-                .expect("apply_test_placement_for_test should succeed");
-        self.store.insert(placed, ReprPolicy::Inherit(src_handle))
-            .expect("store_placed_for_test: src_handle's repr is recorded with its shape")
-            .id
+        fixtures::placed(
+            &mut self.store,
+            src_handle,
+            ax,
+            ay,
+            az,
+            angle_rad,
+            dx,
+            dy,
+            dz,
+        )
     }
 
     /// Build a half-space via the OCCT FFI and store it in the kernel, returning
@@ -3838,9 +1787,7 @@ impl OcctKernel {
         ny: f64,
         nz: f64,
     ) -> Result<GeometryHandleId, GeometryError> {
-        let shape = ffi::ffi::make_half_space(px, py, pz, nx, ny, nz)
-            .map_err(|e| GeometryError::OperationFailed(e.to_string()))?;
-        Ok(self.store.insert(shape, ReprPolicy::Fixed(BRepKind::Solid))?.id)
+        fixtures::half_space(&mut self.store, px, py, pz, nx, ny, nz)
     }
 }
 
@@ -4001,137 +1948,6 @@ mod tests {
         }
     }
 
-    // --- validate_pipe_start_tangent helper unit tests ---
-
-    #[test]
-    fn validate_pipe_start_tangent_rejects_non_finite_components() {
-        // Calls the pure helper directly with NaN / Infinity inputs and
-        // asserts each non-finite component produces a "non-finite" error.
-        let non_finite_cases = [
-            ffi::ffi::Point3 {
-                x: f64::NAN,
-                y: 0.0,
-                z: 1.0,
-            },
-            ffi::ffi::Point3 {
-                x: 0.0,
-                y: f64::INFINITY,
-                z: 1.0,
-            },
-            ffi::ffi::Point3 {
-                x: 0.0,
-                y: 0.0,
-                z: f64::NEG_INFINITY,
-            },
-        ];
-        for t in non_finite_cases {
-            let coords = (t.x, t.y, t.z);
-            let result = super::validate_pipe_start_tangent(t);
-            match result {
-                Err(GeometryError::OperationFailed(msg)) => {
-                    assert!(
-                        msg.contains("non-finite"),
-                        "expected error containing 'non-finite' for {coords:?}, got: {msg}"
-                    );
-                }
-                Ok(()) => panic!("expected Err for non-finite tangent ({coords:?}), got Ok"),
-                Err(other) => panic!(
-                    "expected OperationFailed for non-finite tangent ({coords:?}), got {:?}",
-                    other
-                ),
-            }
-        }
-    }
-
-    #[test]
-    fn validate_pipe_start_tangent_accepts_finite_non_z_tangents() {
-        // Once the +Z-only restriction is lifted, the narrowed guard accepts
-        // ANY finite tangent (the vector still feeds gp_Dir, so only the
-        // finite/NaN check remains). Exercises +X, +Y, -Z, and a normalized
-        // diagonal — all finite unit vectors — asserting each returns Ok(()).
-        // Fails against the pre-task +Z guard, which rejects every non-+Z case.
-        let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
-        let cases = [
-            (
-                "+X",
-                ffi::ffi::Point3 {
-                    x: 1.0,
-                    y: 0.0,
-                    z: 0.0,
-                },
-            ),
-            (
-                "+Y",
-                ffi::ffi::Point3 {
-                    x: 0.0,
-                    y: 1.0,
-                    z: 0.0,
-                },
-            ),
-            (
-                "-Z",
-                ffi::ffi::Point3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: -1.0,
-                },
-            ),
-            (
-                "normalized diagonal",
-                ffi::ffi::Point3 {
-                    x: inv_sqrt3,
-                    y: inv_sqrt3,
-                    z: inv_sqrt3,
-                },
-            ),
-        ];
-        for (label, t) in cases {
-            let coords = (t.x, t.y, t.z);
-            let result = super::validate_pipe_start_tangent(t);
-            assert!(
-                result.is_ok(),
-                "expected Ok(()) for finite {label} tangent {coords:?}, got {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_pipe_start_tangent_rejects_nan_magnitude() {
-        // Exercises the non-finite guard with NaN inputs: any NaN component is
-        // caught by the is_finite() check and should produce a "non-finite" error.
-        // Covers the NaN-in-y case ({0, NaN, 0}) which is absent from
-        // validate_pipe_start_tangent_rejects_non_finite_components.
-        let nan_cases = [
-            ffi::ffi::Point3 {
-                x: f64::NAN,
-                y: 0.0,
-                z: 1.0,
-            },
-            ffi::ffi::Point3 {
-                x: 0.0,
-                y: f64::NAN,
-                z: 0.0,
-            },
-        ];
-        for t in nan_cases {
-            let coords = (t.x, t.y, t.z);
-            let result = super::validate_pipe_start_tangent(t);
-            match result {
-                Err(GeometryError::OperationFailed(msg)) => {
-                    assert!(
-                        msg.contains("non-finite"),
-                        "expected error containing 'non-finite' for NaN tangent {coords:?}, got: {msg}"
-                    );
-                }
-                Ok(()) => panic!("expected Err for NaN tangent ({coords:?}), got Ok"),
-                Err(other) => panic!(
-                    "expected OperationFailed for NaN tangent ({coords:?}), got {:?}",
-                    other
-                ),
-            }
-        }
-    }
-
     // --- make_line_wire degeneracy threshold tests (task-383 S2) ---
 
     #[test]
@@ -4175,100 +1991,6 @@ mod tests {
                 "above-floor case should be Ok or OperationFailed, got {:?}",
                 other
             ),
-        }
-    }
-
-    // ── C4 kernel LENGTH tripwire (task #5751) ───────────────────────────────
-    //
-    // Boundary rows 13/14 of `docs/prds/v0_6/units-length-gate-completion.md`
-    // through the real OCCT path. The tripwire is a DETECTOR, never a gate.
-    //
-    // Every kernel here is built with `OcctKernel::new()` on the TEST THREAD
-    // rather than through `OcctKernelHandle`, whose worker thread would not
-    // see the thread-local arm.
-
-    /// The §2/D3 probe case, made attributable.
-    ///
-    /// `fillet(box(10mm,10mm,10mm), 1)` today produces a span-less
-    /// `OCCT make_fillet_with_history: unexpected: BRepFilletAPI_MakeFillet
-    /// failed`. Calling `extract_length_f64` directly means no OCCT execution
-    /// happens at all, so the assertion cannot be perturbed by a downstream
-    /// `BRepFilletAPI_MakeFillet` failure.
-    #[test]
-    fn occt_extract_length_f64_bare_value_names_op_kind_and_field() {
-        reify_test_support::prime_tracing_callsite_cache();
-
-        let op = GeometryOp::Fillet {
-            target: GeometryHandleId(1),
-            edges: vec![],
-            radius: Value::Real(1.0),
-        };
-        let (subscriber, capture) = reify_test_support::warn_capturing_subscriber();
-        let got = tracing::subscriber::with_default(subscriber, || {
-            extract_length_f64(&Value::Real(1.0), &op, "radius")
-        });
-
-        capture.assert_count(1);
-        let msg = &capture.messages()[0];
-        assert!(msg.contains("Fillet"), "{msg}");
-        assert!(msg.contains("radius"), "{msg}");
-        capture.assert_any_event_field_contains("op_kind", "Fillet");
-        capture.assert_any_event_field_contains("field", "radius");
-
-        // Detector, not gate: the extraction still succeeds with the same
-        // payload `extract_f64` would have produced.
-        assert_eq!(got.expect("a bare Real still extracts"), 1.0);
-    }
-
-    /// **C4 accept/reject parity (step-9A).**
-    ///
-    /// For every `Value` shape, `extract_length_f64` and `extract_f64` agree on
-    /// the accept/reject DISPOSITION, and where both accept, on the `f64`
-    /// payload bit-for-bit.
-    ///
-    /// Error STRINGS are deliberately excluded from the parity claim: C4 itself
-    /// requires the length-field error to change from the bare
-    /// `"expected numeric value"` to one naming op kind and field. An error
-    /// message is not accept/reject behaviour — the same inputs are still
-    /// `Err`, only the string improves — so this asserts the upgrade instead.
-    #[test]
-    fn occt_length_tripwire_never_changes_accept_reject() {
-        let op = GeometryOp::Fillet {
-            target: GeometryHandleId(1),
-            edges: vec![],
-            radius: Value::Real(2.0),
-        };
-        let cases = vec![
-            Value::Int(2),
-            Value::Real(2.0),
-            Value::length(2.0),
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: reify_core::DimensionVector::MASS,
-            },
-            Value::String("x".into()),
-            Value::Undef,
-        ];
-        for v in cases {
-            let gated = extract_length_f64(&v, &op, "radius");
-            let plain = extract_f64(&v);
-            assert_eq!(
-                gated.is_ok(),
-                plain.is_ok(),
-                "disposition diverged for {v:?}"
-            );
-            match (gated, plain) {
-                (Ok(a), Ok(b)) => assert_eq!(a.to_bits(), b.to_bits(), "payload diverged for {v:?}"),
-                (Err(GeometryError::OperationFailed(s)), Err(_)) => {
-                    assert!(s.contains("Fillet"), "{v:?}: {s}");
-                    assert!(s.contains("radius"), "{v:?}: {s}");
-                    assert!(
-                        !s.contains("expected numeric value"),
-                        "{v:?}: still the bare legacy string: {s}"
-                    );
-                }
-                (g, p) => panic!("unexpected pairing for {v:?}: {g:?} vs {p:?}"),
-            }
         }
     }
 }

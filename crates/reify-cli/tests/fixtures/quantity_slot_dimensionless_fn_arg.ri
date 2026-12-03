@@ -1,0 +1,12 @@
+// A dimensionless vector at a dimensioned quantity slot of a fn param.
+// `reify check` rejects it by overload resolution.
+
+module quantity_slot_dimensionless_fn_arg
+
+fn f(v: Vector3<Length>) -> Length {
+    magnitude(v)
+}
+
+structure def Root {
+    let r = f(vec3(0, 1, 0))
+}

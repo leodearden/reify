@@ -5339,6 +5339,54 @@ pub enum DiagnosticCode {
     ///
     /// Severity: Error.
     GeometryListFoldMixedArgs,
+    /// Origin: `crates/reify-compiler/src/geometry_operand.rs` (task #5425,
+    /// PRD `docs/prds/v0_6/uniform-member-access.md` §5 C2), rendered for
+    /// both geometry-position consumers: boolean operands
+    /// (`geometry_boolean.rs`) and the geometry slots of every other geometry
+    /// op (`geometry.rs`).
+    ///
+    /// Emitted at COMPILE time when an operand in a geometry position is
+    /// statically NOT `Geometry`. When the operand is a structure instance the
+    /// diagnostic's `candidates` list that structure's Geometry-typed members.
+    ///
+    /// Canonical message: `"<op>() argument <n> must be a geometry
+    /// expression, found <Type>"`; a role-labelled slot names its role,
+    /// `"<op>() <role> (argument <n>) must be a geometry expression, found
+    /// <Type>"`. An operand whose type is not statically known is
+    /// `GeometryOperandUntyped` instead.
+    ///
+    /// Severity: Error.
+    GeometryOperandNotGeometry,
+    /// Origin: `crates/reify-compiler/src/geometry_operand.rs` (task #5425,
+    /// PRD `docs/prds/v0_6/uniform-member-access.md` §5 C2), rendered for
+    /// both geometry-position consumers, like `GeometryOperandNotGeometry`.
+    ///
+    /// Emitted at COMPILE time when an operand in a geometry position has no
+    /// static type verdict (an unknown callee, a trait-typed value, a path the
+    /// member resolver cannot type), did not lower as geometry, and no other
+    /// reporter said why. A poisoned operand never draws it: its poisoner
+    /// already reported the defect. Distinct from `GeometryOperandNotGeometry`: no type
+    /// was found, so none is named; a `Geometry`-typed operand never draws it.
+    ///
+    /// Canonical message: `"<op>() argument <n> must be a geometry
+    /// expression"`; a role-labelled slot names its role, as above.
+    ///
+    /// Severity: Error.
+    GeometryOperandUntyped,
+    /// Origin: `crates/reify-compiler/src/geometry_operand.rs` (task #5425,
+    /// PRD `docs/prds/v0_6/uniform-member-access.md` §5 C2).
+    ///
+    /// Emitted at COMPILE time when an operand in a geometry position IS
+    /// `Geometry`-typed but has no geometry-position lowering yet: a geometry
+    /// member reached through nested subs, a call to a user function returning
+    /// `Geometry`, or a `Geometry`-typed value with no realization behind it.
+    /// Distinct from `GeometryOperandNotGeometry`: the operand's type is right.
+    ///
+    /// Canonical message: `"<op>() argument <n>: <what> cannot be used in a
+    /// geometry position yet"`.
+    ///
+    /// Severity: Error.
+    GeometryOperandUnsupported,
     /// Origin: `crates/reify-compiler/src/module_dag.rs::ModuleDag::compile_module`
     /// (task #5516, PRD resolution-unification I2).
     ///

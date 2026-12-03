@@ -10,9 +10,10 @@
 //! (D-1 dependency row).
 
 use crate::caller_lookup::CallerLookups;
+use crate::kind::{Kind, UnexaminedScope};
 use crate::{
-    AuditContext, ChangedSymbol, EvidenceRef, Finding, GitCommit, JCodemunchCallFailed, Pattern,
-    Severity, TaskMetadata,
+    AuditContext, ChangedSymbol, EvidenceRef, Finding, GitCommit, JCodemunchCallFailed, Severity,
+    TaskMetadata,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -549,18 +550,18 @@ fn check_tests_assert_empty(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
         }
 
         if found_in_file {
-            findings.push(Finding {
-                pattern: Pattern::P5TestsAssertEmpty,
-                severity: Severity::Medium,
-                task_id: meta.task_id.clone(),
-                summary: format!(
+            findings.push(Finding::for_task(
+                Kind::P5TestsAssertEmpty,
+                Severity::Medium,
+                &meta.task_id,
+                format!(
                     "added test in {} carries a placeholder fn name AND empty-intent token \
                      AND asserts an empty/vacuous result — possible placeholder test masking \
                      a not-yet-implemented capability (task 4141 H1 three-signal gate)",
                     path
                 ),
-                evidence: vec![EvidenceRef::File { path: path.clone() }],
-            });
+            )
+            .with_evidence(EvidenceRef::File { path: path.clone() }));
         }
     }
     findings
@@ -632,18 +633,16 @@ fn check_gitignored(meta: &TaskMetadata, ignored: &[String]) -> Option<Finding> 
     if ignored.is_empty() {
         return None;
     }
-    Some(Finding {
-        pattern: Pattern::P5MetadataFilesGitignored,
-        severity: Severity::Medium,
-        task_id: meta.task_id.clone(),
-        summary:
-            "metadata.files contains gitignored entry — strip per \
-             project_steward_metadata_files_gitignore_falsepositive.md"
-                .to_string(),
-        evidence: vec![EvidenceRef::MetadataFiles {
-            entries: ignored.to_vec(),
-        }],
-    })
+    Some(Finding::for_task(
+        Kind::P5MetadataFilesGitignored,
+        Severity::Medium,
+        &meta.task_id,
+        "metadata.files contains gitignored entry — strip per \
+         project_steward_metadata_files_gitignore_falsepositive.md",
+    )
+    .with_evidence(EvidenceRef::MetadataFiles {
+        entries: ignored.to_vec(),
+    }))
 }
 
 /// Returns `true` when every `meta.files` entry is tracked on `MAIN_BASE`
@@ -1172,11 +1171,11 @@ fn pre_done_refusal(
         }
     };
 
-    Finding {
-        pattern: Pattern::P5PhantomDone,
+    Finding::for_task(
+        Kind::P5PhantomDone,
         severity,
-        task_id: meta.task_id.clone(),
-        summary: format!(
+        &meta.task_id,
+        format!(
             "{}pre-done gate: {} declared metadata.files entr{} neither tracked on main \
              nor covered by a task-referencing commit's own delta — refusing the \
              done-flip for task {}",
@@ -1185,8 +1184,8 @@ fn pre_done_refusal(
             if still_absent.len() == 1 { "y is" } else { "ies are" },
             meta.task_id
         ),
-        evidence,
-    }
+    )
+    .with_all_evidence(evidence)
 }
 
 /// How many task-referencing commits the pre-done landing scan will inspect.
@@ -1303,33 +1302,29 @@ fn check_one(
                 if let Some(commit) = prov.commit.as_deref()
                     && ancestry.is_ancestor_of_main(ctx, commit)
                 {
-                    return Some(Finding {
-                        pattern: Pattern::P5PhantomDone,
-                        severity: Severity::Low,
-                        task_id: meta.task_id.clone(),
-                        summary:
-                            "deliverable present (claimed commit is an ancestor of main); \
-                             no task_completed event in runs.db — stale/rebuilt provenance, \
-                             not phantom-done"
-                                .to_string(),
-                        // Cite both the missing-event RunsDb row and the
-                        // corroborating ancestor commit. Subject left empty
-                        // to avoid an extra `git log` round-trip; the sha
-                        // alone is the inspectable corroboration locator.
-                        evidence: vec![
-                            EvidenceRef::RunsDb {
-                                table: "events".to_string(),
-                                key: format!(
-                                    "task_id={} AND event_type=task_completed",
-                                    meta.task_id
-                                ),
-                            },
-                            EvidenceRef::Commit {
-                                sha: commit.to_string(),
-                                subject: String::new(),
-                            },
-                        ],
-                    });
+                    return Some(Finding::for_task(
+                        Kind::P5PhantomDone,
+                        Severity::Low,
+                        &meta.task_id,
+                        "deliverable present (claimed commit is an ancestor of main); \
+                         no task_completed event in runs.db — stale/rebuilt provenance, \
+                         not phantom-done",
+                    )
+                    // Cite both the missing-event RunsDb row and the
+                    // corroborating ancestor commit. Subject left empty
+                    // to avoid an extra `git log` round-trip; the sha
+                    // alone is the inspectable corroboration locator.
+                    .with_evidence(EvidenceRef::RunsDb {
+                        table: "events".to_string(),
+                        key: format!(
+                            "task_id={} AND event_type=task_completed",
+                            meta.task_id
+                        ),
+                    })
+                    .with_evidence(EvidenceRef::Commit {
+                        sha: commit.to_string(),
+                        subject: String::new(),
+                    }));
                 }
 
                 // (a) Task-id-referencing commit reachable on main rescue.
@@ -1366,18 +1361,20 @@ fn check_one(
                                 meta.task_id
                             ),
                         });
-                        return Some(Finding {
-                            pattern: Pattern::P5PhantomDone,
-                            severity: Severity::Low,
-                            task_id: meta.task_id.clone(),
-                            summary: format!(
-                                "task-id-referencing commit reachable on main (landed, not \
-                                 phantom-done); no task_completed event in runs.db — \
-                                 stale/rebuilt provenance or reaped branch (task {})",
-                                meta.task_id
-                            ),
-                            evidence,
-                        });
+                        return Some(
+                            Finding::for_task(
+                                Kind::P5PhantomDone,
+                                Severity::Low,
+                                &meta.task_id,
+                                format!(
+                                    "task-id-referencing commit reachable on main (landed, not \
+                                     phantom-done); no task_completed event in runs.db — \
+                                     stale/rebuilt provenance or reaped branch (task {})",
+                                    meta.task_id
+                                ),
+                            )
+                            .with_all_evidence(evidence),
+                        );
                     }
                 }
 
@@ -1388,45 +1385,42 @@ fn check_one(
                 // though the runs.db row is missing (stale or rebuilt
                 // provenance). Downgrade to Low.
                 if all_files_tracked_on_main(ctx, meta) {
-                    return Some(Finding {
-                        pattern: Pattern::P5PhantomDone,
-                        severity: Severity::Low,
-                        task_id: meta.task_id.clone(),
-                        summary: format!(
+                    return Some(Finding::for_task(
+                        Kind::P5PhantomDone,
+                        Severity::Low,
+                        &meta.task_id,
+                        format!(
                             "deliverable present on main (every metadata.files entry \
                              resolves to a tracked path); no task_completed event in \
                              runs.db — stale/rebuilt provenance, not phantom-done (task {})",
                             meta.task_id
                         ),
-                        evidence: vec![
-                            EvidenceRef::MetadataFiles {
-                                entries: meta.files.clone(),
-                            },
-                            EvidenceRef::RunsDb {
-                                table: "events".to_string(),
-                                key: format!(
-                                    "task_id={} AND event_type=task_completed",
-                                    meta.task_id
-                                ),
-                            },
-                        ],
-                    });
-                }
-
-                return Some(Finding {
-                    pattern: Pattern::P5PhantomDone,
-                    severity: Severity::High,
-                    task_id: meta.task_id.clone(),
-                    summary:
-                        "metadata.status=done but no task_completed event in runs.db".to_string(),
-                    evidence: vec![EvidenceRef::RunsDb {
+                    )
+                    .with_evidence(EvidenceRef::MetadataFiles {
+                        entries: meta.files.clone(),
+                    })
+                    .with_evidence(EvidenceRef::RunsDb {
                         table: "events".to_string(),
                         key: format!(
                             "task_id={} AND event_type=task_completed",
                             meta.task_id
                         ),
-                    }],
-                });
+                    }));
+                }
+
+                return Some(Finding::for_task(
+                    Kind::P5PhantomDone,
+                    Severity::High,
+                    &meta.task_id,
+                    "metadata.status=done but no task_completed event in runs.db",
+                )
+                .with_evidence(EvidenceRef::RunsDb {
+                    table: "events".to_string(),
+                    key: format!(
+                        "task_id={} AND event_type=task_completed",
+                        meta.task_id
+                    ),
+                }));
             }
             Err(e) => {
                 // Surface a low-noise breadcrumb so operators aren't left
@@ -1436,22 +1430,22 @@ fn check_one(
                     "reify-audit: runs.db unreadable while checking task {}: {}",
                     meta.task_id, e
                 );
-                return Some(Finding {
-                    pattern: Pattern::P5PhantomDone,
-                    severity: Severity::Medium,
-                    task_id: meta.task_id.clone(),
-                    summary: format!(
+                return Some(Finding::for_task(
+                    Kind::P5PhantomDone,
+                    Severity::Medium,
+                    &meta.task_id,
+                    format!(
                         "runs.db unreadable — cannot corroborate merged provenance for task {}: {}",
                         meta.task_id, e
                     ),
-                    evidence: vec![EvidenceRef::RunsDb {
-                        table: "events".to_string(),
-                        key: format!(
-                            "task_id={} AND event_type=task_completed",
-                            meta.task_id
-                        ),
-                    }],
-                });
+                )
+                .with_evidence(EvidenceRef::RunsDb {
+                    table: "events".to_string(),
+                    key: format!(
+                        "task_id={} AND event_type=task_completed",
+                        meta.task_id
+                    ),
+                }));
             }
         }
     }
@@ -1490,18 +1484,16 @@ fn check_one(
     // operator visibility for an unverifiable claim).
     // Memory: project_post_merge_equivalence_false_positive_cargo_lock.md.
     if is_cargo_lock_only(&missing, meta.files.len()) {
-        return Some(Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: meta.task_id.clone(),
-            summary:
-                "Cargo.lock-only divergence: every other metadata.files entry corroborates; \
-                 main absorbed an unrelated lockfile change after this task merged"
-                    .to_string(),
-            evidence: vec![EvidenceRef::MetadataFiles {
-                entries: missing.clone(),
-            }],
-        });
+        return Some(Finding::for_task(
+            Kind::P5PhantomDone,
+            Severity::Low,
+            &meta.task_id,
+            "Cargo.lock-only divergence: every other metadata.files entry corroborates; \
+             main absorbed an unrelated lockfile change after this task merged",
+        )
+        .with_evidence(EvidenceRef::MetadataFiles {
+            entries: missing.clone(),
+        }));
     }
 
     // Convergent fast-forward / sibling-absorbed rescue. The task's branch
@@ -1546,16 +1538,16 @@ fn check_one(
             evidence.push(EvidenceRef::MetadataFiles {
                 entries: missing.clone(),
             });
-            return Some(Finding {
-                pattern: Pattern::P5PhantomDone,
-                severity: Severity::Low,
-                task_id: meta.task_id.clone(),
-                summary:
+            return Some(
+                Finding::for_task(
+                    Kind::P5PhantomDone,
+                    Severity::Low,
+                    &meta.task_id,
                     "convergent fast-forward: claimed commit not reachable but sibling commit(s) \
-                     on main cover every missing metadata.files entry"
-                        .to_string(),
-                evidence,
-            });
+                     on main cover every missing metadata.files entry",
+                )
+                .with_all_evidence(evidence),
+            );
         }
 
         // Pure-reachability fallback: coverage check failed (still_missing
@@ -1585,19 +1577,21 @@ fn check_one(
         evidence.push(EvidenceRef::MetadataFiles {
             entries: still_missing.clone(),
         });
-        return Some(Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: meta.task_id.clone(),
-            summary: format!(
-                "task-id-referencing commit reachable on main (not phantom-done); \
-                 claimed commit unresolvable / diff unreliable — {} metadata.files \
-                 entries not confirmed in sibling diffs (task {})",
-                still_missing.len(),
-                meta.task_id
-            ),
-            evidence,
-        });
+        return Some(
+            Finding::for_task(
+                Kind::P5PhantomDone,
+                Severity::Low,
+                &meta.task_id,
+                format!(
+                    "task-id-referencing commit reachable on main (not phantom-done); \
+                     claimed commit unresolvable / diff unreliable — {} metadata.files \
+                     entries not confirmed in sibling diffs (task {})",
+                    still_missing.len(),
+                    meta.task_id
+                ),
+            )
+            .with_all_evidence(evidence),
+        );
     }
 
     // Deliverable-presence rescue. If every metadata.files entry resolves to a
@@ -1627,23 +1621,21 @@ fn check_one(
     // computed (and path_tracked_on called per-file a second time) on the High
     // path, where the absent list is needed as evidence.
     if all_files_tracked_on_main(ctx, meta) {
-        return Some(Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: meta.task_id.clone(),
-            summary:
-                "deliverable present on main (every metadata.files entry resolves to a tracked \
-                 file or directory) but claimed provenance commit not reachable — \
-                 stale-provenance, not phantom-done"
-                    .to_string(),
-            // Cite `missing` (files not in the claimed commit's diff, all
-            // verified present on main via path_tracked_on) as the stale-
-            // provenance locator; `genuinely_absent` is empty here so citing
-            // it would produce an uninformative empty list.
-            evidence: vec![EvidenceRef::MetadataFiles {
-                entries: missing.clone(),
-            }],
-        });
+        return Some(Finding::for_task(
+            Kind::P5PhantomDone,
+            Severity::Low,
+            &meta.task_id,
+            "deliverable present on main (every metadata.files entry resolves to a tracked \
+             file or directory) but claimed provenance commit not reachable — \
+             stale-provenance, not phantom-done",
+        )
+        // Cite `missing` (files not in the claimed commit's diff, all
+        // verified present on main via path_tracked_on) as the stale-
+        // provenance locator; `genuinely_absent` is empty here so citing
+        // it would produce an uninformative empty list.
+        .with_evidence(EvidenceRef::MetadataFiles {
+            entries: missing.clone(),
+        }));
     }
 
     let genuinely_absent: Vec<String> = meta
@@ -1718,15 +1710,15 @@ fn is_cargo_lock_only(missing: &[String], total_files: usize) -> bool {
 /// Construct a `Severity::High` phantom-done finding listing the missing
 /// metadata.files entries as the primary evidence.
 fn build_high_finding(meta: &TaskMetadata, missing: &[String], summary: &str) -> Finding {
-    Finding {
-        pattern: Pattern::P5PhantomDone,
-        severity: Severity::High,
-        task_id: meta.task_id.clone(),
-        summary: summary.to_string(),
-        evidence: vec![EvidenceRef::MetadataFiles {
-            entries: missing.to_vec(),
-        }],
-    }
+    Finding::for_task(
+        Kind::P5PhantomDone,
+        Severity::High,
+        &meta.task_id,
+        summary.to_string(),
+    )
+    .with_evidence(EvidenceRef::MetadataFiles {
+        entries: missing.to_vec(),
+    })
 }
 
 /// H2 — live-path-stranded pass (with cross-crate gate + suppression guards, step-10).
@@ -1762,14 +1754,14 @@ fn build_high_finding(meta: &TaskMetadata, missing: &[String], summary: &str) ->
 /// zero-finding H2 sweep was **vacuous**. A `--pattern P5` run (and a default
 /// sweep) now handshakes for H2 (the bin's `needs_jcodemunch`), and a run
 /// whose seam is unavailable, and which sweeps a task H2 would examine,
-/// records H2 as one run-level [`Pattern::P5LivePathUnexamined`]
+/// records H2 as one run-level [`Pattern::P5LivePathUnexamined`](crate::Pattern::P5LivePathUnexamined)
 /// ([`live_path_run_unexamined`]) rather than reading as clean. `--pre-done` and `--no-jcodemunch` still bind the
 /// stub. H2 stays `Severity::Medium` (non-blocking for the D-1 hook) until a
 /// promotion meets `docs/prds/p5-h1-h2-live-corpus-fp-validation.md` §6: a
 /// non-vacuous live sweep with a measured FP rate ≤ 5%.
 ///
 /// A FAILED `get_changed_symbols` query yields one Low
-/// [`Pattern::P5LivePathUnexamined`] ([`live_path_unexamined`]), as P1 does.
+/// [`Pattern::P5LivePathUnexamined`](crate::Pattern::P5LivePathUnexamined) ([`live_path_unexamined`]), as P1 does.
 /// So does a task with one or more FAILED `find_references` lookups
 /// ([`live_path_symbols_unexamined`]): one finding naming every skipped
 /// symbol, while the task's other symbols are still examined. An answered
@@ -1834,20 +1826,20 @@ fn check_live_path_stranded(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
 /// The Medium `P5LivePathStranded` finding for a changed `symbol` of done
 /// task `task_id` that has no non-test workspace caller.
 fn stranded_finding(task_id: &str, symbol: &ChangedSymbol) -> Finding {
-    Finding {
-        pattern: Pattern::P5LivePathStranded,
-        severity: Severity::Medium,
-        task_id: task_id.to_string(),
-        summary: format!(
+    Finding::for_task(
+        Kind::P5LivePathStranded,
+        Severity::Medium,
+        task_id,
+        format!(
             "changed symbol `{}` at {}:{} has no non-test workspace caller — \
              possible live-path stranding from a cross-crate relocation \
              (task 4140 H2)",
             symbol.name, symbol.file, symbol.line
         ),
-        evidence: vec![EvidenceRef::File {
-            path: symbol.file.clone(),
-        }],
-    }
+    )
+    .with_evidence(EvidenceRef::File {
+        path: symbol.file.clone(),
+    })
 }
 
 /// The `get_changed_symbols` range `(since, until)` H2 queries for `meta`, or
@@ -1873,18 +1865,17 @@ fn live_path_unexamined(
     until_sha: &str,
     failure: &JCodemunchCallFailed,
 ) -> Finding {
-    Finding {
-        pattern: Pattern::P5LivePathUnexamined,
-        severity: Severity::Low,
-        task_id: task_id.to_string(),
-        summary: format!(
-            "live-path-unexamined: H2 could not examine done task {task_id}: \
+    Finding::for_task(
+        Kind::P5LivePathUnexamined(UnexaminedScope::Task),
+        Severity::Low,
+        task_id,
+        format!(
+            "H2 could not examine done task {task_id}: \
              the {since_sha}..{until_sha} query failed ({failure}); zero \
              live-path-stranded findings for this task are not a clean result \
              — re-run once jcodemunch answers"
         ),
-        evidence: vec![],
-    }
+    )
 }
 
 /// The finding for a cross-crate done task some of whose symbols H2 could
@@ -1904,27 +1895,29 @@ fn live_path_symbols_unexamined(
     lookups: &CallerLookups,
 ) -> Option<Finding> {
     let skipped = lookups.skipped()?;
-    Some(Finding {
-        pattern: Pattern::P5LivePathUnexamined,
-        severity: Severity::Low,
-        task_id: task_id.to_string(),
-        summary: format!(
-            "live-path-unexamined: H2 could not examine {count} symbol(s) of \
-             done task {task_id} from {since_sha}..{until_sha} ({names}): \
-             {first_failure}; zero live-path-stranded findings for them are \
-             not a clean result — re-run once jcodemunch answers",
-            count = skipped.count,
-            names = skipped.names,
-            first_failure = skipped.first_failure,
-        ),
-        evidence: skipped.evidence,
-    })
+    Some(
+        Finding::for_task(
+            Kind::P5LivePathUnexamined(UnexaminedScope::Task),
+            Severity::Low,
+            task_id,
+            format!(
+                "H2 could not examine {count} symbol(s) of \
+                 done task {task_id} from {since_sha}..{until_sha} ({names}): \
+                 {first_failure}; zero live-path-stranded findings for them are \
+                 not a clean result — re-run once jcodemunch answers",
+                count = skipped.count,
+                names = skipped.names,
+                first_failure = skipped.first_failure,
+            ),
+        )
+        .with_all_evidence(skipped.evidence),
+    )
 }
 
 /// The finding for a sweep in which H2 had no usable jcodemunch session at
-/// all, so it examined no task: `reason` says why. Low, run-level (empty
-/// `task_id`), and worded so that the run's lack of `P5LivePathStranded`
-/// findings cannot be read as a clean result.
+/// all, so it examined no task: `reason` says why. Low, about the whole run,
+/// and worded so that the run's lack of `P5LivePathStranded` findings cannot
+/// be read as a clean result.
 ///
 /// `None` when no task [`check`] sweeps is one H2 would have queried
 /// jcodemunch for (done, with an `h2_range`): its zero H2 findings are then
@@ -1933,16 +1926,16 @@ fn live_path_symbols_unexamined(
 pub fn live_path_run_unexamined(ctx: &AuditContext, reason: &str) -> Option<Finding> {
     let reaches_h2 = swept_tasks(ctx, ctx.target_task_id())
         .any(|meta| CheckMode::Sweep.audits(meta) && h2_range(meta).is_some());
-    reaches_h2.then(|| Finding {
-        pattern: Pattern::P5LivePathUnexamined,
-        severity: Severity::Low,
-        task_id: String::new(),
-        summary: format!(
-            "live-path-unexamined: H2 ran without jcodemunch this run ({reason}); \
-             zero live-path-stranded findings are not a clean result — re-run \
-             once jcodemunch answers"
-        ),
-        evidence: vec![],
+    reaches_h2.then(|| {
+        Finding::run_level(
+            Kind::P5LivePathUnexamined(UnexaminedScope::Run),
+            Severity::Low,
+            format!(
+                "H2 ran without jcodemunch this run ({reason}); \
+                 zero live-path-stranded findings are not a clean result — re-run \
+                 once jcodemunch answers"
+            ),
+        )
     })
 }
 

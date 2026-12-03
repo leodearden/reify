@@ -3,10 +3,11 @@
 #
 # Purpose:
 #   Lists repo-relative paths that load-bear the --scope all verify pipeline
-#   but are NOT derivable from verify.sh itself — neither from its
-#   'source "$SCRIPT_DIR/..."' lines nor from the *.sh paths its
-#   add() / add_tool() plan lines invoke literally (both of those are
-#   auto-derived live by scripts/verify-pipeline-guard.sh).
+#   but are NOT auto-derived live by scripts/verify-pipeline-guard.sh — neither
+#   from verify.sh's 'source "$SCRIPT_DIR/..."' lines, nor from the *.sh paths
+#   its add() / add_tool() plan lines invoke literally, nor from the paths the
+#   Python planner prints with `python3 -I -B scripts/verify.py --print-gates`
+#   (its step emitters' declared gate paths and its own declared inputs).
 #   This manifest is ONE clause of the canonical load-bearing set consulted by
 #   the drift-guard oracle; see that script's header for the full union.
 #
@@ -65,7 +66,8 @@
 #
 #   FOR THE CURRENT SET, ASK THE ORACLE — do not read a list here:
 #
-#       bash scripts/verify-pipeline-guard.sh --list-plan-derived
+#       bash scripts/verify-pipeline-guard.sh --list
+#       python3 -I -B scripts/verify.py --print-gates
 #
 #   This note used to enumerate the emitted gates by name, and that enumeration
 #   went stale exactly the way a hand-maintained list does: it never gained
@@ -74,49 +76,15 @@
 #   quietly reintroducing the drift surface this whole clause exists to remove.
 #   Replaced with the query by task 6296; please do not re-expand it.
 #
-# TASK 6296 DISPOSITION — why scripts/tree-sitter-generate.sh and
-# scripts/tree-sitter-freshness.sh have NO rows, and must not be given any.
-# Both were reported (2026-08-17) as wrongly fast-path eligible, with the
-# suggested fix being manifest rows here. That report predates clauses 4a/4b:
-# re-measured at HEAD 709f753673, `requires-full-gate` returns EXIT 0 for BOTH,
-# auto-derived, with no row. Adding rows now would fight the design this
-# header's own "do not add one" sentence states. What keeps that honest is no
-# longer prose: the anti-drift COMPLETENESS SWEEP in
-# tests/infra/test_verify_pipeline_guard.sh Pair E (a-bis) asserts SET EQUALITY
-# between verify.sh's live plan leaves and a checked-in ground truth, so the
-# next leaf that lands without coverage reds by name instead of going unnoticed
-# for a release.
-#
-#   ONE QUALIFICATION on "do not add one" — MUCH NARROWER SINCE TASK 6426, so
-#   do not add a row on the strength of the old advice. Auto-derivation is now a
-#   UNION: a grep of verify.sh's SOURCE TEXT for literal paths in
-#   add()/add_tool() statements, PLUS the paths named by the RESOLVED plan that
-#   one canonical widest --print-plan invocation prints. A plan line assembled
-#   through a VARIABLE:
-#
-#       _cmd="./scripts/new-gate.sh"      # <- invisible to the source-text half
-#       add_tool "$_cmd"                  #    but NAMED in the resolved plan
-#
-#   is therefore auto-derived after all and needs NO row here, PROVIDED the
-#   canonical invocation reaches it. Inspect that half alone with
-#   `bash scripts/verify-pipeline-guard.sh --list-plan-derived`.
-#
-#   WHAT STILL NEEDS A ROW is the narrow residual: a variable-assembled plan
-#   line in a branch of build_plan the canonical invocation NEVER TAKES. Neither
-#   half sees it — the source-text half because the path is behind a variable,
-#   the plan-derived half because the line never executes — so it is silently
-#   fast-path eligible with no red signal anywhere. If you must wire a gate that
-#   way, add a row here and say why. Prefer, in order: a literal path; a branch
-#   the canonical invocation reaches; a row here as the last resort.
-#
-#   >>> CANONICAL WRITE-UP: clause 4b's block comment in
-#   scripts/verify-pipeline-guard.sh. It owns the rationale, the current
-#   measurements, which live plan lines are and are NOT covered examples, and
-#   the monotonicity argument — read it before pattern-matching on any example.
-#   This note deliberately carries no second copy of those; both the closure and
-#   the residual are pinned by Pair E in
-#   tests/infra/test_verify_pipeline_guard.sh (the SELF-HEALING and RESIDUAL
-#   LIMITATION cases respectively).
+# NO PLAN STEP NEEDS A ROW HERE. A step of the Python planner names its gate
+# path on its emitter in scripts/reify_verify/build.py EMITTERS (build_steps
+# refuses a step whose gate path its emitter did not declare), and the guard
+# reads those declarations through --print-gates (S18 κ #9100). The B1
+# plan-parity members hold the bash plan equal to the Python one until the
+# cutover, and the COMPLETENESS SWEEP in tests/infra/test_verify_pipeline_guard.sh
+# Pair E (a-bis) pins every bash plan leaf as covered. The bash source-text
+# clause's blind spot — a plan line that names its path through a variable —
+# ends with that clause at the cutover (ζ).
 #
 # cpu-admit.sh (task α, #4630) is intentionally omitted: verify.sh sources it
 # directly (`source "$SCRIPT_DIR/cpu-admit.sh"`), so verify-pipeline-guard.sh
@@ -135,7 +103,7 @@ scripts/verify-ledger.py
 #   scripts/verify-ledger.py imports to fold each plan step's
 #   step-<i>.run-all.jsonl into the record's run_all block. verify.sh invokes
 #   verify-ledger.py rather than sourcing it, and a Python import is invisible
-#   to both of verify-pipeline-guard.sh's auto-derivation clauses, so an edit
+#   to every verify-pipeline-guard.sh auto-derivation clause, so an edit
 #   here would otherwise take the config fast-path while changing what every
 #   ledger record says about run_all. verify-ledger.py imports it at module
 #   top level, so any copy of verify-ledger.py (a fixture, a copy list) must
@@ -149,10 +117,11 @@ scripts/verify_events_lib.py
 #   changes which test IDs the offline lane reports as confirmed-still-failing,
 #   i.e. what dark-factory files a fix task against. It is neither sourced by
 #   verify.sh nor named as a standalone add()/add_tool() plan leaf (it appears
-#   only WITHIN a larger mixed shell+cargo command string), so neither of
-#   verify-pipeline-guard.sh's auto-derivation clauses reaches it. This is the
-#   narrow residual the header's ONE QUALIFICATION paragraph describes, so a
-#   row is the correct registration rather than a redundant one.
+#   only WITHIN a larger mixed shell+cargo command string), so neither of the
+#   guard's verify.sh source-text clauses reaches it. The Python planner's
+#   --print-gates lists it too (its test-region emitter declares it), so the
+#   row is redundant with the planner clause; it stays until the cutover (ζ)
+#   re-baselines this manifest around --print-gates.
 scripts/confirm-failed-manifest.sh
 .config/nextest.toml
 #
@@ -280,44 +249,7 @@ scripts/lib_rust_production_view.sh
 #   siblings it did not list: scripts/test_pm_standardization.sh and
 #   tests/sync_comments_test.sh (the latter found in review, and the reason the
 #   clause derives any directory-qualified *.sh rather than scripts/ only).
-#   "CLOSED" means the emitted-LITERAL-path class is closed. Task 6426 then
-#   closed the variable-assembled shape too, for any plan line the canonical
-#   --print-plan invocation reaches; what remains is the narrower
-#   unreached-branch residual — see the ONE QUALIFICATION paragraph in the
-#   header note.
-#
-# scripts/gui-vitest-run.sh (task 7630): the shared vitest runner that BOTH
-#   verify.sh's gui block and scripts/gui-test.sh invoke — the single definition
-#   of how the frontend suites are run, including the bounded worker-RPC-flake
-#   retry. An edit to it changes what the gui block actually executes, so it must
-#   route to the full --scope all gate rather than the merge-worker config
-#   fast-path.
-#
-#   WHY A ROW IS NEEDED, precisely — it is NOT the unreached-branch residual the
-#   header's ONE QUALIFICATION describes. Measured at HEAD: the plan-derived half
-#   (clause 4b) DOES see this leaf, but derives it verbatim as
-#   `../scripts/gui-vitest-run.sh`. The `../` is load-bearing at the call site —
-#   wrap_subshell cd's into gui/ before running gui_inner — and the guard's
-#   normalizer does not resolve a parent segment, so the derived token never
-#   matches the repo-relative path a caller passes to `requires-full-gate`.
-#   Clause 4a misses it too, for the ordinary reason: the statement is a
-#   `gui_inner+=` assignment, not an add()/add_tool() line.
-#
-#   So this row is a normalization gap, not a derivation gap. Resolving `../` in
-#   the guard's normalizer would make the row redundant and is the better fix;
-#   until then the derived set also carries a harmless unmatchable
-#   `../scripts/gui-vitest-run.sh` token alongside this row.
-#
-#   COMPLEMENTARY REGISTRATION STILL MISSING (7630 amendment pass): this row
-#   routes an EDIT to the full --scope all gate, but it does not make a
-#   task-scope verify select the runner's guard test. That needs a row in
-#   scripts/verify-pipeline-infra-tests.txt mapping scripts/gui-vitest-run.sh
-#   (and gui/vitest-worker-rpc-flake-reporter.ts, gui/vitest.config.ts) to
-#   tests/infra/test_gui_vitest_rpc_hardening.sh. That file is outside task
-#   7630's locked scope, so it is deferred to a follow-up rather than edited
-#   here; until it lands, an agent iterating on the runner at --scope branch
-#   discovers a break only at merge time.
-scripts/gui-vitest-run.sh
+#   "CLOSED" means the emitted-LITERAL-path class is closed.
 #
 # gui/src/__tests__/reifyGrammarCorpus.expected-clean.json (task #9096, S18
 #   PRD D6): the GUI grammar drift ledger's pin set. It is read by

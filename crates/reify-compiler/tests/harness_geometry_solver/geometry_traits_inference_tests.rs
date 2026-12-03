@@ -23,8 +23,8 @@ use reify_compiler::geometry_traits_inference::{
     infer_primitive, infer_traits_for_expr, infer_traits_for_expr_in_env, infer_traits_for_op,
 };
 use reify_compiler::{
-    BooleanOp, CompiledGeometryOp, CurveKind, GeomRef, ModifyKind, PatternKind, PrimitiveKind,
-    SweepKind, TransformKind,
+    BooleanOp, CompiledGeometryOp, CurveKind, GeomRef, InstanceMemberRef, ModifyKind, PatternKind,
+    PrimitiveKind, SweepKind, TransformKind,
 };
 use reify_core::{ContentHash, DiagnosticCode, Type, ValueCellId};
 use reify_ir::{CompiledExpr, CompiledExprKind, ResolvedFunction, Value};
@@ -1192,6 +1192,24 @@ fn infer_traits_for_op_geom_ref_sub_defaults_to_all() {
     ];
     // Sub("x") defaults to all(), combine_union(all, all) = bounded_only
     assert_eq!(infer_traits_for_op(&ops), InferredTraits::bounded_only());
+}
+
+/// `GeomRef::InstanceMember(_)` (task #5425) is treated like `Sub`: a
+/// let-constructed instance's geometry member is not chased at compile time,
+/// so it is the safe default `all()`. A Transform preserves its operand's
+/// traits, so the root reads the operand's verdict directly.
+#[test]
+fn infer_traits_for_op_geom_ref_instance_member_defaults_to_all() {
+    let ops = vec![CompiledGeometryOp::Transform {
+        kind: TransformKind::Translate,
+        target: GeomRef::InstanceMember(InstanceMemberRef {
+            instance_path: vec!["c".to_string()],
+            structure: "Cutter".to_string(),
+            member: "body".to_string(),
+        }),
+        args: vec![],
+    }];
+    assert_eq!(infer_traits_for_op(&ops), InferredTraits::all());
 }
 
 /// Empty op array → safe default `InferredTraits::all()`.

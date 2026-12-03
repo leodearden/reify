@@ -81,15 +81,15 @@ const CLEAN: &str = "// no line cite here\nstructure Clean {}\n";
 
 const CITING: &str = "structure S {}\n// header\n// see cache.rs:617-621 for the rule\n";
 
-fn category(f: &Finding) -> &str {
-    f.summary.split_once(':').map(|(c, _)| c).unwrap_or("")
+fn category(f: &Finding) -> &'static str {
+    f.kind().token()
 }
 
-/// The handle between `<category>: ` and the ` — ` that opens the detail. An
+/// The handle before the ` — ` that opens the rest of the detail. An
 /// esc-anchored cite holds a space, so the first whitespace token is not it.
 fn name(f: &Finding) -> &str {
-    let rest = f.summary.split_once(": ").map(|(_, r)| r).unwrap_or("");
-    rest.split_once(" — ").map(|(n, _)| n).unwrap_or(rest)
+    let detail = f.detail();
+    detail.split_once(" — ").map(|(n, _)| n).unwrap_or(detail)
 }
 
 fn names_in(findings: &[Finding], wanted: &str) -> Vec<String> {
@@ -117,21 +117,21 @@ fn a_comment_cite_in_a_tracked_stdlib_file_is_one_medium_line_cite() {
     let findings = check_fixture(&[(STDLIB, CITING)], &[STDLIB]);
     assert_eq!(findings.len(), 1, "exactly one finding; got {findings:#?}");
     let f = &findings[0];
-    assert_eq!(f.pattern, Pattern::PLineCite);
-    assert_eq!(f.severity, Severity::Medium, "PLINECITE is report-only");
-    assert_eq!(f.task_id, STDLIB);
+    assert_eq!(f.pattern(), Pattern::PLineCite);
+    assert_eq!(f.severity(), Severity::Medium, "PLINECITE is report-only");
+    assert_eq!(f.subject_key(), STDLIB);
     assert!(
-        f.summary.starts_with("line-cite: cache.rs:617 — "),
+        f.summary().starts_with("line-cite: cache.rs:617 — "),
         "summary carries the category prefix and the cite: {}",
-        f.summary
+        f.summary()
     );
     assert!(
-        f.summary.contains(&format!("{STDLIB}:3")),
+        f.summary().contains(&format!("{STDLIB}:3")),
         "summary names the citing line: {}",
-        f.summary
+        f.summary()
     );
     assert_eq!(
-        f.evidence,
+        f.evidence(),
         vec![file_line(STDLIB, 3, Some("cache.rs:617"))],
         "the cite is the structured handle, not summary prose"
     );
@@ -141,7 +141,7 @@ fn a_comment_cite_in_a_tracked_stdlib_file_is_one_medium_line_cite() {
 fn a_nested_stdlib_file_is_in_scope() {
     let findings = check_fixture(&[(NESTED_STDLIB, CITING)], &[NESTED_STDLIB]);
     assert_eq!(names_in(&findings, "line-cite"), vec!["cache.rs:617"]);
-    assert_eq!(findings[0].task_id, NESTED_STDLIB);
+    assert_eq!(findings[0].subject_key(), NESTED_STDLIB);
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn a_repeated_cite_is_one_finding_at_its_first_line() {
         &[(STDLIB, content), (OTHER_STDLIB, "// see a.rs:1\n")],
         &[STDLIB, OTHER_STDLIB],
     );
-    let evidence: Vec<&EvidenceRef> = findings.iter().flat_map(|f| &f.evidence).collect();
+    let evidence: Vec<&EvidenceRef> = findings.iter().flat_map(|f| f.evidence()).collect();
     assert_eq!(
         evidence,
         vec![
@@ -212,7 +212,7 @@ fn a_reasonless_allow_marker_is_reported_and_exempts_nothing() {
         .collect();
     assert_eq!(missing.len(), 1, "got {findings:#?}");
     assert_eq!(name(missing[0]), format!("{STDLIB}:2"));
-    assert_eq!(missing[0].evidence, vec![file_line(STDLIB, 2, None)]);
+    assert_eq!(missing[0].evidence(), vec![file_line(STDLIB, 2, None)]);
     assert_eq!(
         names_in(&findings, "line-cite"),
         vec!["a.rs:2"],
@@ -227,11 +227,11 @@ fn an_empty_scope_is_one_scope_empty_finding_never_a_clean_run() {
         assert_eq!(findings.len(), 1, "tracked {tracked:?}; got {findings:#?}");
         let f = &findings[0];
         assert_eq!(category(f), "scope-empty", "{f:#?}");
-        assert_eq!(f.pattern, Pattern::PLineCite);
-        assert_eq!(f.severity, Severity::Medium);
-        assert_eq!(f.task_id, LEDGER);
+        assert_eq!(f.pattern(), Pattern::PLineCite);
+        assert_eq!(f.severity(), Severity::Medium);
+        assert_eq!(f.subject_key(), LEDGER);
         assert_eq!(
-            f.evidence,
+            f.evidence(),
             vec![EvidenceRef::File {
                 path: LEDGER.to_string()
             }]
@@ -250,7 +250,7 @@ fn findings_are_sorted_by_category_name_path_and_deterministic() {
 
     let keys: Vec<(&str, &str, &str)> = first
         .iter()
-        .map(|f| (category(f), name(f), f.task_id.as_str()))
+        .map(|f| (category(f), name(f), f.subject_key()))
         .collect();
     assert!(
         keys.windows(2).all(|pair| pair[0] < pair[1]),
@@ -262,7 +262,7 @@ fn findings_are_sorted_by_category_name_path_and_deterministic() {
         "two files x (three cites + one reasonless marker); got {keys:#?}"
     );
     assert!(
-        first.iter().all(|f| f.severity == Severity::Medium),
+        first.iter().all(|f| f.severity() == Severity::Medium),
         "every PLINECITE finding is Medium"
     );
 }
@@ -288,7 +288,7 @@ fn crate_src_rust_files_are_in_scope_at_any_depth() {
     let cited: BTreeSet<&str> = findings
         .iter()
         .filter(|f| category(f) == "line-cite")
-        .map(|f| f.task_id.as_str())
+        .map(|f| f.subject_key())
         .collect();
     assert_eq!(
         cited,
@@ -372,7 +372,7 @@ fn a_cite_the_ledger_lacks_is_new_debt() {
     );
     assert_eq!(names_in(&findings, "line-cite"), vec!["cache.rs:617"]);
     assert_eq!(findings.len(), 1, "got {findings:#?}");
-    assert_eq!(findings[0].task_id, STDLIB);
+    assert_eq!(findings[0].subject_key(), STDLIB);
 }
 
 #[test]
@@ -384,19 +384,19 @@ fn a_row_matching_no_live_cite_is_one_medium_stale_baseline_entry() {
     let f = &findings[0];
     assert_eq!(category(f), "stale-baseline-entry");
     assert_eq!(name(f), stale, "named by the row text to delete");
-    assert_eq!(f.pattern, Pattern::PLineCite);
-    assert_eq!(f.severity, Severity::Medium);
-    assert_eq!(f.task_id, LEDGER);
+    assert_eq!(f.pattern(), Pattern::PLineCite);
+    assert_eq!(f.severity(), Severity::Medium);
+    assert_eq!(f.subject_key(), LEDGER);
     assert_eq!(
-        f.evidence,
+        f.evidence(),
         vec![EvidenceRef::File {
             path: LEDGER.to_string()
         }]
     );
     assert!(
-        f.summary.contains("plinecite-baseline-gen"),
+        f.summary().contains("plinecite-baseline-gen"),
         "the summary names the regeneration remedy: {}",
-        f.summary
+        f.summary()
     );
 }
 
@@ -471,7 +471,7 @@ fn baseline_ledger_is_the_same_derivation_check_reports() {
         .iter()
         .filter(|f| category(f) == "line-cite")
         .map(|f| CiteRow {
-            path: f.task_id.clone(),
+            path: f.subject_key().to_string(),
             cite: name(f).to_string(),
         })
         .collect();
@@ -510,8 +510,8 @@ fn a_spelled_line_cite_is_reported_verbatim() {
     assert_eq!(names_in(&findings, "line-cite"), cites, "got {findings:#?}");
     assert_eq!(findings.len(), cites.len(), "got {findings:#?}");
     for (f, cite) in findings.iter().zip(cites) {
-        assert_eq!(f.task_id, COMPILER_SRC);
-        assert_eq!(f.evidence, vec![file_line(COMPILER_SRC, 2, Some(cite))]);
+        assert_eq!(f.subject_key(), COMPILER_SRC);
+        assert_eq!(f.evidence(), vec![file_line(COMPILER_SRC, 2, Some(cite))]);
     }
 }
 
@@ -636,7 +636,7 @@ fn real_repo_plinecite_smoke() {
     let findings = reify_audit::plinecite::check(&ctx);
     let keys: Vec<(&str, &str, &str)> = findings
         .iter()
-        .map(|f| (category(f), name(f), f.task_id.as_str()))
+        .map(|f| (category(f), name(f), f.subject_key()))
         .collect();
     assert!(
         keys.windows(2).all(|pair| pair[0] < pair[1]),
@@ -644,8 +644,8 @@ fn real_repo_plinecite_smoke() {
     );
 
     for f in &findings {
-        assert_eq!(f.pattern, Pattern::PLineCite, "{f:#?}");
-        assert_eq!(f.severity, Severity::Medium, "{f:#?}");
+        assert_eq!(f.pattern(), Pattern::PLineCite, "{f:#?}");
+        assert_eq!(f.severity(), Severity::Medium, "{f:#?}");
         match category(f) {
             "line-cite" | "allow-missing-reason" => assert_line_finding_well_formed(f),
             "stale-baseline-entry" | "scope-empty" => assert_ledger_finding_well_formed(f),
@@ -656,14 +656,14 @@ fn real_repo_plinecite_smoke() {
 
 /// A finding about one citing line: its evidence is that in-scope line.
 fn assert_line_finding_well_formed(f: &Finding) {
-    let [EvidenceRef::FileLine { path, line, symbol }] = f.evidence.as_slice() else {
+    let [EvidenceRef::FileLine { path, line, symbol }] = f.evidence() else {
         panic!("exactly one FileLine evidence expected: {f:#?}");
     };
     assert!(
         reify_audit::plinecite::in_scope(path) && *line >= 1,
         "evidence must be an in-scope line: {f:#?}"
     );
-    assert_eq!(f.task_id, *path, "{f:#?}");
+    assert_eq!(f.subject_key(), *path, "{f:#?}");
     let handle = symbol.clone().unwrap_or_else(|| format!("{path}:{line}"));
     assert_eq!(
         name(f),
@@ -679,9 +679,9 @@ fn assert_line_finding_well_formed(f: &Finding) {
 
 /// A finding about the ledger file as a whole: its evidence is the ledger.
 fn assert_ledger_finding_well_formed(f: &Finding) {
-    assert_eq!(f.task_id, LEDGER, "{f:#?}");
+    assert_eq!(f.subject_key(), LEDGER, "{f:#?}");
     assert_eq!(
-        f.evidence,
+        f.evidence(),
         vec![EvidenceRef::File {
             path: LEDGER.to_string()
         }],

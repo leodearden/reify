@@ -637,9 +637,9 @@ fn scalar_or_real(dim: DimensionVector) -> Type {
 
 /// The quantity a literal's elements agree on: element `[0]`'s `Type` when every
 /// element has the same [`arg_dimension`] (so `Int` beside `Real` agrees), else
-/// `Type::dimensionless_scalar()` — also for no elements. Why that degrade
-/// target silences the quantity rule: `reify_core::ty`'s module doc, *What the
-/// arg side infers from a literal*.
+/// `Type::dimensionless_scalar()` — also for no elements. The quantity rule
+/// compares that degrade target as dimensionless: `reify_core::ty`'s module doc,
+/// *What the arg side infers from a literal*.
 fn homogeneous_quantity<'a>(elems: impl IntoIterator<Item = &'a Type>) -> Type {
     let mut elems = elems.into_iter();
     let Some(first) = elems.next() else {
