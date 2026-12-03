@@ -1286,14 +1286,15 @@ pub fn eval_expr(expr: &CompiledExpr, ctx: &EvalContext) -> Value {
 ///   argument of `map_or` or `map_err` that the subject does not use) pushes
 ///   to `ctx`'s runtime-diagnostic and undef-cause sinks like any other
 ///   evaluation, so a round can carry a diagnostic or an `OpContractFailed`
-///   cause the old engine never produces. Whether to detach the sinks for
-///   such operands is for the adapter, #10645.
+///   cause the old engine never produces. The instances adapter
+///   (`reify_eval_instances`' `adapter::rounds`) does not detach them: each
+///   round gets fresh sinks and only the last round's are kept.
 /// - An attached [`SymbolicSelectorCtorFn`] is handed the local binders in
 ///   scope but no store cell: the new engine's store is not a map. A hook
 ///   that reads store cells from that map, as reify-eval's does to evaluate
 ///   the call's arguments, sees none, so such a selector call can give Undef
-///   here where `eval_expr` builds a selector. The fix is owned by #10645.
-// G-allow: consumed by the instances-on-the-core adapter, task #10645
+///   here where `eval_expr` builds a selector. The instances adapter attaches
+///   no hook; there a selector answers `no-kind-supplied` (see #10611).
 pub fn eval_expr_or_pending(
     expr: &CompiledExpr,
     ctx: &EvalContext,
