@@ -105,8 +105,10 @@ pub(crate) fn is_forward_compatible(
 /// the connector's structure).
 ///
 /// During `compile_connection`, `ctx.scope.template_registry` only contains
-/// structures compiled so far — `phase_entities` walks declarations in source
-/// order and populates the registry incrementally. When the connector type is
+/// the templates declared above (via `name_env::overlay_local_templates`):
+/// the local templates of every kind compiled so far, over the prelude ctor
+/// view. `phase_entities` walks declarations in source order, so a connector
+/// type declared later is not there yet. When the connector type is
 /// forward-declared, the lookup returns `None` — but this is NOT a "no such
 /// param" error: the connector structure may well have that param once
 /// compiled. Deferring via this struct lets the post-pass
