@@ -334,10 +334,10 @@ fn bottom_deck_selectors_example_builds_clean_e2e() {
 }
 
 /// Task #7270: production-build e2e over the committed
-/// `examples/topology_selectors/fillet_top_edges.ri`, whose fillet edges come
-/// from the faces_by_normal → single → adjacent_faces → shared_edges → flat_map
-/// walk. The flat_map cell must resolve through the real kernel to the four
-/// top-perimeter edges, and the filleted body must be smaller than the box.
+/// `examples/topology_selectors/fillet_top_edges.ri`, whose one-liner
+/// `fillet(b, top_edges(b), 1mm)` (task #5202) must resolve through the real
+/// kernel to the four top-perimeter edges, with the filleted body smaller than
+/// the box.
 #[test]
 fn fillet_top_edges_example_builds_clean_e2e() {
     if !reify_kernel_occt::OCCT_AVAILABLE {
