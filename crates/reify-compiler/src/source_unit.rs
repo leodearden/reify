@@ -53,13 +53,23 @@ pub struct SourceUnitSpec<'s> {
     pub element: Option<ElementBinder<'s>>,
 }
 
-/// A forall block's variable, which names the element the block ranges over:
-/// an instance of `definition`.
+/// A forall block's variable, which names an element of the collection the
+/// block ranges over, or one of the values it ranges over.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct ElementBinder<'s> {
     pub name: &'s str,
-    pub definition: &'s str,
+    pub stands_at: ElementStanding<'s>,
+}
+
+/// What a forall block's variable stands at.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum ElementStanding<'s> {
+    /// An instance of the definition named so.
+    Instance(&'s str),
+    /// A value of this type.
+    Value(&'s Type),
 }
 
 /// The unit being compiled: how its names resolve, the table of the

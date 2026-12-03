@@ -9,8 +9,8 @@ use reify_ast::{
     PurposeApplicationDecl, SubDecl, TraitBoundRef, TypeExpr, TypeExprKind,
 };
 use reify_compiler::{
-    CompilationScope, CompiledSourceUnit, CompiledTrait, ElementBinder, ReferenceRead,
-    ReferenceRoot, SourceStep, SourceUnitNames, TopologyTemplate,
+    CompilationScope, CompiledSourceUnit, CompiledTrait, ElementBinder, ElementStanding,
+    ReferenceRead, ReferenceRoot, SourceStep, SourceUnitNames, TopologyTemplate,
 };
 use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathKey, PathName, PathStep,
@@ -714,7 +714,7 @@ impl Lowering<'_> {
             {
                 let binder = ElementBinder {
                     name: &block.variable,
-                    definition: &over.written,
+                    stands_at: ElementStanding::Instance(&over.written),
                 };
                 let local = LocalScope {
                     element: Some(binder),

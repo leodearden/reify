@@ -1,9 +1,10 @@
 //! How the source-unit mode resolves a name or a path to a local reference.
 //!
 //! A path's root is `self`, a bare name the definition declares, or a forall
-//! block's variable; its steps are `.member`, `[n]` with a literal `n >= 0`,
-//! `["key"]`, and `.count` on a list collection. Each resolved
-//! path becomes one entry of the unit's reference table. What is not such a
+//! block's variable (an element instance, or a value); its steps are
+//! `.member`, `[n]` with a literal `n >= 0`, `["key"]`, and `.count` on a list
+//! collection. Each resolved path becomes one entry of the unit's reference
+//! table. What is not such a
 //! path is compiled as usual, with its receiver resolved as the longest path it
 //! starts with.
 
@@ -19,7 +20,7 @@ use crate::expr::{
 };
 use crate::member_path::{self, MemberPathError};
 use crate::scope::CompilationScope;
-use crate::source_unit::{ElementBinder, SourceUnitNames, SourceUnitRecorder};
+use crate::source_unit::{ElementBinder, ElementStanding, SourceUnitNames, SourceUnitRecorder};
 use crate::source_unit_tables::{
     MissingMember, ReferenceRead, ReferenceRoot, SourceStep, StructuralQuery,
 };
@@ -483,7 +484,9 @@ enum Halt {
 type Rooted<'s> = (ReferenceRoot, Vec<SourceStep>, Target<'s>);
 
 /// The root of a path, `self` or a bare name: a forall block's variable is
-/// the element it ranges over; any other name resolves in the order `names`
+/// the element it ranges over (an instance, or a value typed as it is, whose
+/// further hops type by that type as any cell's do); any other name resolves
+/// in the order `names`
 /// gives: in a sub's braces a `let` of the braces, then a member of the sub's
 /// definition, then a member of the writer; `self` is the writer.
 fn root_target<'s>(
@@ -493,7 +496,12 @@ fn root_target<'s>(
     element: Option<ElementBinder>,
 ) -> Result<Rooted<'s>, NotAPath> {
     if let Some(element) = element.filter(|element| element.name == name) {
-        let target = Target::Instance(Definition::Named(element.definition.to_string()));
+        let target = match element.stands_at {
+            ElementStanding::Instance(definition) => {
+                Target::Instance(Definition::Named(definition.to_string()))
+            }
+            ElementStanding::Value(ty) => Target::Cell(ty.clone()),
+        };
         return Ok((ReferenceRoot::Element, Vec::new(), target));
     }
     if name == "none" || binder(name, scope).is_some() {

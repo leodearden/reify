@@ -779,8 +779,7 @@ fn a_forall_blocks_variable_can_stand_at_a_value() {
         stands_at: ElementStanding::Value(&Type::Int),
     };
 
-    let (unit, diagnostics) =
-        compile_unit_with_element("i < self.n", Some(index), &scope, &module);
+    let (unit, diagnostics) = compile_unit_with_element("i < self.n", Some(index), &scope, &module);
     assert!(errors_of(&diagnostics).is_empty(), "{diagnostics:?}");
     let table: Vec<_> = unit.references.iter().map(shape).collect();
     assert_eq!(
