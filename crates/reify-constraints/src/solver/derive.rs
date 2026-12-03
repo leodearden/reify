@@ -1187,8 +1187,8 @@ mod tests {
     // through `derive_param_intervals`.
 
     /// A strict (`free: false`) auto param named `Part::<name>` with the
-    /// PRODUCTION `bounds: None` shape (solver.rs records that no `.ri` surface
-    /// ever sets `AutoParam.bounds`).
+    /// PRODUCTION `bounds: None` shape (the module doc records that no `.ri`
+    /// surface ever sets `AutoParam.bounds`).
     fn bracketed_test_param(name: &str, free: bool) -> reify_ir::AutoParam {
         use reify_core::{Type, ValueCellId};
         use reify_ir::AutoParam;

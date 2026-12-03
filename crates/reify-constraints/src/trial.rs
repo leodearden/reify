@@ -8,10 +8,11 @@ use reify_ir::{
     AutoParam, CompiledExpr, CompiledFunction, ResolutionProblem, Value, ValueMap, dimension_of,
 };
 
-/// Build the per-trial expression-eval context for this module.
+/// Build the expression-eval context every solver layer evaluates through.
 ///
-/// Task #4880: the single place a [`reify_expr::EvalContext`] is constructed in the
-/// solver. With `dispatch: None` this is exactly `EvalContext::new(values, functions)`
+/// Task #4880: the single place a [`reify_expr::EvalContext`] is constructed for the
+/// solver layers and the [`JacobianModel`](crate::JacobianModel) seam. With
+/// `dispatch: None` this is exactly `EvalContext::new(values, functions)`
 /// — the pre-#4880 code path, byte for byte — so every existing caller and every
 /// existing solver test is unaffected (invariant I1). With `Some(d)`, `@optimized`
 /// function calls appearing inside constraint / objective expressions (e.g.

@@ -1104,7 +1104,7 @@ fn solve_lexicographic(
                 // autos, so every dependent cell in it is still at its stale base
                 // value.  A trivially feasible model then reported
                 // `ConstraintUnsatisfiable`, off by the full stale-vs-folded gap.
-                // `build_scoring_values` is the single fold authority (solver.rs) —
+                // `build_scoring_values` is the single fold authority (`crate::trial`) —
                 // this site is the reason its INVARIANT is crate-scoped, not
                 // module-scoped.
                 //
