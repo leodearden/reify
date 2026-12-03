@@ -109,6 +109,10 @@ One line per idiom. Worked, compile-gated exemplars live in `examples/best_pract
   bare `0` is not exempt), while `scale` factors and counts stay bare. A direction is a
   `dir(x, y, z)`: its components are bare, and a dimensioned one is rejected.
   → `dimensioned_arguments.ri`
+- **Give a material its stiffness or density, set a speed or acceleration limit, write a
+  `param` default — and why a plain number is not accepted there**: the slot takes a unit of
+  its own dimension (`youngs_modulus: 200GPa`, `param t : Length = 5mm`). Inside a `fn`,
+  write `300.0 * 1mm / 1s`, not `300mm/s`. → `dimensioned_construction.ri`
 - **Directions — a joint axis, a face normal, which way to point a load**: write a
   `Direction` as `dir(x, y, z)` (unit, dimensionless, signed), or project one (`axis.dir`,
   `plane.normal`); `-d`, `5mm * d`, `dot`, `cross` need no conversion, and `vector(d)` is the

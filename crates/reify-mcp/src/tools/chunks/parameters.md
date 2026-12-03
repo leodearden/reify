@@ -71,3 +71,5 @@ Each value set in the block follows the same rule, so `thickness = 3` is rejecte
 
 Every position the rule covers, and the code each reports: topic `units` of
 `reify_language_reference`, section "The Construction Boundary".
+Why a plain number is not accepted at a dimensioned slot, worked and compile-gated:
+`examples/best_practices/dimensioned_construction.ri`.

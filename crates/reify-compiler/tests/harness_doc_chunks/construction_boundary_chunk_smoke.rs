@@ -1,11 +1,14 @@
 //! Truth checks for the construction-boundary rule — a value fills a slot
 //! declared with a dimension only when it has that dimension — as units.md's
 //! `## The Construction Boundary` section, parameters.md and structures.md
-//! state it.
+//! state it. The best-practices exemplar `dimensioned_construction.ri` states it
+//! in a commented anti-pattern module, which [`exemplar_anti_pattern_module`]
+//! scrapes and which is held to the same bijection.
 //!
-//! Each surface carries exactly one ```` ```reify-invalid ```` fence: a
-//! complete module whose offending lines end in a `// <CodeName>: <why>`
-//! annotation. [`check_surface`] compiles that fence and holds it to a
+//! Each chunk surface carries exactly one ```` ```reify-invalid ```` fence, and
+//! the exemplar one commented block rather than a fence. Either is a complete
+//! module whose offending lines end in a `// <CodeName>: <why>` annotation.
+//! [`check_surface`] compiles that module and holds it to a
 //! per-line BIJECTION with the real compiler: every Error lands on a line whose
 //! annotation names that Error's [`DiagnosticCode`], every line naming one of
 //! [`DOCUMENTED_CODES`] receives exactly one Error, and a line naming none must
@@ -16,7 +19,11 @@
 //! # What is NOT established
 //!
 //! - **No prose is pinned.** Only the fence info strings, the section heading
-//!   and the code names inside `//` annotations are read.
+//!   and the code names inside `//` annotations are read, plus two structural
+//!   reads of the exemplar: a `//` line carrying [`ANTI_PATTERN_MARKER`], and
+//!   the [`BLOCK_LINE_PREFIX`] that opens every line of the scraped run.
+//!   Rewording that marker line or re-indenting the block reds
+//!   [`exemplar_anti_patterns_carry_the_codes_they_name`].
 //! - **`reify check` exit codes are not observed.** This harness compiles
 //!   in-process and never runs the binary.
 //! - **Point / Vector / Matrix / Tensor / Field quantity slots are out of
@@ -27,7 +34,9 @@ use std::collections::HashSet;
 use reify_core::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
 use reify_test_support::{compile_source_with_stdlib, errors_only};
 
-use crate::chunk_io::{UNITS_CHUNK_PATH, chunk_label, read_chunk, read_chunk_file, report};
+use crate::chunk_io::{
+    UNITS_CHUNK_PATH, chunk_label, read_chunk, read_chunk_file, repo_root, report,
+};
 use crate::chunk_markdown::{section_body, tagged_fence_bodies};
 use crate::module_compile::{ModuleCompile, compile_module};
 
@@ -266,6 +275,70 @@ fn structures_chunk_rejections_carry_the_codes_they_name() {
     assert_whole_chunk_surface("structures", STRUCTURES_REQUIRED_CODES);
 }
 
+/// The best-practices exemplar whose commented anti-pattern module is the
+/// fourth surface.
+const EXEMPLAR_PATH: &str = "examples/best_practices/dimensioned_construction.ri";
+
+/// The text a `//` comment line carries to open the exemplar's anti-pattern
+/// block.
+const ANTI_PATTERN_MARKER: &str = "ANTI-PATTERN";
+
+/// What opens every line of the commented module: `//`, one space, then the
+/// 4-space code indent the corpus uses for code inside a comment.
+const BLOCK_LINE_PREFIX: &str = "//     ";
+
+/// The module commented out after the first `//` line carrying
+/// [`ANTI_PATTERN_MARKER`]: the maximal run of consecutive
+/// [`BLOCK_LINE_PREFIX`] lines that starts at the first such line after the
+/// marker, each with the prefix stripped.
+///
+/// Panics, naming [`EXEMPLAR_PATH`], when `source` has no marker or no run
+/// follows it.
+fn exemplar_anti_pattern_module(source: &str) -> String {
+    let mut lines = source.lines();
+    lines
+        .by_ref()
+        .find(|line| line.trim_start().starts_with("//") && line.contains(ANTI_PATTERN_MARKER))
+        .unwrap_or_else(|| {
+            panic!(
+                "{EXEMPLAR_PATH}: no `//` line carries the {ANTI_PATTERN_MARKER:?} marker \
+                 that opens the commented anti-pattern module"
+            )
+        });
+    let module: String = lines
+        .skip_while(|line| !line.starts_with(BLOCK_LINE_PREFIX))
+        .take_while(|line| line.starts_with(BLOCK_LINE_PREFIX))
+        .map(|line| format!("{}\n", &line[BLOCK_LINE_PREFIX.len()..]))
+        .collect();
+    assert!(
+        !module.is_empty(),
+        "{EXEMPLAR_PATH}: no {BLOCK_LINE_PREFIX:?} line follows the {ANTI_PATTERN_MARKER:?} \
+         marker, so there is no commented anti-pattern module to compile"
+    );
+    module
+}
+
+/// The exemplar's text, read at runtime so that a missing exemplar fails this
+/// one test rather than the build of the whole binary.
+fn read_exemplar() -> String {
+    std::fs::read_to_string(repo_root().join(EXEMPLAR_PATH))
+        .unwrap_or_else(|e| panic!("{EXEMPLAR_PATH} must be readable ({e})"))
+}
+
+/// What the exemplar's anti-pattern module must keep showing: a constructor
+/// argument, a `param` default and an annotated `let`.
+const EXEMPLAR_REQUIRED_CODES: &[DiagnosticCode] = &[
+    DiagnosticCode::ArgTypeMismatch,
+    DiagnosticCode::ParamDefaultTypeMismatch,
+    DiagnosticCode::LetAnnotationTypeMismatch,
+];
+
+#[test]
+fn exemplar_anti_patterns_carry_the_codes_they_name() {
+    let module = exemplar_anti_pattern_module(&read_exemplar());
+    assert_surface(EXEMPLAR_PATH, &module, EXEMPLAR_REQUIRED_CODES);
+}
+
 // ---------------------------------------------------------------------------
 // Hermetic controls — synthetic sources only.
 // ---------------------------------------------------------------------------
@@ -341,6 +414,38 @@ fn check_surface_reports_an_error_on_an_unannotated_line() {
     assert!(
         violations[0].contains("fence line 3"),
         "the unannotated line that errs must be the one reported: {violations:#?}"
+    );
+}
+
+#[test]
+fn exemplar_anti_pattern_module_uncomments_the_run_after_the_marker() {
+    let source = "module control\n\
+                  //     let before_the_marker = 1\n\
+                  // ANTI-PATTERN this replaces:\n\
+                  //\n\
+                  //     structure def Plate {\n\
+                  //         param width : Length = 50 // ParamDefaultTypeMismatch\n\
+                  //     }\n\
+                  // a plain comment line ends the run\n\
+                  //     let after_the_run = 2\n";
+    assert_eq!(
+        exemplar_anti_pattern_module(source),
+        "structure def Plate {\n    param width : Length = 50 // ParamDefaultTypeMismatch\n}\n",
+        "only the prefixed run after the marker is the module, its prefix stripped"
+    );
+}
+
+#[test]
+#[should_panic(expected = "marker that opens")]
+fn exemplar_anti_pattern_module_refuses_a_source_with_no_marker() {
+    exemplar_anti_pattern_module("module control\n//     let x : Length = 5mm\n");
+}
+
+#[test]
+#[should_panic(expected = "no commented anti-pattern module")]
+fn exemplar_anti_pattern_module_refuses_a_marker_with_no_run_after_it() {
+    exemplar_anti_pattern_module(
+        "//     let before_the_marker = 1\n// ANTI-PATTERN\n// plain comment\n",
     );
 }
 

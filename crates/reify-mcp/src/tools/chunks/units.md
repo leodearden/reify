@@ -54,6 +54,11 @@ param delta_t  : TemperatureDiff = 20degC      // Difference: 20 K
 
 ## The Construction Boundary
 
+Giving a material its stiffness (Young's modulus) or density, setting a speed limit or an
+acceleration limit, writing a `param` default: each fills a slot declared with a dimension, and
+that is why a plain number is not accepted there.
+Worked, compile-gated exemplar: `examples/best_practices/dimensioned_construction.ri`.
+
 A value may fill a slot declared with a dimension only when its own type has the **same**
 dimension. A `Length` slot (`Scalar[m]`) takes `50mm`, and nothing that is not a length. Four
 kinds of value are rejected there:
