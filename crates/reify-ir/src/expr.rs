@@ -482,6 +482,13 @@ pub struct CompiledFnBody {
     pub result_expr: CompiledExpr,
 }
 
+/// One declared `CompiledExpr` tag: its byte, and a label naming the constant
+/// and that byte for the compile error raised when a byte repeats.
+struct TagEntry {
+    byte: u8,
+    label: &'static str,
+}
+
 /// Content-hash tag bytes for each `CompiledExprKind` variant.
 ///
 /// Each constructor seeds its hash with its tag so structurally-different
@@ -490,41 +497,82 @@ pub struct CompiledFnBody {
 /// Bytes `[20]`–`[23]` are reserved by `CachedResult::content_hash` in
 /// `reify-eval/src/cache.rs` (a distinct hash domain; sharing bytes would
 /// confuse future readers). Next new `CompiledExpr` variant: use `[30]`.
-pub const TAG_LITERAL: u8 = 0;
-pub const TAG_VALUE_REF: u8 = 1;
-pub const TAG_BIN_OP: u8 = 2;
-pub const TAG_UN_OP: u8 = 3;
-pub const TAG_FUNCTION_CALL: u8 = 4;
-pub const TAG_CONDITIONAL: u8 = 5;
-pub const TAG_USER_FUNCTION_CALL: u8 = 6;
-pub const TAG_LAMBDA: u8 = 7;
-pub const TAG_LIST_LITERAL: u8 = 8;
-pub const TAG_SET_LITERAL: u8 = 9;
-pub const TAG_MAP_LITERAL: u8 = 10;
-pub const TAG_INDEX_ACCESS: u8 = 11;
-pub const TAG_METHOD_CALL: u8 = 12;
-pub const TAG_QUANTIFIER: u8 = 13;
-pub const TAG_OPTION_SOME: u8 = 14;
-pub const TAG_OPTION_NONE: u8 = 15;
-pub const TAG_META_ACCESS: u8 = 16;
-pub const TAG_DETERMINACY_PREDICATE: u8 = 17;
-pub const TAG_RANGE_CONSTRUCTOR: u8 = 18;
-pub const TAG_AD_HOC_SELECTOR: u8 = 19;
-/// task 3540: compile-time structure-instance constructor node. Tags 20–23
-/// were free (TAG_MATCH jumped to 24); 20 is the next sequential slot.
-pub const TAG_STRUCTURE_INSTANCE_CTOR: u8 = 20;
-pub const TAG_MATCH: u8 = 24;
-pub const TAG_PURPOSE_REFLECTIVE_AGGREGATION: u8 = 25;
-pub const TAG_REFLECTIVE_CELL_LIST: u8 = 26;
-pub const TAG_CROSS_SUB_GEOMETRY_REF: u8 = 27;
-/// task 4118 (γ): compiler-inserted Selector→`List<Geometry>` coercion node.
-/// Uses `[28]` per the header note above — bytes `[20]`–`[23]` are
-/// convention-reserved for `CachedResult::content_hash`'s distinct domain, so
-/// the next free `CompiledExpr` tag after `TAG_CROSS_SUB_GEOMETRY_REF` (27) is
-/// 28. (The plan's draft cited 21; superseded by the in-code reservation.)
-pub const TAG_RESOLVE_SELECTOR: u8 = 28;
-/// task 7456: runtime data-carrying enum variant constructor.
-pub const TAG_VARIANT_CTOR: u8 = 29;
+///
+/// Declaring a tag here emits its public `TAG_*` constant and registers it in
+/// `COMPILED_EXPR_TAGS`, which the const assertion below checks for repeats.
+macro_rules! compiled_expr_tags {
+    ( $( $(#[$attr:meta])* $name:ident = $byte:literal; )* ) => {
+        $( $(#[$attr])* pub const $name: u8 = $byte; )*
+
+        const COMPILED_EXPR_TAGS: &[TagEntry] = &[
+            $( TagEntry {
+                byte: $name,
+                label: concat!(stringify!($name), " = ", stringify!($byte)),
+            } ),*
+        ];
+    };
+}
+
+compiled_expr_tags! {
+    TAG_LITERAL = 0;
+    TAG_VALUE_REF = 1;
+    TAG_BIN_OP = 2;
+    TAG_UN_OP = 3;
+    TAG_FUNCTION_CALL = 4;
+    TAG_CONDITIONAL = 5;
+    TAG_USER_FUNCTION_CALL = 6;
+    TAG_LAMBDA = 7;
+    TAG_LIST_LITERAL = 8;
+    TAG_SET_LITERAL = 9;
+    TAG_MAP_LITERAL = 10;
+    TAG_INDEX_ACCESS = 11;
+    TAG_METHOD_CALL = 12;
+    TAG_QUANTIFIER = 13;
+    TAG_OPTION_SOME = 14;
+    TAG_OPTION_NONE = 15;
+    TAG_META_ACCESS = 16;
+    TAG_DETERMINACY_PREDICATE = 17;
+    TAG_RANGE_CONSTRUCTOR = 18;
+    TAG_AD_HOC_SELECTOR = 19;
+    /// task 3540: compile-time structure-instance constructor node. Tags 20–23
+    /// were free (TAG_MATCH jumped to 24); 20 is the next sequential slot.
+    TAG_STRUCTURE_INSTANCE_CTOR = 20;
+    TAG_MATCH = 24;
+    TAG_PURPOSE_REFLECTIVE_AGGREGATION = 25;
+    TAG_REFLECTIVE_CELL_LIST = 26;
+    TAG_CROSS_SUB_GEOMETRY_REF = 27;
+    /// task 4118 (γ): compiler-inserted Selector→`List<Geometry>` coercion node.
+    /// Uses `[28]` per the header note above — bytes `[20]`–`[23]` are
+    /// convention-reserved for `CachedResult::content_hash`'s distinct domain, so
+    /// the next free `CompiledExpr` tag after `TAG_CROSS_SUB_GEOMETRY_REF` (27) is
+    /// 28. (The plan's draft cited 21; superseded by the in-code reservation.)
+    TAG_RESOLVE_SELECTOR = 28;
+    /// task 7456: runtime data-carrying enum variant constructor.
+    TAG_VARIANT_CTOR = 29;
+}
+
+/// The label of the first tag whose byte repeats an earlier tag's byte.
+const fn first_reused_tag(tags: &[TagEntry]) -> Option<&'static str> {
+    let mut later = 1;
+    while later < tags.len() {
+        let mut earlier = 0;
+        while earlier < later {
+            if tags[later].byte == tags[earlier].byte {
+                return Some(tags[later].label);
+            }
+            earlier += 1;
+        }
+        later += 1;
+    }
+    None
+}
+
+/// CompiledExpr content-hash tag bytes must be distinct: a repeated byte lets
+/// two expression kinds collide on identical sub-hashes. The compile error
+/// names the repeated constant and its byte.
+const _: () = if let Some(reused_tag) = first_reused_tag(COMPILED_EXPR_TAGS) {
+    panic!("{}", reused_tag)
+};
 
 impl CompiledExpr {
     /// Create a literal expression.
