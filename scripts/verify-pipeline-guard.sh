@@ -25,6 +25,9 @@
 #                                   registries: exit 0 if <path> is registered
 #                                   as load-bearing by ANY route below, 1 if it
 #                                   is registered by none, 2 on a usage error.
+#                                   Exit 1 too when the planner set is needed and
+#                                   --print-gates fails: registration cannot be
+#                                   certified (see FAILS CLOSED below).
 #                                   Takes EXACTLY ONE path (no stdin mode); zero
 #                                   or two-or-more is exit 2 — see the arity note
 #                                   under the matched sets below. Writes NOTHING
@@ -61,8 +64,9 @@
 #   0 — full gate REQUIRED (at least one load-bearing file in the diff)
 #   1 — fast-path safe (no load-bearing file found)
 #   2 — usage error (unknown subcommand or flag)
-# For is-registered the 0/1 pair re-reads as REGISTERED / NOT REGISTERED (2 is
-# unchanged). Same three codes, different question — see its CAUTION above.
+# For is-registered the 0/1 pair re-reads as REGISTERED / NOT REGISTERED, or
+# not certified when the planner clause failed (2 is unchanged). Same three
+# codes, different question — see its CAUTION above.
 # For --list, 1 means the planner clause failed and nothing was printed.
 #
 # The load-bearing set is the union of:
@@ -88,11 +92,16 @@
 #             declarations, so a new emitter or seam needs no edit here.
 #             Consulted LAZILY, after every other clause has missed, and FAILS
 #             CLOSED: when the printer exits non-zero, times out, prints no
-#             non-blank line or cannot be captured, requires-full-gate and
-#             is-registered exit 0 and --list exits 1, each after writing
+#             non-blank line or cannot be captured, each subcommand gives the
+#             answer that claims least. requires-full-gate exits 0 (full gate)
+#             and --list exits 1 with empty stdout, each after writing
 #             `verify-pipeline-guard.sh: --print-gates failed (<reason>) —
 #             requiring the full gate` to stderr (S18 κ #9100; PRD
 #             docs/prds/v0_6/verify-structured-plan-and-role-table.md D12).
+#             is-registered exits 1, after the same line ending
+#             `— registration not certified`: for it exit 0 is the permissive
+#             answer ("registered"), which would let its anti-drift consumers
+#             pass on a path no route was seen to register.
 #   doc-sync: docs cross-referenced by tests/infra doc-sync checks, from
 #             scripts/doc-sync-paths.txt (the doc-side analogue of the
 #             manifest source above — see that file's header for the
@@ -389,13 +398,14 @@ derive_print_gates() {
     fi
 }
 
-# print_gates_failure — relay the printer's stderr, then name the failure.
+# print_gates_failure <consequence> — relay the printer's stderr, then name
+# the failure and what the subcommand answers instead.
 print_gates_failure() {
     if [ -n "$_PRINT_GATES_STDERR" ]; then
         printf '%s\n' "$_PRINT_GATES_STDERR" >&2
     fi
-    printf 'verify-pipeline-guard.sh: --print-gates failed (%s) — requiring the full gate\n' \
-        "$_PRINT_GATES_FAILURE" >&2
+    printf 'verify-pipeline-guard.sh: --print-gates failed (%s) — %s\n' \
+        "$_PRINT_GATES_FAILURE" "$1" >&2
 }
 
 # ---------------------------------------------------------------------------
@@ -452,7 +462,7 @@ case "$_subcmd" in
     --list)
         derive_print_gates
         if [ -n "$_PRINT_GATES_FAILURE" ]; then
-            print_gates_failure
+            print_gates_failure "requiring the full gate"
             exit 1
         fi
         printf '%s\n%s\n' "$_SORTED_SET" "$_PRINTED_SET" | sort -u
@@ -507,7 +517,7 @@ case "$_subcmd" in
         # closed: full gate, stdout empty.
         derive_print_gates
         if [ -n "$_PRINT_GATES_FAILURE" ]; then
-            print_gates_failure
+            print_gates_failure "requiring the full gate"
             exit 0
         fi
         _planner_match=$(printf '%s\n' "$_normalized" \
@@ -539,8 +549,10 @@ case "$_subcmd" in
         #
         #   (2) IT FORKS ONLY AS A LAST RESORT. Clauses (i)-(iii) are
         #       fork-free; (iv), the planner's --print-gates set, forks once and
-        #       only after they all miss, and fails closed (exit 0) like
-        #       requires-full-gate.
+        #       only after they all miss. When the printer fails it answers
+        #       exit 1, the opposite exit code to requires-full-gate's but the
+        #       same rule: here exit 0 is the claim ("registered"), so a set the
+        #       guard does not have cannot certify it.
         shift
         # ARITY: exactly one path. requires-full-gate uses ANY-semantics over
         # many paths because "does this DIFF need the gate" is genuinely a
@@ -592,11 +604,12 @@ case "$_subcmd" in
                 "$_query" "$(basename "$_infra_tests_map")" >&2
             exit 0
         fi
-        # (iv) The planner's --print-gates set: consulted last, fails closed.
+        # (iv) The planner's --print-gates set: consulted last; a failed
+        #      printer certifies nothing.
         derive_print_gates
         if [ -n "$_PRINT_GATES_FAILURE" ]; then
-            print_gates_failure
-            exit 0
+            print_gates_failure "registration not certified"
+            exit 1
         fi
         _hit=$(printf '%s\n' "$_PRINTED_SET" | grep -xF -m1 -- "$_query" 2>/dev/null || true)
         if [ -n "$_hit" ]; then
@@ -615,7 +628,8 @@ case "$_subcmd" in
         printf '                      1 if none (fast-path safe); reads stdin when no args.\n' >&2
         printf '  is-registered: exits 0 if the ONE given path is registered as load-bearing by\n' >&2
         printf '                 any route (incl. a surgical verify-pipeline-infra-tests.txt row),\n' >&2
-        printf '                 1 if by none. NOT a full-gate verdict — never route a diff on it.\n' >&2
+        printf '                 1 if by none or when --print-gates fails. NOT a full-gate\n' >&2
+        printf '                 verdict — never route a diff on it.\n' >&2
         printf '  --list: print the canonical load-bearing path set (one path per line);\n' >&2
         printf '          exits 1 with nothing on stdout when --print-gates fails.\n' >&2
         exit 2

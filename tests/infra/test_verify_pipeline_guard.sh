@@ -1243,7 +1243,7 @@ assert "MAP-WIRING: verify-pipeline-infra-tests.txt maps scripts/verify-pipeline
 # docs/prds/v0_6/verify-structured-plan-and-role-table.md D12, B3)
 # ---------------------------------------------------------------------------
 #
-# The guard asks the Python planner which repo paths its verdict rests on
+# The guard asks the Python planner for its gate paths and direct inputs
 # (`verify.py --print-gates`: every emitter-declared step gate path plus the
 # planner's own inputs) and treats each as load-bearing. Fixture printers —
 # bash scripts in a scratch dir, run as `bash <it>` through
@@ -1292,8 +1292,9 @@ assert "EXTRA GATE: --list names the printed path exactly once" \
 
 run_captured "$_EXTRA_PRINTER" is-registered scripts/zzz-printed-gate.sh
 assert "EXTRA GATE: is-registered exits 0" test "$_RC" -eq 0
-assert "EXTRA GATE: is-registered's stderr names the --print-gates clause" \
-    grep -qF -- "--print-gates" <<< "$_ERR"
+assert "EXTRA GATE: is-registered's stderr names the --print-gates clause's match" \
+    grep -qF -- "registered via the planner's --print-gates set" <<< "$_ERR"
+assert "EXTRA GATE: ...not the failure route" bash -c '[[ $1 != *"--print-gates failed"* ]]' _ "$_ERR"
 
 run_captured "$_EXTRA_PRINTER" requires-full-gate docs/note.md
 assert "PRECISION: an unprinted docs/note.md stays fast-path-safe (exit 1)" test "$_RC" -eq 1
@@ -1332,7 +1333,8 @@ assert "NON-VACUITY: the B3 sweep iterated once per listed path ($(grep -c . <<<
 
 # FAIL CLOSED (PRD D12, fold-verifier V6) — a printer that fails, or prints no
 # path, must never make a path fast-path-safe: requires-full-gate answers
-# "full gate" for any path, with the reason on stderr.
+# "full gate" for any path, with the reason on stderr. Each subcommand gives
+# the answer that claims least, so is-registered answers "not registered".
 assert_fails_closed() {
     local _label="$1" _printer="$2" _reason="$3"
     run_captured "$_printer" requires-full-gate docs/note.md
@@ -1351,9 +1353,14 @@ assert "FAIL CLOSED: --list exits 1 when the printer fails (it cannot print a se
 assert "FAIL CLOSED: that --list prints nothing on stdout" test -z "$_OUT"
 
 run_captured "$_EXIT1_PRINTER" is-registered scripts/zzz-unregistered.sh
-assert "FAIL CLOSED: is-registered of an unregistered path exits 0 when the printer fails" test "$_RC" -eq 0
-assert "FAIL CLOSED: is-registered's stderr carries the failure line" \
-    grep -qF -- "$_PRINT_GATES_FAILED (exit 1) $_FULL_GATE_SUFFIX" <<< "$_ERR"
+assert "FAIL CLOSED: is-registered exits 1 when the printer fails (registration cannot be certified)" \
+    test "$_RC" -eq 1
+assert "FAIL CLOSED: that is-registered prints nothing on stdout" test -z "$_OUT"
+assert "FAIL CLOSED: is-registered's stderr is exactly the failure line" \
+    test "$_ERR" = "$_PRINT_GATES_FAILED (exit 1) — registration not certified"
+run_captured "$_EXIT1_PRINTER" is-registered scripts/verify.sh
+assert "FAIL CLOSED: is-registered of a statically registered path still exits 0 (the printer is never consulted)" \
+    test "$_RC" -eq 0
 
 # TIMEOUT — a wedged printer is cut by the guard's own bound, and the verdict
 # fails closed; the outer `timeout 30` must never be what ends it (124).
