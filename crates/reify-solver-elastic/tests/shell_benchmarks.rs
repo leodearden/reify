@@ -105,7 +105,8 @@ use reify_solver_elastic::{
 /// Dense LU via `faer`: replicates the pattern established in the existing
 /// `dirichlet_bc_elimination_satisfies_original_equilibrium_at_free_dofs`
 /// test (`crates/reify-solver-elastic/src/boundary/dirichlet.rs:696-732`).
-/// Dense LU is adequate for coarse-mesh benchmarks (≤ ~300 DOFs).
+/// Dense LU is fast enough for every mesh in this file; the largest, the 48×8
+/// twisted beam, has 2646 DOFs.
 fn solve_shell_system(
     elements: &[AssemblyElement<'_>],
     n_nodes: usize,
@@ -1080,7 +1081,7 @@ fn scordelis_lo_benchmark(n: usize) -> CurvedShellBenchmark {
 /// `2·nz·ny` MITC3 triangles — each quad cell split along the A→D diagonal.
 fn twisted_beam_mesh(nz: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
     use std::f64::consts::FRAC_PI_2;
-    const L: f64 = 12.0;
+    const L: f64 = TWISTED_BEAM_LENGTH;
     const W: f64 = 1.1;
 
     // Nodes: i = z-index, j = width-index.
@@ -1122,7 +1123,7 @@ fn twisted_beam_mesh(nz: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
 /// so `ny` must be even.
 fn twisted_beam_benchmark(nz: usize, ny: usize) -> CurvedShellBenchmark {
     use std::f64::consts::FRAC_PI_2;
-    const L: f64 = 12.0;
+    const L: f64 = TWISTED_BEAM_LENGTH;
     assert!(
         ny.is_multiple_of(2),
         "twisted_beam_benchmark({nz}, {ny}): ny must be even for a tip-centroid node"
@@ -1738,6 +1739,10 @@ fn curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curv
 /// out-of-plane 1.754×10⁻³. Beam-theory cross-check:
 /// (L³/E)·[0.268/I_weak + 0.065/I_strong] = 5.43×10⁻³.
 const TWISTED_BEAM_F_Y_TIP_REF: f64 = 5.424e-3;
+
+/// MacNeal-Harder twisted-beam length, shared by the mesh and the analytic
+/// helicoid directors of [`twisted_beam_benchmark`].
+const TWISTED_BEAM_LENGTH: f64 = 12.0;
 
 /// Twisted cantilever beam smoke test — geometry from MacNeal-Harder
 /// (1985) §3.6.
