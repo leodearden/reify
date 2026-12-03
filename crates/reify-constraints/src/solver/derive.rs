@@ -13,22 +13,26 @@
 //!
 //! These helpers recover a usable box from the order constraints themselves, each
 //! leaf read by HC4-revise (`crate::hc4`) on its own.
-//! Three consumers, with different obligations — one [`StrictBound`] variant each:
+//! Three consumers, with different obligations — one
+//! [`StrictBound`](crate::domain::StrictBound) variant each:
 //!
-//!   - the SEED box, derived from `problem.constraints` under [`StrictBound::Kept`]
-//!     (a start point may sit anywhere, so every inequality contributes);
-//!   - the CLAMP box, derived from `effective_constraints` — i.e. INCLUDING the
-//!     synthesised floor — under [`StrictBound::Dropped`].  A clamp target is a value
-//!     the solver will actually return, so a `Gt`-sourced bound must never become
-//!     one: clamping `x > 5mm` to exactly 5mm violates the strict comparison and
+//!   - the SEED box, derived from `problem.constraints` under
+//!     [`StrictBound::Kept`](crate::domain::StrictBound::Kept) (a start point
+//!     may sit anywhere, so every inequality contributes);
+//!   - the CLAMP box, the table narrowed by the synthesised floor's sides
+//!     ([`DomainTable::narrowed_by`]) — i.e. INCLUDING the floor — under
+//!     [`StrictBound::Dropped`](crate::domain::StrictBound::Dropped).  A clamp
+//!     target is a value the solver will actually return, so a `Gt`-sourced
+//!     bound must never become one: clamping `x > 5mm` to exactly 5mm violates the strict comparison and
 //!     would trade a false Infeasible for a different false Infeasible.  This costs
 //!     nothing in the case above: `synthesise_floor_constraints` emits its slack
 //!     constraints as `Ge`, and the floored bound is strictly interior to the
 //!     original `>`/`>=` bound by construction, so the clamp still gets it.
 //!   - the γ CLAMP box (tasks #6465, #7883), under `SolveRegime::TradeoffBlend`
-//!     only, with [`StrictBound::SteppedInside`].  γ is floor-free by PRD
-//!     §2.4/§8.1, so there is no strictly-interior floored bound for the rule above
-//!     to fall back on — and γ does not want one: PRD §8.1's λ=1 answer IS the
+//!     only, with
+//!     [`StrictBound::SteppedInside`](crate::domain::StrictBound::SteppedInside).
+//!     γ is floor-free by PRD §2.4/§8.1, so there is no strictly-interior
+//!     floored bound for the rule above to fall back on — and γ does not want one: PRD §8.1's λ=1 answer IS the
 //!     boundary.  For a strict bound that infimum is not attained, so the box stops
 //!     one representable value inside it, and the λ=1 answer SATISFIES the model's
 //!     own strict comparison (`reify check` compares exactly).  This is a THIRD
@@ -52,9 +56,7 @@ use reify_ir::{
 
 use super::residual::{FEASIBILITY_THRESHOLD, order_holds};
 use crate::dependent_reads::{CellReads, DependentCellReads};
-use crate::domain::{
-    BoundSource, DomainTable, Endpoint, Refuted, Sides, StrictBound, effective_bounds,
-};
+use crate::domain::{BoundSource, DomainTable, Endpoint, Refuted, Sides, effective_bounds};
 use crate::hc4;
 use crate::inequality::for_each_leaf_conjunct;
 use crate::interval::Interval;
@@ -93,7 +95,8 @@ const SEED_NUDGE_ABS: f64 = 1e-6;
 /// seed at `0.01` — outside the synthesised robustness floor's window, which made
 /// Nelder-Mead approach the feasible region from the wrong side and report a false
 /// `RobustnessFloorInfeasible`. Strict comparisons DO contribute here
-/// ([`StrictBound::Kept`]): a start point may sit anywhere, unlike a clamp target.
+/// ([`StrictBound::Kept`](crate::domain::StrictBound::Kept)): a start point
+/// may sit anywhere, unlike a clamp target.
 ///
 /// `table` is derived from the ORIGINAL constraints: the synthesised robustness
 /// floor does not exist yet at seed time.
@@ -284,9 +287,9 @@ impl<'a> DerivationCtx<'a> {
 /// the corpus survey (`docs/notes/derived-cell-bound-derivation-survey.md`)
 /// found ZERO models of that shape, so the loss is latent; the fallback is the
 /// documented pre-#5618 behaviour rather than a new defect; and a second
-/// seed/clamp axis here would cross the one [`resolve_bounds`] already carries
-/// ([`StrictBound`]), leaving two independent switches for a future reader to
-/// keep aligned. If a real model ever pays this cost, the split is a
+/// seed/clamp axis here would cross the one the domain table's projections
+/// already carry ([`StrictBound`](crate::domain::StrictBound)), leaving two
+/// independent switches for a future reader to keep aligned. If a real model ever pays this cost, the split is a
 /// `snapshot_operands_ok` flag on [`DerivationCtx`] and the test above is the
 /// assertion that should flip.
 fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Option<f64> {
@@ -466,9 +469,10 @@ fn derive_sides(
 }
 
 /// The per-leaf walk over `constraints` alone, without the refutation phase:
-/// one [`Sides`] per auto param, in `auto_params` order. Shared by
-/// [`derive_domains`]' callers that need sides over a constraint set other
-/// than the problem's own (the clamp box over the floor-augmented set).
+/// one [`Sides`] per auto param, in `auto_params` order: the sides of a
+/// constraint set the domain table does not already hold — the synthesised
+/// floor rows ([`floor_sides`]) — and the raw sides `verify_uniqueness`'
+/// determinedness detectors read.
 ///
 /// Pure function of its inputs — no RNG, clock or mutation of `problem`.
 pub(super) fn derive_param_intervals(
@@ -481,6 +485,26 @@ pub(super) fn derive_param_intervals(
 ) -> Vec<Sides> {
     let ctx = DerivationCtx::new(auto_params, dependent_cells, values, functions, dispatch);
     derive_sides(constraints, &ctx).sides
+}
+
+/// The per-leaf sides of the synthesised robustness-floor rows ALONE, over
+/// `problem`'s autos, with constant operands read from `values` — what a solve
+/// narrows its domain table by ([`DomainTable::narrowed_by`]) once the floor
+/// exists.
+pub(super) fn floor_sides(
+    floor: &[(ConstraintNodeId, CompiledExpr)],
+    problem: &ResolutionProblem,
+    values: &ValueMap,
+    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
+) -> Vec<Sides> {
+    derive_param_intervals(
+        &problem.auto_params,
+        floor,
+        &problem.dependent_cells,
+        values,
+        &problem.functions,
+        dispatch,
+    )
 }
 
 /// Per-leaf worker for [`derive_sides`]: HC4-revise ONE leaf conjunct alone,
@@ -500,7 +524,7 @@ pub(super) fn derive_param_intervals(
 /// strict bound, so where a [`LeafProbe`] can check the leaf, a side is open
 /// only if the model's evaluator rejects the strict leaf there. Any other leaf
 /// keeps its strictness on every side: at worst one ulp lost, the safe
-/// direction for every [`StrictBound`] policy.
+/// direction for every [`StrictBound`](crate::domain::StrictBound) policy.
 ///
 /// HC4 compiles order leaves through the same
 /// [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of) the slack and
@@ -676,62 +700,6 @@ impl hc4::OperandClassifier for DerivationCtx<'_> {
     fn evaluate(&self, expr: &CompiledExpr) -> Option<f64> {
         constant_operand_value(expr, self)
     }
-}
-
-/// Intersect one derived interval with the param's pre-existing effective bounds.
-///
-/// Returns `None` when the composed box is empty (`!(lo < hi)`) or non-finite; the
-/// caller then falls back to the pre-existing box WHOLESALE.  That guard is what
-/// keeps a genuinely floor-empty problem reporting `Infeasible` exactly as it does
-/// today: for `x > 10mm ∧ x < 10.3mm` the floored pair inverts (lo ≈ 0.0102 >
-/// hi ≈ 0.0101), so no derived box is used at all.
-///
-/// The base is [`effective_bounds`], not `default_bounds_for`, so an EXPLICIT
-/// `AutoParam.bounds` is intersected rather than widened.  The two coincide on
-/// every production path (`bounds` is always `None` there), so this only ever
-/// tightens behaviour relative to the plain default box.
-///
-/// Each strict side is mapped through `policy` BEFORE the intersection, so a box
-/// that inverts after [`StrictBound::SteppedInside`] (`p > c ∧ p < next_up(c)`,
-/// empty in representable floats) takes the same wholesale fallback.
-fn compose_interval(
-    param: &AutoParam,
-    interval: &Sides,
-    policy: StrictBound,
-) -> Option<(f64, f64)> {
-    let (base_lo, base_hi) = effective_bounds(param);
-    let lo = policy
-        .side_value(interval.lo(), f64::next_up)
-        .map_or(base_lo, |v| v.max(base_lo));
-    let hi = policy
-        .side_value(interval.hi(), f64::next_down)
-        .map_or(base_hi, |v| v.min(base_hi));
-    (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
-}
-
-/// Resolve a usable optimiser box per auto param, composing each derived interval
-/// with the param's [`effective_bounds`] and falling back to those bounds
-/// wholesale when the composition is degenerate.
-///
-/// `policy` is [`StrictBound::Dropped`] for the general CLAMP box,
-/// [`StrictBound::Kept`] for SEED boxes and [`StrictBound::SteppedInside`] for the
-/// γ `SolveRegime::TradeoffBlend` clamp box — see the module doc for
-/// all three consumers and why the distinction is load-bearing.
-pub(super) fn resolve_bounds(
-    auto_params: &[AutoParam],
-    intervals: &[Sides],
-    policy: StrictBound,
-) -> Vec<(f64, f64)> {
-    auto_params
-        .iter()
-        .enumerate()
-        .map(|(i, param)| {
-            intervals
-                .get(i)
-                .and_then(|iv| compose_interval(param, iv, policy))
-                .unwrap_or_else(|| effective_bounds(param))
-        })
-        .collect()
 }
 
 /// Auto-param indices that appear in at least one constraint conjunct the bound
@@ -978,13 +946,13 @@ pub(super) enum Determinedness {
 ///
 /// Bound STRICTNESS is deliberately irrelevant — a `>`/`<` bound supplies its
 /// side just as a `>=`/`<=` one does, mirroring the SEED box's
-/// [`StrictBound::Kept`]. The question here is "did the user's constraints
-/// supply this side", not "is it a legal clamp target".
+/// [`StrictBound::Kept`](crate::domain::StrictBound::Kept). The question here is
+/// "did the user's constraints supply this side", not "is it a legal clamp target".
 ///
 /// Takes `intervals` rather than deriving them, so the caller can pass
-/// [`derive_param_intervals`]' RAW output: composing through [`resolve_bounds`]
-/// (as a seed box does) substitutes [`effective_bounds`] for a missing side and
-/// would erase exactly the `None`s this function keys on.
+/// [`derive_param_intervals`]' RAW output: composing a box (as a seed or clamp
+/// box does) substitutes the base box for a missing side and would erase
+/// exactly the `None`s this function keys on.
 fn default_bounded_strict_autos(
     auto_params: &[AutoParam],
     intervals: &[Sides],
@@ -1833,7 +1801,7 @@ mod tests {
 
     // ─────────────────────────────────────────────────────────────────────────
     // Constraint-derived bounds (task #5618) — `derive_param_intervals` /
-    // `resolve_bounds` unit tests.
+    // clamp-box unit tests.
     //
     // `AutoParam.bounds` is always `None` in production (all three construction
     // sites in reify-eval hardcode it), so `effective_bounds` always degrades to
@@ -3093,7 +3061,7 @@ mod tests {
     }
 
     /// The derivation reads ORDER relations only. An `==` pin contracts to a
-    /// point, and a point box would make `compose_interval` discard the
+    /// point, and a point box would make the composed seed box discard the
     /// sibling inequality bound wholesale; so `w >= 8mm ∧ w == 25mm` keeps the
     /// one-sided seed nudged in from 8mm.
     #[test]

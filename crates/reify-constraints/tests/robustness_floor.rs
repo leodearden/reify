@@ -723,8 +723,9 @@ fn bracketed_money_auto_from_zero_still_solves() {
 /// report `Infeasible` with `RobustnessFloorInfeasible`.
 ///
 /// `q ∈ [99, 100]` is only 1 unit wide, but the 2% margins are ~1.98 and ~1.99 —
-/// the floored bounds invert (lo ≈ 100.98 > hi ≈ 98.01), so `resolve_bounds`'
-/// empty-box guard discards the derived box wholesale and behaviour is unchanged.
+/// the floored bounds invert (lo ≈ 100.98 > hi ≈ 98.01), so the floor-narrowed
+/// domain keeps no sides, the clamp box falls back to the base box wholesale, and
+/// behaviour is unchanged.
 #[test]
 fn floor_empty_bracket_still_infeasible() {
     let q_id = ValueCellId::new("Bracketed", "q");
@@ -1195,8 +1196,8 @@ fn coefficient_length_cmp(
 ///
 /// WHY the floored solve's own converged point cannot witness that, all
 /// MEASURED: the floored derived interval INVERTS (floored lower 10.2mm >
-/// floored upper ≈ 10.094mm), so `compose_interval` returns `None` and
-/// `resolve_bounds` falls back wholesale to `default_bounds_for(Length) =
+/// floored upper ≈ 10.094mm), so the floor-narrowed domain keeps no sides and
+/// its clamp box falls back wholesale to `default_bounds_for(Length) =
 /// (1e-6, 10.0)`.  With no useful clamp the minimiser of
 /// `5000·x + 1e6·[(0.010 − x)² + (0.0102 − x)²]` parks at x ≈ 8.85e-3 — 1.35e-3
 /// below the floored lower bound and OUTSIDE the user's box — so #5618's
@@ -1228,9 +1229,9 @@ fn steep_objective_margin_only_infeasibility_names_the_margin() {
 /// non-degenerate keeps the region-empty wording.
 ///
 /// `2·x > 60mm ∧ 2·x < 20mm` admits no point at all.  MEASURED,
-/// `derive_param_intervals` abstains completely on the coefficient form —
-/// `DerivedInterval { lo: None, hi: None }` — so `compose_interval` hands back
-/// the NON-DEGENERATE `default_bounds_for(Length) = (1e-6, 10.0)` for a region
+/// the bound derivation abstains completely on the coefficient form — the
+/// auto's domain has neither side — so its clamp box is the NON-DEGENERATE
+/// base box `default_bounds_for(Length) = (1e-6, 10.0)` for a region
 /// that is empty.  A cheap "is the derived box empty?" test would therefore
 /// claim satisfiability *exactly here*, which is why the witness must stay a
 /// verified point and never an inferred box.

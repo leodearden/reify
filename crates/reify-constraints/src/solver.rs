@@ -14,7 +14,7 @@ use argmin::solver::neldermead::NelderMead;
 pub(crate) use derive::derive_domains;
 use derive::{
     DefaultBoundedParam, Determinedness, default_bounded_after_abstention, derive_param_intervals,
-    extract_initial_point, resolve_bounds,
+    extract_initial_point, floor_sides,
 };
 use reify_core::{
     ConstraintNodeId, DiagnosticCode, DimensionVector, Type, ValueCellId, hash::ContentHash,
@@ -310,7 +310,9 @@ fn worst_unmet_floor_term(
 /// Hence `target`: the caller passes `effective_constraints` when it needs a
 /// point verified against the floor, and `problem.constraints` when it needs one
 /// verified against the originals only.  Neither answer is ever inferred from
-/// the other.
+/// the other.  `target_table` is `target`'s domain table: the solve's own for
+/// the originals, narrowed by the floor's sides for the floored set — the
+/// caller passes it because this function cannot tell which tail is floor.
 ///
 /// A `None` is a statement about THE SEARCH, not about the region: it means no
 /// candidate on either rung was verified, which is weaker than emptiness.  Every
@@ -354,6 +356,7 @@ fn worst_unmet_floor_term(
 /// unreachable there.
 fn constraints_witness(
     problem: &ResolutionProblem,
+    target_table: &DomainTable,
     target: &[(ConstraintNodeId, CompiledExpr)],
     converged: Option<&ValueMap>,
     sd_tolerance: f64,
@@ -407,24 +410,10 @@ fn constraints_witness(
         constraints: target.to_vec(),
         ..problem.clone()
     };
-    // Seeded from the target's own sides, never refuted: a floored target is
-    // the solver's construct, not the model's.
-    let target_sides = derive_param_intervals(
-        &feasibility_problem.auto_params,
-        target,
-        &feasibility_problem.dependent_cells,
-        &feasibility_problem.current_values,
-        &feasibility_problem.functions,
-        dispatch,
-    );
-    let seed_table = DomainTable::new(
-        &feasibility_problem.auto_params,
-        target_sides,
-        std::collections::HashSet::new(),
-    );
-    let seed = extract_initial_point(&feasibility_problem, &seed_table);
+    let seed = extract_initial_point(&feasibility_problem, target_table);
     let (result, _) = solve_core_with_sd_tolerance(
         &feasibility_problem,
+        target_table,
         &seed,
         sd_tolerance,
         SolveRegime::FeasibilityWitness,
@@ -495,6 +484,7 @@ fn constraints_witness(
 /// bolted on as a sixth flag through `solve_core_with_sd_tolerance`.
 fn floor_infeasible_diagnostic(
     problem: &ResolutionProblem,
+    table: &DomainTable,
     effective_constraints: &[(ConstraintNodeId, CompiledExpr)],
     final_values: &ValueMap,
     worst_rejected_residual: f64,
@@ -506,8 +496,25 @@ fn floor_infeasible_diagnostic(
     // offering `final_values` as a floored candidate would re-derive a value
     // already in hand and known to fail.  Rung 1 is live for the ORIGINALS search
     // below, where the answer is genuinely unknown.
-    let floored_witness =
-        constraints_witness(problem, effective_constraints, None, sd_tolerance, dispatch);
+    //
+    // The floor terms occupy the tail of `effective_constraints` past the
+    // originals (the ORDERING INVARIANT at the `synthesise_floor_constraints`
+    // call site), so the floored search seeds from the table narrowed by that
+    // tail's sides.
+    let floored_table = table.narrowed_by(&floor_sides(
+        &effective_constraints[problem.constraints.len()..],
+        problem,
+        &problem.current_values,
+        dispatch,
+    ));
+    let floored_witness = constraints_witness(
+        problem,
+        &floored_table,
+        effective_constraints,
+        None,
+        sd_tolerance,
+        dispatch,
+    );
     if floored_witness.is_some() {
         // ── CLASS 3: everything is satisfiable; the solve just did not get ──
         // there.  The witness is verified against `effective_constraints`, so
@@ -540,6 +547,7 @@ fn floor_infeasible_diagnostic(
 
     let Some(witness) = constraints_witness(
         problem,
+        table,
         &problem.constraints,
         Some(final_values),
         sd_tolerance,
@@ -738,9 +746,10 @@ struct ConstraintCostFunction<'a> {
     trial: TrialModel<'a>,
     constraints: &'a [(ConstraintNodeId, CompiledExpr)],
     objective: Option<&'a ObjectiveSet>,
-    /// Clamp box, one entry per `trial.auto_params` entry, from
-    /// [`resolve_bounds`] (task #5618). Was `effective_bounds(param)` computed
-    /// inline, which for a dimensionless Real is the useless `(-1e6, 1e6)`.
+    /// Clamp box, one entry per `trial.auto_params` entry, projected from the
+    /// solve's [`DomainTable`] (task #5618). Was `effective_bounds(param)`
+    /// computed inline, which for a dimensionless Real is the useless
+    /// `(-1e6, 1e6)`.
     bounds: &'a [(f64, f64)],
 }
 
@@ -966,11 +975,11 @@ fn build_simplex(initial: &[f64], bounds: &[(f64, f64)]) -> Vec<Vec<f64>> {
 ///     incumbent as one of the K starts guarantees best-of-K is a superset of
 ///     today's single start, so `candidate[0]` can never be worse than
 ///     `solve()`'s result (dominance).
-///   - start #1: the all-midpoint point — every axis at its [`resolve_bounds`]
-///     midpoint.
+///   - start #1: the all-midpoint point — every axis at the midpoint of its
+///     seed box ([`DomainTable::seed_boxes`]).
 ///   - starts #2..K-1: per axis `i` (in `auto_params` order), one vector with
-///     axis `i` at its low [`resolve_bounds`] bound and one with axis `i` at its
-///     high bound, every other axis held at its own midpoint.
+///     axis `i` at its seed box's low bound and one with axis `i` at its high
+///     bound, every other axis held at its own midpoint.
 ///
 /// Task #5618 changed starts #1..K-1 from [`effective_bounds`] to the
 /// CONSTRAINT-DERIVED box. `AutoParam.bounds` is always `None` in production, so
@@ -979,7 +988,7 @@ fn build_simplex(initial: &[f64], bounds: &[(f64, f64)]) -> Vec<Vec<f64>> {
 /// like `q ∈ [1, 100]`. Only start #0 (which [`extract_initial_point`] already
 /// derives) could reach the feasible region, so best-of-K silently degenerated to
 /// best-of-one. [`StrictBound::Kept`]: these are SEED points, and a start point
-/// may sit anywhere — unlike a clamp target (see [`resolve_bounds`]).
+/// may sit anywhere — unlike a clamp target (see [`DomainTable::clamp_boxes`]).
 ///
 /// The seed boxes are `table`'s, derived from `problem.constraints`, i.e.
 /// WITHOUT the synthesised robustness floor, which does not exist yet at seed
@@ -1102,6 +1111,7 @@ enum SolveRegime {
 /// is no longer needed; this revert restores the single-tolerance regime.
 fn solve_core_with_sd_tolerance(
     problem: &ResolutionProblem,
+    table: &DomainTable,
     initial: &[f64],
     sd_tolerance: f64,
     regime: SolveRegime,
@@ -1204,26 +1214,21 @@ fn solve_core_with_sd_tolerance(
     // semantics rationale above, is the standing reason the gate stays; neither
     // ground depends on the other, and #5711 leaves no open coupling between them.
     //
-    // The `StrictBound` choice is per-REGIME, and the derivation itself is
-    // shared: deriving separately per arm is what would let the two clamp boxes
-    // drift apart.
-    let derived_clamp_box = |policy: StrictBound| {
-        resolve_bounds(
-            &problem.auto_params,
-            &derive_param_intervals(
-                &problem.auto_params,
-                &effective_constraints,
-                &problem.dependent_cells,
-                &trial_values,
-                &problem.functions,
-                dispatch,
-            ),
-            policy,
-        )
-    };
+    // The `StrictBound` choice is per-REGIME, and every box is a projection of
+    // the ONE domain table: the floored window narrows it by the floor tail's
+    // sides (the ORDERING INVARIANT above makes `effective_constraints` past
+    // the originals exactly that tail), so the two clamp boxes cannot drift
+    // apart.
     let bounds = match regime {
         // Unchanged from #5618: the FLOORED window, strict bounds excluded.
-        SolveRegime::RobustnessFloor if floor_applied => derived_clamp_box(StrictBound::Dropped),
+        SolveRegime::RobustnessFloor if floor_applied => table
+            .narrowed_by(&floor_sides(
+                &effective_constraints[problem.constraints.len()..],
+                problem,
+                &trial_values,
+                dispatch,
+            ))
+            .clamp_boxes(StrictBound::Dropped),
 
         // γ: the constraint-derived box, strict bounds stepped one value inside.
         //
@@ -1250,14 +1255,12 @@ fn solve_core_with_sd_tolerance(
         // `seed_accepted` fallback below fires, and the blend reports THE
         // SEED. Pinned by
         // `gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds`.
-        SolveRegime::TradeoffBlend => derived_clamp_box(StrictBound::SteppedInside),
+        SolveRegime::TradeoffBlend => table.clamp_boxes(StrictBound::SteppedInside),
 
         // No derived clamp: the floor-free general path (the esc-5618-1 gate
         // above) and the witness probe, whose doc rules out answering from a
         // derived box at all.
-        SolveRegime::RobustnessFloor | SolveRegime::FeasibilityWitness => {
-            problem.auto_params.iter().map(effective_bounds).collect()
-        }
+        SolveRegime::RobustnessFloor | SolveRegime::FeasibilityWitness => table.default_boxes(),
     };
 
     // `trial_values` is used in two places — (1) the feasibility check
@@ -1478,6 +1481,7 @@ fn solve_core_with_sd_tolerance(
                 diagnostics: vec![if floor_applied {
                     floor_infeasible_diagnostic(
                         problem,
+                        table,
                         &effective_constraints,
                         &final_values,
                         worst_rejected_residual,
@@ -1544,11 +1548,13 @@ fn solve_core_with_sd_tolerance(
 /// under [`SolveRegime::TradeoffBlend`] for its three floor-free sub-solves.
 fn solve_core(
     problem: &ResolutionProblem,
+    table: &DomainTable,
     initial: &[f64],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> (SolveResult, SolveMeta) {
     solve_core_with_sd_tolerance(
         problem,
+        table,
         initial,
         NM_SD_TOLERANCE,
         SolveRegime::RobustnessFloor,
@@ -1674,6 +1680,7 @@ fn normalised_blend_term(
 /// against.
 fn solve_cost_robustness_tradeoff(
     problem: &ResolutionProblem,
+    table: &DomainTable,
     initial: &[f64],
     lambda: f64,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
@@ -1714,6 +1721,7 @@ fn solve_cost_robustness_tradeoff(
     let (cost_result, cost_meta) =
         solve_core_with_sd_tolerance(
             &cost_problem,
+            table,
             initial,
             NM_SD_TOLERANCE,
             SolveRegime::TradeoffBlend,
@@ -1751,6 +1759,7 @@ fn solve_cost_robustness_tradeoff(
     let (rob_result, _rob_meta) =
         solve_core_with_sd_tolerance(
             &rob_problem,
+            table,
             initial,
             NM_SD_TOLERANCE,
             SolveRegime::TradeoffBlend,
@@ -1846,6 +1855,7 @@ fn solve_cost_robustness_tradeoff(
     };
     solve_core_with_sd_tolerance(
         &blend_problem,
+        table,
         initial,
         NM_SD_TOLERANCE,
         SolveRegime::TradeoffBlend,
@@ -2461,7 +2471,7 @@ fn verify_uniqueness(
     // the parent solver problem, so no unconstrained strict autos reach the
     // solver from that path.  The tight tolerance correctly flags any genuinely
     // unconstrained strict auto as ConstraintNonUnique (esc-4700-34 root-fixed).
-    match solve_core(problem, &perturbed, dispatch).0 {
+    match solve_core(problem, table, &perturbed, dispatch).0 {
         SolveResult::Solved {
             values: perturbed_values,
             ..
@@ -2765,8 +2775,10 @@ impl DimensionalSolver {
             .as_ref()
             .and_then(|obj| obj.cost_robustness_lambda)
         {
-            Some(lambda) => solve_cost_robustness_tradeoff(problem, &initial, lambda, dispatch),
-            None => solve_core(problem, &initial, dispatch),
+            Some(lambda) => {
+                solve_cost_robustness_tradeoff(problem, table, &initial, lambda, dispatch)
+            }
+            None => solve_core(problem, table, &initial, dispatch),
         };
 
         let final_result = match result {
@@ -2880,7 +2892,7 @@ impl DimensionalSolver {
         let mut scored: Vec<(usize, HashMap<ValueCellId, Value>, f64, bool)> = Vec::new();
 
         for (start_index, start) in starts.iter().enumerate() {
-            let (result, meta) = solve_core(problem, start, dispatch);
+            let (result, meta) = solve_core(problem, &table, start, dispatch);
             if let SolveResult::Solved { values, .. } = result {
                 let objective_score = score_solution(problem, &values, dispatch);
                 if let Some(score) = objective_score {
@@ -4692,8 +4704,9 @@ mod tests {
             trial: trial_model(&base_values, &auto_params, &[]),
             constraints: &constraints,
             objective: None,
-            // Task #5618: the clamp box is now supplied by the caller
-            // (`resolve_bounds`) rather than read from `AutoParam.bounds` inline.
+            // Task #5618: the clamp box is now supplied by the caller (a
+            // domain-table projection) rather than read from `AutoParam.bounds`
+            // inline.
             bounds: &[(0.0, 0.010)],
         };
 
@@ -4931,9 +4944,9 @@ mod tests {
     fn simplex_has_n_plus_1_vertices() {
         use super::build_simplex;
 
-        // Task #5618: `build_simplex` takes the caller's resolved box
-        // (`resolve_bounds`) rather than `&[AutoParam]`, so these fixtures pass the
-        // per-dimension bounds directly.
+        // Task #5618: `build_simplex` takes the caller's resolved box (a
+        // domain-table projection) rather than `&[AutoParam]`, so these fixtures
+        // pass the per-dimension bounds directly.
 
         // 1-dimensional: simplex should have 2 vertices
         let simplex = build_simplex(&[0.5], &[(0.0, 1.0)]);
@@ -6545,9 +6558,8 @@ mod tests {
         use reify_test_support::{cnid, gt, literal, lt, mm, value_ref, vcid, warn_capturing_subscriber};
 
         use super::{
-            StrictBound, UniquenessVerdict, build_perturbation_anchors, build_scoring_values,
-            classify_uniqueness, derive_param_intervals, eval_objective_set, resolve_bounds,
-            solve_core, verify_uniqueness,
+            UniquenessVerdict, build_perturbation_anchors, build_scoring_values,
+            classify_uniqueness, eval_objective_set, solve_core, verify_uniqueness,
         };
 
         let x_id = vcid("Part", "x");
@@ -6594,8 +6606,9 @@ mod tests {
         // distinguishes it: 0 today (inert `_ =>` arm, DEBUG-only), 1 after
         // step-5 (explicit IncumbentSuboptimal suppression warning).
         let (subscriber, capture) = warn_capturing_subscriber();
+        let table = domain_table_of(&problem);
         let verdict = tracing::subscriber::with_default(subscriber, || {
-            verify_uniqueness(&problem, &domain_table_of(&problem), &solved, None)
+            verify_uniqueness(&problem, &table, &solved, None)
         });
         assert!(
             matches!(verdict, super::Determinedness::Determined),
@@ -6609,18 +6622,7 @@ mod tests {
         // constraint-derived box and this fixture's perturbation anchor, and
         // confirm the ACTUAL re-solve from that anchor is what step-5's
         // wired classifier will see as `IncumbentSuboptimal`.
-        let derived_box = resolve_bounds(
-            &problem.auto_params,
-            &derive_param_intervals(
-                &problem.auto_params,
-                &problem.constraints,
-                &problem.dependent_cells,
-                &problem.current_values,
-                &problem.functions,
-                None,
-            ),
-            StrictBound::Kept,
-        );
+        let derived_box = table.seed_boxes();
         let (anchor, missing) =
             build_perturbation_anchors(&problem.auto_params, &solved, &derived_box);
         assert!(missing.is_empty(), "x must not be missing from `solved`");
@@ -6630,7 +6632,7 @@ mod tests {
              mechanism is available once step-5 wires it in; got {anchor:?}"
         );
 
-        let (perturbed_result, _meta) = solve_core(&problem, &anchor, None);
+        let (perturbed_result, _meta) = solve_core(&problem, &table, &anchor, None);
         let SolveResult::Solved {
             values: perturbed_values,
             ..
@@ -6767,8 +6769,8 @@ mod tests {
             trial: trial_model(&base, &auto_params, &dependent_cells),
             constraints: &constraints,
             objective: Some(&objective),
-            // Task #5618: the clamp box is supplied by the caller. This is what
-            // `resolve_bounds` yields for the fixture's lone `q >= 1.0` composed
+            // Task #5618: the clamp box is supplied by the caller. This is the
+            // clamp box the fixture's lone `q >= 1.0` composes
             // against the dimensionless default box — so q=2 and q=8 are both
             // strictly inside it and contribute no bound penalty, keeping the
             // objective the only varying term this test is measuring.

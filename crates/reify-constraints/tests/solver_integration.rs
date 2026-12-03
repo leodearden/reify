@@ -594,7 +594,7 @@ fn maximize_with_feasible_initial_point() {
             // guarantees results stay within [lo, hi].
             // Clamping logic: the final-solution clamp into the resolved box in
             // `solve_core_with_sd_tolerance` (solver.rs); that box never widens an
-            // explicit `AutoParam.bounds` (see `resolve_bounds`).
+            // explicit `AutoParam.bounds` (see `ParamDomain::clamp_box`).
             // Because clamping is exact (val.clamp(lo, hi)), no epsilon tolerance needed.
             assert!(
                 si <= 0.050,

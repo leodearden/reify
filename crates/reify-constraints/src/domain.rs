@@ -428,6 +428,55 @@ impl DomainTable {
             .collect()
     }
 
+    /// This table with each auto's sides tightened by its entry in `extra`,
+    /// under the [`Sides`] tie rule. An auto whose merged sides cross keeps NO
+    /// sides: `extra` is a constraint set the solver built itself (the
+    /// robustness floor), so a crossing is no refutation of the model, and
+    /// dropping both sides makes its seed and clamp boxes fall back as an
+    /// empty composition does. Blind spots carry over unchanged.
+    ///
+    /// # Panics
+    ///
+    /// When `extra` does not hold exactly one entry per auto.
+    pub(crate) fn narrowed_by(&self, extra: &[Sides]) -> DomainTable {
+        assert_eq!(
+            self.domains.len(),
+            extra.len(),
+            "narrowing takes one set of sides per auto param"
+        );
+        let domains = self
+            .domains
+            .iter()
+            .zip(extra)
+            .map(|(domain, extra)| {
+                let mut sides = Sides {
+                    lo: domain.lo.clone(),
+                    hi: domain.hi.clone(),
+                };
+                if let Some(lo) = extra.lo() {
+                    sides.tighten_lo(lo.clone());
+                }
+                if let Some(hi) = extra.hi() {
+                    sides.tighten_hi(hi.clone());
+                }
+                if let (Some(lo), Some(hi)) = (&sides.lo, &sides.hi)
+                    && lo.value() > hi.value()
+                {
+                    sides = Sides::default();
+                }
+                ParamDomain {
+                    lo: sides.lo,
+                    hi: sides.hi,
+                    ..domain.clone()
+                }
+            })
+            .collect();
+        DomainTable {
+            domains,
+            blind_spots: self.blind_spots.clone(),
+        }
+    }
+
     /// Every auto's base box, ignoring its sides.
     pub(crate) fn default_boxes(&self) -> Vec<(f64, f64)> {
         self.domains.iter().map(|domain| domain.base).collect()
