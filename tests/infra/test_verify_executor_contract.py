@@ -41,6 +41,7 @@ from executor_harness import (  # noqa: E402
     launch_py,
     plan_steps,
     plant_release_artifacts,
+    program_knob,
     run_many_py,
     run_py,
     stubbed,
@@ -64,6 +65,8 @@ TEST_ALL = ("test", "--scope", "all")
 SLOT_EVENTS = "slot-events.log"
 ATTEMPT_SIDECAR = "attempt.json"
 PROBE_MEMBER = "tests/infra/test_verify_zz_probe.sh"
+LINT_ALL = ("lint", "--scope", "all")
+LANE_JOIN = 'wait "$_VERIFY_NODE_BG_PID"'
 
 
 def tearDownModule():
@@ -527,6 +530,121 @@ class TestTestRegion(unittest.TestCase):
 
 def _leaf_seen(side) -> tuple[str, str, str]:
     return _read(side.inputs / "probe-record"), _read(side.inputs / "env-record"), str(side.inputs / EVENT_LOG)
+
+
+def session_members(sid: int) -> list[int]:
+    """The live (not zombie) pids whose /proc/<pid>/stat session field is `sid`."""
+    members = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            stat = Path("/proc", entry, "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        state, _ppid, _pgrp, session = stat[stat.rindex(")") + 2:].split()[:4]
+        if int(session) == sid and state != "Z":
+            members.append(int(entry))
+    return members
+
+
+def _stdin_record(inputs: Path):
+    return {program_knob("npm", "STDIN_FILE"): str(inputs / "stdin-record")}
+
+
+class TestNodeLane(unittest.TestCase):
+    """MAIN_SHELL steps: the node lane runs in the background beside clippy and joins later (PRD D10 MAIN_SHELL, D2)."""
+
+    SCENARIOS = {
+        "pass": stubbed("lint passes", *LINT_ALL),
+        "npm 3": stubbed("the lane's npm exits 3", *LINT_ALL, **{program_knob("npm"): "3"}),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        apply_overlay([cls.SCENARIOS["pass"]])
+        steps = plan_steps(json_plan(cls.SCENARIOS["pass"]))
+        cls.lane_start = next(
+            step["render"] for step in steps if step["kind"] == "main_shell" and step["command"]["type"] == "NodeLaneStart"
+        )
+        runs = run_many_py(cls.SCENARIOS.values(), lambda side: None)
+        cls.runs = dict(zip(cls.SCENARIOS, runs))
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="executor-lane-")
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+        self.addCleanup(kill_strays, str(self.scratch))
+
+    def outcome(self, name):
+        return self.runs[name][0].outcome
+
+    def launch(self, scenario, **kwargs):
+        launched = launch_py(scenario, self.scratch, **kwargs)
+        self.addCleanup(launched.close)
+        return launched
+
+    def fifo(self, name: str) -> tuple[Path, int]:
+        """A FIFO in the scratch dir and a non-blocking read end of it, closed at cleanup."""
+        path = self.scratch / name
+        os.mkfifo(path)
+        reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        return path, reader
+
+    def test_a_passing_lane_is_started_and_joined(self):
+        outcome = self.outcome("pass")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        lines = outcome.stderr.splitlines()
+        start = lines.index(f"verify.sh: + {self.lane_start}")
+        self.assertGreater(lines.index(f"verify.sh: + {LANE_JOIN}"), start)
+
+    def test_a_failing_lane_fails_at_its_join(self):
+        outcome = self.outcome("npm 3")
+        self.assertEqual(outcome.returncode, 3, outcome.stderr)
+        self.assertEqual(last_line(outcome.stderr), f"verify.sh: FAILED (exit 3): {LANE_JOIN}")
+
+    def test_a_failing_step_tears_the_running_lane_down(self):
+        lane_fifo, lane_reader = self.fifo("lane.fifo")
+        clippy_fifo, clippy_reader = self.fifo("clippy.fifo")
+        launched = self.launch(
+            stubbed(
+                "clippy fails while the lane blocks",
+                *LINT_ALL,
+                **{
+                    program_knob("npm", "FIFO"): str(lane_fifo),
+                    cargo_knob("clippy", "FIFO"): str(clippy_fifo),
+                    cargo_knob("clippy"): "9",
+                },
+            )
+        )
+        verify = os.pidfd_open(launched.proc.pid)
+        self.addCleanup(os.close, verify)
+        _await_readable(lane_reader, "the lane's handshake", also=verify)
+        _pid, sid, _pgid = map(int, os.read(lane_reader, 4096).split())
+        _await_readable(clippy_reader, "clippy's handshake", also=verify)
+        os.read(clippy_reader, 4096)
+        go = os.open(clippy_fifo, os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, go)
+        os.write(go, b"go\n")
+        returncode = launched.proc.wait(timeout=HANG_GUARD_SECS)
+        survivors = session_members(sid)
+        kill_strays(str(self.scratch))
+        self.assertEqual(returncode, 9, launched.finish().stderr)
+        self.assertEqual(survivors, [], f"the lane's session {sid} outlived verify")
+
+    def test_the_lanes_stdin_is_dev_null(self):
+        stdin = self.scratch / "verify-stdin"
+        stdin.write_text("verify's own stdin\n", encoding="utf-8")
+        with open(stdin, "rb") as verify_stdin:
+            launched = self.launch(stubbed("lint, stdin recorded", *LINT_ALL, setup=_stdin_record), stdin=verify_stdin)
+            outcome = launched.finish()
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        record = _read(launched.inputs / "stdin-record").splitlines()
+        self.assertTrue(record, "no npm stub recorded its stdin")
+        self.assertEqual(set(record), {"npm stdin=eof"})
 
 
 if __name__ == "__main__":

@@ -229,8 +229,11 @@ class Launched:
         self.proc.stderr.close()
 
 
-def launch_py(scenario: Scenario, scratch: Path, clone: Clone | None = None) -> Launched:
-    """Start verify.py on `scenario` as run_py would run it, under `scratch`, which the caller owns."""
+def launch_py(scenario: Scenario, scratch: Path, clone: Clone | None = None, stdin=subprocess.DEVNULL) -> Launched:
+    """Start verify.py on `scenario` as run_py would run it, under `scratch`, which the caller owns.
+
+    `stdin` is verify's stdin: /dev/null unless the caller gives a file or fd.
+    """
     clone = the_clone() if clone is None else clone
     overrides = _set_up(scenario, scratch)
     root = scratch / "py"
@@ -239,7 +242,7 @@ def launch_py(scenario: Scenario, scratch: Path, clone: Clone | None = None) -> 
         _command("py", clone, cwd, scenario.argv),
         cwd=cwd,
         env=scenario_env(root, overrides),
-        stdin=subprocess.DEVNULL,
+        stdin=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -396,6 +399,8 @@ def _stub_body(label: str, key: str) -> str:
     STUB_ANNOUNCE: write `stub: <label> <argv>` to stderr.
     STUB_ENV_FILE / STUB_ENV_NAMES: append `<label> NAME=value` (or
     `<label> NAME unset`) for each name.
+    STUB_<key>_STDIN_FILE: read one line of stdin, then append `<label>
+    stdin=data` or `<label> stdin=eof` to this file.
     STUB_<key>_FIFO: write `<pid> <sid> <pgid>` to this FIFO, then block
     reading a line back from it.
     STUB_<key>_SIGNAL: kill itself with this signal.
@@ -415,6 +420,11 @@ def _stub_body(label: str, key: str) -> str:
         '            printf \'%s %s unset\\n\' "$label" "$_name" >> "$STUB_ENV_FILE"\n'
         "        fi\n"
         "    done\n"
+        "fi\n"
+        'eval "_stdin_file=\\${STUB_${key}_STDIN_FILE:-}"\n'
+        'if [ -n "$_stdin_file" ]; then\n'
+        "    if IFS= read -r _line; then _seen=data; else _seen=eof; fi\n"
+        '    printf \'%s stdin=%s\\n\' "$label" "$_seen" >> "$_stdin_file"\n'
         "fi\n"
         'eval "_fifo=\\${STUB_${key}_FIFO:-}"\n'
         'if [ -n "$_fifo" ]; then\n'

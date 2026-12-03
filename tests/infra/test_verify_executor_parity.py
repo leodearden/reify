@@ -30,6 +30,8 @@ from executor_harness import (  # noqa: E402
     compare,
     discard_farm,
     hold_slot,
+    last_line,
+    program_knob,
     run_both,
     run_many,
     stubbed,
@@ -40,6 +42,8 @@ from scope_record_harness import discard_clone, the_clone  # noqa: E402
 ROLES = (None, "merge", "offline", "background")
 TYPECHECK_ALL = ("typecheck", "--scope", "all")
 TEST_ALL = ("test", "--scope", "all")
+LINT_ALL = ("lint", "--scope", "all")
+MERGE_ALL = ("all", "--scope", "all", "--profile", "both")
 
 
 def tearDownModule():
@@ -201,6 +205,32 @@ class TestRegionParity(unittest.TestCase):
             with hold_slot(lock):
                 pair = run_both(scenario)
         assert_pairs(self, [(scenario, pair)], [(scenario, 75)])
+
+
+class TestLaneAndBuiltinParity(unittest.TestCase):
+    """The node lane's start and join, and a failing BUILTIN, as bash's (PRD D10 MAIN_SHELL, BUILTIN).
+
+    No stub announces itself: the lane's output would interleave with
+    clippy's by timing alone.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        clone = the_clone()
+        cls.addClassCleanup(clone.reset)
+        apply_overlay([stubbed("lint", *LINT_ALL), stubbed("all", *MERGE_ALL, DF_VERIFY_ROLE="merge")])
+
+    def test_lane_and_builtin(self):
+        missing_artifact = stubbed("the #4624 artifact is missing", *MERGE_ALL, DF_VERIFY_ROLE="merge")
+        cases = (
+            (stubbed("the lane passes", *LINT_ALL), 0),
+            (stubbed("the lane's npm exits 3", *LINT_ALL, **{program_knob("npm"): "3"}), 3),
+            (missing_artifact, 1),
+        )
+        runs = run_many(scenario for scenario, _ in cases)
+        bash_builtin = runs[-1][1].bash.outcome.stderr
+        self.assertIn("reify-audit", last_line(bash_builtin), f"premise: bash fails at the #4624 assertion\n{bash_builtin}")
+        assert_pairs(self, runs, cases)
 
 
 if __name__ == "__main__":
