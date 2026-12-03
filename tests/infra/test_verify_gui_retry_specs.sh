@@ -24,8 +24,9 @@
 # Oracle: verify.sh --print-plan (hermetic — never runs cargo/npm; the gui
 # block has no PRINT_PLAN special-casing, so it reads REIFY_GUI_RETRY_SPECS
 # identically in print and execute modes, and the emitted plan line directly
-# encodes the forwarding mechanism). Capture/grep idiom mirrors
-# test_verify_failfast_order.sh:29-31,92-93.
+# encodes the forwarding mechanism). Each plan is captured with
+# plan_capture_lib.sh's capture_print_plan and certified complete, as in
+# test_verify_failfast_order.sh's top-of-file captures.
 #
 # OUT OF SCOPE (owned by sibling leaves; not asserted here): the honest
 # @@REIFY_RETRY_SCOPE=failed_only@@ marker + subset counts (leaf δ, §8), the
@@ -39,16 +40,43 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== verify.sh gui REIFY_GUI_RETRY_SPECS forwarding tests (task 5289) ==="
 
 # Capture four plans that differ ONLY in the REIFY_GUI_RETRY_SPECS environment.
-# Strip comment lines (^#). --print-plan is hermetic (no cargo/npm executed).
-RETRY_PLAN="$(REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
-MULTI_PLAN="$(REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts src/__tests__/bar.test.ts' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
-EMPTY_PLAN="$(REIFY_GUI_RETRY_SPECS='' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
-PLAIN_PLAN="$(bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
+# Each RAW dump is captured and certified complete by plan_capture_lib.sh's
+# capture_print_plan, then reduced to its command lines with
+# plan_strip_comments. --print-plan is hermetic (no cargo/npm executed).
+RETRY_PLAN_FULL=""
+MULTI_PLAN_FULL=""
+EMPTY_PLAN_FULL=""
+PLAIN_PLAN_FULL=""
+capture_print_plan RETRY_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+capture_print_plan MULTI_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts src/__tests__/bar.test.ts' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+capture_print_plan EMPTY_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_GUI_RETRY_SPECS='' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+capture_print_plan PLAIN_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+RETRY_PLAN="$(plan_strip_comments "$RETRY_PLAN_FULL")"
+MULTI_PLAN="$(plan_strip_comments "$MULTI_PLAN_FULL")"
+EMPTY_PLAN="$(plan_strip_comments "$EMPTY_PLAN_FULL")"
+PLAIN_PLAN="$(plan_strip_comments "$PLAIN_PLAN_FULL")"
 export RETRY_PLAN MULTI_PLAN EMPTY_PLAN PLAIN_PLAN
+
+# ===========================================================================
+# Test 0: the captures are COMPLETE, before any check consumes them
+# ===========================================================================
+echo ""
+echo "--- Test 0: the verify.sh plan captures are complete ---"
+
+assert "retry plan (single spec): capture is complete" plan_capture_complete "$RETRY_PLAN_FULL"
+assert "multi plan (two specs): capture is complete" plan_capture_complete "$MULTI_PLAN_FULL"
+assert "empty plan (REIFY_GUI_RETRY_SPECS=''): capture is complete" plan_capture_complete "$EMPTY_PLAN_FULL"
+assert "plain plan (no spec override): capture is complete" plan_capture_complete "$PLAIN_PLAN_FULL"
 
 # ===========================================================================
 # Test 1: single failed spec forwarded via `npm test -- <spec>`  [primary RED]
@@ -120,9 +148,18 @@ echo "--- Test 6: hostile spec value rejected => full suite, nothing forwarded -
 # stderr carries the expected 'WARNING — …' loud-fallback line; drop it (2>/dev/null)
 # so the capture holds only the (stdout) plan. --print-plan never executes the
 # plan, and the allowlist rejects the value before it is forwarded, so the
-# payloads below are inert literals — nothing runs them.
-INJECT_PLAN="$(REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts; echo INJECTED' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null | grep -v '^#')"
-SUBST_PLAN="$(REIFY_GUI_RETRY_SPECS='$(echo INJECTED)' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null | grep -v '^#')"
+# payloads below are inert literals — single-quoted into one env argv word,
+# which env never evaluates, so nothing runs them.
+INJECT_PLAN_FULL=""
+SUBST_PLAN_FULL=""
+capture_print_plan INJECT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts; echo INJECTED' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null || true
+capture_print_plan SUBST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_GUI_RETRY_SPECS='$(echo INJECTED)' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null || true
+assert "inject plan (';'): capture is complete" plan_capture_complete "$INJECT_PLAN_FULL"
+assert "subst plan ('\$(…)'): capture is complete" plan_capture_complete "$SUBST_PLAN_FULL"
+INJECT_PLAN="$(plan_strip_comments "$INJECT_PLAN_FULL")"
+SUBST_PLAN="$(plan_strip_comments "$SUBST_PLAN_FULL")"
 export INJECT_PLAN SUBST_PLAN
 
 assert "inject plan (';'): value not forwarded (no spec forwarded to the runner)" \
@@ -151,8 +188,16 @@ assert "subst plan ('\$(…)'): payload never reaches the plan (no 'INJECTED')" 
 echo ""
 echo "--- Test 7: token beginning with '-' rejected => full suite, nothing forwarded ---"
 
-FLAG_PLAN="$(REIFY_GUI_RETRY_SPECS='--run' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null | grep -v '^#')"
-MIXED_FLAG_PLAN="$(REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts --coverage' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null | grep -v '^#')"
+FLAG_PLAN_FULL=""
+MIXED_FLAG_PLAN_FULL=""
+capture_print_plan FLAG_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_GUI_RETRY_SPECS='--run' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null || true
+capture_print_plan MIXED_FLAG_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_GUI_RETRY_SPECS='src/__tests__/foo.test.ts --coverage' bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan 2>/dev/null || true
+assert "flag plan ('--run'): capture is complete" plan_capture_complete "$FLAG_PLAN_FULL"
+assert "mixed flag plan (spec + '--coverage'): capture is complete" plan_capture_complete "$MIXED_FLAG_PLAN_FULL"
+FLAG_PLAN="$(plan_strip_comments "$FLAG_PLAN_FULL")"
+MIXED_FLAG_PLAN="$(plan_strip_comments "$MIXED_FLAG_PLAN_FULL")"
 export FLAG_PLAN MIXED_FLAG_PLAN
 
 assert "flag plan ('--run'): value not forwarded (no spec forwarded to the runner)" \
