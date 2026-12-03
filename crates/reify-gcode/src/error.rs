@@ -20,8 +20,8 @@ pub enum ParseErrorKind {
     /// Leading token did not match a recognised G-code or M-code for this
     /// dialect (e.g. `G99`, `M999`, or a bare word like `Garbage`).
     UnknownCommand(String),
-    /// An axis/letter parameter `<letter><value>` failed to parse as
-    /// `f64`, or carried a letter the command does not accept.
+    /// An axis/letter parameter `<letter><value>` failed to parse as a
+    /// finite `f64`, or carried a letter the command does not accept.
     InvalidParameter { letter: char, value: String },
     /// A Klipper directive parameter is not a `KEY=VALUE` pair: it has
     /// no `=`, or the key before the first `=` is empty. `token` is the
