@@ -1982,17 +1982,9 @@ mod cli {
         );
     }
 
-    /// `--pattern PLAYER --no-jcodemunch` exits 0 with an empty findings array.
-    ///
-    /// Confirms PLAYER is an accepted pattern (parser does not exit 125) and that
-    /// with `NoopJCodemunchOps` the tool exits cleanly with zero findings.
-    ///
-    /// Note: this cannot verify that the `if run_player { ... }` dispatch arm is
-    /// present in main() — `NoopJCodemunchOps` returns `vec![]` regardless, so a
-    /// dropped arm would still pass. `player_dispatch_forwards_canned_layer_violation`
-    /// (S2) covers end-to-end dispatch through the live jcodemunch seam.
+    /// PLAYER was retired by task 6116 (docs/notes/jcodemunch-player-determination.md).
     #[test]
-    fn player_no_jcodemunch_exits_0_with_empty_findings() {
+    fn player_token_is_retired_and_rejected() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
 
@@ -2015,20 +2007,20 @@ mod cli {
             .output()
             .expect("invoke reify-audit --pattern PLAYER --no-jcodemunch");
 
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
-            Some(0),
-            "--pattern PLAYER --no-jcodemunch must exit 0; got {:?}\nstderr: {}",
+            Some(125),
+            "--pattern PLAYER must exit 125 (retired, unknown token); got {:?}\nstderr: {stderr}",
             out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
         );
-
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let findings = parse_findings_from_stderr(&stderr);
         assert!(
-            findings.is_empty(),
-            "--pattern PLAYER --no-jcodemunch must yield zero findings; got:\n{:#}",
-            serde_json::Value::Array(findings)
+            stderr.contains("'PLAYER'"),
+            "stderr must name the offending token 'PLAYER' (with surrounding quotes); stderr: {stderr}"
+        );
+        assert!(
+            !stderr_has_parseable_findings_array(&stderr),
+            "a rejected --pattern must emit no findings array; stderr: {stderr}"
         );
     }
 
@@ -2314,7 +2306,7 @@ mod cli {
         );
         // Per-token containment (not the exact connecting prose) so the test
         // survives future token additions / reordering.
-        for tok in ["P1", "P2", "P5", "PDEAD", "PUNTESTED", "PLAYER", "PTODO"] {
+        for tok in ["P1", "P2", "P5", "PDEAD", "PUNTESTED", "PTODO"] {
             assert!(
                 stderr.contains(tok),
                 "stderr must list known token {tok}; stderr: {stderr}"
