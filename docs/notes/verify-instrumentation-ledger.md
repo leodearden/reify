@@ -17,6 +17,7 @@ Consumers:
 | **E12**: wrapper-off + incremental A/B (8b shape ii) | compile residue per arm; the arm shows in `sccache.before.reason` |
 | **E13**: release-skip firing rate | `release_pass.decision` |
 | **D6**: fund the `env!()` relocation sweep only if the tax is ≥ 1 time-averaged core | E2's numbers |
+| **8827**: local merge-weight A/B: phase walls per concurrency stratum and window | `phase-report` (`started_at`, `wall_secs`, `steps[].wall_secs`, `steps[].concurrency`, `steps[].nextest`) |
 
 ## Where the ledger lives, and why reify owns it
 
@@ -298,6 +299,35 @@ anything in it.
 - A per-verify `SCCACHE_DIR` or a second daemon stays **rejected**: it would
   fragment the shared cache.
 
+#### Phase walls: `phase-report`
+
+`phase-report` applies the same rule to whole runs. Its default population is
+**passing merge test legs**: a merge gate's lint and test legs are separate
+records (`action` `lint` or `test`, both `profile both`, `scope all`), and the
+test leg carries the wall. `--role`, `--action` and `--verdict` pick another
+population.
+
+- **The bucket is taken at RECORD level**: the max of the D10 bucket over
+  every snapshot pair on the record's cargo steps. A record with no pair is
+  discarded as `no-concurrency`.
+- **Strata are listed zero bucket first**, and each one is marked
+  `conclusive` only at `--min-samples` records (default 10).
+- **`--stratify agent-cargo`** buckets by `cargo_outside_verifies` instead
+  (agent and other cargo outside any verify), the same max-over-pairs rule.
+- **Groups** are ISO weeks of `started_at` (UTC). With `--window
+  LABEL=START/END`, they are the named half-open windows instead, in CLI
+  order. A record belongs to the window holding its `started_at`, because a
+  verify scope's `cpu.weight` is read when the scope spawns. Records in no
+  window are discarded as `outside-windows`.
+- **Per (group, stratum)** it reports the run wall (median, nearest-rank p90),
+  each phase's per-record total (the steps of one phase summed within the
+  record, never-run steps ignored), and the `debug_nextest` pre-exec / exec
+  medians.
+- **`--compare A B`** adds the B-minus-A difference of medians per stratum,
+  for the wall and each phase, with a seeded percentile bootstrap 95% interval
+  (`--bootstrap-reps`, default 2000; `--seed`, default 0). A stratum or phase
+  below `--min-samples` in either arm reports `null`.
+
 ### Seed → first build
 
 - **Take the FIRST record per `seed_id`.** Every later verify in that lane
@@ -414,6 +444,21 @@ python3 -c 'import json,sys; [print(r["run_id"], round(q["ended_at"]-q["began_at
 
 ```bash
 python3 scripts/verify-ledger.py sccache-report --ledger-dir "$(dirname "$L")" --min-samples 10
+```
+
+**8827: weekly run and phase walls of passing merge test legs, per D10
+stratum** (add `--stratify agent-cargo`, or `--action lint` for the lint leg):
+
+```bash
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$(dirname "$L")"
+```
+
+**8827: windowed A/B readout** (the pre-registered windows and decision rule
+are in `plans/local-merge-weight-experiment-2026-12.md`):
+
+```bash
+python3 scripts/verify-ledger.py phase-report --ledger-dir "$(dirname "$L")" \
+  --window A1=<start>/<end> --window B=<start>/<end> --compare A1 B --seed 0
 ```
 
 **E2 / D6: seed → first build, first record per seed:**
