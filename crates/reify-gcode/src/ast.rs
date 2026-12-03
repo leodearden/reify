@@ -20,9 +20,10 @@ pub enum GcodeCommand {
     SetPosition(SetPosition),
     /// Standalone `F<value>` feedrate update on its own line.
     Feedrate(Feedrate),
-    /// M-code that is parsed and preserved in the AST but contributes
-    /// nothing to trajectory planning (PRD §7.1 "ignored for trajectory":
-    /// M104/M109 extruder temp, M82/M83 extruder absolute/relative mode).
+    /// M-code that is parsed and preserved in the AST and emits no motion of
+    /// its own (PRD §7.1 "ignored for trajectory": M104/M109 extruder temp,
+    /// M82/M83 extruder absolute/relative mode). M82/M83 select the extrusion
+    /// mode, which consumers that track extruder state read from `code`.
     /// `params_raw` preserves the post-code remainder of the source line
     /// verbatim so the round-trip contract holds without revalidating
     /// parameters we don't otherwise care about.
