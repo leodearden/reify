@@ -11,7 +11,7 @@
 //!
 //! Run with: `cargo test -p reify-audit real_git_ops`
 
-use reify_audit::{GitOps, RealGitOps};
+use reify_audit::{EnumerationError, GitOps, RealGitOps};
 use tempfile::TempDir;
 
 mod common;
@@ -232,7 +232,8 @@ fn ls_files_lists_tracked_paths_only() {
     write_file(root, "untracked.rs", "fn untracked() {}\n");
 
     let git = RealGitOps::new(root);
-    let listed: BTreeSet<String> = git.ls_files().into_iter().collect();
+    let tracked = git.ls_files().expect("a repo tracking three files enumerates");
+    let listed: BTreeSet<String> = tracked.paths().iter().cloned().collect();
 
     let expected: BTreeSet<String> = ["a.rs", "dir/b.sh", "crates/x/c.rs"]
         .iter()
@@ -248,6 +249,32 @@ fn ls_files_lists_tracked_paths_only() {
         !listed.contains("untracked.rs"),
         "ls_files must not list an untracked/uncommitted file; got: {:?}",
         listed,
+    );
+}
+
+/// Outside a repository `git ls-files` fails, and that failure is a
+/// structured error naming the command and carrying git's own stderr — never
+/// an empty listing a detector would read as a clean tree.
+#[test]
+fn ls_files_outside_a_repo_is_a_git_error() {
+    let dir: TempDir = tempfile::tempdir().expect("tempdir");
+    match RealGitOps::new(dir.path()).ls_files() {
+        Err(EnumerationError::Git(e)) => {
+            assert!(e.command.contains("ls-files"), "command must name ls-files: {e:?}");
+            assert!(!e.stderr.is_empty(), "stderr must carry git's diagnostic: {e:?}");
+        }
+        other => panic!("expected Err(EnumerationError::Git(_)), got {other:?}"),
+    }
+}
+
+/// A repository that tracks nothing enumerates no tree at all.
+#[test]
+fn ls_files_of_a_repo_tracking_nothing_is_empty() {
+    let dir: TempDir = tempfile::tempdir().expect("tempdir");
+    git_init(dir.path());
+    assert_eq!(
+        RealGitOps::new(dir.path()).ls_files().err(),
+        Some(EnumerationError::Empty),
     );
 }
 
@@ -477,18 +504,12 @@ fn file_lines_on_no_trailing_newline() {
 /// This test exercises the spawn-retry path added to `RealGitOps::run()` to
 /// de-flake PTODO infra tests under merge-verify load.  Under load, the OS
 /// can return `EAGAIN`/`ENOMEM` on `fork`/`exec`, causing `Command::output()`
-/// to return `Err`.  Without a retry the error propagates through
-/// `run_or_warn` → `ls_files` → empty `vec![]` → zero PTODO findings → exit 0
-/// — the exit-code flip that causes (c-dirty)/(d-orphan) to fail.
+/// to return `Err`.  Without a retry that one transient makes the whole
+/// enumeration fail.
 ///
-/// RED-before-retry:  `inject_spawn_failures(1)` injects one `Err(WouldBlock)`
-/// before the seam was added.  `run()` calls `spawn_once` exactly once → hits
-/// the injected error → `run_or_warn` returns `None` → `ls_files` returns
-/// `vec![]` → the collected set is empty ≠ the 3-path expected set → FAIL.
-///
-/// GREEN-after-retry:  `run()` calls `spawn_with_retry`, which retries after
-/// the single injected `Err` and succeeds on the second real `spawn_once`
-/// invocation → `ls_files` returns the 3 real paths → assertion passes.
+/// `fail_next_spawns(1)` injects one `Err(WouldBlock)`; `spawn_with_retry`
+/// retries after it and succeeds on the second real `spawn_once` invocation,
+/// so `ls_files` returns the 3 real paths.
 ///
 /// The assertion pins only *recovery* (non-empty, correct set), NOT the retry
 /// cap or backoff timing — those are tunables.
@@ -510,11 +531,14 @@ fn run_retries_transient_spawn_failure() {
     let git = RealGitOps::new(root);
 
     // Inject one transient spawn failure.  Without a retry the first
-    // spawn_once returns Err → run_or_warn → None → ls_files → vec![].
-    // With a retry, the second spawn_once hits real git and recovers.
+    // spawn_once's Err would make ls_files fail.  With a retry, the second
+    // spawn_once hits real git and recovers.
     git.fail_next_spawns(1);
 
-    let listed: BTreeSet<String> = git.ls_files().into_iter().collect();
+    let tracked = git
+        .ls_files()
+        .expect("ls_files must recover from 1 injected transient spawn failure");
+    let listed: BTreeSet<String> = tracked.paths().iter().cloned().collect();
 
     let expected: BTreeSet<String> = ["a.rs", "dir/b.sh", "crates/x/c.rs"]
         .iter()
@@ -529,12 +553,12 @@ fn run_retries_transient_spawn_failure() {
     );
 }
 
-/// Pins the exhaustion / degradation contract of `spawn_with_retry`.
+/// Pins the exhaustion contract of `spawn_with_retry`.
 ///
 /// When more failures are injected than `MAX_ATTEMPTS` allows, every retry
 /// hits an injected `Err`, the retry budget is exhausted, and the last `Err`
-/// propagates through `run_or_warn` → `ls_files` → `vec![]`.  This is the
-/// "degrades exactly as before" contract stated in the design decisions.
+/// reaches the caller as a git error: an exhausted spawn is a failed
+/// enumeration, never an empty one.
 ///
 /// The test also exercises the `last_err.expect(...)` line inside
 /// `spawn_with_retry` and the final retry-cap boundary that would be missed
@@ -545,7 +569,7 @@ fn run_retries_transient_spawn_failure() {
 /// If the cap were bumped to 4+ the test would still exhaust (rather than
 /// silently becoming a non-exhaustion test that passes for the wrong reason).
 #[test]
-fn run_exhausts_retries_and_degrades_to_empty() {
+fn run_exhausts_retries_and_reports_a_git_error() {
     let dir: TempDir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
 
@@ -559,14 +583,13 @@ fn run_exhausts_retries_and_degrades_to_empty() {
 
     // Inject 16 failures — well above any plausible MAX_ATTEMPTS — so every
     // spawn_once returns Err and the retry loop exhausts.
-    // run_or_warn -> None -> ls_files -> vec![].
     git.fail_next_spawns(16);
 
     let listed = git.ls_files();
 
     assert!(
-        listed.is_empty(),
-        "ls_files must degrade to vec![] when all retry attempts are exhausted; \
+        matches!(listed, Err(EnumerationError::Git(_))),
+        "ls_files must report a git error when all retry attempts are exhausted; \
          got: {:?}",
         listed,
     );

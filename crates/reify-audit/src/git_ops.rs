@@ -1357,7 +1357,54 @@ impl GitOps for MockGitOps {
 
 #[cfg(test)]
 mod tests {
-    use super::{RealGitOps, parse_rename_target};
+    use super::{
+        EnumerationError, GitMethod, GitOps, MockGitOps, RealGitOps, TrackedFiles,
+        parse_rename_target,
+    };
+
+    fn owned(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn an_empty_listing_is_not_a_tracked_tree() {
+        assert_eq!(TrackedFiles::new(vec![]).err(), Some(EnumerationError::Empty));
+    }
+
+    #[test]
+    fn tracked_files_keep_the_listing_order_and_answer_membership() {
+        let tracked = TrackedFiles::new(owned(&["b.rs", "a.rs"])).expect("non-empty listing");
+        assert_eq!(tracked.paths(), owned(&["b.rs", "a.rs"]).as_slice());
+        assert!(tracked.contains("a.rs"));
+        assert!(!tracked.contains("c.rs"));
+    }
+
+    #[test]
+    fn an_unseeded_mock_enumerates_nothing() {
+        assert_eq!(MockGitOps::new().ls_files().err(), Some(EnumerationError::Empty));
+    }
+
+    #[test]
+    fn a_seeded_mock_enumerates_its_listing() {
+        let mut git = MockGitOps::new();
+        git.set_ls_files(owned(&["a.rs"]));
+        let tracked = git.ls_files().expect("a seeded listing enumerates");
+        assert_eq!(tracked.paths(), owned(&["a.rs"]).as_slice());
+    }
+
+    #[test]
+    fn a_failed_mock_enumeration_is_a_git_error_even_when_seeded() {
+        let mut git = MockGitOps::new();
+        git.set_ls_files(owned(&["a.rs"]));
+        git.fail(GitMethod::LsFiles);
+        match git.ls_files() {
+            Err(EnumerationError::Git(e)) => assert!(
+                e.command.contains("ls-files"),
+                "the GitError must name the command that failed, got {e:?}"
+            ),
+            other => panic!("expected Err(EnumerationError::Git(_)), got {other:?}"),
+        }
+    }
 
     /// A history snapshot must not cost `RealGitOps` its `Sync`: the CLI's
     /// one instance is shared by every detector.
