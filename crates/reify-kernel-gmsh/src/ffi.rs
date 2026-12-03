@@ -731,7 +731,10 @@ pub fn get_nodes_all() -> Result<(Vec<u64>, Vec<f64>), GeometryError> {
 /// boundaries from the mesh edges using the supplied dihedral angle as
 /// the feature-edge threshold.
 ///
-/// `angle`: dihedral angle in radians (e.g. `π/2` = 90° splits cube faces).
+/// `angle`: feature-edge dihedral threshold in radians. gmsh's sharp-edge
+///   test is strictly-greater-than, so the threshold must be strictly below a
+///   feature's dihedral angle to split at it; a box (dihedral exactly `π/2`)
+///   needs `< π/2`. Production uses [`crate::CLASSIFY_FEATURE_ANGLE`] (#6200).
 /// `boundary`: nonzero to create boundary edges.
 /// `for_reparam`: nonzero to also build a parametric representation suitable
 ///   for `gmshModelMeshCreateGeometry` to attach a B-rep.
