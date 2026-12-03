@@ -504,6 +504,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -711,6 +715,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -1611,6 +1619,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let unreachable_url = common::net::unreachable_mcp_url();
 
@@ -1693,6 +1705,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -2202,6 +2218,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -3619,6 +3639,10 @@ mod http_loader {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path();
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let mock = spawn_mock_mcp(|_args| {
             Some(serde_json::json!({

@@ -340,6 +340,21 @@ cat > "$SMOKE_TMPDIR/tasks.json" <<'TASKS_EOF'
 ]
 TASKS_EOF
 
+# Make the project root a one-commit git repo whose main holds none of the
+# known-fail task's files, so P5's rescue questions (log --grep, ls-tree) are
+# ANSWERED "no". In a root git cannot answer in, P5 reports the phantom-done
+# only as an uncorroborated Low, which exits 0 and would fail 4b for the wrong
+# reason. The inherited GIT_* variables are dropped so a hook environment
+# cannot redirect these commands at another repository.
+if ! env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+        bash -c 'git -C "$1" init -q --initial-branch=main \
+            && git -C "$1" -c user.name=smoke-predone -c user.email=smoke-predone@automation.reify.invalid \
+                -c commit.gpgsign=false commit -q --allow-empty -m "smoke fixture"' \
+        -- "$SMOKE_TMPDIR"; then
+    echo "FAIL (4-setup): could not make $SMOKE_TMPDIR a one-commit git repo." >&2
+    exit 1
+fi
+
 # Create a minimal runs.db with just the events table.
 if ! sqlite3 "$SMOKE_TMPDIR/runs.db" "CREATE TABLE events (task_id TEXT, event_type TEXT);" 2>/dev/null; then
     echo "FAIL (4-setup): could not create seeded runs.db via sqlite3." >&2
@@ -371,8 +386,8 @@ fi
 # Extract the trailing JSON block from stderr. The binary may emit git
 # diagnostic warnings before the JSON array (find_findings_array_start in
 # crates/reify-audit/tests/cli.rs skips them with rfind("\n[") for the same
-# reason). $SMOKE_TMPDIR is not a git repo today, so the warning path is
-# dormant — but skipping them here too keeps 4a robust to future changes.
+# reason). A healthy git in $SMOKE_TMPDIR prints none today, but skipping them
+# here too keeps 4a robust to future changes.
 if ! awk 'BEGIN{p=0} /^\[/{p=1} p{print}' "$SMOKE_TMPDIR/pass.stderr" \
         | jq -e 'type == "array"' >/dev/null 2>&1; then
     echo "FAIL (4a): known-pass stderr trailing block is not a JSON array (output-format regression)." >&2

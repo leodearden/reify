@@ -645,19 +645,28 @@ fn check_gitignored(meta: &TaskMetadata, ignored: &[String]) -> Option<Finding> 
     }))
 }
 
-/// Returns `true` when every `meta.files` entry is tracked on `MAIN_BASE`
-/// (via [`crate::GitOps::path_tracked_on`]) AND the files list is non-empty.
+/// `Ok(true)` when the files list is non-empty AND every `meta.files` entry is
+/// tracked on `MAIN_BASE` (via [`crate::GitOps::path_tracked_on`]); `Ok(false)`
+/// as soon as git answers that one is not; `Err` for the first entry git left
+/// unanswered before that.
 ///
 /// The non-empty guard prevents false-low downgrades for tasks with no declared
 /// deliverables. Used by both the merged-arm (b) rescue and the git-diff-leg
 /// deliverable-presence rescue so the corroboration predicate lives in one place
 /// and cannot drift between the two sites.
-fn all_files_tracked_on_main(ctx: &AuditContext, meta: &TaskMetadata) -> bool {
-    !meta.files.is_empty()
-        && meta
-            .files
-            .iter()
-            .all(|p| ctx.git().path_tracked_on(MAIN_BASE, p).unwrap_or(false))
+fn try_all_files_tracked_on_main(
+    ctx: &AuditContext,
+    meta: &TaskMetadata,
+) -> Result<bool, GitError> {
+    if meta.files.is_empty() {
+        return Ok(false);
+    }
+    for p in &meta.files {
+        if !ctx.git().path_tracked_on(MAIN_BASE, p)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Verdict of the substring-collision filter for ONE `log_grep` hit.
@@ -743,18 +752,10 @@ fn hit_references_task(subject: &str, task_id: &str) -> bool {
 /// `git log <MAIN_BASE> --grep=<task_id>`, with substring collisions removed.
 ///
 /// The single entry point for every `log_grep`-based rescue, so the sites
-/// cannot drift on what counts as a task-referencing commit.
-///
-/// Fail-safe: an empty vec on a git error, which in the SWEEP simply means no
-/// rescue is available. The pre-done gate must call
-/// [`try_task_referencing_commits`] instead — there, an empty candidate list is
-/// the first half of a blocking refusal.
-fn task_referencing_commits(ctx: &AuditContext, task_id: &str) -> Vec<GitCommit> {
-    try_task_referencing_commits(ctx, task_id).unwrap_or_default()
-}
-
-/// [`task_referencing_commits`] preserving the git error, for callers that
-/// must not read "git failed" as "no commit references this task".
+/// cannot drift on what counts as a task-referencing commit. `Err` when git
+/// did not answer, which no caller may read as "no commit references this
+/// task": in the sweep that would turn a missing rescue into a High, and at
+/// the pre-done gate into the first half of a blocking refusal.
 fn try_task_referencing_commits(
     ctx: &AuditContext,
     task_id: &str,
@@ -869,19 +870,17 @@ fn changed_paths_for_claim(
 ///
 /// # Refuse only on evidence actually gathered
 ///
-/// Every git leg in this crate fail-safes to `false` / empty on error. In the
-/// sweep that converges on "no finding"; HERE it converges on a High that
-/// BLOCKS a state transition, so an infrastructure hiccup would be
-/// indistinguishable from a genuine phantom-done. Five guards invert that:
-/// [`main_base_resolves`] probes the repo once before any refusal; a sibling
-/// scan truncated at [`PRE_DONE_SIBLING_SCAN_CAP`] is treated as incomplete;
-/// and the three legs the refusal actually RESTS on are consulted through
-/// questions that tell an unanswered call apart ([`crate::GitOps::is_gitignored`],
-/// which builds `declared`; [`crate::GitOps::path_tracked_on`]; and
-/// [`try_task_referencing_commits`]) so a per-call git failure is recorded as
-/// an unanswered question rather than silently read as evidence. Every one of
-/// them still EMITS the finding, but as an advisory `Low` that cannot block
-/// the flip.
+/// A refusal here is a High that BLOCKS a state transition, so an
+/// infrastructure hiccup must not read as a genuine phantom-done. Five guards
+/// ensure that: [`main_base_resolves`] probes the repo once before any
+/// refusal; a sibling scan truncated at [`PRE_DONE_SIBLING_SCAN_CAP`] is
+/// treated as incomplete; and on the three legs the refusal actually RESTS on
+/// ([`crate::GitOps::is_gitignored`], which builds `declared`;
+/// [`crate::GitOps::path_tracked_on`]; and [`try_task_referencing_commits`])
+/// a per-call git failure is recorded as an unanswered question rather than
+/// read as evidence. Every one of them still EMITS the finding, but as an
+/// advisory `Low` that cannot block the flip. The sweep's High verdicts follow
+/// the same rule through [`phantom_done_or_uncorroborated`].
 ///
 /// The whole-repo [`main_base_resolves`] probe alone was not sufficient: it
 /// cannot distinguish a per-call failure from a genuine observation, so with
@@ -1259,6 +1258,13 @@ fn check_one(
     // One ancestry answer per SHA for the whole invocation: the merged-arm
     // rescue and the primary git-diff leg below both test `prov.commit`.
     let mut ancestry = AncestryCache::default();
+    // The first rescue-leg question git left unanswered. A High verdict rests
+    // on every rescue having answered "no", so once one went unanswered the
+    // verdict is uncorroborated (see [`phantom_done_or_uncorroborated`]).
+    // Only the rescue legs arm it: an ancestry or primary-diff failure on the
+    // CLAIMED commit reads as not-ancestor / covers-nothing, which the rescue
+    // legs exist to second-guess.
+    let mut degraded: Option<String> = None;
     let Some(prov) = meta.done_provenance.as_ref() else {
         return match mode {
             // Sweep: unchanged (guard A1). A provenance-less `done` row is the
@@ -1346,9 +1352,9 @@ fn check_one(
                 // phantom-done silently downgraded to Low. The criterion is a
                 // non-ASCII-digit boundary (see `hit_references_task`), so
                 // "Merge task/5937 into main" no longer rescues task 593.
-                {
-                    let siblings = task_referencing_commits(ctx, &meta.task_id);
-                    if !siblings.is_empty() {
+                match try_task_referencing_commits(ctx, &meta.task_id) {
+                    Err(e) => note_git_failure(&mut degraded, &e),
+                    Ok(siblings) if !siblings.is_empty() => {
                         let mut evidence: Vec<EvidenceRef> = siblings
                             .iter()
                             .map(|c| EvidenceRef::Commit {
@@ -1378,15 +1384,20 @@ fn check_one(
                             .with_all_evidence(evidence),
                         );
                     }
+                    Ok(_) => {}
                 }
 
                 // (b) Deliverable-presence rescue for the merged Ok(false) arm.
-                // Uses all_files_tracked_on_main (shared with the git-diff leg)
-                // so the two sites cannot drift: if every metadata.files entry
-                // resolves to a tracked path on main, the work landed even
-                // though the runs.db row is missing (stale or rebuilt
+                // Uses try_all_files_tracked_on_main (shared with the git-diff
+                // leg) so the two sites cannot drift: if every metadata.files
+                // entry resolves to a tracked path on main, the work landed
+                // even though the runs.db row is missing (stale or rebuilt
                 // provenance). Downgrade to Low.
-                if all_files_tracked_on_main(ctx, meta) {
+                let all_present = try_all_files_tracked_on_main(ctx, meta).unwrap_or_else(|e| {
+                    note_git_failure(&mut degraded, &e);
+                    false
+                });
+                if all_present {
                     return Some(Finding::for_task(
                         Kind::P5PhantomDone,
                         Severity::Low,
@@ -1410,19 +1421,15 @@ fn check_one(
                     }));
                 }
 
-                return Some(Finding::for_task(
-                    Kind::P5PhantomDone,
-                    Severity::High,
-                    &meta.task_id,
+                return Some(phantom_done_or_uncorroborated(
+                    meta,
+                    degraded,
                     "metadata.status=done but no task_completed event in runs.db",
-                )
-                .with_evidence(EvidenceRef::RunsDb {
-                    table: "events".to_string(),
-                    key: format!(
-                        "task_id={} AND event_type=task_completed",
-                        meta.task_id
-                    ),
-                }));
+                    vec![EvidenceRef::RunsDb {
+                        table: "events".to_string(),
+                        key: format!("task_id={} AND event_type=task_completed", meta.task_id),
+                    }],
+                ));
             }
             Err(e) => {
                 // Surface a low-noise breadcrumb so operators aren't left
@@ -1512,7 +1519,10 @@ fn check_one(
     // FILTERED, because the failure it produces is a false NEGATIVE. The
     // criterion is a non-ASCII-digit boundary (see `hit_references_task`),
     // so "Merge task/5937 into main" no longer rescues task 593.
-    let siblings = task_referencing_commits(ctx, &meta.task_id);
+    let siblings = try_task_referencing_commits(ctx, &meta.task_id).unwrap_or_else(|e| {
+        note_git_failure(&mut degraded, &e);
+        Vec::new()
+    });
     if !siblings.is_empty() {
         let mut sibling_covered: Vec<String> = Vec::new();
         let mut contributing: Vec<&GitCommit> = Vec::new();
@@ -1619,10 +1629,14 @@ fn check_one(
     // missing file happens to be gitignored (check_gitignored handles the
     // separate Medium breadcrumb for the gitignored aspect).
     //
-    // all_files_tracked_on_main is called first so genuinely_absent is only
-    // computed (and path_tracked_on called per-file a second time) on the High
-    // path, where the absent list is needed as evidence.
-    if all_files_tracked_on_main(ctx, meta) {
+    // try_all_files_tracked_on_main is called first so genuinely_absent is
+    // only computed (and path_tracked_on called per-file a second time) on the
+    // High path, where the absent list is needed as evidence.
+    let all_present = try_all_files_tracked_on_main(ctx, meta).unwrap_or_else(|e| {
+        note_git_failure(&mut degraded, &e);
+        false
+    });
+    if all_present {
         return Some(Finding::for_task(
             Kind::P5PhantomDone,
             Severity::Low,
@@ -1640,18 +1654,36 @@ fn check_one(
         }));
     }
 
-    let genuinely_absent: Vec<String> = meta
-        .files
-        .iter()
-        .filter(|p| !ctx.git().path_tracked_on(MAIN_BASE, p).unwrap_or(false))
-        .cloned()
-        .collect();
+    // An entry git left unanswered stays listed: it was not shown present.
+    let mut genuinely_absent: Vec<String> = Vec::new();
+    for p in &meta.files {
+        let present = ctx.git().path_tracked_on(MAIN_BASE, p).unwrap_or_else(|e| {
+            note_git_failure(&mut degraded, &e);
+            false
+        });
+        if !present {
+            genuinely_absent.push(p.clone());
+        }
+    }
 
-    Some(build_high_finding(
+    Some(phantom_done_or_uncorroborated(
         meta,
-        &genuinely_absent,
+        degraded,
         "metadata.files mismatch / commit not reachable from main",
+        vec![EvidenceRef::MetadataFiles {
+            entries: genuinely_absent,
+        }],
     ))
+}
+
+/// Record `e` as the reason a verdict is uncorroborated, unless an earlier
+/// failure already is: the first names one concrete question an operator can
+/// re-ask by hand, and `RealGitOps` prints a breadcrumb for each.
+fn note_git_failure(degraded: &mut Option<String>, e: &GitError) {
+    degraded.get_or_insert_with(|| {
+        let why = e.stderr.lines().next().unwrap_or_default();
+        format!("{}: {why}", e.command)
+    });
 }
 
 /// Run the runs.db existence query: returns `Ok(true)` if at least one
@@ -1709,18 +1741,29 @@ fn is_cargo_lock_only(missing: &[String], total_files: usize) -> bool {
             == Some(std::ffi::OsStr::new("Cargo.lock"))
 }
 
-/// Construct a `Severity::High` phantom-done finding listing the missing
-/// metadata.files entries as the primary evidence.
-fn build_high_finding(meta: &TaskMetadata, missing: &[String], summary: &str) -> Finding {
-    Finding::for_task(
-        Kind::P5PhantomDone,
-        Severity::High,
-        &meta.task_id,
-        summary.to_string(),
-    )
-    .with_evidence(EvidenceRef::MetadataFiles {
-        entries: missing.to_vec(),
-    })
+/// The sweep's phantom-done verdict for `meta`: `High` when every rescue
+/// question was answered, or, when `degraded` names one git left unanswered,
+/// a `Low` whose detail is `detail` behind `[uncorroborated: git failed —
+/// <reason>] `. The evidence is the same either way.
+///
+/// The sweep's counterpart of [`pre_done_refusal`]'s advisory downgrade: a
+/// High must rest on evidence actually gathered, not on a rescue that could
+/// not run.
+fn phantom_done_or_uncorroborated(
+    meta: &TaskMetadata,
+    degraded: Option<String>,
+    detail: &str,
+    evidence: Vec<EvidenceRef>,
+) -> Finding {
+    let (severity, detail) = match degraded {
+        None => (Severity::High, detail.to_string()),
+        Some(reason) => (
+            Severity::Low,
+            format!("[uncorroborated: git failed — {reason}] {detail}"),
+        ),
+    };
+    Finding::for_task(Kind::P5PhantomDone, severity, &meta.task_id, detail)
+        .with_all_evidence(evidence)
 }
 
 /// H2 — live-path-stranded pass (with cross-crate gate + suppression guards, step-10).
