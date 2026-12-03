@@ -435,7 +435,7 @@ impl LanguageServer for ReifyLanguageServer {
             });
             CfgSet::host_default()
         });
-        *self.lock_eval_state() = EvalState::with_cfg(cfg);
+        *self.lock_eval_state() = EvalState::with_session_cfg(cfg);
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {

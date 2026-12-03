@@ -266,7 +266,7 @@ fn a_cfg_gated_import_is_followed_only_under_the_eval_states_cfg() {
 
     let cfg = CfgSet::from_args(["feature=pulleys"]).expect("valid cfg");
     let selected =
-        compute_diagnostics_with_state(&mut EvalState::with_cfg(cfg), FEATURE_GATED_ENTRY, &uri);
+        compute_diagnostics_with_state(&mut EvalState::with_session_cfg(cfg), FEATURE_GATED_ENTRY, &uri);
     let errors: Vec<_> = selected
         .diagnostics
         .iter()

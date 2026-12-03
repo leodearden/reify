@@ -53,11 +53,11 @@ impl EvalState {
     /// obscure that the compile-time injection is the thing task #6798
     /// changes.
     pub fn new() -> Self {
-        Self::with_cfg(CfgSet::host_default())
+        Self::with_session_cfg(CfgSet::host_default())
     }
 
     /// Like [`EvalState::new`], compiling every document under `cfg`.
-    pub fn with_cfg(cfg: CfgSet) -> Self {
+    pub fn with_session_cfg(cfg: CfgSet) -> Self {
         let checker = SimpleConstraintChecker;
         Self {
             engine: reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None),
