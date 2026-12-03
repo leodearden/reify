@@ -240,18 +240,26 @@ refresh-warm-base.sh --advancing-dir <dir> --base-dir <base> --landed-commit <sh
        dir is already gone (an interrupted reap, a reader that re-created the lock) stays
        visible to every later sweep; the live gen and .partial staging dirs are skipped:
          for each <gen> in retired gens:
-           flock -n -x <gen>.lock rm -rf <gen>
-                        (try exclusive — fails if a reader holds flock -s; held across
+           flock -E 75 -n -x <gen>.lock rm -rf <gen>
+                        (try exclusive — exits 75 if a reader holds flock -s; held across
                          the rm; rm -rf of a gone dir is a no-op, so one mechanism reaps
                          a retired gen and the leftovers of a dirless one alike)
-           if acquired: git update-ref -d <gen's step-2c pin ref>
+           if 0:        git update-ref -d <gen's step-2c pin ref>
                         rm -f <gen>.basecommit <gen>.buildroot
                         rm -f <gen>.lock   (last, so an interrupted reap always leaves a
                                             file the next sweep finds)
-       A gen kept for a reader keeps its sidecars and its pin. A consuming clone MUST
-       hold  flock -s <base>.gen.<N>.lock  for its cp -a walk so GC defers until the
-       clone completes (dir-entry refcount is orthogonal to the kernel's XFS
-       extent-refcount), and opens the EXISTING lock (step 2d) without creating it.
+           if 75:       skip — a reader holds the gen; the next refresh retries
+           otherwise:   warn with the exit status (an unopenable lock, a failed rm),
+                        never report it as a reader; the next refresh retries
+       The sidecar suffixes are one list in the script (GEN_SIDECARS), read by both the
+       discovery and the reap. A gen kept for a reader keeps its sidecars and its pin.
+       A consuming clone MUST hold  flock -s <base>.gen.<N>.lock  for its cp -a walk so
+       GC defers until the clone completes (dir-entry refcount is orthogonal to the
+       kernel's XFS extent-refcount), and opens the EXISTING lock (step 2d) without
+       creating it. reify's scripts/warm-lane-gc.sh does so; dark-factory's
+       `_seed_warm_lane` (and DF's own warm-lane-gc.sh copy) still create a missing lock
+       and do not re-check the gen under it — owned by dark_factory:12624. Until then a
+       lock DF re-creates for a reaped gen is reaped by the next refresh's sweep.
   sidecars: stamps <base>.rustflags and <base>.invocation beside the base symlink
     (for preflight/seed guards). Per-gen <base>.gen.<N>.basecommit is the authoritative
     built-at commit for seed-warm-lane.sh delta-touch (see §9.3 step 2 and esc-3468-75).
