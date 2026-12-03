@@ -6,6 +6,7 @@ mod budget;
 mod builder;
 mod cancel;
 mod confirm;
+mod confirming;
 mod content;
 mod core_id;
 mod counters;
