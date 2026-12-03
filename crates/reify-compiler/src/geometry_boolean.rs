@@ -94,7 +94,7 @@ fn resolve_boolean_arg(
         GeometryOperand::Constructed
         | GeometryOperand::ControlFlow
         | GeometryOperand::GeometryLet { .. }
-        | GeometryOperand::Deferred(DeferredOperand::Legacy) => {}
+        | GeometryOperand::Deferred(DeferredOperand::Poisoned | DeferredOperand::Legacy) => {}
     }
     let diag_len_before = diagnostics.len();
     let Some(ops) = compile_geometry_call(
@@ -110,9 +110,9 @@ fn resolve_boolean_arg(
     ) else {
         // A Constructed, ControlFlow or GeometryLet operand is Geometry: its
         // failure belongs to its own reporter, which may stay silent on
-        // purpose. An operand with no static verdict has none, so it is
-        // reported here unless lowering already said why (an unknown callee's
-        // wildcard).
+        // purpose, and a poisoned one was reported by its poisoner. An operand
+        // with no static verdict has no reporter, so it is reported here
+        // unless lowering already said why (an unknown callee's wildcard).
         if no_static_verdict && diagnostics.len() == diag_len_before {
             diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(&slot));
         }

@@ -60,8 +60,12 @@ pub(crate) enum DeferredOperand {
     /// C1-iii attribution — so a consumer that reported it too would
     /// duplicate it.
     MemberPathRejected(MemberPathError),
+    /// The operand's static type is poisoned (`Type::Error`): whatever
+    /// poisoned it (an unresolved name, a failed sub-expression) reported the
+    /// defect, so a consumer adds nothing on top (anti-cascade).
+    Poisoned,
     /// No static verdict (unknown callee, forward-declared or trait receiver,
-    /// `IndexAccess` root, poisoned type, …).
+    /// `IndexAccess` root, an untypable `self.`-rooted path, …).
     Legacy,
 }
 
@@ -87,10 +91,11 @@ impl GeometryOperand {
     /// nothing reported: it may report the operand in the untyped form
     /// ([`untyped_not_geometry_diagnostic`]) only when this holds. Every other
     /// class that reaches lowering has its own reporter (a nested consumer,
-    /// the declaring let, or the value-level compile for
-    /// [`DeferredOperand::MemberPathRejected`]), which may stay silent on
-    /// purpose; an untyped rejection on top would call a Geometry operand
-    /// non-Geometry.
+    /// the declaring let, the value-level compile for
+    /// [`DeferredOperand::MemberPathRejected`], or the poisoner for
+    /// [`DeferredOperand::Poisoned`]), which may stay silent on purpose; an
+    /// untyped rejection on top would call a Geometry operand non-Geometry, or
+    /// repeat a defect already reported.
     pub(crate) fn has_no_static_verdict(&self) -> bool {
         matches!(self, GeometryOperand::Deferred(DeferredOperand::Legacy))
     }
@@ -324,9 +329,10 @@ impl Classifier<'_, '_> {
 fn by_static_type(ty: Type) -> GeometryOperand {
     match ty {
         Type::Geometry => GeometryOperand::Unsupported(UnsupportedOperand::GeometryValue),
-        // A poisoned type, a trait object or a type parameter says nothing
-        // about whether the runtime value is geometry: never claim a type.
-        Type::Error | Type::TraitObject(_) | Type::TypeParam(_) => {
+        Type::Error => GeometryOperand::Deferred(DeferredOperand::Poisoned),
+        // A trait object or a type parameter says nothing about whether the
+        // runtime value is geometry: never claim a type.
+        Type::TraitObject(_) | Type::TypeParam(_) => {
             GeometryOperand::Deferred(DeferredOperand::Legacy)
         }
         ty => GeometryOperand::NotGeometry(ty),
@@ -469,6 +475,7 @@ mod tests {
         NotGeometry,
         CollectionSubMember,
         MemberPathRejected,
+        Poisoned,
         Legacy,
     }
 
@@ -494,6 +501,7 @@ mod tests {
             GeometryOperand::Deferred(DeferredOperand::MemberPathRejected(_)) => {
                 C::MemberPathRejected
             }
+            GeometryOperand::Deferred(DeferredOperand::Poisoned) => C::Poisoned,
             GeometryOperand::Deferred(DeferredOperand::Legacy) => C::Legacy,
         }
     }
@@ -596,11 +604,10 @@ mod tests {
             C::MemberPathRejected => {
                 both("c.nope", || Coded(DiagnosticCode::StructureMemberNotFound))
             }
-            C::Legacy => Representative {
-                operand: "nope_ident",
-                at_boolean: LegacyGeneric,
-                at_slot: Coded(DiagnosticCode::UnresolvedName),
-            },
+            C::Poisoned => both("nope_ident", || Coded(DiagnosticCode::UnresolvedName)),
+            // The value-level compile accepts `self.plate`, so the consumer's
+            // untyped rejection is its only reporter.
+            C::Legacy => both("self.plate", || LegacyGeneric),
         }
     }
 

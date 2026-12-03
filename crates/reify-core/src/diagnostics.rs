@@ -5362,9 +5362,10 @@ pub enum DiagnosticCode {
     /// both geometry-position consumers, like `GeometryOperandNotGeometry`.
     ///
     /// Emitted at COMPILE time when an operand in a geometry position has no
-    /// static type verdict (an unknown callee, a poisoned type, a path the
+    /// static type verdict (an unknown callee, a trait-typed value, a path the
     /// member resolver cannot type), did not lower as geometry, and no other
-    /// reporter said why. Distinct from `GeometryOperandNotGeometry`: no type
+    /// reporter said why. A poisoned operand never draws it: its poisoner
+    /// already reported the defect. Distinct from `GeometryOperandNotGeometry`: no type
     /// was found, so none is named; a `Geometry`-typed operand never draws it.
     ///
     /// Canonical message: `"<op>() argument <n> must be a geometry

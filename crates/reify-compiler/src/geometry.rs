@@ -12,13 +12,14 @@
 //!
 //! A reported or unresolved slot still gets a fallback `GeomRef::Step` so the
 //! op lowers and later diagnostics stay meaningful (anti-cascade):
-//! `step_offset + idx` for the sweep and loft families (unique per slot),
-//! `step_offset` for single-target ops (the `geom_ref` closure). The fallback
-//! adds no report of its own for an operand whose report belongs to another
-//! reporter (a nested consumer, the declaring let, or the value-level
-//! compile). A role-labelled slot reports an operand with no static verdict
-//! that lowered to nothing in the untyped form
-//! (`GeometryOperand::has_no_static_verdict`).
+//! `step_offset + idx` for ops with several geometry slots
+//! (`per_slot_geom_ref`, unique per slot), `step_offset` for single-target ops
+//! (the `geom_ref` closure). The fallback reports nothing itself: an operand
+//! with no static verdict that lowered to nothing is reported by the slot loop
+//! in the untyped form, at every slot
+//! (`GeometryOperand::has_no_static_verdict`), and every other unresolved
+//! operand has its own reporter (a nested consumer, the declaring let, or the
+//! value-level compile).
 //!
 //! See `loft_guided_compiler_non_geom_args_are_typed_and_still_lowered`,
 //! `loft_non_geom_args_fallback_uses_step_offset` and
@@ -334,39 +335,24 @@ fn geometry_slot<'s>(
     }
 }
 
-/// Resolve the geometry ref for a named positional argument of a dispatch arm
-/// whose slots are individually meaningful (see [`geometry_slot_role`]),
-/// falling back to `GeomRef::Step(step_offset + idx)`.
-///
-/// An unresolved slot outside `reported_slots` (an operand with no static
-/// verdict that lowered to nothing, which no other reporter owns) is reported
-/// here in the untyped form, so every unresolved slot is reported exactly
-/// once.
-fn resolve_named_geom_arg(
+/// The geometry ref of slot `idx`, or the anti-cascade fallback
+/// `GeomRef::Step(step_offset + idx)`, unique per slot, for an unresolved one
+/// (the slot loop reported it, or left it to its own reporter).
+fn per_slot_geom_ref(
     idx: usize,
-    fn_name: &str,
-    args: &[reify_ast::Expr],
     geom_refs: &HashMap<usize, GeomRef>,
-    reported_slots: &HashSet<usize>,
-    diagnostics: &mut Vec<Diagnostic>,
     step_offset: usize,
 ) -> GeomRef {
-    if let Some(r) = geom_refs.get(&idx).cloned() {
-        return r;
-    }
-    if !reported_slots.contains(&idx) {
-        diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(
-            &geometry_slot(fn_name, idx, &args[idx]),
-        ));
-    }
-    GeomRef::Step(step_offset + idx)
+    geom_refs
+        .get(&idx)
+        .cloned()
+        .unwrap_or(GeomRef::Step(step_offset + idx))
 }
 
 /// Build the `(profiles, named_args)` pair for a loft-family dispatch arm.
 ///
 /// For each arg slot `0..n` (where `n = compiled_args.len()`):
-/// - `profiles[i]` is `geom_refs[i]` when present, otherwise the anti-cascade
-///   fallback `GeomRef::Step(step_offset + i)` (the slot loop reported it).
+/// - `profiles[i]` is [`per_slot_geom_ref`].
 /// - `named_args[i].0` is `"profile_{i}"` for all slots; when
 ///   `guide_suffix` is `true` the last slot's key is `"guide"` instead.
 ///
@@ -389,12 +375,7 @@ fn resolve_loft_like_args(
         "loft_guided requires at least 2 args: profiles + guide"
     );
     let profiles: Vec<GeomRef> = (0..n)
-        .map(|i| {
-            geom_refs
-                .get(&i)
-                .cloned()
-                .unwrap_or(GeomRef::Step(step_offset + i))
-        })
+        .map(|i| per_slot_geom_ref(i, geom_refs, step_offset))
         .collect();
     let named_args: Vec<(String, CompiledExpr)> = compiled_args
         .into_iter()
@@ -1679,9 +1660,6 @@ fn compile_geometry_call_inner(
 
     let mut sub_ops: Vec<CompiledGeometryOp> = Vec::new();
     let mut geom_refs: HashMap<usize, GeomRef> = HashMap::new();
-    // Slots whose operand already has its report: the loop's typed report
-    // below, or the reporter its classification defers to.
-    let mut reported_slots: HashSet<usize> = HashSet::new();
     let mut current_offset = step_offset;
 
     if needs_geom_resolution {
@@ -1732,7 +1710,6 @@ fn compile_geometry_call_inner(
                         &found,
                         scope,
                     ));
-                    reported_slots.insert(idx);
                     continue;
                 }
                 GeometryOperand::Unsupported(operand) => {
@@ -1740,14 +1717,10 @@ fn compile_geometry_call_inner(
                         &geometry_slot(name, idx, arg),
                         &operand,
                     ));
-                    reported_slots.insert(idx);
                     continue;
                 }
-                // Lowered inline below. A failure there has its reporter: a
-                // nested consumer for a Geometry-typed operand, and for a
-                // deferred one the value-level `compiled_args` pass below
-                // (unknown / `priv` members, collection-sub near-misses) — so
-                // this loop reports nothing for them.
+                // Lowered inline below; a failure there is reported as the
+                // branch after the lowering says.
                 GeometryOperand::Constructed
                 | GeometryOperand::ControlFlow
                 | GeometryOperand::Deferred(_) => {}
@@ -1775,14 +1748,14 @@ fn compile_geometry_call_inner(
                 // Propagate the failure so callers see None rather than ops
                 // built from a GeomRef::Step fallback.
                 return None;
-            } else if !no_static_verdict {
-                // Lowered to nothing, and nothing said why: the slot falls
-                // back, and the operand's own reporter (a nested consumer, the
-                // declaring let, or the value-level pass) owns its report. An
-                // operand with no static verdict has no such reporter, so it
-                // is left to `resolve_named_geom_arg`'s untyped report at a
-                // role-labelled slot.
-                reported_slots.insert(idx);
+            } else if no_static_verdict {
+                // Lowered to nothing, nothing said why, and no other reporter
+                // owns the operand: reported here, at every slot. Any other
+                // class is left to its own reporter (a nested consumer, the
+                // declaring let, or the value-level `compiled_args` pass).
+                diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(
+                    &geometry_slot(name, idx, arg),
+                ));
             }
         }
     }
@@ -2439,25 +2412,8 @@ fn compile_geometry_call_inner(
                 );
                 return None;
             }
-            // Role-labelled slots — see `geometry_slot_role`.
-            let profile = resolve_named_geom_arg(
-                0,
-                "sweep",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
-            let path = resolve_named_geom_arg(
-                1,
-                "sweep",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
+            let profile = per_slot_geom_ref(0, &geom_refs, step_offset);
+            let path = per_slot_geom_ref(1, &geom_refs, step_offset);
             // SweepKind::Sweep carries all geometry data in `profiles`;
             // `args` is intentionally empty (task-383 S6).
             let op = CompiledGeometryOp::Sweep {
@@ -2481,34 +2437,9 @@ fn compile_geometry_call_inner(
                 );
                 return None;
             }
-            // Role-labelled slots — see `geometry_slot_role`.
-            let profile = resolve_named_geom_arg(
-                0,
-                "sweep_guided",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
-            let path = resolve_named_geom_arg(
-                1,
-                "sweep_guided",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
-            let guide = resolve_named_geom_arg(
-                2,
-                "sweep_guided",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
+            let profile = per_slot_geom_ref(0, &geom_refs, step_offset);
+            let path = per_slot_geom_ref(1, &geom_refs, step_offset);
+            let guide = per_slot_geom_ref(2, &geom_refs, step_offset);
             // SweepKind::SweepGuided carries all geometry data in `profiles`;
             // `args` is intentionally empty (task-2122, following task-383 S6).
             let op = CompiledGeometryOp::Sweep {
@@ -2531,16 +2462,8 @@ fn compile_geometry_call_inner(
                 );
                 return None;
             }
-            // Role-labelled slot — path is the only geom arg; radius is scalar.
-            let path_ref = resolve_named_geom_arg(
-                0,
-                "pipe",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
+            // path is the only geom arg; radius is scalar.
+            let path_ref = per_slot_geom_ref(0, &geom_refs, step_offset);
             // SweepKind::Pipe: the path is resolved through `profiles[0]` (GeomRef);
             // only the scalar "radius" belongs in args (task-383 S6).
             // Use nth(1) to skip the first (path) expression cleanly.
@@ -2572,15 +2495,7 @@ fn compile_geometry_call_inner(
             ) {
                 return None;
             }
-            let path_ref = resolve_named_geom_arg(
-                0,
-                "zone_cylinder",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
+            let path_ref = per_slot_geom_ref(0, &geom_refs, step_offset);
             // width is the Ø-zone DIAMETER; radius = width * 0.5
             let width = compiled_args.into_iter().nth(1).unwrap();
             let radius = CompiledExpr::binop(
@@ -2619,15 +2534,7 @@ fn compile_geometry_call_inner(
             ) {
                 return None;
             }
-            let path_ref = resolve_named_geom_arg(
-                0,
-                "zone_annulus",
-                args,
-                &geom_refs,
-                &reported_slots,
-                diagnostics,
-                step_offset,
-            );
+            let path_ref = per_slot_geom_ref(0, &geom_refs, step_offset);
             let mut iter = compiled_args.into_iter();
             let _axis = iter.next().unwrap(); // arg0: axis (geometry; path_ref handles geometry side)
             let r = iter.next().unwrap(); // arg1: nominal_radius (Length)
