@@ -1,4 +1,3 @@
-import type { DiagnosticEntry } from './DiagnosticsPanel';
 import type { DiagnosticInfo, SourceLocation } from '../types';
 
 // ────────────────────────────────────────────────────────────
@@ -6,6 +5,14 @@ import type { DiagnosticInfo, SourceLocation } from '../types';
 // ────────────────────────────────────────────────────────────
 
 export type DiagnosticSource = 'compile' | 'tessellation';
+
+/** Panel-facing wrapper that extends the wire-format DiagnosticInfo with a
+ *  frontend-only source tag. The `source` field is never sent by the Rust
+ *  backend; it is added at the App.tsx merge boundary so each row can
+ *  display which pipeline produced the entry. */
+export interface DiagnosticEntry extends DiagnosticInfo {
+  source: DiagnosticSource;
+}
 
 export interface GroupedDiagnostic {
   /** Representative entry — always the first occurrence in input order. */
