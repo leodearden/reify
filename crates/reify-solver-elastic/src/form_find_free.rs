@@ -2312,4 +2312,34 @@ mod tests {
 
         assert!(guard.stalled_after(&x, &x, f64::INFINITY));
     }
+
+    #[test]
+    fn certify_combined_stop_tells_a_stalled_form_from_a_spent_budget() {
+        let membrane = PrismMembrane::new();
+        let nodes = canonical_prism();
+        let q = closed_form_combined_q(PrismMembrane::SIGMA);
+        let problem = membrane.problem(&nodes, FreeSpec::Explicit(&q));
+        let certify_short = |shortfall: Shortfall| {
+            certify_combined_stop(
+                &problem,
+                CombinedStop::ShortOfEquilibrium {
+                    q: q.clone(),
+                    nodes: nodes.clone(),
+                    shortfall,
+                },
+            )
+            .unwrap_err()
+        };
+
+        assert_eq!(
+            certify_short(Shortfall::Stalled),
+            FreeFormError::GeometryRelaxationStalled {
+                surface_to_line_ratio: PrismMembrane::SIGMA,
+            },
+        );
+        assert_eq!(
+            certify_short(Shortfall::BudgetSpent),
+            FreeFormError::SearchDidNotConverge { defect: None },
+        );
+    }
 }

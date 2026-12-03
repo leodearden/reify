@@ -370,6 +370,40 @@ structure def LineOnlyPrism {
     );
 }
 
+// ── (e) membrane-dominated: the failure names the geometry stall ──────────────
+
+/// (e) A combined solve whose surface stress dominates the line prestress
+/// fails naming the geometry-relaxation stall and its surface-to-line ratio,
+/// here σ = 1000 over the reference horizontals' unit density, rather than a
+/// generic non-convergence. It is the solver's σ = 1000 cell from the exact
+/// triplex in `reify-solver-elastic`'s `tensegrity_delta_combined_form_find.rs`.
+#[test]
+fn trampoline_membrane_dominated_prism_fails_naming_the_geometry_stall() {
+    const NEEDLES: [&str; 3] = [
+        "E_FormFindInfeasible",
+        "geometry relaxation stalled",
+        "1000",
+    ];
+    let value_inputs = vec![
+        tall_triplex_tensegrity(Some(&TRIPLEX_CAPS)),
+        triplex_group_ids(),
+        triplex_seeds(),
+        Value::Int(1), // reference_group = horizontals
+        cap_stresses(1000.0),
+    ];
+
+    match call_form_find_free(&value_inputs) {
+        ComputeOutcome::Failed { diagnostics, .. }
+            if diagnostics
+                .iter()
+                .any(|d| NEEDLES.iter().all(|needle| d.message.contains(needle))) => {}
+        other => panic!(
+            "expected ComputeOutcome::Failed with a diagnostic naming each of {NEEDLES:?}, \
+             got {other:?}"
+        ),
+    }
+}
+
 // ── (c) backward-compat: 4-arg form_find_free still works ────────────────────
 
 /// (c) The existing 4-arg `form_find_free` call (no surface_stresses) must still
