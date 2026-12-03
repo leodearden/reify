@@ -3,7 +3,7 @@ module s8_geometry_ctor_conformance_inline
 // S8 PRD: docs/prds/v0_6/builtin-registry-migration-and-interception-classifier.md
 // Leaf: eta (geometry calls typed Geometry; constructor-argument conformance).
 // Pins: Holder params (String, Length, Point3<Length>) given inline box(..)
-// args. Today two errors name `Real` and the Point3 param is never rejected.
+// args. Today three errors name `Real` (name, len, origin).
 // Companion: s8_geometry_ctor_conformance.ri (the let-bound form).
 
 structure def Holder {
