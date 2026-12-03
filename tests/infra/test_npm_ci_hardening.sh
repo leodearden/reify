@@ -10,6 +10,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 _TMPDIRS=()
 cleanup() { for d in "${_TMPDIRS[@]+${_TMPDIRS[@]}}"; do rm -rf "$d"; done; }
@@ -79,9 +81,18 @@ echo "--- Test 3: if/then/fi guards for npm ci in the verify.sh plan ---"
 # The npm-ci hardening now lives in scripts/verify.sh (called by the orchestrator
 # since task 3766), so assert against verify.sh --print-plan rather than
 # dark-factory-orchestrator.yaml. --include-infra so the infra leaves appear; --scope all for
-# a full, index-independent plan; env lines stripped via `grep -v '^#'`.
-TEST_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --include-infra --print-plan | grep -v '^#')"
-LINT_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan | grep -v '^#')"
+# a full, index-independent plan. Each RAW dump is captured and certified complete
+# by plan_capture_lib.sh's capture_print_plan, then reduced to its command lines.
+TEST_PLAN_FULL=""
+LINT_PLAN_FULL=""
+capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --include-infra --print-plan || true
+capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan || true
+assert "Test 3: test plan capture is complete" plan_capture_complete "$TEST_PLAN_FULL"
+assert "Test 3: lint plan capture is complete" plan_capture_complete "$LINT_PLAN_FULL"
+TEST_PLAN_SEGS="$(plan_strip_comments "$TEST_PLAN_FULL")"
+LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"
 export TEST_PLAN_SEGS LINT_PLAN_SEGS
 
 assert "test plan has no '|| true' after npm ci" \

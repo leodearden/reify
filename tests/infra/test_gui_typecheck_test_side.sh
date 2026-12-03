@@ -20,15 +20,39 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== GUI typecheck runs on the verify.sh test side (Fix 1) ==="
 
-# --scope all forces the full plan; strip env comment lines (start with '#').
-TEST_PLAN="$(bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan | grep -v '^#')"
-LINT_PLAN="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --print-plan | grep -v '^#')"
-ALL_PLAN="$(bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan | grep -v '^#')"
-TYPECHECK_PLAN="$(bash "$REPO_ROOT/scripts/verify.sh" typecheck --scope all --print-plan | grep -v '^#')"
+# --scope all forces the full plan. Each RAW dump is captured and certified
+# complete by plan_capture_lib.sh's capture_print_plan, then reduced to its
+# command lines (env comment lines dropped).
+TEST_PLAN_FULL=""
+LINT_PLAN_FULL=""
+ALL_PLAN_FULL=""
+TYPECHECK_PLAN_FULL=""
+capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --scope all --print-plan || true
+capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --print-plan || true
+capture_print_plan ALL_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan || true
+capture_print_plan TYPECHECK_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" typecheck --scope all --print-plan || true
+TEST_PLAN="$(plan_strip_comments "$TEST_PLAN_FULL")"
+LINT_PLAN="$(plan_strip_comments "$LINT_PLAN_FULL")"
+ALL_PLAN="$(plan_strip_comments "$ALL_PLAN_FULL")"
+TYPECHECK_PLAN="$(plan_strip_comments "$TYPECHECK_PLAN_FULL")"
 export TEST_PLAN LINT_PLAN ALL_PLAN TYPECHECK_PLAN
+
+# -- The captures are COMPLETE, before any check consumes them -----------------
+echo ""
+echo "--- the verify.sh plan captures are complete ---"
+assert "test plan capture is complete" plan_capture_complete "$TEST_PLAN_FULL"
+assert "lint plan capture is complete" plan_capture_complete "$LINT_PLAN_FULL"
+assert "all plan capture is complete" plan_capture_complete "$ALL_PLAN_FULL"
+assert "typecheck plan capture is complete" plan_capture_complete "$TYPECHECK_PLAN_FULL"
 
 # -- The headline fix: the test side now type-checks the GUI -------------------
 echo ""

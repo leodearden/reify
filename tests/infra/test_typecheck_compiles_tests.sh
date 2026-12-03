@@ -17,12 +17,19 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== typecheck gate compiles integration tests (--tests flag) ==="
 
-# Capture the typecheck plan (strip comment lines).
+# Capture the typecheck plan RAW, certify it complete with plan_capture_lib.sh's
+# capture_print_plan, then reduce it to its command lines.
 # --scope all forces the full plan regardless of changed-file scope.
-TYPECHECK_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" typecheck --scope all --print-plan | grep -v '^#')"
+TYPECHECK_PLAN_FULL=""
+capture_print_plan TYPECHECK_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" typecheck --scope all --print-plan || true
+assert "typecheck plan capture is complete" plan_capture_complete "$TYPECHECK_PLAN_FULL"
+TYPECHECK_PLAN_SEGS="$(plan_strip_comments "$TYPECHECK_PLAN_FULL")"
 export TYPECHECK_PLAN_SEGS
 
 # -- Test 1: typecheck plan contains cargo check --workspace --tests ------------

@@ -11,16 +11,34 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== check_event_inventory.sh wiring tests ==="
 
 # Since task 3766 the orchestrator runs scripts/verify.sh, so check_event_inventory
 # wiring is asserted against the verify.sh lint plan, not dark-factory-orchestrator.yaml.
 # --include-infra so the lint-side infra leaf appears; --scope all for the full
-# plan; env lines stripped via `grep -v '^#'`.
-LINT_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan | grep -v '^#')"
-TEST_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --include-infra --print-plan | grep -v '^#')"
+# plan. Each RAW dump is captured and certified complete by plan_capture_lib.sh's
+# capture_print_plan, then reduced to its command lines; certification needs the
+# comment markers.
+LINT_PLAN_FULL=""
+TEST_PLAN_FULL=""
+capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan || true
+capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --include-infra --print-plan || true
+LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"
+TEST_PLAN_SEGS="$(plan_strip_comments "$TEST_PLAN_FULL")"
 export LINT_PLAN_SEGS TEST_PLAN_SEGS
+
+# -- (a0): the captures are COMPLETE, before any check consumes them -----------
+echo ""
+echo "--- (a0): the verify.sh plan captures are complete ---"
+assert "a0: lint plan capture is complete (structural markers present)" \
+    plan_capture_complete "$LINT_PLAN_FULL"
+assert "a0: test plan capture is complete (structural markers present)" \
+    plan_capture_complete "$TEST_PLAN_FULL"
 
 # -- (a): script is referenced in the lint plan --------------------------------
 echo ""

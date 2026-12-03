@@ -21,6 +21,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 # Source the shared OCCT-scope library: occt_declared_set + occt_touching_set are
 # the SINGLE implementations of the declared and cargo-metadata-derived sets,
@@ -128,7 +130,9 @@ done <<< "$DECLARED_CRATES"
 # ---------------------------------------------------------------------------
 # Tests 4–8: folded-contract plan-shape assertions (task 4451)
 # Source of truth: scripts/verify.sh --print-plan (the oracle the orchestrator
-# calls). --profile both --scope all forces the full plan; env lines stripped.
+# calls). --profile both --scope all forces the full plan. The RAW dump is
+# captured and certified complete by plan_capture_lib.sh's capture_print_plan,
+# then reduced to its command lines with plan_strip_comments (env lines dropped).
 #
 # Folded contract: (1) no cargo-test-occt-gated.sh invocation; (2) full-workspace
 # debug pass is `cargo nextest run --workspace` with NO --exclude; (3) release pass
@@ -136,7 +140,11 @@ done <<< "$DECLARED_CRATES"
 # wrapped in the standard outer timeout.
 # RED against current verify.sh (which still emits the gated pass).
 # ---------------------------------------------------------------------------
-TEST_PLAN_SEGS="$(env -u REIFY_OCCT_NEXTEST_MAX_THREADS bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --print-plan | grep -v '^#')"
+TEST_PLAN_FULL=""
+capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env -u REIFY_OCCT_NEXTEST_MAX_THREADS bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --print-plan || true
+assert "Tests 4–8: test plan capture is complete" plan_capture_complete "$TEST_PLAN_FULL"
+TEST_PLAN_SEGS="$(plan_strip_comments "$TEST_PLAN_FULL")"
 export TEST_PLAN_SEGS
 
 echo ""
