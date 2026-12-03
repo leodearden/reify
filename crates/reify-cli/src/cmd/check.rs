@@ -2,7 +2,6 @@
 
 use std::process::ExitCode;
 
-use reify_constraints::SimpleConstraintChecker;
 use reify_core::Severity;
 
 use crate::args::{PurposeActivation, parse_purpose_flag, split_cfg_args_or_usage};
@@ -11,7 +10,9 @@ use crate::check_verdict::{
     merge_build_diagnostics, merge_post_build_verdicts, strip_diagnostics_reproduced_by,
 };
 use crate::constraint_report::{finish_check, report_achieved_deviations, report_eval_output};
-use crate::geometry_routing::{FrontEnd, geometry_routed_front_end};
+use crate::geometry_routing::{
+    FrontEnd, geometry_routed_front_end, kernel_backed_engine, kernel_less_engine,
+};
 use crate::help::CHECK_USAGE;
 use crate::module_capabilities::{
     module_has_dfm_rule, module_has_geometric_conforms, module_has_geometry,
@@ -172,7 +173,6 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
         //
         // When the module has NONE of the four kinds, take the kernel-less
         // `Engine::new(.., None) + check()` arm (C2).
-        let checker = SimpleConstraintChecker;
         let has_geometric_conforms = module_has_geometric_conforms(program.evaluated());
         let has_representation_within = module_has_representation_within(program.evaluated());
         let has_dfm_rule = module_has_dfm_rule(program.evaluated());
@@ -203,9 +203,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
             || has_dfm_rule
             || has_geometry
         {
-            let mut engine = configured_check_build_engine(|posture| {
-                reify_eval::Engine::with_registered_kernel(posture, Box::new(checker))
-            });
+            let mut engine = configured_check_build_engine(kernel_backed_engine);
             let evaluated = engine.load(program);
             if has_representation_within {
                 // Record deviation during tessellation.
@@ -295,9 +293,7 @@ pub(crate) fn cmd_check(args: &[String]) -> ExitCode {
             (result, take_deviation_readout(&engine))
         } else {
             // Lightweight arm: no geometry kernel, no tessellation (C2).
-            let mut engine = configured_check_build_engine(|posture| {
-                reify_eval::Engine::new(posture, Box::new(checker), None)
-            });
+            let mut engine = configured_check_build_engine(kernel_less_engine);
             let evaluated = engine.load(program);
             let result = engine.check(&evaluated);
             (result, take_deviation_readout(&engine))

@@ -22,11 +22,14 @@ pub(crate) struct FrontEnd {
     pub(crate) realized: bool,
 }
 
-fn kernel_backed_engine(posture: SolverPosture) -> Engine {
+/// A CLI engine on the registered geometry kernel (a None-kernel engine when
+/// none is registered).
+pub(crate) fn kernel_backed_engine(posture: SolverPosture) -> Engine {
     Engine::with_registered_kernel(posture, Box::new(SimpleConstraintChecker))
 }
 
-fn kernel_less_engine(posture: SolverPosture) -> Engine {
+/// A CLI engine with no geometry kernel.
+pub(crate) fn kernel_less_engine(posture: SolverPosture) -> Engine {
     Engine::new(posture, Box::new(SimpleConstraintChecker), None)
 }
 
