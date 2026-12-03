@@ -119,6 +119,9 @@
 #      base's test binaries baked a CARGO_MANIFEST_DIR (or other env!() path macro)
 #      pointing at a build worktree that differs from the consuming lane, so it can
 #      relink the affected test binaries (task 4983, esc-4906-57).
+#      The gen's reader lock <base_dir>.gen.<N>.lock (item 6) is created here
+#      too, with the same timing: it exists the instant the symlink flips, so a
+#      reader opens the EXISTING lock and never creates it.
 #   4c.Pin the built-at stamp: the ref refs/reify/warm-base/<base-key>/<N> names
 #      the .basecommit commit, so the object outlives the _merge-verify reflog and
 #      dark-factory's own pin, both of which a reset drops (a seed's delta-touch
@@ -128,15 +131,20 @@
 #      Written with .basecommit, before the swap; a failed write aborts the refresh.
 #   5. Atomic whole-tree swap: ln -sfn <base_dir>.gen.<N> <base_dir>
 #      (ln -sfn is atomic on Linux: symlink + rename under the hood).
-#   6. Reader-refcount GC: sweep retired <base_dir>.gen.* dirs; rm each whose
-#      per-gen flock (flock -n -x *.lock) is free, holding the exclusive lock
-#      ACROSS the rm so no reader can sneak in mid-deletion. A consuming clone
-#      MUST hold flock -s <base_dir>.gen.<N>.lock for the duration of its cp -a
-#      walk of that gen — the flock defers the rm until the clone finishes.
-#      (Separates dir-entry refcount from XFS extent-refcount, which are orthogonal.)
-#      The .basecommit and .buildroot siblings and the gen's pin ref (item 4c) are
-#      also removed when their gen is reaped (no orphans); a gen kept for a reader
-#      keeps its pin.
+#   6. Reader-refcount GC: sweep every retired gen N, found through its
+#      <base_dir>.gen.<N> dir OR any of its .lock/.basecommit/.buildroot
+#      sidecars, so a gen whose dir is already gone (an interrupted reap, a
+#      reader that re-created the lock) stays visible to every later sweep.
+#      Each is reaped by one mechanism: rm -rf the gen dir (a no-op when it is
+#      gone) while holding its per-gen flock -n -x <gen>.lock ACROSS the rm so no
+#      reader can sneak in mid-deletion; then remove the gen's pin ref (item 4c),
+#      its .basecommit and .buildroot, and its .lock last, so an interrupted reap
+#      always leaves a file the next sweep finds. A consuming clone MUST hold
+#      flock -s <base_dir>.gen.<N>.lock for the duration of its cp -a walk of
+#      that gen — the flock defers the reap until the clone finishes — and opens
+#      the EXISTING lock (item 4b) without creating it. (Separates dir-entry
+#      refcount from XFS extent-refcount, which are orthogonal.) A gen kept for a
+#      reader keeps its sidecars and its pin.
 #   7. Write self-description stamps: <base_dir>.rustflags, <base_dir>.invocation
 #
 # In-flight clone independence (B6 + D10): the atomic symlink swap means readers
@@ -145,11 +153,12 @@
 # completes — an rm while a reader holds flock -s would ENOENT the clone mid-walk.
 #
 # Sidecar stamp convention: <base_dir>.rustflags, <base_dir>.invocation, and
-# per-gen <base_dir>.gen.<N>.basecommit / <base_dir>.gen.<N>.buildroot are adjacent
-# to the base dir (sibling files, NOT inside the dir). warm-lane-preflight.sh reads
+# per-gen <base_dir>.gen.<N>.basecommit / .buildroot / .lock are adjacent to the
+# base dir (sibling files, NOT inside the dir). warm-lane-preflight.sh reads
 # .rustflags/.invocation; seed-warm-lane.sh reads .basecommit (authoritative) and
 # the legacy .warm-base-meta for delta-touch provenance, and .buildroot to detect a
-# build-worktree mismatch for the env!()-baked-path test relink (task 4983).
+# build-worktree mismatch for the env!()-baked-path test relink (task 4983); a
+# consuming clone holds .lock shared (item 6).
 
 set -euo pipefail
 
@@ -706,6 +715,9 @@ printf '%s' "$BUILT_AT" > "${_new_gen_dir}.basecommit"
 # test/bench binaries (task 4983, esc-4906-57).
 printf '%s' "$(realpath -m "$_prov_wt")" > "${_new_gen_dir}.buildroot"
 
+# Step 4b (cont.): the gen's reader lock, created with the gen (header item 4b).
+touch "${_new_gen_dir}.lock"
+
 # Step 4c: pin the built-at stamp (header item 4c). Called plainly, so set -e
 # aborts the refresh, and the EXIT trap restores the prior base, if it fails.
 git -C "$_prov_wt" update-ref -m "refresh-warm-base: pin gen.${_next_gen} built-at" \
@@ -730,37 +742,42 @@ ok "Base symlink updated: $BASE_DIR -> $(readlink "$BASE_DIR")"
 #     This is automatic and orthogonal to when we rm the dir entry.
 # reify ships the GC (rm side); DF ζ holds the shared lock during its clone walk
 # (D8 'reify ships primitives, DF wires consumers' seam).
-_gc_live_gen="$(readlink "$BASE_DIR")"
-for _gc_gen in "${BASE_DIR}.gen."*; do
-    [ -d "$_gc_gen" ] || continue
-    _gc_n="${_gc_gen##*.gen.}"
-    case "$_gc_n" in *[!0-9]*) continue ;; esac  # skip .partial and other suffixes
-    # Skip the live (current) gen — never GC the gen the symlink points to
-    [ "$_gc_gen" = "$_gc_live_gen" ] && continue
-    # Try to acquire exclusive lock (non-blocking) on the per-gen lock file, and
-    # hold it ACROSS the rm so no reader can acquire flock -s between lock release
-    # and deletion (that window would allow a reader to openat the gen dir just
-    # before we remove it, causing ENOENT mid-walk — the race flock is meant to
-    # prevent). flock -n -x FILE sh -c 'rm -rf "$1"' _ DIR holds the lock for the
-    # full duration of the rm; the lock file itself is removed afterwards.
-    # If a clone holds flock -s, flock -n -x fails → skip, reap on next refresh.
-    _gc_lock="${_gc_gen}.lock"
-    touch "$_gc_lock" 2>/dev/null || true
-    if flock -n -x "$_gc_lock" sh -c 'rm -rf "$1"' _ "$_gc_gen" 2>/dev/null; then
-        rm -f "$_gc_lock" 2>/dev/null || true
-        # Also reap the authoritative per-gen .basecommit sibling so it does not
-        # accumulate as an orphan after the gen dir is removed.  The .basecommit
-        # file is only meaningful while its gen dir exists; removing it here keeps
-        # the pool directory clean as gens roll forward.
-        rm -f "${_gc_gen}.basecommit" 2>/dev/null || true
-        # Also reap the .buildroot sibling for the same reason (no orphans).
-        rm -f "${_gc_gen}.buildroot" 2>/dev/null || true
-        # And its pin ref (header item 4c), so the stamp can be collected with it.
-        git -C "$_prov_wt" update-ref -d "$(_gen_pin_ref "$_gc_n")" 2>/dev/null || true
-        info "GC: reaping retired gen (no active reader): $_gc_gen"
-    else
-        info "GC: skipping retired gen (reader in-flight): $_gc_gen"
+
+# _gc_reap_gen <gen>: reap one retired gen (header item 6). The exclusive lock is
+# held ACROSS the rm, so no reader can pin the gen mid-deletion; a held shared
+# lock fails flock -n and defers the reap to the next refresh. flock(1) creates a
+# missing lock file itself.
+_gc_reap_gen() {
+    local gen="$1" had_dir=0
+    [ -d "$gen" ] && had_dir=1
+    if ! flock -n -x "${gen}.lock" rm -rf "$gen" 2>/dev/null; then
+        info "GC: skipping retired gen (reader in-flight): $gen"
+        return 0
     fi
+    git -C "$_prov_wt" update-ref -d "$(_gen_pin_ref "${gen##*.gen.}")" 2>/dev/null || true
+    rm -f "${gen}.basecommit" "${gen}.buildroot" 2>/dev/null || true
+    rm -f "${gen}.lock" 2>/dev/null || true
+    if [ "$had_dir" = 1 ]; then
+        info "GC: reaping retired gen (no active reader): $gen"
+    else
+        info "GC: reaping orphaned sidecars of retired gen (dir already gone): $gen"
+    fi
+}
+
+# Every gen number among the gen dirs and their sidecars, the live gen excepted;
+# .partial staging dirs and any other suffix are not gens.
+_gc_live_gen="$(readlink "$BASE_DIR")"
+declare -A _gc_gens=()
+for _gc_entry in "${BASE_DIR}.gen."*; do
+    _gc_rest="${_gc_entry#"${BASE_DIR}.gen."}"
+    _gc_n="${_gc_rest%%.*}"
+    case "$_gc_n" in ''|*[!0-9]*) continue ;; esac
+    case "${_gc_rest#"$_gc_n"}" in ''|.lock|.basecommit|.buildroot) ;; *) continue ;; esac
+    [ "${BASE_DIR}.gen.${_gc_n}" = "$_gc_live_gen" ] && continue
+    _gc_gens["$_gc_n"]=1
+done
+for _gc_n in "${!_gc_gens[@]}"; do
+    _gc_reap_gen "${BASE_DIR}.gen.${_gc_n}"
 done
 
 # Step 7: self-description stamps (sibling files adjacent to the symlink, as before)
