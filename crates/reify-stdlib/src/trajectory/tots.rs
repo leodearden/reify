@@ -1129,7 +1129,11 @@ pub(crate) fn solve_tots(
     }
 
     // Max iters reached — return best result found.
-    let final_params = if best_is_feasible { best_params } else { current };
+    let final_params = if best_is_feasible {
+        best_params
+    } else {
+        current
+    };
 
     TotsResult {
         outcome: TotsOutcome::NonConvergence,
@@ -1720,7 +1724,9 @@ mod tests {
             "expected Converged, got {:?}", result.outcome);
         assert!(result.params.t_initial <= baseline_t + 1e-6,
             "result T={:.4} should be ≤ baseline T={:.4}", result.params.t_initial, baseline_t);
-        let vib_peak = evaluate(&result.params, &model).expect("converged params evaluate").vib_peak;
+        let vib_peak = evaluate(&result.params, &model)
+            .expect("converged params evaluate")
+            .vib_peak;
         assert!(vib_peak <= 1e-3 + 1e-9, "vib_peak={:.4e}", vib_peak);
     }
 

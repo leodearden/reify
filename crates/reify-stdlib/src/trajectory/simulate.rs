@@ -333,10 +333,7 @@ fn superpose_modes(
 /// The dot product at each time step uses the common DOF length
 /// `min(forces[j].len(), projections[i].len())` — surplus entries are silently
 /// ignored rather than indexing out of bounds.
-fn forces_to_forcing_history(
-    forces: &[Vec<f64>],
-    projections: &[Vec<f64>],
-) -> Vec<Vec<f64>> {
+fn forces_to_forcing_history(forces: &[Vec<f64>], projections: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let n_modes = projections.len();
     let n_times = forces.len();
     let mut result: Vec<Vec<f64>> = Vec::with_capacity(n_modes);
