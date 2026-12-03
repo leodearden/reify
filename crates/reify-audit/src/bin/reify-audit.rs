@@ -259,7 +259,7 @@ const TASKS_DB_ABSENT_EXIT: u8 = 255;
 fn high_severity_exit_code(findings: &[Finding]) -> u8 {
     let count = findings
         .iter()
-        .filter(|f| f.severity == Severity::High)
+        .filter(|f| f.severity() == Severity::High)
         .count();
     count.min(254) as u8
 }
@@ -530,7 +530,10 @@ fn print_summary(findings: &[Finding]) {
     for f in findings {
         println!(
             "  [{:?}] {:?} task={}: {}",
-            f.severity, f.pattern, f.task_id, f.summary
+            f.severity(),
+            f.pattern(),
+            f.subject_key(),
+            f.summary()
         );
     }
 }
@@ -1119,36 +1122,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reify_audit::{Pattern, Severity};
+    use reify_audit::Severity;
+    use reify_audit::kind::Kind;
 
     fn make_high() -> Finding {
-        Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::High,
-            task_id: "t".to_string(),
-            summary: "s".to_string(),
-            evidence: vec![],
-        }
+        Finding::for_task(Kind::P5PhantomDone, Severity::High, "t", "s")
     }
 
     fn make_medium() -> Finding {
-        Finding {
-            pattern: Pattern::P2ConsumerStub,
-            severity: Severity::Medium,
-            task_id: "t".to_string(),
-            summary: "s".to_string(),
-            evidence: vec![],
-        }
+        Finding::for_task(Kind::P2ConsumerStub, Severity::Medium, "t", "s")
     }
 
     fn make_low() -> Finding {
-        Finding {
-            pattern: Pattern::P1ProducerOrphan,
-            severity: Severity::Low,
-            task_id: "t".to_string(),
-            summary: "s".to_string(),
-            evidence: vec![],
-        }
+        Finding::for_task(Kind::P1ProducerOrphan, Severity::Low, "t", "s")
     }
 
     #[test]

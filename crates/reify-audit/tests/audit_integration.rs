@@ -318,7 +318,7 @@ mod tests {
         for (detector, findings) in [("P5", &p5_findings), ("P1", &p1_findings), ("P2", &p2_findings)] {
             for f in findings {
                 findings_by_task
-                    .entry(f.task_id.clone())
+                    .entry(f.subject_key().to_string())
                     .or_default()
                     .push(format!("{}: {:?}", detector, f));
             }
@@ -392,33 +392,33 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P2ConsumerStub, "wrong pattern: {:?}", f);
+        assert_eq!(f.pattern(), Pattern::P2ConsumerStub, "wrong pattern: {:?}", f);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Medium,
             "benign title → Medium; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "2657");
+        assert_eq!(f.subject_key(), "2657");
         // Evidence must reference the hook path.
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == hook_path
             )),
             "expected EvidenceRef::File for attr_hook.rs; got {:?}",
-            f.evidence
+            f.evidence()
         );
         // The §14 hand-off requirement: summary must contain BOTH canonical labels.
         assert!(
-            f.summary.contains("tracing::warn!(task_pending)"),
+            f.summary().contains("tracing::warn!(task_pending)"),
             "summary must contain tracing::warn! label; got: {:?}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("unimplemented!"),
+            f.summary().contains("unimplemented!"),
             "summary must contain unimplemented! label; got: {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -488,22 +488,22 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P1ProducerOrphan, "wrong pattern: {:?}", f);
+        assert_eq!(f.pattern(), Pattern::P1ProducerOrphan, "wrong pattern: {:?}", f);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Medium,
             "15 days > 14-day grace → Medium; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "7301");
+        assert_eq!(f.subject_key(), "7301");
         // Evidence must include EvidenceRef::File for the symbol's declaring file.
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-eval/src/selector_resolution.rs"
             )),
             "expected EvidenceRef::File for selector_resolution.rs; got {:?}",
-            f.evidence
+            f.evidence()
         );
         // Severity::Medium + Pattern::P1ProducerOrphan already prove the post-grace
         // branch executed; a summary-substring check would pin prose rather than
@@ -573,12 +573,12 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone, "wrong pattern: {:?}", f);
-        assert_eq!(f.severity, Severity::High, "expected High severity; got {:?}", f.severity);
-        assert_eq!(f.task_id, "3242");
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone, "wrong pattern: {:?}", f);
+        assert_eq!(f.severity(), Severity::High, "expected High severity; got {:?}", f.severity());
+        assert_eq!(f.subject_key(), "3242");
 
         // Evidence must include a MetadataFiles ref naming the missing path.
-        let meta_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let meta_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });

@@ -801,8 +801,8 @@ fn live_counts_are_within_the_committed_baseline() {
 
     let high: Vec<String> = with_live_ctx(&root, reify_audit::pdiag::check)
         .into_iter()
-        .filter(|f| f.severity == Severity::High)
-        .map(|f| f.summary)
+        .filter(|f| f.severity() == Severity::High)
+        .map(|f| f.summary())
         .collect();
 
     assert!(

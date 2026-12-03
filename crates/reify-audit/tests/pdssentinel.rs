@@ -146,44 +146,47 @@ fn test_helper(diagnostics: &mut Vec<Diagnostic>) -> Type {
 
     // Pattern and severity.
     assert_eq!(
-        f.pattern,
+        f.pattern(),
         Pattern::PDsSentinel,
         "finding must carry PDsSentinel pattern; got: {:?}",
-        f.pattern
+        f.pattern()
     );
     assert_eq!(
-        f.severity,
+        f.severity(),
         Severity::Medium,
         "finding must be Medium severity; got: {:?}",
-        f.severity
+        f.severity()
     );
 
     // task_id = file path.
     assert_eq!(
-        f.task_id, entity_path,
+        f.subject_key(), entity_path,
         "finding task_id must be the file path; got: {:?}",
-        f.task_id
+        f.subject_key()
     );
 
     // Summary contains "ds-sentinel: line N:".
     assert!(
-        f.summary.starts_with("ds-sentinel: line "),
+        f.summary().starts_with("ds-sentinel: line "),
         "finding summary must start with 'ds-sentinel: line '; got: {:?}",
-        f.summary
+        f.summary()
     );
 
-    // Evidence references the file.
+    // The offender's line (the fixture's line 7) is the reported line and
+    // the primary evidence.
     assert!(
-        f.evidence
-            .iter()
-            .any(|e| matches!(e, EvidenceRef::File { path } if path == entity_path)),
-        "finding evidence must reference the file path {:?}; got: {:?}",
-        entity_path,
-        f.evidence
+        f.summary().starts_with("ds-sentinel: line 7: "),
+        "the summary must report line 7; got: {:?}",
+        f.summary()
     );
+    assert_eq!(
+        f.evidence()[0],
+        EvidenceRef::FileLine { path: entity_path.to_string(), line: 7, symbol: None },
+    );
+    assert_eq!(f.line(), Some(7));
 
     // The allow-marked KEEP site must NOT appear in findings.
-    let allow_hit = findings.iter().any(|f| f.summary.contains("allow"));
+    let allow_hit = findings.iter().any(|f| f.summary().contains("allow"));
     assert!(
         !allow_hit,
         "allow-marked KEEP site must be suppressed; findings: {:?}",
@@ -259,13 +262,13 @@ Type::dimensionless_scalar()
     );
     // First finding must be from entity.rs (alphabetically earlier).
     assert_eq!(
-        findings[0].task_id,
+        findings[0].subject_key(),
         "crates/reify-compiler/src/entity.rs",
         "first finding must be from entity.rs (sorted first); findings: {:?}",
         findings
     );
     assert_eq!(
-        findings[1].task_id,
+        findings[1].subject_key(),
         "crates/reify-compiler/src/traits.rs",
         "second finding must be from traits.rs (sorted second); findings: {:?}",
         findings

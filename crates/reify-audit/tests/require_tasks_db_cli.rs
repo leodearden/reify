@@ -134,7 +134,7 @@ fn findings(stderr: &str) -> Vec<Value> {
 /// naming [`CITED_ID`] — the proof that the DB-backed lanes ran.
 fn has_cited_orphan(findings: &[Value]) -> bool {
     findings.iter().any(|f| {
-        f["task_id"].as_str() == Some("cited.rs")
+        f["subject_key"].as_str() == Some("cited.rs")
             && f["severity"].as_str() == Some("High")
             && f["summary"]
                 .as_str()

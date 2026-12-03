@@ -151,7 +151,7 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     // Collect g-allow-orphaned findings only.
     let orphaned: Vec<_> = findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-orphaned:"))
+        .filter(|f| f.summary().starts_with("g-allow-orphaned:"))
         .collect();
 
     // Exactly 2 orphaned findings (unannotated.rs #1234 and gamma.rs #5678).
@@ -162,17 +162,17 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     );
 
     // Both must be Severity::High — the hard gate is never exit-neutral.
-    // RED until step-3 removes `f.severity = Severity::Medium` from check().
+    // RED until step-3 removes `f.severity() = Severity::Medium` from check().
     for f in &orphaned {
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::High,
             "hard-gate g-allow-orphaned must be Severity::High; got {f:?}"
         );
     }
 
     // tots_done.rs #3870 is DONE-annotated — zero findings for it (provenance exemption).
-    let tots_orphaned = orphaned.iter().any(|f| f.summary.contains("#3870"));
+    let tots_orphaned = orphaned.iter().any(|f| f.summary().contains("#3870"));
     assert!(
         !tots_orphaned,
         "tots_done.rs #3870 is DONE-annotated and must not appear in orphaned; \
@@ -180,7 +180,7 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     );
 
     // live.rs #4321 is a pending task — zero findings for it (non-terminal acceptance).
-    let live_orphaned = orphaned.iter().any(|f| f.summary.contains("#4321"));
+    let live_orphaned = orphaned.iter().any(|f| f.summary().contains("#4321"));
     assert!(
         !live_orphaned,
         "live.rs #4321 is a pending owner and must not appear in orphaned; \
@@ -188,8 +188,8 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     );
 
     // Each orphaned finding names its id.
-    let has_1234 = orphaned.iter().any(|f| f.summary.contains("#1234"));
-    let has_5678 = orphaned.iter().any(|f| f.summary.contains("#5678"));
+    let has_1234 = orphaned.iter().any(|f| f.summary().contains("#1234"));
+    let has_5678 = orphaned.iter().any(|f| f.summary().contains("#5678"));
     assert!(has_1234, "expected g-allow-orphaned for #1234; findings={findings:?}");
     assert!(has_5678, "expected g-allow-orphaned for #5678; findings={findings:?}");
 
@@ -197,7 +197,7 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     // The remap removal must NOT accidentally promote g-allow-unknown-id to High.
     let unknown_id_findings: Vec<_> = findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-unknown-id:"))
+        .filter(|f| f.summary().starts_with("g-allow-unknown-id:"))
         .collect();
     assert_eq!(
         unknown_id_findings.len(),
@@ -205,14 +205,14 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
         "expected exactly 1 g-allow-unknown-id finding for #9999; got {findings:?}"
     );
     assert_eq!(
-        unknown_id_findings[0].severity,
+        unknown_id_findings[0].severity(),
         Severity::Medium,
         "g-allow-unknown-id must remain Severity::Medium (DB-sync race, fail-soft); \
          remap removal must not promote it; got {findings:?}"
     );
     // Confirm the unknown-id finding names #9999.
     assert!(
-        unknown_id_findings[0].summary.contains("#9999"),
+        unknown_id_findings[0].summary().contains("#9999"),
         "g-allow-unknown-id finding must name #9999; got {:?}",
         unknown_id_findings[0]
     );
@@ -269,7 +269,7 @@ fn g_allow_repo_wide_hard_gate_live() {
 
     let orphaned: Vec<_> = findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-orphaned:"))
+        .filter(|f| f.summary().starts_with("g-allow-orphaned:"))
         .collect();
 
     // Print count for visibility.
@@ -290,7 +290,7 @@ fn g_allow_repo_wide_hard_gate_live() {
         orphaned.len(),
         orphaned
             .iter()
-            .map(|f| format!("  {}: {}", f.task_id, f.summary))
+            .map(|f| format!("  {}: {}", f.subject_key(), f.summary()))
             .collect::<Vec<_>>()
             .join("\n"),
     );

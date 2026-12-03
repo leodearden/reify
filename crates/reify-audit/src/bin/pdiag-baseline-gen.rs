@@ -7,7 +7,7 @@
 //! both generation and enforcement is what makes drift structurally
 //! impossible: a freshly regenerated baseline is, by construction, one the
 //! ratchet accepts. (The same reason `ptodo-baseline-gen` calls
-//! `ptodo::fingerprint` rather than re-deriving fingerprints, and the reason
+//! `Finding::fingerprint` rather than re-deriving fingerprints, and the reason
 //! neither has a `sed`/`awk` recipe.)
 //!
 //! Usage:

@@ -80,13 +80,13 @@ fn manifest(rows: &str) -> String {
     format!("# Capability manifest\n\n{rows}")
 }
 
-fn category(f: &Finding) -> &str {
-    f.summary.split_once(':').map(|(c, _)| c).unwrap_or("")
+fn category(f: &Finding) -> &'static str {
+    f.kind().token()
 }
 
 fn name(f: &Finding) -> &str {
-    let rest = f.summary.split_once(": ").map(|(_, r)| r).unwrap_or("");
-    rest.split_whitespace().next().unwrap_or(rest)
+    let detail = f.detail();
+    detail.split_whitespace().next().unwrap_or(detail)
 }
 
 fn names_in(findings: &[Finding], wanted: &str) -> Vec<String> {
@@ -108,20 +108,20 @@ fn a_cite_no_tracked_source_contains_is_one_medium_fabricated_cite() {
     );
     assert_eq!(findings.len(), 1, "exactly one finding; got {findings:#?}");
     let f = &findings[0];
-    assert_eq!(f.pattern, Pattern::PManifestCite);
-    assert_eq!(f.severity, Severity::Medium, "PCITE is report-only");
+    assert_eq!(f.pattern(), Pattern::PManifestCite);
+    assert_eq!(f.severity(), Severity::Medium, "PCITE is report-only");
     assert!(
-        f.summary.starts_with("fabricated-cite: ghost_symbol — "),
+        f.summary().starts_with("fabricated-cite: ghost_symbol — "),
         "summary carries the category prefix and the cited name: {}",
-        f.summary
+        f.summary()
     );
     assert!(
-        f.summary.contains(&format!("{MANIFEST}:3")),
+        f.summary().contains(&format!("{MANIFEST}:3")),
         "summary cites the manifest line: {}",
-        f.summary
+        f.summary()
     );
     assert_eq!(
-        f.evidence,
+        f.evidence(),
         vec![EvidenceRef::FileLine {
             path: MANIFEST.to_string(),
             line: 3,
@@ -129,7 +129,7 @@ fn a_cite_no_tracked_source_contains_is_one_medium_fabricated_cite() {
         }],
         "the cited symbol and its line are structured evidence, not summary prose"
     );
-    assert_eq!(f.task_id, MANIFEST);
+    assert_eq!(f.subject_key(), MANIFEST);
 }
 
 #[test]
@@ -228,15 +228,15 @@ fn one_finding_per_manifest_and_name_at_its_first_line() {
         &[MANIFEST, OTHER_MANIFEST, SOURCE],
     );
     assert_eq!(findings.len(), 2, "one per manifest; got {findings:#?}");
-    let in_manifest: Vec<&Finding> = findings.iter().filter(|f| f.task_id == MANIFEST).collect();
+    let in_manifest: Vec<&Finding> = findings.iter().filter(|f| f.subject_key() == MANIFEST).collect();
     assert_eq!(in_manifest.len(), 1, "two cites, one manifest, one finding");
     assert!(
-        in_manifest[0].summary.contains(&format!("{MANIFEST}:3"))
-            && !in_manifest[0].summary.contains(&format!("{MANIFEST}:5")),
+        in_manifest[0].summary().contains(&format!("{MANIFEST}:3"))
+            && !in_manifest[0].summary().contains(&format!("{MANIFEST}:5")),
         "the finding cites the FIRST occurrence: {}",
-        in_manifest[0].summary
+        in_manifest[0].summary()
     );
-    assert!(findings.iter().any(|f| f.task_id == OTHER_MANIFEST));
+    assert!(findings.iter().any(|f| f.subject_key() == OTHER_MANIFEST));
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn a_reasoned_allow_marker_suppresses_and_a_reasonless_one_is_itself_reported() 
         .find(|f| category(f) == "allow-missing-reason")
         .expect("the marker finding");
     assert_eq!(
-        marker.evidence,
+        marker.evidence(),
         vec![EvidenceRef::FileLine {
             path: MANIFEST.to_string(),
             line: 3,
@@ -294,7 +294,7 @@ fn a_reasoned_allow_marker_suppresses_and_a_reasonless_one_is_itself_reported() 
     assert!(
         reasonless
             .iter()
-            .all(|f| f.severity == Severity::Medium && f.pattern == Pattern::PManifestCite),
+            .all(|f| f.severity() == Severity::Medium && f.pattern() == Pattern::PManifestCite),
         "every PCITE finding is Medium: {reasonless:#?}"
     );
 }
@@ -321,7 +321,7 @@ fn findings_are_sorted_by_category_name_path_and_deterministic() {
             (
                 category(f).to_string(),
                 name(f).to_string(),
-                f.task_id.clone(),
+                f.subject_key().to_string(),
             )
         })
         .collect();
@@ -477,7 +477,7 @@ fn real_repo_pcite_smoke() {
     let findings = reify_audit::pcite::check(&ctx);
     let keys: Vec<(&str, &str, &str)> = findings
         .iter()
-        .map(|f| (category(f), name(f), f.task_id.as_str()))
+        .map(|f| (category(f), name(f), f.subject_key()))
         .collect();
     assert!(
         keys.windows(2).all(|pair| pair[0] < pair[1]),
@@ -486,10 +486,10 @@ fn real_repo_pcite_smoke() {
 
     let known: BTreeSet<&str> = ["fabricated-cite", "allow-missing-reason"].into();
     for f in &findings {
-        assert_eq!(f.pattern, Pattern::PManifestCite, "{f:#?}");
-        assert_eq!(f.severity, Severity::Medium, "{f:#?}");
+        assert_eq!(f.pattern(), Pattern::PManifestCite, "{f:#?}");
+        assert_eq!(f.severity(), Severity::Medium, "{f:#?}");
         assert!(known.contains(category(f)), "unknown category: {f:#?}");
-        let [EvidenceRef::FileLine { path, line, symbol }] = f.evidence.as_slice() else {
+        let [EvidenceRef::FileLine { path, line, symbol }] = f.evidence() else {
             panic!("exactly one FileLine evidence expected: {f:#?}");
         };
         assert!(

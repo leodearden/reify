@@ -27,7 +27,8 @@
 //! `delivered_checks` nowhere else.
 
 use crate::task_rows::{PathHistory, metadata_array, non_terminal_master_tasks, path_present_in_tracked};
-use crate::{EvidenceRef, Finding, GitCommit, GitOps, Pattern, Severity};
+use crate::kind::{Kind, PdeliveredCheckKind};
+use crate::{EvidenceRef, Finding, GitCommit, GitOps, Severity};
 use std::collections::HashSet;
 
 /// Wire spelling of the only `kind` this lane reads. `script` and `manual`
@@ -52,12 +53,11 @@ enum Verdict {
 }
 
 impl Verdict {
-    /// The finding `kind`, carried as a stable summary prefix rather than as a
-    /// per-kind [`Pattern`] variant — PTODO's convention.
-    fn kind(self) -> &'static str {
+    /// The finding's kind within [`crate::Pattern::PDeliveredCheckPath`].
+    fn kind(self) -> PdeliveredCheckKind {
         match self {
-            Verdict::Unsatisfiable => "delivered-check-unsatisfiable-path",
-            Verdict::VacuousAbsent => "delivered-check-vacuous-absent-path",
+            Verdict::Unsatisfiable => PdeliveredCheckKind::UnsatisfiablePath,
+            Verdict::VacuousAbsent => PdeliveredCheckKind::VacuousAbsentPath,
         }
     }
 
@@ -241,11 +241,7 @@ pub fn resolve_delivered_check_paths(
         }
     }
 
-    out.sort_by(|a, b| {
-        let id_a = a.task_id.parse::<i64>().unwrap_or(i64::MAX);
-        let id_b = b.task_id.parse::<i64>().unwrap_or(i64::MAX);
-        id_a.cmp(&id_b).then_with(|| check_name_of(a).cmp(&check_name_of(b)))
-    });
+    out.sort_by_cached_key(|f| (f.subject().sort_key(), check_name_of(f)));
     Ok(out)
 }
 
@@ -253,7 +249,7 @@ pub fn resolve_delivered_check_paths(
 /// of the evidence that carries it.
 fn check_name_of(finding: &Finding) -> String {
     finding
-        .evidence
+        .evidence()
         .iter()
         .find_map(|e| match e {
             EvidenceRef::DeliveredCheck { check_name, .. } => Some(check_name.clone()),
@@ -297,20 +293,19 @@ fn build_finding(id: i64, row: &DeliveredCheckRow, verdict: Verdict, dead: &[Dea
         }
     }
 
-    Finding {
-        pattern: Pattern::PDeliveredCheckPath,
-        severity: verdict.severity(),
-        task_id: id.to_string(),
-        summary: format!(
-            "{kind}: task #{id} check '{name}' (expect={polarity}, pattern '{pattern}') names no tracked path: {paths}{hint}",
-            kind = verdict.kind(),
+    let finding = Finding::for_task(
+        Kind::PDeliveredCheckPath(verdict.kind()),
+        verdict.severity(),
+        id.to_string(),
+        format!(
+            "task #{id} check '{name}' (expect={polarity}, pattern '{pattern}') names no tracked path: {paths}{hint}",
             name = row.name,
             polarity = row.expect.as_deref().unwrap_or_default(),
             pattern = row.pattern.as_deref().unwrap_or_default(),
             paths = row.paths.join(", "),
         ),
-        evidence,
-    }
+    );
+    finding.with_all_evidence(evidence)
 }
 
 /// [`crate::AuditContext`] entry point.

@@ -9,8 +9,9 @@
 mod common;
 
 use common::fixtures::legacy_meta;
+use reify_audit::kind::{Kind, PoldCoreKind};
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern, Severity,
+    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject,
     TaskMetadata,
 };
 use rusqlite::Connection;
@@ -114,13 +115,13 @@ fn open_task(id: &str, files: &[&str]) -> TaskMetadata {
 fn with_prefix(findings: &[Finding], prefix: &str) -> Vec<Finding> {
     findings
         .iter()
-        .filter(|finding| finding.summary.starts_with(prefix))
+        .filter(|finding| finding.summary().starts_with(prefix))
         .cloned()
         .collect()
 }
 
 fn task_ids(findings: &[Finding]) -> Vec<&str> {
-    findings.iter().map(|f| f.task_id.as_str()).collect()
+    findings.iter().map(|f| f.subject_key()).collect()
 }
 
 /// The findings for a corpus of the healthy holder plus `task`.
@@ -149,13 +150,15 @@ fn only_the_task_with_no_edge_and_no_release_is_reported() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.pattern, Pattern::POldCoreHold);
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, "900");
+    assert_eq!(finding.pattern(), Pattern::POldCoreHold);
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), "900");
+    assert_eq!(finding.kind(), Kind::POldCoreHold(PoldCoreKind::HoldMissed));
+    assert_eq!(finding.subject(), &Subject::Task("900".to_string()));
     assert!(
-        finding.summary.starts_with(HOLD_MISSED),
+        finding.summary().starts_with(HOLD_MISSED),
         "{}",
-        finding.summary
+        finding.summary()
     );
     for named in [
         "#900",
@@ -164,13 +167,13 @@ fn only_the_task_with_no_edge_and_no_release_is_reported() {
         ENGINE_BUILD_STAGE,
     ] {
         assert!(
-            finding.summary.contains(named),
+            finding.summary().contains(named),
             "summary names {named}: {}",
-            finding.summary
+            finding.summary()
         );
     }
     assert_eq!(
-        finding.evidence,
+        finding.evidence(),
         vec![
             EvidenceRef::MetadataFiles {
                 entries: vec![ENGINE_EVAL.to_string(), ENGINE_BUILD_STAGE.to_string()],
@@ -190,14 +193,19 @@ fn a_task_whose_only_held_file_is_registration_only_is_low() {
     ));
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    assert_eq!(findings[0].severity, Severity::Low);
-    assert_eq!(findings[0].pattern, Pattern::POldCoreHold);
+    assert_eq!(findings[0].severity(), Severity::Low);
+    assert_eq!(findings[0].pattern(), Pattern::POldCoreHold);
+    assert_eq!(
+        findings[0].kind(),
+        Kind::POldCoreHold(PoldCoreKind::HoldMissedRegistrationOnly),
+    );
+    assert_eq!(findings[0].subject(), &Subject::Task("900".to_string()));
     assert!(
         findings[0]
-            .summary
+            .summary()
             .starts_with(HOLD_MISSED_REGISTRATION_ONLY),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -206,11 +214,11 @@ fn registration_only_beside_another_held_file_is_high() {
     let findings = check_one(open_task("900", &[LIB_RS, ENGINE_EVAL]));
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    assert_eq!(findings[0].severity, Severity::High);
+    assert_eq!(findings[0].severity(), Severity::High);
     assert!(
-        findings[0].summary.starts_with(HOLD_MISSED),
+        findings[0].summary().starts_with(HOLD_MISSED),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -307,24 +315,24 @@ fn the_10532_replay_is_one_high_hold_missed() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, "10532");
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), "10532");
     assert!(
-        finding.summary.starts_with(HOLD_MISSED),
+        finding.summary().starts_with(HOLD_MISSED),
         "{}",
-        finding.summary
+        finding.summary()
     );
     for named in [ENGINE_ADMIN, LIB_RS, "2 of 3"] {
         assert!(
-            finding.summary.contains(named),
+            finding.summary().contains(named),
             "summary names {named}: {}",
-            finding.summary
+            finding.summary()
         );
     }
     assert!(
-        !finding.summary.contains("def_env.rs"),
+        !finding.summary().contains("def_env.rs"),
         "def_env.rs is not held: {}",
-        finding.summary
+        finding.summary()
     );
 }
 
@@ -345,20 +353,22 @@ fn holder_state(holder: TaskMetadata) -> Vec<Finding> {
 fn assert_one_holder_state(findings: &[Finding], defects: &[&str]) {
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.pattern, Pattern::POldCoreHold);
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, HOLDER);
+    assert_eq!(finding.pattern(), Pattern::POldCoreHold);
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), HOLDER);
+    assert_eq!(finding.kind(), Kind::POldCoreHold(PoldCoreKind::HolderState));
+    assert_eq!(finding.subject(), &Subject::Task(HOLDER.to_string()));
     assert_eq!(
-        finding.evidence,
+        finding.evidence(),
         vec![EvidenceRef::File {
             path: HOLD_LIST.to_string(),
         }]
     );
     for defect in defects {
         assert!(
-            finding.summary.contains(defect),
+            finding.summary().contains(defect),
             "summary names {defect}: {}",
-            finding.summary
+            finding.summary()
         );
     }
 }
@@ -427,19 +437,21 @@ fn a_holder_absent_from_the_corpus_is_one_holder_state_finding() {
 fn assert_only_list_fault(findings: &[Finding], named: &[&str]) {
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.pattern, Pattern::POldCoreHold);
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, HOLD_LIST);
+    assert_eq!(finding.pattern(), Pattern::POldCoreHold);
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), HOLD_LIST);
+    assert_eq!(finding.kind(), Kind::POldCoreHold(PoldCoreKind::HoldListInvalid));
+    assert_eq!(finding.subject(), &Subject::Path(HOLD_LIST.to_string()));
     assert!(
-        finding.summary.starts_with(HOLD_LIST_INVALID),
+        finding.summary().starts_with(HOLD_LIST_INVALID),
         "{}",
-        finding.summary
+        finding.summary()
     );
     for name in named {
         assert!(
-            finding.summary.contains(name),
+            finding.summary().contains(name),
             "summary names {name}: {}",
-            finding.summary
+            finding.summary()
         );
     }
 }
@@ -499,7 +511,7 @@ fn holder_state_comes_first_then_missed_tasks_by_numeric_id() {
         [HOLDER, "900", "10000"],
         "{findings:#?}"
     );
-    assert!(findings[0].summary.starts_with(HOLDER_STATE));
+    assert!(findings[0].summary().starts_with(HOLDER_STATE));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -542,5 +554,5 @@ fn the_tracked_hold_list_is_usable_and_holds_its_anchor() {
         ["1"],
         "engine_eval.rs is held and reify-evalcore is not: {findings:#?}"
     );
-    assert_eq!(missed[0].severity, Severity::High);
+    assert_eq!(missed[0].severity(), Severity::High);
 }
