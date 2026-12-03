@@ -20,13 +20,21 @@ fn route(problem: &ResolutionProblem) -> &'static dyn ConstraintSolver {
 }
 
 /// Discreteness is CP-SAT's enumeration CAPABILITY, judged against this
-/// component's own constraints — the same authority decompose routes on.
+/// component's own constraints and the feasible domains they bound its autos
+/// to — the same authority decompose routes on. A refuted component is not
+/// all-discrete: `DimensionalSolver` refutes it in turn.
 fn is_all_discrete(problem: &ResolutionProblem) -> bool {
-    !problem.auto_params.is_empty()
-        && problem
-            .auto_params
-            .iter()
-            .all(|ap| crate::cpsat::can_enumerate(ap, &problem.constraints))
+    if problem.auto_params.is_empty() {
+        return false;
+    }
+    let Ok(table) = crate::solver::derive_domains(problem, None) else {
+        return false;
+    };
+    problem
+        .auto_params
+        .iter()
+        .zip(table.domains())
+        .all(|(ap, domain)| crate::cpsat::can_enumerate(ap, &problem.constraints, domain))
 }
 
 impl ConstraintSolver for DiscreteFirstFallback {
@@ -90,7 +98,8 @@ mod tests {
     }
 
     /// An `Int` auto exactly as the engine's `build_auto_param_list` emits
-    /// every one today: with no bounds, which CP-SAT cannot enumerate.
+    /// every one today: with no explicit box, so CP-SAT enumerates it only
+    /// where the constraints bound it on both sides.
     fn engine_int_auto(member: &str) -> AutoParam {
         auto(member, Type::Int, None)
     }

@@ -402,6 +402,11 @@ impl DomainTable {
         self.domains.get(i)
     }
 
+    /// Every auto's domain, in auto order.
+    pub(crate) fn domains(&self) -> impl Iterator<Item = &ParamDomain> {
+        self.domains.iter()
+    }
+
     /// The autos the derivation could not read a bound from (abstention).
     pub(crate) fn blind_spots(&self) -> &HashSet<usize> {
         &self.blind_spots

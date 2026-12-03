@@ -5,6 +5,7 @@
 //! with eval_expr as the constraint checker.
 
 use crate::dependent_reads::{CellReads, dependent_cell_auto_reads};
+use crate::domain::{Endpoint, IntRangeRefusal, ParamDomain, Refuted};
 use reify_expr::{EvalContext, eval_expr};
 use reify_core::{ConstraintNodeId, Diagnostic, DiagnosticCode, Type, ValueCellId};
 use reify_ir::{AutoParam, BestFoundReason, CompiledExpr, CompiledExprKind, ConstraintSolver, OptimalityStatus, RankedCandidate, RankedSolveResult, ResolutionProblem, SolveResult, Value, ValueMap};
@@ -77,7 +78,8 @@ fn collect_constraint_refs(expr: &CompiledExpr) -> HashSet<ValueCellId> {
     refs
 }
 
-/// Can this solver actually ENUMERATE a domain for `param`, given `constraints`?
+/// Can this solver actually ENUMERATE a domain for `param`, given `constraints`
+/// and the feasible `domain` the constraints bound it to?
 ///
 /// The single authority on CP-SAT's enumeration capability, consulted by
 /// `decompose::domain_of_auto` so the ROUTING decision (which solver slot a
@@ -100,9 +102,10 @@ fn collect_constraint_refs(expr: &CompiledExpr) -> HashSet<ValueCellId> {
 /// Not free, and not uniformly cheap: the `Type::Enum` arm walks EVERY
 /// expression tree in `constraints`, and every rejecting arm allocates a
 /// throwaway `format!` String. It no longer materialises the integer domain —
-/// see [`DomainSpec`] — so the `Type::Int`-with-bounds arm costs a few
-/// comparisons rather than up to `MAX_INT_DOMAIN` (1000) `Value::Int`s built
-/// and dropped on the spot.
+/// see [`DomainSpec`] — so the `Type::Int` arm costs a few comparisons
+/// rather than up to `MAX_INT_DOMAIN` (1000) `Value::Int`s built and dropped
+/// on the spot. The `domain` itself is the caller's to derive, and deriving it
+/// is the larger cost.
 ///
 /// `decompose_into_components_with_reads` therefore caches the verdict PER AUTO
 /// PARAM INDEX in its component-assembly loop, over that component's
@@ -114,8 +117,9 @@ fn collect_constraint_refs(expr: &CompiledExpr) -> HashSet<ValueCellId> {
 pub(crate) fn can_enumerate(
     param: &AutoParam,
     constraints: &[(ConstraintNodeId, CompiledExpr)],
+    domain: &ParamDomain,
 ) -> bool {
-    domain_spec(param, constraints).is_ok()
+    domain_spec(param, constraints, domain).is_ok()
 }
 
 /// A validated, not-yet-materialised description of an auto param's domain.
@@ -141,7 +145,8 @@ enum DomainSpec {
 
 /// Build the domain for a single auto param based on its type.
 /// For Bool: {true, false}
-/// For Int: enumerate lo..=hi from bounds (capped at MAX_INT_DOMAIN)
+/// For Int: enumerate the integer range of its feasible domain (capped at
+/// MAX_INT_DOMAIN)
 /// For Enum: extract variant literals from constraints
 ///
 /// This is the MATERIALISING half only. It is total over [`DomainSpec`]: every
@@ -151,8 +156,9 @@ enum DomainSpec {
 fn build_variable_domain(
     param: &AutoParam,
     constraints: &[(ConstraintNodeId, CompiledExpr)],
+    domain: &ParamDomain,
 ) -> Result<Vec<Value>, String> {
-    Ok(match domain_spec(param, constraints)? {
+    Ok(match domain_spec(param, constraints, domain)? {
         DomainSpec::Bool => vec![Value::Bool(true), Value::Bool(false)],
         DomainSpec::IntRange(lo, hi) => (lo..=hi).map(Value::Int).collect(),
         DomainSpec::EnumVariants(variants) => variants,
@@ -169,48 +175,29 @@ fn build_variable_domain(
 fn domain_spec(
     param: &AutoParam,
     constraints: &[(ConstraintNodeId, CompiledExpr)],
+    domain: &ParamDomain,
 ) -> Result<DomainSpec, String> {
     match &param.param_type {
         Type::Bool => Ok(DomainSpec::Bool),
         Type::Int => {
-            if let Some((lo, hi)) = param.bounds {
-                // Validate bounds are finite (rejects infinity and NaN)
-                if !lo.is_finite() || !hi.is_finite() {
-                    return Err(format!(
-                        "integer auto param {} has non-finite bounds [{}, {}]",
-                        param.id, lo, hi
-                    ));
-                }
-                // Validate bounds are representable as i64 (i64::MAX ≈ 9.22e18)
-                const I64_MIN_F: f64 = i64::MIN as f64;
-                const I64_MAX_F: f64 = i64::MAX as f64;
-                let i64_range = I64_MIN_F..=I64_MAX_F;
-                if !i64_range.contains(&lo) || !i64_range.contains(&hi) {
-                    return Err(format!(
-                        "integer auto param {} bounds [{}, {}] exceed i64 range",
-                        param.id, lo, hi
-                    ));
-                }
-                let lo_i = lo as i64;
-                let hi_i = hi as i64;
-                // Use checked arithmetic to prevent overflow
-                let size = hi_i
-                    .checked_sub(lo_i)
-                    .and_then(|d| d.checked_add(1))
-                    .unwrap_or(i64::MAX);
-                if size > MAX_INT_DOMAIN || size <= 0 {
-                    return Err(format!(
-                        "integer domain for {} too large: [{}, {}] has {} values (max {})",
-                        param.id, lo_i, hi_i, size, MAX_INT_DOMAIN
-                    ));
-                }
-                Ok(DomainSpec::IntRange(lo_i, hi_i))
-            } else {
-                Err(format!(
-                    "integer auto param {} has no bounds; cannot enumerate domain",
-                    param.id
-                ))
+            let (lo, hi) = match param.bounds {
+                Some(explicit) => explicit_int_range(param, explicit)?,
+                None => domain
+                    .int_range()
+                    .map_err(|refusal| int_range_refusal_reason(param, domain, refusal))?,
+            };
+            // Checked arithmetic: a span near the i64 extremes overflows.
+            let size = hi
+                .checked_sub(lo)
+                .and_then(|d| d.checked_add(1))
+                .unwrap_or(i64::MAX);
+            if size > MAX_INT_DOMAIN || size <= 0 {
+                return Err(format!(
+                    "integer domain for {} too large: [{}, {}] has {} values (max {})",
+                    param.id, lo, hi, size, MAX_INT_DOMAIN
+                ));
             }
+            Ok(DomainSpec::IntRange(lo, hi))
         }
         Type::Enum(type_name) => {
             // Scan constraint expressions for Value::Enum literals with matching type_name
@@ -242,6 +229,58 @@ fn domain_spec(
             "CpSatSolver does not support param type {:?} for {}",
             other, param.id
         )),
+    }
+}
+
+/// The integer range of an explicit `AutoParam.bounds` box, truncated toward
+/// zero.
+fn explicit_int_range(param: &AutoParam, (lo, hi): (f64, f64)) -> Result<(i64, i64), String> {
+    if !lo.is_finite() || !hi.is_finite() {
+        return Err(format!(
+            "integer auto param {} has non-finite bounds [{}, {}]",
+            param.id, lo, hi
+        ));
+    }
+    let i64_range = (i64::MIN as f64)..=(i64::MAX as f64);
+    if !i64_range.contains(&lo) || !i64_range.contains(&hi) {
+        return Err(format!(
+            "integer auto param {} bounds [{}, {}] exceed i64 range",
+            param.id, lo, hi
+        ));
+    }
+    Ok((lo as i64, hi as i64))
+}
+
+/// Why an Int auto's feasible domain gives CP-SAT no range to enumerate, in the
+/// words `solve` reports as `NoProgress`.
+fn int_range_refusal_reason(
+    param: &AutoParam,
+    domain: &ParamDomain,
+    refusal: IntRangeRefusal,
+) -> String {
+    let side = |endpoint: Option<&Endpoint>| endpoint.map_or(f64::NAN, Endpoint::value);
+    let (lo, hi) = (side(domain.lo()), side(domain.hi()));
+    match refusal {
+        IntRangeRefusal::NotInteger => format!(
+            "integer auto param {} was given a non-integer domain",
+            param.id
+        ),
+        IntRangeRefusal::Unbounded => format!(
+            "integer auto param {} has no bounds; cannot enumerate domain",
+            param.id
+        ),
+        IntRangeRefusal::NonFinite => format!(
+            "integer auto param {} has non-finite bounds [{}, {}]",
+            param.id, lo, hi
+        ),
+        IntRangeRefusal::OutOfI64 => format!(
+            "integer auto param {} bounds [{}, {}] exceed i64 range",
+            param.id, lo, hi
+        ),
+        IntRangeRefusal::Empty => format!(
+            "integer auto param {} has no integer between its bounds [{}, {}]",
+            param.id, lo, hi
+        ),
     }
 }
 
@@ -462,6 +501,14 @@ fn derived_from_exact_cells(
         })
 }
 
+/// Why a CP-SAT search cannot start.
+enum SearchRefusal {
+    /// `domain_spec` rejected an auto param: CP-SAT cannot build its domain.
+    NotEnumerable(String),
+    /// The domain producer proved the constraints infeasible before any search.
+    Refuted(Refuted),
+}
+
 /// Build the inputs a CP-SAT search needs, or report why it cannot.
 ///
 /// THE single preamble, consumed by both `ConstraintSolver::solve` and
@@ -469,14 +516,19 @@ fn derived_from_exact_cells(
 /// because the auto-id strip below is a correctness repair (task #5467) that a
 /// second, hand-copied preamble would silently omit — which is precisely how the
 /// spike this task adapts got it wrong.
-fn build_search_inputs(problem: &ResolutionProblem) -> Result<SearchInputs<'_>, String> {
-    // Build variable domains. `domain_spec`'s rejections come through here, and
-    // are the ONLY error this function can produce.
+///
+/// The auto params' feasible domains are derived here, once per search, with
+/// no dispatch (cpsat has no compute-dispatch plumbing of its own). A
+/// refutation stops the search before it starts; otherwise `domain_spec`'s
+/// rejections are the only other refusal.
+fn build_search_inputs(problem: &ResolutionProblem) -> Result<SearchInputs<'_>, SearchRefusal> {
+    let table = crate::solver::derive_domains(problem, None).map_err(SearchRefusal::Refuted)?;
     let mut variables = Vec::with_capacity(problem.auto_params.len());
-    for param in &problem.auto_params {
+    for (param, domain) in problem.auto_params.iter().zip(table.domains()) {
         variables.push(Variable {
             id: param.id.clone(),
-            domain: build_variable_domain(param, &problem.constraints)?,
+            domain: build_variable_domain(param, &problem.constraints, domain)
+                .map_err(SearchRefusal::NotEnumerable)?,
         });
     }
 
@@ -786,35 +838,50 @@ impl CpSatSolver {
         cap: usize,
         node_budget: usize,
     ) -> SolveAllResult {
-        // COLLECTING is one consumer of [`CpSatSolver::enumerate_with_budget`],
-        // not the search's own behaviour — see [`SolutionSink`]. The `Vec` is
-        // built here, where a caller asked for the whole set, and nowhere else.
-        let mut solutions = Vec::new();
-        // Bound the sink's borrow of `solutions` to this block: a `&mut` closure
-        // built inline in the `match` scrutinee below would live until the end
-        // of the match and lock `solutions` out of the arms that move it.
-        let outcome = {
-            let mut collect = |solution| solutions.push(solution);
-            self.enumerate_with_budget(problem, cap, node_budget, &mut collect)
-        };
-
-        match outcome {
-            Err(reason) => SolveAllResult::NotEnumerable { reason },
-            Ok(complete) => SolveAllResult::Enumerated {
+        match self.collect_with_budget(problem, cap, node_budget) {
+            Err(SearchRefusal::NotEnumerable(reason)) => SolveAllResult::NotEnumerable { reason },
+            // A refutation is a proof that no model exists: the complete set is
+            // empty.
+            Err(SearchRefusal::Refuted(_)) => SolveAllResult::Enumerated {
+                solutions: Vec::new(),
+                complete: true,
+            },
+            Ok((solutions, complete)) => SolveAllResult::Enumerated {
                 solutions,
                 complete,
             },
         }
     }
 
+    /// Every model the search reaches, up to `cap`, and whether the space was
+    /// exhausted — or why the search could not start.
+    fn collect_with_budget(
+        &self,
+        problem: &ResolutionProblem,
+        cap: usize,
+        node_budget: usize,
+    ) -> Result<(Vec<HashMap<ValueCellId, Value>>, bool), SearchRefusal> {
+        // COLLECTING is one consumer of [`CpSatSolver::enumerate_with_budget`],
+        // not the search's own behaviour — see [`SolutionSink`]. The `Vec` is
+        // built here, where a caller asked for the whole set, and nowhere else.
+        let mut solutions = Vec::new();
+        // Bound the sink's borrow of `solutions` to this block, so the result
+        // below can move it.
+        let complete = {
+            let mut collect = |solution| solutions.push(solution);
+            self.enumerate_with_budget(problem, cap, node_budget, &mut collect)?
+        };
+        Ok((solutions, complete))
+    }
+
     /// THE enumeration: run the search and hand every model to `on_solution` as
     /// it is found.
     ///
     /// Returns `Ok(complete)` — `true` iff the space was EXHAUSTED, exactly as
-    /// [`SolveAllResult::Enumerated::complete`] documents — or `Err(reason)`
-    /// carrying the `domain_spec` rejection that stopped the search from
-    /// starting, which [`CpSatSolver::solve_all_with_budget`] turns into
-    /// [`SolveAllResult::NotEnumerable`].
+    /// [`SolveAllResult::Enumerated::complete`] documents — or the
+    /// [`SearchRefusal`] that stopped the search from starting: a
+    /// `domain_spec` rejection, which [`CpSatSolver::solve_all_with_budget`]
+    /// turns into [`SolveAllResult::NotEnumerable`], or a refutation.
     ///
     /// # Why the streaming form is the primitive
     ///
@@ -831,13 +898,13 @@ impl CpSatSolver {
     /// a whole root-to-leaf descent plus a scoring pass, and a generic would
     /// monomorphise the entire recursive search once per call site for no
     /// measurable gain.
-    pub(crate) fn enumerate_with_budget(
+    fn enumerate_with_budget(
         &self,
         problem: &ResolutionProblem,
         cap: usize,
         node_budget: usize,
         on_solution: &mut dyn FnMut(HashMap<ValueCellId, Value>),
-    ) -> Result<bool, String> {
+    ) -> Result<bool, SearchRefusal> {
         let mut inputs = build_search_inputs(problem)?;
 
         let ctx = SearchContext {
@@ -933,12 +1000,10 @@ impl CpSatSolver {
         // and is discarded here (D1 / the `ConstraintSolver` I1 spirit — a
         // derivation must not perturb the thing it derives from). Pinned by
         // `deriving_unique_does_not_change_which_model_solve_returns`.
-        match self.solve_all_with_budget(problem, 2, node_budget) {
-            SolveAllResult::NotEnumerable { reason } => SolveResult::NoProgress { reason },
-            SolveAllResult::Enumerated {
-                solutions,
-                complete,
-            } => {
+        match self.collect_with_budget(problem, 2, node_budget) {
+            Err(SearchRefusal::NotEnumerable(reason)) => SolveResult::NoProgress { reason },
+            Err(SearchRefusal::Refuted(refuted)) => refuted.into_solve_result(),
+            Ok((solutions, complete)) => {
                 // Read the count BEFORE the `into_iter` consumes the vector.
                 let model_count = solutions.len();
                 verdict_from_enumeration(
@@ -1157,7 +1222,13 @@ impl CpSatSolver {
             // Verbatim the reason `solve()` hands to `SolveResult::NoProgress`
             // for this problem, so the two entry points give a user the same
             // account of the same failure.
-            Err(reason) => return RankedSolveResult::NoProgress { reason },
+            Err(SearchRefusal::NotEnumerable(reason)) => {
+                return RankedSolveResult::NoProgress { reason };
+            }
+            // The same `Infeasible` `solve()` reports for a refuted problem.
+            Err(SearchRefusal::Refuted(refuted)) => {
+                return lift_feasibility(refuted.into_solve_result());
+            }
             Ok(complete) => complete,
         };
 

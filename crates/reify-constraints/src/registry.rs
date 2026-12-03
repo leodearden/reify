@@ -197,8 +197,7 @@ fn decompose_prelude(problem: &ResolutionProblem) -> DecompositionPrelude {
     // once above — the 4-arg `decompose_into_components` wrapper would rebuild
     // it, a second transitive walk on the solve hot path.
     let components = crate::decompose::decompose_into_components_with_reads(
-        &problem.auto_params,
-        &problem.constraints,
+        problem,
         objective.as_ref(),
         &dependent_auto_reads,
     );
