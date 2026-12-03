@@ -758,12 +758,7 @@ mod tests {
                 scalar_param(),
                 ArgVerdict::Accept,
             ),
-            (
-                "rank-0 tensor <- string",
-                t0(&length),
-                Type::String,
-                reject,
-            ),
+            ("rank-0 tensor <- string", t0(&length), Type::String, reject),
         ]);
     }
 

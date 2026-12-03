@@ -1907,18 +1907,17 @@ fn tensor_param_given_vector_stays_clean() {
     );
 }
 
-// ── (b) Matrix/Tensor ← a scalar-family arg (`is_numeric_placeholder_leaf` branch) ──
+// ── (b) Matrix/Tensor ← a scalar-family arg ─────────────────────────────────
 //
-// That branch takes `Int`, ANY `Scalar { .. }` and `ScalarParam(_)`. The math
-// builtins (`matrix(…)`, `diag(…)`, `vec(…)`, …) are NOT among its inputs: they
+// A scalar-family arg (`Int`, any `Scalar`, `ScalarParam`) is ILLEGAL at a
+// `Matrix` or rank≥1 `Tensor` param. A scalar is legal only at a rank-0 `Tensor`
+// whose quantity it matches (ruling esc-8739-2, #8317; type_compat Rules 2a/2b).
+// The judging arm is `matrix_tensor_verdict` in `type_acceptance.rs`.
+//
+// The math builtins (`matrix(…)`, `diag(…)`, `vec(…)`, …) are not scalars: they
 // carry a real `Tensor` / `Vector` type and take the arm's nominal branch, where
 // the quantity rule compares them — pinned by
 // `matrix_builtin_cross_dimension_at_inertia_param_errors_arg_type_mismatch`.
-//
-// One stays-clean fixture per leg below, so deleting or narrowing any leg fails a
-// test by name instead of passing unnoticed. A failure names its leg in the
-// label; the legs share ONE predicate, so re-read `matrix_tensor_verdict` in
-// `type_acceptance.rs` and spec §4.9 and check the others in the same pass.
 
 const SRC_BARE_NUMERIC_AT_MATRIX_PARAM: &str = r#"module test.bare_numeric_at_matrix
 structure def Body { param inertia : Matrix<3, 3, MomentOfInertia> }
@@ -1927,17 +1926,12 @@ structure def Root {
 }
 "#;
 
-/// The `Int` leg: a bare numeric literal at a rank-2 `Matrix` param is silent.
-///
-/// No `type_compat.rs` rule backs this at rank 2 — it is the shared predicate's
-/// rank-blind tolerance. It is nonetheless documented behaviour: the spec's §4.9
-/// `Matrix<M, N, Q>` / `Tensor<R, N, Q>` row lists "a scalar" as legal. The `Body`
-/// declaration is `SRC_MATRIX_GIVEN_STRING`'s, whose rejecting test shows that
-/// this param spelling resolves and reaches the arm.
+/// A bare number is a rank-0 value, so it is illegal at a rank-2 `Matrix` param.
 #[test]
-fn bare_numeric_literal_at_matrix_param_stays_clean() {
-    assert_well_formed_and_no_ctor_conformance_diags(
+fn bare_numeric_literal_at_matrix_param_errors_arg_type_mismatch() {
+    assert_single_arg_type_mismatch_error(
         SRC_BARE_NUMERIC_AT_MATRIX_PARAM,
+        "inertia",
         "Int leg: Matrix<3,3,MomentOfInertia> ← 5",
     );
 }
@@ -1949,21 +1943,31 @@ structure def Root {
 }
 "#;
 
-/// The `Scalar { .. }` leg at its TRUE size — the `Matrix` twin of
-/// `dimensioned_scalar_at_point_param_stays_clean`.
-///
-/// The predicate is dimension-BLIND and, at a `Matrix` param, rank-BLIND: a
-/// `Scalar[kg]` at `Matrix<3,3,MomentOfInertia>` is silent, though the same
-/// scalar at a dimensioned `Scalar` slot is rejected
-/// (`g_i2_cross_dimension_arg_at_dimensioned_slot_errors`). Narrowing this leg
-/// inline in the `Matrix` arm is a legitimate future ruling and would flip this
-/// pin deliberately. Narrowing the SHARED predicate would also move the rank-0
-/// accept pinned by `matching_scalar_at_rank0_tensor_param_stays_clean`.
+/// A dimensioned scalar (`Scalar[kg]`) at `Matrix<3,3,MomentOfInertia>` is illegal.
 #[test]
-fn dimensioned_scalar_at_matrix_param_stays_clean() {
-    assert_well_formed_and_no_ctor_conformance_diags(
+fn dimensioned_scalar_at_matrix_param_errors_arg_type_mismatch() {
+    assert_single_arg_type_mismatch_error(
         SRC_DIMENSIONED_SCALAR_AT_MATRIX_PARAM,
-        "Scalar leg, dimension- and rank-blind: Matrix<3,3,MomentOfInertia> ← 5kg",
+        "inertia",
+        "Scalar leg: Matrix<3,3,MomentOfInertia> ← 5kg",
+    );
+}
+
+const SRC_MATCHING_SCALAR_AT_RANK2_TENSOR_PARAM: &str = r#"module test.matching_scalar_at_rank2_tensor
+structure def Body { param stress : Tensor<2, 3, Pressure> }
+structure def Root {
+    let b = Body(stress: 5Pa)
+}
+"#;
+
+/// A scalar of the slot's own dimension is still illegal at a rank-2 `Tensor`:
+/// the reject is decided by RANK, not dimension.
+#[test]
+fn matching_dimension_scalar_at_rank2_tensor_param_errors_arg_type_mismatch() {
+    assert_single_arg_type_mismatch_error(
+        SRC_MATCHING_SCALAR_AT_RANK2_TENSOR_PARAM,
+        "stress",
+        "Scalar leg, matching dimension: Tensor<2,3,Pressure> ← 5Pa",
     );
 }
 
@@ -1977,16 +1981,43 @@ structure def Root {
 /// The ONE leg that a `type_compat.rs` rule justifies: a matching scalar at a
 /// rank-0 `Tensor` param.
 ///
-/// Rule 2a (`Q → Tensor<0,_,Q>`) makes `Holder(t: 5m)` a LEGAL conversion, so
-/// the arm must not reject it — this is the fixture that answers "why does the
-/// `Matrix`/`Tensor` arm accept scalars at all". Deleting the
-/// `is_numeric_placeholder_leaf` branch turns it into a FALSE `ArgTypeMismatch`
-/// ("requires type 'Tensor0x3<Scalar[m]>'").
+/// Rule 2a (`Q → Tensor<0,_,Q>`) makes `Holder(t: 5m)` a LEGAL conversion. The
+/// rank-0 leg of `matrix_tensor_verdict` is what keeps it legal: without it the
+/// arm would emit a FALSE `ArgTypeMismatch` ("requires type
+/// 'Tensor0x3<Scalar[m]>'").
 #[test]
 fn matching_scalar_at_rank0_tensor_param_stays_clean() {
     assert_well_formed_and_no_ctor_conformance_diags(
         SRC_SCALAR_AT_RANK0_TENSOR_PARAM,
         "Scalar leg, a LEGAL conversion (type_compat Rules 2a/2b): Tensor<0,3,Length> ← 5m",
+    );
+}
+
+const SRC_OTHER_DIMENSION_SCALAR_AT_RANK0_TENSOR_PARAM: &str = r#"module test.other_dim_scalar_at_rank0_tensor
+structure def Holder { param t : Tensor<0, 3, Length> }
+structure def Root {
+    let h = Holder(t: 5kg)
+}
+"#;
+
+/// A scalar of another dimension at a rank-0 `Tensor` is compared as the
+/// tensor's quantity slot, so the QUANTITY rule rejects it, naming both slots.
+#[test]
+fn other_dimension_scalar_at_rank0_tensor_param_errors_arg_type_mismatch() {
+    let module = compile_source_with_stdlib(SRC_OTHER_DIMENSION_SCALAR_AT_RANK0_TENSOR_PARAM);
+    // Non-vacuity guard — see `vec3_dimensionless_at_dimensioned_vector_param_errors_arg_type_mismatch`.
+    assert!(
+        non_ctor_conformance_errors(&module).is_empty(),
+        "fixture must compile cleanly apart from the ctor-conformance fault under \
+         test, got: {:?}",
+        non_ctor_conformance_errors(&module)
+    );
+    assert_single_quantity_conflict_error_in(
+        &module,
+        "t",
+        "Scalar[m]",
+        "Scalar[kg]",
+        "Scalar leg, other dimension: Tensor<0,3,Length> ← 5kg",
     );
 }
 
@@ -1998,13 +2029,13 @@ fn fwd<Q: Dimension>(x: Scalar<Q>) -> W { W(m: x) }
 /// The `ScalarParam(_)` leg, in the γ D4-5 fn-forwarding shape (cf.
 /// `g_i5_scalarparam_arg_at_dimensioned_slot_is_silent`).
 ///
-/// The arg is a scalar whose DIMENSION is unresolved and decided at
-/// instantiation; `scalar_param_arg_defers_at_scalar_slot` in
-/// `type_acceptance.rs` carries the concept.
+/// Only the arg's DIMENSION is decided at instantiation; it is rank 0 whatever
+/// `Q` becomes, so no instantiation makes it legal at a `Matrix`.
 #[test]
-fn scalar_param_at_matrix_param_stays_clean() {
-    assert_well_formed_and_no_ctor_conformance_diags(
+fn scalar_param_at_matrix_param_errors_arg_type_mismatch() {
+    assert_single_arg_type_mismatch_error(
         SRC_SCALAR_PARAM_AT_MATRIX_PARAM,
+        "m",
         "ScalarParam leg: Matrix<3,3,Length> ← ScalarParam(Q)",
     );
 }
@@ -2016,7 +2047,7 @@ fn scalar_param_at_matrix_param_stays_clean() {
 // and for the same reason: no inline `.ri` fixture reliably yields a
 // `Type::Matrix`-typed arg, so the `Type` is constructed directly. The probes
 // above cover only the LOOSE accepts (nested list literal, `Vector` →
-// `Tensor<1,…>`, scalar-family args).
+// `Tensor<1,…>`, a matching scalar at a rank-0 `Tensor`).
 
 // ── (b) excluded family: Field ← erased Field<Real, Real> ────────────────────
 //

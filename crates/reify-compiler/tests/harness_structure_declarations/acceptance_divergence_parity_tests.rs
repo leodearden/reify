@@ -280,8 +280,18 @@ fn matrix_does_not_judge_numeric_nested_list_and_rejects_string_list() {
 }
 
 #[test]
-fn matrix_accepts_scalar_leg() {
-    Probe::new("matrix_scalar", "Matrix<3, 3, Length>", "5kg").assert_verdict(SILENT);
+fn matrix_rejects_scalar_leg_and_rank0_tensor_compares_its_quantity() {
+    Probe::new("matrix_scalar", "Matrix<3, 3, Length>", "5kg").assert_verdict(&[(
+        DiagnosticCode::ArgTypeMismatch,
+        "argument 'm' has type 'Scalar[kg]' but param 'm' requires type 'Matrix3x3<Scalar[m]>'",
+    )]);
+    Probe::new("tensor0_scalar", "Tensor<0, 3, Length>", "5m").assert_verdict(SILENT);
+    Probe::new("tensor0_other_dimension", "Tensor<0, 3, Length>", "5kg").assert_verdict(&[(
+        DiagnosticCode::ArgTypeMismatch,
+        "argument 'm' has quantity 'Scalar[kg]' but param 'm' requires quantity 'Scalar[m]' \
+         (the compared shape 'Scalar[kg]' is otherwise accepted at 'Tensor0x3<Scalar[m]>'; \
+         only the quantity slot disagrees)",
+    )]);
 }
 
 #[test]
