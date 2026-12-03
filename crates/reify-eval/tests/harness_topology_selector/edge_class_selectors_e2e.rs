@@ -10,7 +10,7 @@ use reify_core::identity::RealizationNodeId;
 use reify_core::ty::SelectorKind;
 use reify_eval::topology_selectors;
 use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
-use reify_ir::{GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, Value};
+use reify_ir::{GeometryHandleId, GeometryOp, GeometryQuery, Value};
 use reify_kernel_occt::{OCCT_AVAILABLE, OcctKernelHandle};
 
 const ONE_DEG: f64 = std::f64::consts::PI / 180.0;

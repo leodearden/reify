@@ -1183,6 +1183,11 @@ fn resolve_leaf<K: GeometryKernel + ?Sized>(
         LeafQuery::ByParallel { axis, tol_rad } => {
             edges_parallel_to(kernel, handle, *axis, *tol_rad)
         }
+        LeafQuery::BoundaryOfFacesByNormal { dir, tol_rad } => {
+            crate::selector_vocabulary_v2::edges_bounding_faces_by_normal(
+                kernel, handle, *dir, *tol_rad,
+            )
+        }
         LeafQuery::All => match kind {
             SelectorKind::Face => kernel.extract_faces(handle),
             SelectorKind::Edge => kernel.extract_edges(handle),
@@ -1633,6 +1638,7 @@ pub(crate) fn region_query_capability(
         | LeafQuery::ByLength { .. }
         | LeafQuery::ByHeight { .. }
         | LeafQuery::ByParallel { .. }
+        | LeafQuery::BoundaryOfFacesByNormal { .. }
         | LeafQuery::ByPerpendicular { .. }
         | LeafQuery::BySurfaceKind(_)
         | LeafQuery::ByCurveKind(_)
@@ -1682,6 +1688,9 @@ pub(crate) fn region_selector_display_name(sv: &reify_ir::value::SelectorValue) 
         LeafQuery::ByLength { .. } => format!("{kind_str}_by_length"),
         LeafQuery::ByHeight { .. } => format!("{kind_str}_at_height"),
         LeafQuery::ByParallel { .. } => format!("{kind_str}_parallel_to"),
+        LeafQuery::BoundaryOfFacesByNormal { .. } => {
+            format!("{kind_str}_bounding_faces_by_normal")
+        }
         LeafQuery::ByPerpendicular { .. } => format!("{kind_str}_perpendicular_to"),
         LeafQuery::BySurfaceKind(_) => format!("{kind_str}_by_surface_kind"),
         LeafQuery::ByCurveKind(_) => format!("{kind_str}_by_curve_kind"),

@@ -23,6 +23,8 @@
 //!   - **Topological walks** (`adjacent_to_face`, `ancestor_faces_of_edge`,
 //!     `siblings_of_face`, `owner_body_of`) use new `GeometryQuery`
 //!     variants backed by OCCT FFI.
+//!   - **Edge-class filters** (`edges_bounding_faces_by_normal`) compose
+//!     `faces_by_normal` with the `ancestor_faces_of_edge` walk (task 5202).
 //!
 //! Order discipline: every combinator and filter preserves the input
 //! encounter order with dedup-on-first-seen. This keeps selector
@@ -1002,4 +1004,47 @@ pub fn owner_body_of<K: GeometryKernel + ?Sized>(
             "owner_body_of: expected Value::Int from OwnerBody, got {other:?}"
         ))),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Edge-class filters (task 5202): top_edges / bottom_edges
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Return the edges of `parent` that bound the region
+/// `S = faces_by_normal(parent, dir, angular_tol_rad)`, in canonical
+/// `extract_edges` order.
+///
+/// An edge is selected iff at least one of its ancestor faces is in `S`,
+/// unless it has two or more ancestors and every one is in `S`: such an edge
+/// lies inside the region (a flat seam between two coplanar faces), not on its
+/// boundary. A free edge whose single ancestor is in `S` is selected.
+///
+/// Every face in `S` contributes its boundary, so on an open-top tray
+/// `dir = +Z` selects both rim loops and the pocket floor's ring.
+///
+/// # Errors
+///
+/// - Every error of [`crate::topology_selectors::faces_by_normal`], whose
+///   direction and tolerance validation this reuses.
+/// - Every error of [`ancestor_faces_of_edge`] (including `extract_edges`).
+pub fn edges_bounding_faces_by_normal<K: GeometryKernel + ?Sized>(
+    kernel: &mut K,
+    parent: GeometryHandleId,
+    dir: [f64; 3],
+    angular_tol_rad: f64,
+) -> Result<Vec<GeometryHandleId>, QueryError> {
+    let region: HashSet<GeometryHandleId> =
+        crate::topology_selectors::faces_by_normal(kernel, parent, dir, angular_tol_rad)?
+            .into_iter()
+            .collect();
+    let mut out = Vec::new();
+    for edge in kernel.extract_edges(parent)? {
+        let ancestors = ancestor_faces_of_edge(kernel, parent, edge)?;
+        let in_region = ancestors.iter().filter(|f| region.contains(f)).count();
+        let interior = ancestors.len() >= 2 && in_region == ancestors.len();
+        if in_region > 0 && !interior {
+            out.push(edge);
+        }
+    }
+    Ok(out)
 }

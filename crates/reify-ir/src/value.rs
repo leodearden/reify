@@ -458,7 +458,8 @@ impl GeometryHandleRef {
 ///
 /// `Named` / `All` accept any [`SelectorKind`].
 /// `ByNormal` / `ByArea` require [`SelectorKind::Face`].
-/// `ByLength` / `ByHeight` / `ByParallel` require [`SelectorKind::Edge`].
+/// `ByLength` / `ByHeight` / `ByParallel` / `BoundaryOfFacesByNormal` require
+/// [`SelectorKind::Edge`].
 /// `ByRole` requires the kind implied by its [`Role`] (MidSurfaceFace → Face,
 /// MidSurfaceEdge → Edge; any other role accepts any kind).
 #[derive(Clone, Debug, PartialEq)]
@@ -477,6 +478,11 @@ pub enum LeafQuery {
     ByHeight { z_m: f64, tol_m: f64 },
     /// Select edges parallel to `axis` within `tol_rad`.
     ByParallel { axis: [f64; 3], tol_rad: f64 },
+    /// Select the edges bounding the region of faces whose outward normal is
+    /// within `tol_rad` of `dir` (task 5202: `top_edges` / `bottom_edges`).
+    /// An edge whose ancestor faces all lie in that region is interior to it
+    /// and not selected.
+    BoundaryOfFacesByNormal { dir: [f64; 3], tol_rad: f64 },
     /// Select elements carrying a derived-geometry [`Role`] attribute in the
     /// realized body's `TopologyAttributeTable` (task 4536). The motivating
     /// case is `mid_surface(body)` → `ByRole(Role::MidSurfaceFace)`, which
@@ -543,6 +549,7 @@ impl LeafQuery {
             LeafQuery::ByLength { .. }
             | LeafQuery::ByHeight { .. }
             | LeafQuery::ByParallel { .. }
+            | LeafQuery::BoundaryOfFacesByNormal { .. }
             | LeafQuery::ByCurveKind(_) => Some(SelectorKind::Edge),
             // Attribute-role leaf (task 4536): the role implies the kind so
             // K1 kind-closure rejects e.g. an Edge selector carrying a
@@ -905,6 +912,17 @@ impl SelectorValue {
                 }
                 LeafQuery::SplitByFeature(fid) => {
                     ContentHash::of(&[14u8]).combine(ContentHash::of(&fid.content_hash_bytes()))
+                }
+                // Task 5202: fresh tag byte 15 (0–14 taken above). FROZEN —
+                // never renumber. Same payload layout as ByParallel.
+                LeafQuery::BoundaryOfFacesByNormal { dir, tol_rad } => {
+                    let mut buf = [0u8; 33]; // 1 + 4×8
+                    buf[0] = 15;
+                    buf[1..9].copy_from_slice(&nan_bits(dir[0]).to_le_bytes());
+                    buf[9..17].copy_from_slice(&nan_bits(dir[1]).to_le_bytes());
+                    buf[17..25].copy_from_slice(&nan_bits(dir[2]).to_le_bytes());
+                    buf[25..33].copy_from_slice(&nan_bits(*tol_rad).to_le_bytes());
+                    ContentHash::of(&buf)
                 }
             }
         }
