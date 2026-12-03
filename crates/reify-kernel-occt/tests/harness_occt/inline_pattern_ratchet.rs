@@ -1422,7 +1422,8 @@ fn row_x_solid_primitive_builders_only_in_execute() {
 
 // The request sends live in `call` / `call_async`; the reply send lives once,
 // in the `job` builder they share. `blocking_send` and `try_send` are counted
-// too, so a sync send cannot slip past a literal `.send(` match.
+// too, so a sync send cannot slip past a literal `.send(` match. The scan is
+// crate-wide, so a send on any other channel reds too.
 const ROW_XI: HomedRow = HomedRow {
     id: "xi",
     idents: &["send", "blocking_send", "try_send"],
@@ -1433,8 +1434,9 @@ const ROW_XI: HomedRow = HomedRow {
         ("handle.rs", "job"),
     ],
     baseline: 0,
-    remedy: "route the request through OcctKernelHandle::call / call_async (one closure over \
-             &mut OcctKernel); the reply is sent only by the job builder they share",
+    remedy: "route a kernel request through OcctKernelHandle::call / call_async (one closure \
+             over &mut OcctKernel; the reply is sent only by the job builder they share), or, \
+             for a channel that is not the kernel actor's, add its fn as a home in the same diff",
 };
 
 #[test]
