@@ -486,8 +486,8 @@ fn a_module_declaration_at_the_top_of_an_error_root_file_is_kept() {
     );
 }
 
-/// A `module` line that follows recovery debris is not at the top of the file, whether or not
-/// the root is an ERROR: it is refused, and the file declares no module path.
+/// Under an ERROR root, a `module` line that follows recovery debris is not at the top of the
+/// file: it is refused, and the file declares no module path.
 #[test]
 fn a_module_declaration_after_debris_under_an_error_root_is_refused() {
     let source = "x )\nmodule a.b\nstructure S {\n  param x: Real = 1\n";

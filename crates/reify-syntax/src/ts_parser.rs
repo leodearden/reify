@@ -86,7 +86,7 @@ pub fn parse_with_prelude_enums<'a>(
     let errors = lowering.errors.into_inner();
     let safety_half =
         "INV-SF-7 parse-is-value-faithful (safety half): a CST fault yielded no ParseError";
-    debug_assert!(!is_faulty(root) || !errors.is_empty(), "{safety_half}");
+    debug_assert!(!root.has_error() || !errors.is_empty(), "{safety_half}");
 
     let content_hash = ContentHash::of_str(source);
 
