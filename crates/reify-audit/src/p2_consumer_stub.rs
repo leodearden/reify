@@ -348,7 +348,7 @@ impl MainlineCopy {
     /// longer tracks the path; an unanswered probe leaves it [`Self::Unread`].
     fn read(git: &dyn GitOps, path: &str) -> Self {
         let lines = git.file_lines_on(MAINLINE, path);
-        if lines.is_empty() && !matches!(git.try_path_tracked_on(MAINLINE, path), Ok(false)) {
+        if lines.is_empty() && !matches!(git.path_tracked_on(MAINLINE, path), Ok(false)) {
             return Self::Unread;
         }
         Self::Read(

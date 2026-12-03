@@ -17,7 +17,7 @@ mod pdcheck {
 use common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
 use reify_audit::kind::{Kind, PdeliveredCheckKind};
 use reify_audit::{
-    AuditContext, EnumerationError, EvidenceRef, Finding, GitCommit, GitMethod, GitOps,
+    AuditContext, EnumerationError, EvidenceRef, Finding, GitCommit, GitError, GitMethod, GitOps,
     MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TrackedFiles,
 };
 use std::collections::HashSet;
@@ -116,8 +116,8 @@ impl GitOps for CountingGitOps {
         self.inner.last_commit_for_path(path)
     }
 
-    fn try_log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, String> {
-        self.inner.try_log_grep(branch, pattern)
+    fn log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, GitError> {
+        self.inner.log_grep(branch, pattern)
     }
     fn diff_changed_paths(&self, from: &str, to: &str) -> Vec<String> {
         self.inner.diff_changed_paths(from, to)
@@ -125,11 +125,14 @@ impl GitOps for CountingGitOps {
     fn changed_paths_in_commit(&self, commit: &str) -> Vec<String> {
         self.inner.changed_paths_in_commit(commit)
     }
-    fn try_is_gitignored(&self, path: &str) -> Result<bool, String> {
-        self.inner.try_is_gitignored(path)
+    fn is_gitignored(&self, path: &str) -> Result<bool, GitError> {
+        self.inner.is_gitignored(path)
     }
-    fn try_path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, String> {
-        self.inner.try_path_tracked_on(branch, path)
+    fn is_gitignored_each(&self, paths: &[String]) -> Result<Vec<bool>, GitError> {
+        self.inner.is_gitignored_each(paths)
+    }
+    fn path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, GitError> {
+        self.inner.path_tracked_on(branch, path)
     }
     fn diff_added_lines(&self, from: &str, to: &str, path: &str) -> Vec<(usize, String)> {
         self.inner.diff_added_lines(from, to, path)

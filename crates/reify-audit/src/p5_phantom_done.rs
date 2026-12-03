@@ -12,8 +12,8 @@
 use crate::caller_lookup::CallerLookups;
 use crate::kind::{Kind, UnexaminedScope};
 use crate::{
-    AuditContext, ChangedSymbol, EvidenceRef, Finding, GitCommit, JCodemunchCallFailed, Severity,
-    TaskMetadata,
+    AuditContext, ChangedSymbol, EvidenceRef, Finding, GitCommit, GitError, JCodemunchCallFailed,
+    Severity, TaskMetadata,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -314,8 +314,9 @@ fn check_with_target(ctx: &AuditContext, target_task_id: Option<&str>) -> Vec<Fi
 /// never a correctness premise.
 struct SweepPrefetch {
     /// `git check-ignore` answers for the declared paths of every audited
-    /// task. Only answered questions are kept, so an unanswered one is asked
-    /// again per call, exactly as a sweep without the prefetch would.
+    /// task, or none when git left the batch unanswered. A path it does not
+    /// hold is asked again per call, exactly as a sweep without the prefetch
+    /// would.
     gitignored: HashMap<String, bool>,
     /// Every task id runs.db holds a `task_completed` event for, or `None`
     /// when that was not asked or runs.db could not answer; each merged task
@@ -335,7 +336,8 @@ impl SweepPrefetch {
     }
 
     /// One batched gitignore probe over the unique union of the audited tasks'
-    /// declared files.
+    /// declared files. A batch git leaves unanswered prefetches nothing, so
+    /// every path is then asked on its own.
     fn gather(ctx: &AuditContext, audited: &[&TaskMetadata]) -> Self {
         let mut seen: HashSet<&str> = HashSet::new();
         let union: Vec<String> = audited
@@ -344,24 +346,22 @@ impl SweepPrefetch {
             .filter(|p| seen.insert(p.as_str()))
             .cloned()
             .collect();
-        let answers = ctx.git().try_is_gitignored_each(&union);
-        let gitignored = union
-            .into_iter()
-            .zip(answers)
-            .filter_map(|(path, answer)| answer.ok().map(|ignored| (path, ignored)))
-            .collect();
+        let gitignored = match ctx.git().is_gitignored_each(&union) {
+            Ok(answers) => union.into_iter().zip(answers).collect(),
+            Err(_) => HashMap::new(),
+        };
         Self {
             gitignored,
             completed_tasks: completed_task_ids(ctx).ok(),
         }
     }
 
-    /// [`crate::GitOps::try_is_gitignored`], answered from the prefetch when
-    /// it holds `path`.
-    fn is_gitignored(&self, ctx: &AuditContext, path: &str) -> Result<bool, String> {
+    /// [`crate::GitOps::is_gitignored`], answered from the prefetch when it
+    /// holds `path`.
+    fn is_gitignored(&self, ctx: &AuditContext, path: &str) -> Result<bool, GitError> {
         match self.gitignored.get(path) {
             Some(&ignored) => Ok(ignored),
-            None => ctx.git().try_is_gitignored(path),
+            None => ctx.git().is_gitignored(path),
         }
     }
 
@@ -588,7 +588,7 @@ struct GitignoreProbe {
     unprobed: Vec<String>,
 }
 
-/// Ask `git check-ignore` about each declared entry, through the fallible seam.
+/// Ask `git check-ignore` about each declared entry.
 ///
 /// `path_tracked_on`'s error arm sets the precedent this mirrors
 /// ([`check_pre_done_landing`]): keep the entry in the set the refusal rests
@@ -601,11 +601,11 @@ struct GitignoreProbe {
 /// and silences every later one, so stderr names at most one entry for the
 /// whole task and cannot be the consumer's per-entry record.
 ///
-/// `is_gitignored` answers one entry as [`crate::GitOps::try_is_gitignored`]
+/// `is_gitignored` answers one entry as [`crate::GitOps::is_gitignored`]
 /// does; [`check_task`] supplies it from its [`SweepPrefetch`].
 fn probe_gitignored(
     meta: &TaskMetadata,
-    mut is_gitignored: impl FnMut(&str) -> Result<bool, String>,
+    mut is_gitignored: impl FnMut(&str) -> Result<bool, GitError>,
 ) -> GitignoreProbe {
     let mut ignored = Vec::new();
     let mut unprobed = Vec::new();
@@ -653,7 +653,11 @@ fn check_gitignored(meta: &TaskMetadata, ignored: &[String]) -> Option<Finding> 
 /// deliverable-presence rescue so the corroboration predicate lives in one place
 /// and cannot drift between the two sites.
 fn all_files_tracked_on_main(ctx: &AuditContext, meta: &TaskMetadata) -> bool {
-    !meta.files.is_empty() && meta.files.iter().all(|p| ctx.git().path_tracked_on(MAIN_BASE, p))
+    !meta.files.is_empty()
+        && meta
+            .files
+            .iter()
+            .all(|p| ctx.git().path_tracked_on(MAIN_BASE, p).unwrap_or(false))
 }
 
 /// Verdict of the substring-collision filter for ONE `log_grep` hit.
@@ -754,10 +758,10 @@ fn task_referencing_commits(ctx: &AuditContext, task_id: &str) -> Vec<GitCommit>
 fn try_task_referencing_commits(
     ctx: &AuditContext,
     task_id: &str,
-) -> Result<Vec<GitCommit>, String> {
+) -> Result<Vec<GitCommit>, GitError> {
     Ok(ctx
         .git()
-        .try_log_grep(MAIN_BASE, task_id)?
+        .log_grep(MAIN_BASE, task_id)?
         .into_iter()
         .filter(|c| hit_references_task(&c.subject, task_id))
         .collect())
@@ -872,8 +876,8 @@ fn changed_paths_for_claim(
 /// [`main_base_resolves`] probes the repo once before any refusal; a sibling
 /// scan truncated at [`PRE_DONE_SIBLING_SCAN_CAP`] is treated as incomplete;
 /// and the three legs the refusal actually RESTS on are consulted through
-/// their fallible variants ([`crate::GitOps::try_is_gitignored`], which builds
-/// `declared`; [`crate::GitOps::try_path_tracked_on`]; and
+/// questions that tell an unanswered call apart ([`crate::GitOps::is_gitignored`],
+/// which builds `declared`; [`crate::GitOps::path_tracked_on`]; and
 /// [`try_task_referencing_commits`]) so a per-call git failure is recorded as
 /// an unanswered question rather than silently read as evidence. Every one of
 /// them still EMITS the finding, but as an advisory `Low` that cannot block
@@ -932,17 +936,16 @@ fn check_pre_done_landing(
     // all — and, on this path, nothing else: the probe and the sibling scan
     // below run only once something is genuinely absent.
     //
-    // `try_path_tracked_on`, not `path_tracked_on`: the infallible seam
-    // fail-safes an ls-tree ERROR to `false`, which here reads as "the
-    // declared deliverable is absent from main" — evidence this leg never
-    // actually gathered. An errored entry is still carried into the refusal
-    // set (the rescue leg below may yet account for it, and if it clears
-    // everything the finding disappears entirely), but it arms `degraded` so
-    // any SURVIVING refusal is emitted as a non-blocking advisory Low.
+    // An ls-tree ERROR is not "the declared deliverable is absent from main":
+    // that would be evidence this leg never actually gathered. An errored
+    // entry is still carried into the refusal set (the rescue leg below may
+    // yet account for it, and if it clears everything the finding disappears
+    // entirely), but it arms `degraded` so any SURVIVING refusal is emitted as
+    // a non-blocking advisory Low.
     let mut degraded: Option<String> = None;
     let mut absent: Vec<String> = Vec::new();
     for p in &declared {
-        match ctx.git().try_path_tracked_on(MAIN_BASE, p) {
+        match ctx.git().path_tracked_on(MAIN_BASE, p) {
             Ok(true) => {}
             Ok(false) => absent.push(p.clone()),
             Err(_) => {
@@ -986,10 +989,9 @@ fn check_pre_done_landing(
     // If that flag is ever dropped, this leg silently degrades to
     // deletion-only and the rename case regresses without a compile error.
     let mut still_absent = absent.clone();
-    // `try_…`, for the same reason the presence leg above uses the fallible
-    // seam: an empty candidate list from a FAILED `git log --grep` is not
-    // evidence that no commit references this task, and reading it as such is
-    // the second half of a wrongful refusal.
+    // As in the presence leg above, an empty candidate list from a FAILED
+    // `git log --grep` is not evidence that no commit references this task,
+    // and reading it as such is the second half of a wrongful refusal.
     let siblings = match try_task_referencing_commits(ctx, &meta.task_id) {
         Ok(s) => s,
         Err(_) => {
@@ -1641,7 +1643,7 @@ fn check_one(
     let genuinely_absent: Vec<String> = meta
         .files
         .iter()
-        .filter(|p| !ctx.git().path_tracked_on(MAIN_BASE, p))
+        .filter(|p| !ctx.git().path_tracked_on(MAIN_BASE, p).unwrap_or(false))
         .cloned()
         .collect();
 

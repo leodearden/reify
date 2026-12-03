@@ -105,25 +105,9 @@ pub trait GitOps {
     /// detectors that DO care about order must rely on this contract
     /// explicitly.
     ///
-    /// Fail-safe: an empty vec on any git error, so "git found nothing" and
-    /// "git failed" are indistinguishable. Callers for whom that collapse is
-    /// unsafe must use [`GitOps::try_log_grep`] — see its note.
-    fn log_grep(&self, branch: &str, pattern: &str) -> Vec<GitCommit> {
-        self.try_log_grep(branch, pattern).unwrap_or_default()
-    }
-
-    /// Fallible variant of [`GitOps::log_grep`]: `Ok(hits)` when git ran (an
-    /// empty vec meaning it genuinely matched nothing), `Err(description)`
-    /// when it did not run or failed.
-    ///
-    /// Exists because the crate's blanket fail-safe direction INVERTS on the
-    /// P5 pre-done gate. In the sweep an empty result converges on "no
-    /// finding"; at the gate it empties the rescue candidate list and so
-    /// converges on a BLOCKING refusal, making an unreadable pack or an fd
-    /// exhaustion under orchestrator load indistinguishable from a genuine
-    /// phantom-done. The gate feeds the `Err` into its advisory channel, which
-    /// downgrades the refusal to a non-blocking `Low`.
-    fn try_log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, String>;
+    /// `Ok(vec![])` means git ran and matched nothing; `Err` means git did not
+    /// answer, which is not evidence that no commit matches.
+    fn log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, GitError>;
 
     /// `git diff --name-only --no-renames <from>..<to>`. Returns the set of
     /// paths changed between the two refs. Renames are reported as
@@ -153,60 +137,26 @@ pub trait GitOps {
     /// the correct question is "what did this commit change".
     fn changed_paths_in_commit(&self, commit: &str) -> Vec<String>;
 
-    /// `git check-ignore -- <path>` — true iff `path` is gitignored
-    /// (or matches a negated rule that re-ignores).
-    ///
-    /// Fail-safe: `false` on any git error, so "not ignored" and "could not
-    /// tell" are indistinguishable. Callers for whom that collapse is unsafe
-    /// must use [`GitOps::try_is_gitignored`] — see its note.
-    fn is_gitignored(&self, path: &str) -> bool {
-        self.try_is_gitignored(path).unwrap_or(false)
-    }
+    /// `git check-ignore -- <path>` — `Ok(true)` iff `path` is gitignored
+    /// (or matches a negated rule that re-ignores), `Ok(false)` iff git ran
+    /// and it is not. `Err` means the question is UNANSWERED, which is not
+    /// evidence that the path is not ignored.
+    fn is_gitignored(&self, path: &str) -> Result<bool, GitError>;
 
-    /// Fallible variant of [`GitOps::is_gitignored`]: `Ok(false)` means git ran
-    /// and the path is not ignored; `Err(description)` means git did not run or
-    /// failed, and the question is UNANSWERED.
-    ///
-    /// Exists for the same inverted-fail-safe reason as
-    /// [`GitOps::try_log_grep`]. The P5 pre-done gate builds its declared set by
-    /// SUBTRACTING the gitignored subset from `metadata.files`, so a `false`
-    /// from a failed `git check-ignore` keeps the entry in `declared` — the
-    /// first half of a blocking refusal. The gate routes the `Err` into its
-    /// advisory channel instead, downgrading any surviving refusal to a
-    /// non-blocking `Low`.
-    fn try_is_gitignored(&self, path: &str) -> Result<bool, String>;
+    /// [`GitOps::is_gitignored`] for each of `paths`, in order, asked as one
+    /// question: `Ok` holds exactly the answer each per-path call would give.
+    /// `Err` means the batch went unanswered as a whole, git refusing a whole
+    /// batch for one path it rejects; whether to ask path by path instead is
+    /// the caller's policy.
+    fn is_gitignored_each(&self, paths: &[String]) -> Result<Vec<bool>, GitError>;
 
-    /// [`GitOps::try_is_gitignored`] for each of `paths`, in order: exactly
-    /// the answer each per-path call would give. For a caller about to ask
-    /// about many paths, which an implementation may answer in one batch.
-    fn try_is_gitignored_each(&self, paths: &[String]) -> Vec<Result<bool, String>> {
-        paths.iter().map(|p| self.try_is_gitignored(p)).collect()
-    }
-
-    /// Returns `true` iff `path` resolves on `branch` to a tracked file OR a
+    /// `Ok(true)` iff `path` resolves on `branch` to a tracked file OR a
     /// directory containing tracked files (git does not track empty dirs),
-    /// equivalent to `git ls-tree <branch> -- <path>` returning non-empty.
-    /// Used by P5's deliverable-presence rescue. Fail-safe: returns `false`
-    /// on any git error (missing repo/ref, unknown path) — so "not tracked"
-    /// and "could not tell" are indistinguishable. Callers for whom that
-    /// collapse is unsafe must use [`GitOps::try_path_tracked_on`].
-    fn path_tracked_on(&self, branch: &str, path: &str) -> bool {
-        self.try_path_tracked_on(branch, path).unwrap_or(false)
-    }
-
-    /// Fallible variant of [`GitOps::path_tracked_on`]: `Ok(false)` means git
-    /// ran and the path does not resolve on `branch`; `Err(description)` means
-    /// git did not run or failed, and the question is UNANSWERED.
-    ///
-    /// Exists for the same inverted-fail-safe reason as
-    /// [`GitOps::try_log_grep`]. At the P5 pre-done gate a `false` from a
-    /// failed `git ls-tree` is read as "the declared deliverable is absent
-    /// from main", which is the first half of a blocking refusal — so a
-    /// transient (unreadable pack, fd exhaustion, index contention) would
-    /// refuse a legitimate done-flip. The gate routes the `Err` into its
-    /// advisory channel instead, downgrading the refusal to a non-blocking
-    /// `Low`.
-    fn try_path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, String>;
+    /// equivalent to `git ls-tree <branch> -- <path>` returning non-empty;
+    /// `Ok(false)` iff git ran and it does not. `Err` (missing repo or ref, an
+    /// unreadable pack) means the question is UNANSWERED, which is not
+    /// evidence that the path is absent.
+    fn path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, GitError>;
 
     /// Returns the added lines in `git diff <from>..<to> -- <path>` as
     /// `(new_side_line_no, content)` pairs — one entry per `+` line in the
@@ -334,7 +284,7 @@ pub trait GitOps {
 /// **Construct exactly once per `project_root`.** The private
 /// `gitignore_unavailable` field is a per-instance `AtomicBool` that
 /// short-circuits all subsequent
-/// [`try_is_gitignored`](GitOps::try_is_gitignored) calls after the first
+/// [`is_gitignored`](GitOps::is_gitignored) calls after the first
 /// unrecoverable `git check-ignore` exit, so a task with N files against
 /// a broken git repo emits at most one
 /// `reify-audit: git check-ignore exited …` breadcrumb rather than N
@@ -360,7 +310,7 @@ pub trait GitOps {
 /// [`RealGitOps::with_history_snapshot`] lets one instance answer three
 /// questions about a branch from memory instead of forking per question:
 /// [`is_ancestor`](GitOps::is_ancestor) and
-/// [`try_log_grep`](GitOps::try_log_grep) against that branch, and
+/// [`log_grep`](GitOps::log_grep) against that branch, and
 /// [`changed_paths_in_commit`](GitOps::changed_paths_in_commit) for a commit
 /// reachable from it. A whole-corpus sweep asks them thousands of times, and
 /// each fork walks the branch's history again.
@@ -383,7 +333,7 @@ pub trait GitOps {
 pub struct RealGitOps {
     /// Working directory passed as `git -C <dir>` to every invocation.
     pub project_root: PathBuf,
-    /// Set to `true` the first time `try_is_gitignored` encounters a genuine
+    /// Set to `true` the first time `is_gitignored` encounters a genuine
     /// non-0/1 exit status from `git check-ignore` (exit code other than 0 or
     /// 1). Subsequent calls short-circuit to `Err` silently, so a task with N
     /// files against a broken git repo emits at most one breadcrumb rather than
@@ -428,6 +378,15 @@ fn git_error(args: &[&str], stderr: impl Into<String>) -> GitError {
         command: args.join(" "),
         stderr: stderr.into(),
     }
+}
+
+/// The [`GitError`] for a `git check-ignore` question not asked because an
+/// earlier one latched [`RealGitOps`]'s breadcrumb budget.
+fn gitignore_latched(args: &[&str]) -> GitError {
+    git_error(
+        args,
+        "not run: git check-ignore previously failed in this repository",
+    )
 }
 
 /// Parse the `+` lines from a unified diff (`git diff` stdout) into
@@ -780,14 +739,15 @@ impl RealGitOps {
     ///
     /// The paths are written from a scoped thread while this one collects
     /// stdout, so a full stdout pipe cannot deadlock the write.
-    fn check_ignore_batch(&self, paths: &[String]) -> Result<Vec<u8>, String> {
+    fn check_ignore_batch(&self, paths: &[String]) -> Result<Vec<u8>, GitError> {
+        const ARGS: [&str; 3] = ["check-ignore", "--stdin", "-z"];
         let mut child = reify_git_env::command(&self.project_root)
-            .args(["check-ignore", "--stdin", "-z"])
+            .args(ARGS)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("git invocation failed: {e}"))?;
+            .map_err(|e| git_error(&ARGS, format!("spawn failed: {e}")))?;
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let (written, output) = std::thread::scope(|scope| {
             let writer = scope.spawn(move || {
@@ -800,18 +760,24 @@ impl RealGitOps {
             let output = child.wait_with_output();
             (writer.join(), output)
         });
-        let output = output.map_err(|e| format!("git invocation failed: {e}"))?;
+        let output = output.map_err(|e| git_error(&ARGS, format!("wait failed: {e}")))?;
         if !matches!(output.status.code(), Some(0 | 1)) {
-            return Err(format!(
-                "git exited {:?}: {}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr).trim()
+            return Err(git_error(
+                &ARGS,
+                format!(
+                    "exited {:?}: {}",
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
             ));
         }
         match written {
             Ok(Ok(())) => Ok(output.stdout),
-            Ok(Err(e)) => Err(format!("writing paths to git failed: {e}")),
-            Err(_) => Err("the path writer panicked".to_string()),
+            Ok(Err(e)) => Err(git_error(
+                &ARGS,
+                format!("writing paths to git failed: {e}"),
+            )),
+            Err(_) => Err(git_error(&ARGS, "the path writer panicked")),
         }
     }
 
@@ -824,7 +790,7 @@ impl RealGitOps {
 }
 
 impl GitOps for RealGitOps {
-    fn try_log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, String> {
+    fn log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, GitError> {
         if let Some(hits) = self
             .snapshot_messages(branch)
             .and_then(|messages| messages.grep_literal(pattern))
@@ -837,14 +803,15 @@ impl GitOps for RealGitOps {
                 })
                 .collect());
         }
-        let stdout = self
-            .run_warned("log --grep", &[
+        let stdout = self.run_warned(
+            "log --grep",
+            &[
                 "log",
                 branch,
                 &format!("--grep={}", pattern),
                 &format!("--format={}", LOG_GREP_FORMAT),
-            ])
-            .map_err(|e| e.to_string())?;
+            ],
+        )?;
         Ok(stdout
             .lines()
             .filter_map(|l| {
@@ -919,7 +886,7 @@ impl GitOps for RealGitOps {
             .collect()
     }
 
-    fn try_is_gitignored(&self, path: &str) -> Result<bool, String> {
+    fn is_gitignored(&self, path: &str) -> Result<bool, GitError> {
         // `git check-ignore` exit code 0 = ignored, 1 = not ignored.
         // Any other outcome (spawn error, exit code other than 0/1) is a git
         // failure — log a breadcrumb and report the question as unanswered.
@@ -942,8 +909,9 @@ impl GitOps for RealGitOps {
         // `Err`, never `Ok(false)`.  A spawn-level Err (EAGAIN/ENOMEM
         // transient) does NOT latch the flag: a transient OS failure is not
         // evidence that git check-ignore is permanently broken for this repo.
+        let args = ["check-ignore", "--quiet", "--", path];
         if self.gitignore_unavailable.load(Ordering::Relaxed) {
-            return Err("git check-ignore previously unavailable in this repository".to_string());
+            return Err(gitignore_latched(&args));
         }
         // Intentionally calls Command::output() directly rather than going
         // through spawn_with_retry.  This seam has its own per-session
@@ -953,7 +921,7 @@ impl GitOps for RealGitOps {
         // on the next call.  The shell-layer run_audit retry in the PTODO infra
         // test provides defense-in-depth against persistent spawn pressure.
         match reify_git_env::command(&self.project_root)
-            .args(["check-ignore", "--quiet", "--", path])
+            .args(args)
             .output()
         {
             Ok(out) if out.status.code() == Some(0) => Ok(true),
@@ -965,7 +933,7 @@ impl GitOps for RealGitOps {
                     out.status.code(),
                     self.project_root.display()
                 );
-                Err(format!("git check-ignore exited {:?}", out.status.code()))
+                Err(git_error(&args, format!("exited {:?}", out.status.code())))
             }
             Err(e) => {
                 // Spawn failure (EAGAIN/ENOMEM under load) — do NOT latch
@@ -979,53 +947,50 @@ impl GitOps for RealGitOps {
                     self.project_root.display(),
                     e
                 );
-                Err(format!("git check-ignore failed: {e}"))
+                Err(git_error(&args, format!("spawn failed: {e}")))
             }
         }
     }
 
     /// One batched `git check-ignore --stdin -z` instead of one fork per path.
     ///
-    /// Falls back to one [`try_is_gitignored`](GitOps::try_is_gitignored) per
-    /// path whenever the batch cannot stand in for them exactly: the breadcrumb
-    /// budget is already latched (every per-path answer is then `Err`), a path
-    /// holds a NUL (it could not be one stdin record), or the batch failed — git
-    /// refuses a whole batch for one path it rejects. The batch itself never
-    /// latches `gitignore_unavailable`, so the per-path calls keep today's
-    /// budget and breadcrumb.
-    fn try_is_gitignored_each(&self, paths: &[String]) -> Vec<Result<bool, String>> {
-        let per_path = || paths.iter().map(|p| self.try_is_gitignored(p)).collect();
+    /// `Err` without forking when the batch cannot stand in for the per-path
+    /// calls exactly: the breadcrumb budget is already latched (every per-path
+    /// answer is then `Err`), or a path holds a NUL (it could not be one stdin
+    /// record). The batch itself never latches `gitignore_unavailable`, so a
+    /// caller that falls back to per-path calls keeps their budget and
+    /// breadcrumb.
+    fn is_gitignored_each(&self, paths: &[String]) -> Result<Vec<bool>, GitError> {
+        const ARGS: [&str; 3] = ["check-ignore", "--stdin", "-z"];
         if paths.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
-        if self.gitignore_unavailable.load(Ordering::Relaxed)
-            || paths.iter().any(|p| p.contains('\0'))
-        {
-            return per_path();
+        if self.gitignore_unavailable.load(Ordering::Relaxed) {
+            return Err(gitignore_latched(&ARGS));
         }
-        match self.check_ignore_batch(paths) {
-            Ok(stdout) => {
-                let ignored: HashSet<&[u8]> = stdout.split(|&b| b == 0).collect();
-                paths
-                    .iter()
-                    .map(|p| Ok(ignored.contains(p.as_bytes())))
-                    .collect()
-            }
-            Err(e) => {
-                eprintln!(
-                    "reify-audit: batched git check-ignore --stdin failed in {}: {e}; \
-                     probing one path at a time",
-                    self.project_root.display()
-                );
-                per_path()
-            }
+        if paths.iter().any(|p| p.contains('\0')) {
+            return Err(git_error(
+                &ARGS,
+                "a path holds a NUL, so it cannot be one stdin record",
+            ));
         }
+        let stdout = self.check_ignore_batch(paths).inspect_err(|e| {
+            eprintln!(
+                "reify-audit: batched git check-ignore --stdin failed in {}: {}",
+                self.project_root.display(),
+                e.stderr
+            );
+        })?;
+        let ignored: HashSet<&[u8]> = stdout.split(|&b| b == 0).collect();
+        Ok(paths
+            .iter()
+            .map(|p| ignored.contains(p.as_bytes()))
+            .collect())
     }
 
-    fn try_path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, String> {
+    fn path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, GitError> {
         self.run_warned("ls-tree", &["ls-tree", branch, "--", path])
             .map(|stdout| !stdout.trim().is_empty())
-            .map_err(|e| e.to_string())
     }
 
     fn is_ancestor(&self, commit: &str, branch: &str) -> bool {
@@ -1190,8 +1155,8 @@ pub struct MockGitOps {
     changed_paths_in_commit: HashMap<String, Vec<String>>,
     is_gitignored: HashMap<String, bool>,
     /// Simulated `git check-ignore` FAILURES, keyed like `is_gitignored`. An
-    /// entry here makes `try_is_gitignored` return `Err`, which is a different
-    /// observation from `Ok(false)` — see [`GitOps::try_is_gitignored`].
+    /// entry here makes `is_gitignored` return `Err`, which is a different
+    /// observation from `Ok(false)` — see [`GitOps::is_gitignored`].
     is_gitignored_errors: HashMap<String, String>,
     diff_added_lines: HashMap<(String, String, String), Vec<(usize, String)>>,
     diff_added_lines_in_commit: HashMap<(String, String), Vec<(usize, String)>>,
@@ -1202,9 +1167,8 @@ pub struct MockGitOps {
     file_lines_on: HashMap<(String, String), Vec<(usize, String)>>,
     path_tracked_on: HashMap<(String, String), bool>,
     /// Simulated `git ls-tree` FAILURES, keyed like `path_tracked_on`. An
-    /// entry here makes `try_path_tracked_on` return `Err`, which is a
-    /// different observation from `Ok(false)` — see
-    /// [`GitOps::try_path_tracked_on`].
+    /// entry here makes `path_tracked_on` return `Err`, which is a different
+    /// observation from `Ok(false)` — see [`GitOps::path_tracked_on`].
     path_tracked_on_errors: HashMap<(String, String), String>,
     /// Simulated `git log --grep` FAILURES, keyed like `log_grep`.
     log_grep_errors: HashMap<(String, String), String>,
@@ -1222,14 +1186,30 @@ pub struct MockGitOps {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GitMethod {
+    LogGrep,
+    IsGitignored,
+    IsGitignoredEach,
+    PathTrackedOn,
     LsFiles,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl GitMethod {
+    /// The [`GitError`] of this method failing with `stderr`.
+    fn error(self, stderr: &str) -> GitError {
+        GitError {
+            command: self.command().to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
     /// The git subcommand the method runs, as a [`GitError::command`] names it.
     fn command(self) -> &'static str {
         match self {
+            GitMethod::LogGrep => "log --grep",
+            GitMethod::IsGitignored => "check-ignore",
+            GitMethod::IsGitignoredEach => "check-ignore --stdin",
+            GitMethod::PathTrackedOn => "ls-tree",
             GitMethod::LsFiles => "ls-files",
         }
     }
@@ -1253,10 +1233,7 @@ impl MockGitOps {
     /// `Err` with the injected failure when `method` was made to [`fail`](MockGitOps::fail).
     fn injected(&self, method: GitMethod) -> Result<(), GitError> {
         if self.failing.contains(&method) {
-            return Err(GitError {
-                command: method.command().to_string(),
-                stderr: "injected failure".to_string(),
-            });
+            return Err(method.error("injected failure"));
         }
         Ok(())
     }
@@ -1398,10 +1375,11 @@ impl MockGitOps {
 
 #[cfg(any(test, feature = "test-support"))]
 impl GitOps for MockGitOps {
-    fn try_log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, String> {
+    fn log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, GitError> {
+        self.injected(GitMethod::LogGrep)?;
         let key = (branch.to_string(), pattern.to_string());
         if let Some(err) = self.log_grep_errors.get(&key) {
-            return Err(err.clone());
+            return Err(GitMethod::LogGrep.error(err));
         }
         Ok(self.log_grep.get(&key).cloned().unwrap_or_default())
     }
@@ -1420,11 +1398,19 @@ impl GitOps for MockGitOps {
             .unwrap_or_default()
     }
 
-    fn try_is_gitignored(&self, path: &str) -> Result<bool, String> {
+    fn is_gitignored(&self, path: &str) -> Result<bool, GitError> {
+        self.injected(GitMethod::IsGitignored)?;
         if let Some(err) = self.is_gitignored_errors.get(path) {
-            return Err(err.clone());
+            return Err(GitMethod::IsGitignored.error(err));
         }
         Ok(self.is_gitignored.get(path).copied().unwrap_or(false))
+    }
+
+    /// Answers as the per-path calls do, all or nothing: one unanswered path
+    /// leaves the whole batch unanswered, as git refuses a whole batch.
+    fn is_gitignored_each(&self, paths: &[String]) -> Result<Vec<bool>, GitError> {
+        self.injected(GitMethod::IsGitignoredEach)?;
+        paths.iter().map(|p| self.is_gitignored(p)).collect()
     }
 
     fn diff_added_lines(&self, from: &str, to: &str, path: &str) -> Vec<(usize, String)> {
@@ -1459,10 +1445,11 @@ impl GitOps for MockGitOps {
             .unwrap_or_default()
     }
 
-    fn try_path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, String> {
+    fn path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, GitError> {
+        self.injected(GitMethod::PathTrackedOn)?;
         let key = (branch.to_string(), path.to_string());
         if let Some(err) = self.path_tracked_on_errors.get(&key) {
-            return Err(err.clone());
+            return Err(GitMethod::PathTrackedOn.error(err));
         }
         Ok(self.path_tracked_on.get(&key).copied().unwrap_or(false))
     }

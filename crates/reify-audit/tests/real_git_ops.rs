@@ -1232,7 +1232,10 @@ fn is_gitignored_each_reports_a_batch_git_rejects_as_err() {
         "fixture premise: git answers before the rejected path and not at it; got {answers:?}",
     );
     let batch: Result<Vec<bool>, GitError> = RealGitOps::new(root).is_gitignored_each(&paths);
-    assert!(batch.is_err(), "a rejected batch is unanswered; got {batch:?}");
+    assert!(
+        batch.is_err(),
+        "a rejected batch is unanswered; got {batch:?}"
+    );
 }
 
 /// Pin that no paths ask nothing.
