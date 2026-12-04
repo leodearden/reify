@@ -266,10 +266,10 @@ fn committed_survey_stamps_a_commit_that_is_an_ancestor_of_head() {
 
     // SKIP, not fail, when the artifact is ABSENT.
     //
-    // The harness root's header states the artifact is a point-in-time snapshot, not
-    // a freshness-gated golden file, and γ (task #5305) will legitimately
-    // invalidate it. The natural end of life for a consumed census is DELETION —
-    // see "Retiring this unit" in the header. Panicking on absence would make
+    // The artifact's own header declares it a point-in-time snapshot, not a
+    // freshness-gated golden file, and γ (task #5305) has since consumed it.
+    // The natural end of life for a consumed census is DELETION —
+    // see "Retiring this unit" in the harness root's header. Panicking on absence would make
     // that one-file deletion red the whole `reify-compiler` merge gate with a
     // message that reads like a compiler defect, and whoever deletes a document
     // under `docs/prds/` has no reason to look inside a compiler test binary for

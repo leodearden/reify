@@ -46,11 +46,10 @@ use crate::meshable_region::{FEATURE_EDGE_CLASSIFY_ANGLES, build_meshable_region
 /// preserves the trait's `&self` receiver (no `&mut self` churn at call sites)
 /// and mirrors gmsh's existing `GMSH_LOCK` interior-mutability pattern.
 ///
-/// **Population seam (downstream task 3429):** γ delivers retrieval
-/// ([`GeometryKernel::volume_mesh`]) plus the [`Self::store_volume_mesh`]
-/// population entry point; the production realize-time dispatch that calls
-/// `store_volume_mesh` to fill the map is downstream task 3429. Until that
-/// lands, the store is populated only by tests.
+/// **Population:** γ delivers retrieval ([`GeometryKernel::volume_mesh`]) plus
+/// the [`Self::store_volume_mesh`] population entry point; the production
+/// realize-time VolumeMesh call edge in `reify-eval` (introduced by #4743)
+/// fills the map through the `GeometryKernel::store_volume_mesh` trait method.
 ///
 /// `Send + Sync`: `Mutex<VolumeMeshStore>` is `Send + Sync` because
 /// `VolumeMesh` (plain `Vec`/enum fields) is `Send`. The gmsh *library* state
@@ -369,11 +368,10 @@ impl GmshKernel {
     /// via the store `Mutex`) so realize-time dispatch can call it without an
     /// exclusive borrow of the kernel.
     ///
-    /// **Downstream seam (task 3429):** the production dispatch that calls this
-    /// at realize-time — wiring the `Convert{from:Mesh}→VolumeMesh` repr-map
-    /// arm to `mesh_to_volume` + `store_volume_mesh` — is owned by task 3429.
-    /// γ provides this entry point and the matching retrieval accessor; 3429
-    /// fills the store from the production path.
+    /// **Production caller:** the realize-time VolumeMesh call edge in
+    /// `reify-eval`'s `engine_build.rs` (introduced by #4743) reaches this
+    /// through the `GeometryKernel::store_volume_mesh` trait method below.
+    /// γ provides this entry point and the matching retrieval accessor.
     pub fn store_volume_mesh(&self, vm: VolumeMesh) -> GeometryHandleId {
         // Poison recovery mirrors `mesh_to_volume`'s GMSH_LOCK handling: a
         // panic in another caller must not permanently wedge the store.

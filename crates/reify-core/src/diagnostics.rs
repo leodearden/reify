@@ -1446,7 +1446,7 @@ pub enum DiagnosticCode {
     /// Origin: `crates/reify-stdlib/src/mechanism.rs` (task 2528 — `mechanism().body(...)`
     /// builder). Emitted when a `body()` call attaches a solid that is already recorded
     /// in the same Mechanism (detected by structural `Value::Eq`; the docs spec says
-    /// referential identity — gap documented in mechanism.rs and tracked in task 2538).
+    /// referential identity — a gap documented in mechanism.rs and owned by #11080).
     ///
     /// Canonical message form (sourced verbatim from the Map's `error_message` field,
     /// as produced by `make_duplicate_solid_error` in `mechanism.rs`):

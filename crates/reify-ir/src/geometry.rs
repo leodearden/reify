@@ -5319,8 +5319,10 @@ impl TopologyAttributeTable {
     /// Record that geometry handle `handle` carries `attr`.
     ///
     /// Overwrites any prior entry for the same handle (last-write-wins).
-    /// Tasks 3 (#2571) and 4 (#2572) will add diagnostics around accidental
-    /// rebinds.
+    /// Ambiguity is diagnosed downstream, not here: a split cluster by the
+    /// resolver (`TopologyAttributeAmbiguousAfterSplit`, #2653) and tied
+    /// `local_index` peers at population time
+    /// (`TopologyAttributeLocalIndexReassigned`, #2654).
     pub fn record(&mut self, handle: KernelHandle, attr: TopologyAttribute) {
         self.entries.insert(handle, attr);
     }

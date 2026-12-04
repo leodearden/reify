@@ -1043,8 +1043,8 @@ mod tests {
     //
     // Tests exercise the pure classification over synthetic (violations,
     // exceptions) inputs — no live repo state — so the stale-entry branch
-    // (whose trigger condition, #5639 landing, does not exist in the repo
-    // today) is directly testable. The function itself lives in the outer
+    // (which live repo state cannot trigger while `SWEEP_EXCEPTIONS` is
+    // empty) is directly testable. The function itself lives in the outer
     // module, directly beneath `collect_workspace_unguarded_temp_dirs` — see
     // its doc comment there for the full contract.
 
@@ -1067,9 +1067,9 @@ mod tests {
     }
 
     /// (2) A violation for A only, but the exception table ALSO lists B →
-    /// B is STALE. This is the exact case that fires when #5639 lands and
-    /// migrates `reify-build-utils`: its entry must be deleted, and this
-    /// assertion is what forces that deletion.
+    /// B is STALE. This is the exact case that fired when #5639 landed and
+    /// migrated `reify-build-utils`: its entry had to be deleted, and this
+    /// assertion is what forced that deletion.
     #[test]
     fn pes_exception_with_no_matching_violation_is_stale() {
         let violations =

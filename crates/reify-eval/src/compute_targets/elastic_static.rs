@@ -92,14 +92,13 @@
 //! # Cache-hit contract (§3 + significance_filter.rs)
 //!
 //! `significance_filter::is_opted_in("solver::elastic_static")` returns `true`,
-//! registering this target in the v1 significance-filter allowlist
-//! (see `significance_filter::is_opted_in`).  However, the tolerance-based output
-//! significance filter (`significance_filter::significance_filter`) is **not yet
-//! wired** into the live cache path — it has no production caller.  Wiring it
-//! (the P3.3 freshness-walk hook that would invoke `significance_filter` via
-//! `Engine::active_tolerance_for`) is deferred to task 3382.  Until then the
-//! in-memory cache-hit signal relies solely on the EXACT-hash §8-η Final-gate,
-//! not on tolerance equivalence.
+//! registering this target in the v1 significance-filter allowlist.  Task 3427
+//! wired the filter into `run_compute_dispatch`'s Completed arm
+//! (`Engine::output_significance_outcome`, `engine_compute.rs`): when
+//! `Engine::active_tolerance_for` gives the output's entity a tolerance and the
+//! new result is within it of the cached one, the cached value is written back
+//! unchanged and downstream cells are not invalidated.  With no active
+//! tolerance the filter is a no-op.
 //!
 //! **Cache-hit mechanism (§8-η / §3 Final-gate):** the `evaluate_let_bindings`
 //! loop in `engine_eval.rs` carries a pre-dispatch Final-gate (see the
@@ -113,7 +112,7 @@
 //! The integration test `e2e_cantilever_second_eval_hits_cache` (step-9) verifies
 //! this contract: `DISPATCH_COUNT` must equal 1 after two sequential `engine.eval()`
 //! calls on the same module — the gate is the §8-η Final-gate in `engine_eval.rs`,
-//! not the significance filter (which is not yet wired).
+//! not the significance filter (which runs only after a dispatch completes).
 //!
 //! # Placement rationale
 //!

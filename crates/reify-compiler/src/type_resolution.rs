@@ -573,7 +573,7 @@ pub(crate) fn resolve_dimension_type(
         reify_ast::TypeExprKind::Function { .. } => return None,
         reify_ast::TypeExprKind::IntegerLiteral(_) => return None,
         // Auto type-args (e.g. `auto: Seal`) cannot be resolved to a dimension;
-        // resolution semantics are deferred to task 3477/3558.
+        // `auto:` is resolved only at sub-component call-sites (auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => return None,
         // Qualified assoc-type refs (e.g. `Beam::Material`) cannot be resolved to
         // a dimension here; resolution deferred to task ιₑ.
@@ -1953,7 +1953,7 @@ pub(crate) fn resolve_type_alias_expr(
             })
         }
         // Auto type-args (e.g. `auto: Seal`) cannot be resolved to a concrete type here;
-        // resolution semantics are deferred to task 3477/3558.
+        // `auto:` is resolved only at sub-component call-sites (auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => None,
         // Qualified assoc-type refs (e.g. `Beam::Material`) cannot be resolved here;
         // resolution deferred to task ιₑ.
@@ -2025,7 +2025,7 @@ pub(crate) fn resolve_type_alias_expr_to_dimension(
             None
         }
         // Auto type-args cannot be resolved to a dimension;
-        // resolution semantics are deferred to task 3477/3558.
+        // `auto:` is resolved only at sub-component call-sites (auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => None,
         // Qualified assoc-type refs cannot be resolved to a dimension here;
         // resolution deferred to task ιₑ.
@@ -2434,7 +2434,7 @@ pub(crate) fn resolve_type_expr_with_aliases_kinded(
             return None;
         }
         // Auto type-args cannot be resolved to a concrete type here;
-        // resolution semantics are deferred to task 3477/3558.
+        // `auto:` is resolved only at sub-component call-sites (auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => return None,
         // Qualified assoc-type refs cannot be resolved here;
         // resolution deferred to task ιₑ.
@@ -3857,7 +3857,7 @@ pub(crate) fn resolve_type_alias_expr_with_subst(
             None
         }
         // Auto type-args cannot be resolved to a concrete type here;
-        // resolution semantics are deferred to task 3477/3558.
+        // `auto:` is resolved only at sub-component call-sites (auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => None,
         // Qualified assoc-type refs cannot be resolved here;
         // resolution deferred to task ιₑ.
@@ -4544,7 +4544,7 @@ pub(crate) fn resolve_type_alias_expr_to_dim_with_subst(
             None
         }
         // Auto type-args cannot be resolved to a dimension;
-        // resolution semantics are deferred to task 3477/3558.
+        // `auto:` is resolved only at sub-component call-sites (auto_type_param_phase.rs).
         reify_ast::TypeExprKind::Auto { .. } => None,
         // Qualified assoc-type refs cannot be resolved to a dimension here;
         // resolution deferred to task ιₑ.
@@ -4579,7 +4579,7 @@ pub(crate) fn collect_type_expr_names(type_expr: &reify_ast::TypeExpr) -> Vec<St
         reify_ast::TypeExprKind::IntegerLiteral(_) => Vec::new(),
         // Auto type-args contribute the bound name (e.g. `Seal` in `auto: Seal`) so that
         // trait/type-name references are preserved in dependency graphs.
-        // Resolution semantics are deferred to task 3477/3558; only the name is surfaced here.
+        // Resolution happens at sub-component call-sites (auto_type_param_phase.rs); only the name is surfaced here.
         reify_ast::TypeExprKind::Auto { bound, .. } => vec![bound.clone()],
         // Qualified assoc-type refs contribute the base names (recursed), the member name,
         // and the trait disambiguator name (if present) so that dep-graph edges are preserved.
