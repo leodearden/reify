@@ -55,12 +55,17 @@ fn make_tauri_context_on_disk() -> (tempfile::TempDir, std::path::PathBuf, Tauri
     (dir, path, TauriToolContext::builder(engine).build())
 }
 
+/// A context that was never submitted to an evaluation queue has no queue to
+/// read, so the status tool refuses rather than guess, and the dispatch carries
+/// the context's own refusal rather than some other error.
 #[test]
-fn dispatch_get_eval_status_returns_idle() {
+fn a_direct_dispatch_of_eval_status_outside_the_queue_is_refused() {
     let ctx = make_tauri_context();
-    let result = mcp_tool_call_impl("reify_get_eval_status", serde_json::json!({}), &ctx)
-        .expect("dispatch should succeed");
-    assert_eq!(result["phase"], "idle");
+    let error = mcp_tool_call_impl("reify_get_eval_status", serde_json::json!({}), &ctx)
+        .expect_err("a context outside the queue must refuse");
+    let refusal = reify_mcp::ReifyToolContext::get_eval_status(&ctx)
+        .expect_err("a context outside the queue must refuse");
+    assert_eq!(error, refusal.to_string());
 }
 
 #[test]
@@ -713,26 +718,107 @@ mod queued_tool_call {
     use super::{
         make_engine, make_engine_on_disk, make_tauri_context, parameter_value, sorted_cell_ids,
     };
-    use crate::eval_queue::{EvalActivity, EvalQueue};
-    use crate::mcp_context::{TauriToolContext, mcp_tool_call_evaluation, mcp_tool_call_impl};
+    use crate::eval_queue::{EvalActivity, EvalOutcome, EvalQueue, EvalRequest, EvalTicket};
+    use crate::mcp_context::{TauriToolContext, mcp_tool_call_impl, submit_mcp_tool_call};
     use crate::tests::test_helpers::{ManualQueue, RecordingObserver, settled};
+
+    type Engine = Arc<Mutex<crate::engine::EngineSession>>;
+
+    fn submit_call(
+        rig: &ManualQueue,
+        engine: &Engine,
+        name: &str,
+        params: serde_json::Value,
+    ) -> EvalTicket<serde_json::Value> {
+        let ctx = TauriToolContext::builder(Arc::clone(engine)).build();
+        submit_mcp_tool_call(&rig.queue, ctx, name.to_string(), params)
+    }
 
     fn queued_call(
         rig: &ManualQueue,
-        engine: &Arc<Mutex<crate::engine::EngineSession>>,
+        engine: &Engine,
         name: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let ctx = TauriToolContext::builder(Arc::clone(engine)).build();
-        let ticket = rig.queue.submit(mcp_tool_call_evaluation(
-            ctx,
-            Arc::clone(engine),
-            name.to_string(),
-            params,
-        ));
+        let ticket = submit_call(rig, engine, name, params);
         rig.executor.run_pending();
         settled(ticket)
     }
+
+    fn no_op_evaluation(rig: &ManualQueue) -> EvalTicket<()> {
+        rig.queue
+            .submit(EvalRequest::evaluation(|| EvalOutcome::succeeded(None, ())))
+    }
+
+    // ── reify_get_eval_status: the lane as the running call sees it ──────────
+
+    /// The call runs as one of the queue's evaluations, which the queue counts
+    /// as outstanding: that entry must not make the call report itself.
+    #[test]
+    fn a_queued_eval_status_call_alone_reports_idle() {
+        let rig = ManualQueue::new();
+
+        let reply = queued_call(
+            &rig,
+            &make_engine(),
+            "reify_get_eval_status",
+            serde_json::json!({}),
+        )
+        .expect("the queued status call should succeed");
+
+        assert_eq!(reply["phase"], "idle", "got: {reply}");
+        assert_eq!(reply["dirty_count"], 0, "got: {reply}");
+        assert!(reply["progress"].is_null(), "got: {reply}");
+    }
+
+    /// The single-file queue never runs two entries at once, so "during an
+    /// evaluation" means evaluations accepted while the call waits or reads.
+    #[test]
+    fn a_queued_eval_status_call_reports_the_evaluations_accepted_behind_it() {
+        let rig = ManualQueue::new();
+        let engine = make_engine();
+        let status = submit_call(
+            &rig,
+            &engine,
+            "reify_get_eval_status",
+            serde_json::json!({}),
+        );
+        let behind = [no_op_evaluation(&rig), no_op_evaluation(&rig)];
+
+        rig.executor.run_pending();
+
+        let reply = settled(status).expect("the queued status call should succeed");
+        assert_eq!(reply["phase"], "evaluating", "got: {reply}");
+        assert_eq!(reply["dirty_count"], 2, "got: {reply}");
+        assert!(reply["progress"].is_null(), "got: {reply}");
+        for ticket in behind {
+            assert_eq!(settled(ticket), Ok(()));
+        }
+    }
+
+    /// Engine calls are not outstanding work (`EvalProgress`), matching the
+    /// frontend's `evaluation-status`.
+    #[test]
+    fn an_engine_call_queued_behind_the_status_call_is_not_counted() {
+        let rig = ManualQueue::new();
+        let engine = make_engine();
+        let status = submit_call(
+            &rig,
+            &engine,
+            "reify_get_eval_status",
+            serde_json::json!({}),
+        );
+        let behind = rig.queue.submit(EvalRequest::engine_call(|| Ok(())));
+
+        rig.executor.run_pending();
+
+        let reply = settled(status).expect("the queued status call should succeed");
+        assert_eq!(reply["phase"], "idle", "got: {reply}");
+        assert_eq!(reply["dirty_count"], 0, "got: {reply}");
+        assert_eq!(settled(behind), Ok(()));
+    }
+
+    // ── Every tool through the queue ──────────────────────────────────────────
 
     #[test]
     fn a_queued_read_tool_reports_what_a_direct_dispatch_does() {
@@ -814,8 +900,7 @@ mod queued_tool_call {
         use crate::large_stack::WORKER_THREAD_NAME;
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
-        let engine = make_engine();
-        let ctx = TauriToolContext::builder(Arc::clone(&engine))
+        let ctx = TauriToolContext::builder(make_engine())
             .with_event_emitter(move |_name, _payload| {
                 let _ = tx.send(std::thread::current().name().map(str::to_owned));
             })
@@ -825,15 +910,14 @@ mod queued_tool_call {
             Arc::new(RecordingObserver::default()),
         );
 
-        queue
-            .submit(mcp_tool_call_evaluation(
-                ctx,
-                engine,
-                "reify_focus_entity".to_string(),
-                serde_json::json!({"entity_path": "Bracket"}),
-            ))
-            .await
-            .expect("reify_focus_entity should dispatch");
+        submit_mcp_tool_call(
+            &queue,
+            ctx,
+            "reify_focus_entity".to_string(),
+            serde_json::json!({"entity_path": "Bracket"}),
+        )
+        .await
+        .expect("reify_focus_entity should dispatch");
 
         assert_eq!(rx.try_recv(), Ok(Some(WORKER_THREAD_NAME.to_string())));
     }

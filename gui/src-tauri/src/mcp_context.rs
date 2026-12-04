@@ -8,7 +8,7 @@ use reify_mcp::{
 };
 
 use crate::engine::EngineSession;
-use crate::eval_queue::{EvalOutcome, EvalRequest};
+use crate::eval_queue::{EvalOutcome, EvalQueue, EvalRequest, EvalTicket};
 
 /// Event emitter callback type for navigation events (focus_entity, navigate_to_source).
 type EventEmitter = Box<dyn Fn(&str, serde_json::Value) + Send + Sync>;
@@ -18,6 +18,7 @@ type EventEmitter = Box<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 /// Holds an `Arc<Mutex<EngineSession>>` and delegates each `ReifyToolContext` method
 /// to the appropriate `EngineSession` method after acquiring the lock. Converts between
 /// GUI types (`ValueData`, `ConstraintData`) and MCP types (`ParameterInfo`, `ConstraintInfo`).
+/// `get_eval_status` reads the evaluation queue instead, never waiting on the lock.
 ///
 /// An optional event emitter callback is used for navigation tools (`focus_entity`,
 /// `navigate_to_source`), keeping the struct testable without a Tauri runtime.
@@ -28,6 +29,9 @@ pub struct TauriToolContext {
     engine: Arc<Mutex<EngineSession>>,
     event_emitter: Option<EventEmitter>,
     selection: Arc<RwLock<SelectionInfo>>,
+    /// The queue this context's tool call was submitted to as one of its
+    /// evaluations; `None` until [`submit_mcp_tool_call`] submits it.
+    eval_queue: Option<Arc<EvalQueue>>,
 }
 
 /// Builder for [`TauriToolContext`].
@@ -73,6 +77,7 @@ impl TauriToolContextBuilder {
             engine: self.engine,
             event_emitter: self.event_emitter,
             selection,
+            eval_queue: None,
         }
     }
 }
@@ -177,11 +182,31 @@ impl ReifyToolContext for TauriToolContext {
             .collect())
     }
 
+    /// The engine lane as this call sees it while it runs as one of the queue's
+    /// evaluations: the work accepted after it, plus engine users outside the
+    /// queue. `dirty_count` is the edits and evaluations not yet finished.
+    /// Never waits: [`crate::engine_activity::probe`] only tries the engine lock.
     fn get_eval_status(&self) -> Result<EvalStatusInfo, ToolError> {
+        let queue = self.eval_queue.as_ref().ok_or_else(|| {
+            ToolError::InternalError(
+                "reify_get_eval_status: this tool context was not submitted to the \
+                 evaluation queue, so there is no queue to read"
+                    .into(),
+            )
+        })?;
+        let others = crate::engine_activity::probe(&self.engine, queue)
+            .excluding_running_entry()
+            .ok_or_else(|| {
+                ToolError::InternalError(
+                    "reify_get_eval_status: the evaluation queue counts nothing \
+                     outstanding, yet this call runs as one of its evaluations"
+                        .into(),
+                )
+            })?;
         Ok(EvalStatusInfo {
-            phase: "idle".to_string(),
+            phase: others.eval_activity().phase().to_string(),
             progress: None,
-            dirty_count: 0,
+            dirty_count: u32::try_from(others.queue.outstanding).unwrap_or(u32::MAX),
         })
     }
 
@@ -364,23 +389,26 @@ pub fn mcp_tool_call_impl(
 /// `reify_navigate_to_source`, `reify_get_selection` and
 /// `reify_get_eval_status` touch no engine, yet queue behind every evaluation
 /// ahead of them — worst for `reify_get_eval_status`, which a client polls to
-/// learn WHETHER an evaluation is in flight. They are not bypassed here,
-/// because a tool-name predicate would be a second copy of the registry's
-/// knowledge of which tool reaches the engine, and it would rot in the
-/// dangerous direction: a tool wrongly classed non-engine would leave the
-/// ENGINE lane's large stack. #7722 tracks the bypass without that copy — the
-/// registry classifying each tool where its handler is registered.
+/// learn WHETHER an evaluation is in flight. Its reply is late but not wrong:
+/// by the time it runs, everything accepted before it has finished, and it
+/// reports what was accepted after it plus engine users outside the queue.
+/// They are not bypassed here, because a tool-name predicate would be a
+/// second copy of the registry's knowledge of which tool reaches the engine,
+/// and it would rot in the dangerous direction: a tool wrongly classed
+/// non-engine would leave the ENGINE lane's large stack. #8949 tracks the
+/// bypass without that copy — the registry classifying each tool where its
+/// handler is registered.
 ///
 /// The context's event emitter fires from the ENGINE lane thread, which is
 /// sound because `tauri::AppHandle` is `Send + Sync`. The job dispatches
 /// directly because it already runs on that lane, whose single consumer cannot
 /// wait on a nested submission to itself.
-pub fn mcp_tool_call_evaluation(
+fn mcp_tool_call_evaluation(
     ctx: TauriToolContext,
-    engine: Arc<Mutex<EngineSession>>,
     name: String,
     params: serde_json::Value,
 ) -> EvalRequest<serde_json::Value> {
+    let engine = Arc::clone(&ctx.engine);
     EvalRequest::evaluation(move || {
         let reply = mcp_tool_call_impl(&name, params, &ctx);
         let publish = match crate::commands::get_initial_state_impl(&engine) {
@@ -394,4 +422,20 @@ pub fn mcp_tool_call_evaluation(
         };
         EvalOutcome { publish, reply }
     })
+}
+
+/// Submit an MCP tool call to `queue` as one of its evaluations.
+///
+/// This is the one way a context can read evaluation status: it gives `ctx`
+/// the same queue it submits it to, so the tool runs as one of the entries of
+/// the queue it reads, and `get_eval_status` may leave its own entry out.
+/// The engine the tool reads is the one the call publishes from: `ctx`'s own.
+pub fn submit_mcp_tool_call(
+    queue: &Arc<EvalQueue>,
+    mut ctx: TauriToolContext,
+    name: String,
+    params: serde_json::Value,
+) -> EvalTicket<serde_json::Value> {
+    ctx.eval_queue = Some(Arc::clone(queue));
+    queue.submit(mcp_tool_call_evaluation(ctx, name, params))
 }

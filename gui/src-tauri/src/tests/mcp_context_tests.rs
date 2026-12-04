@@ -135,14 +135,16 @@ fn get_constraints_returns_satisfied() {
     }
 }
 
+/// A context that was never submitted to an evaluation queue has no queue to
+/// read, so it refuses rather than guess.
 #[test]
-fn get_eval_status_returns_idle() {
+fn get_eval_status_outside_the_queue_is_an_internal_error() {
     let ctx = make_tauri_context();
-    let status = ctx
-        .get_eval_status()
-        .expect("get_eval_status should succeed");
-    assert_eq!(status.phase, "idle");
-    assert_eq!(status.dirty_count, 0);
+    let status = ctx.get_eval_status();
+    assert!(
+        matches!(status, Err(reify_mcp::ToolError::InternalError(_))),
+        "got: {status:?}"
+    );
 }
 
 #[test]

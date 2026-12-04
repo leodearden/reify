@@ -70,11 +70,7 @@ struct TauriEvalObserver {
 
 impl EvalObserver for TauriEvalObserver {
     fn activity(&self, activity: EvalActivity) {
-        let phase = match activity {
-            EvalActivity::Evaluating => "evaluating",
-            EvalActivity::Idle => "idle",
-        };
-        emit_status(&self.app, phase);
+        emit_status(&self.app, activity.phase());
     }
 
     fn started(&self, generation: u64) {
@@ -650,18 +646,13 @@ async fn mcp_tool_call(
     name: String,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let engine = Arc::clone(&state.engine);
-    let ctx = reify_gui::mcp_context::TauriToolContext::builder(Arc::clone(&engine))
+    let ctx = reify_gui::mcp_context::TauriToolContext::builder(Arc::clone(&state.engine))
         .with_event_emitter(move |event_name, payload| {
             app.emit(event_name, payload).ok();
         })
         .with_selection(Arc::clone(&state.selection))
         .build();
-    evals
-        .submit(reify_gui::mcp_context::mcp_tool_call_evaluation(
-            ctx, engine, name, params,
-        ))
-        .await
+    reify_gui::mcp_context::submit_mcp_tool_call(evals.inner(), ctx, name, params).await
 }
 
 /// Task 5772: dispatched on a persistent large-stack LSP lane rather than on the

@@ -563,6 +563,13 @@ fn a_busy_period_reports_evaluating_once_and_idle_after_its_last_delta() {
     );
 }
 
+/// The values of the frontend's `EvaluationStatus.phase` union.
+#[test]
+fn eval_activity_phase_is_the_frontend_status_vocabulary() {
+    assert_eq!(EvalActivity::Evaluating.phase(), "evaluating");
+    assert_eq!(EvalActivity::Idle.phase(), "idle");
+}
+
 /// Records, at each observed delta, whether `ticket` had already resolved.
 #[derive(Default)]
 struct ReplyProbe {
