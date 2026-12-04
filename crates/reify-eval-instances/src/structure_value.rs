@@ -1,3 +1,72 @@
+//! A structure value (PRD 5.4): an instance read as a value. It holds the
+//! instance's definition, as its path text, and the present parameters as
+//! its fields. The values decided at or below the instance sit under one
+//! reserved key, [`DECIDED_VALUES_FIELD`], as a map from relative path text
+//! to value. That key takes part in equality, order and hashing, because
+//! reify-ir's overlay exclusion names only its own two keys; it is left out
+//! when nothing is decided, so such a value is its name and fields alone.
+
+use std::collections::BTreeMap;
+
+use reify_core::{DefinitionName, InstancePath, PathName};
+use reify_ir::{PersistentMap, StructureInstanceData, Value};
+
+/// The reserved field holding the values decided at or below an instance.
+/// No identifier starts `@@`, so no parameter can be called so.
+pub const DECIDED_VALUES_FIELD: &str = "@@decided";
+
+#[derive(Debug, Clone)]
+pub(crate) struct StructureValue {
+    definition: DefinitionName,
+    fields: Vec<(PathName, Value)>,
+    decided: Vec<(String, Value)>,
+}
+
+impl StructureValue {
+    /// The value of an instance of `definition`, with no fields yet.
+    pub(crate) fn new(definition: DefinitionName) -> Self {
+        Self {
+            definition,
+            fields: Vec::new(),
+            decided: Vec::new(),
+        }
+    }
+
+    /// This value with the parameter `name` holding `value`.
+    pub(crate) fn with_field(mut self, name: PathName, value: Value) -> Self {
+        self.fields.push((name, value));
+        self
+    }
+
+    /// This value with `value` decided at `relative_path`, below the
+    /// instance.
+    #[cfg(test)]
+    pub(crate) fn with_decided(mut self, relative_path: &str, value: Value) -> Self {
+        self.decided.push((relative_path.to_owned(), value));
+        self
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        let type_name = InstancePath::new(self.definition).to_string();
+        let mut fields: PersistentMap<String, Value> = self
+            .fields
+            .into_iter()
+            .map(|(name, value)| (name.as_str().to_owned(), value))
+            .collect();
+        if !self.decided.is_empty() {
+            let decided: BTreeMap<Value, Value> = self
+                .decided
+                .into_iter()
+                .map(|(path, value)| (Value::String(path), value))
+                .collect();
+            fields.insert(DECIDED_VALUES_FIELD.to_owned(), Value::Map(decided));
+        }
+        Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+            type_name, fields,
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;

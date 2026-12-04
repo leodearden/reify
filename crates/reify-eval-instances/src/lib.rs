@@ -43,3 +43,4 @@ pub use host::{
     SummaryAnswer, Totals, VerdictAnswer,
 };
 pub use member_kinds::MemberKinds;
+pub use structure_value::DECIDED_VALUES_FIELD;
