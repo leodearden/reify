@@ -1349,9 +1349,9 @@ fn describe_failure(
 /// shapes `Value::Undef`, so the resolvers' `Type::Field` branch would read
 /// `Vacuous` and certify nothing.
 ///
-/// α's `__registry_dispatch_for_test` shim asserts strictly less than either:
-/// it takes an `EvalBuiltinId` and therefore bypasses name resolution by
-/// construction, as its own doc-comment says.
+/// reify-stdlib's in-crate tests of the id-keyed `registry_dispatch::dispatch`
+/// assert strictly less than either: that path takes an `EvalBuiltinId` and
+/// therefore bypasses name resolution by construction.
 ///
 /// # I-REG-1 is satisfied twice over
 ///
