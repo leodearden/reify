@@ -62,7 +62,7 @@ export interface ClaudeState {
   currentMessageId: string | null;
   /**
    * The turn the sidecar may still be running. Set by sendMessage; cleared only when that turn
-   * settles: its own done/error, a sidecar crash, or clearSession. claudeAbort leaves it set,
+   * settles: its own done/error, failTurn, a sidecar crash, or clearSession. claudeAbort leaves it set,
    * because the sidecar's invocation runs on until its terminal done/error arrives.
    */
   inFlightTurnId: string | null;
