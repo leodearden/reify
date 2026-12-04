@@ -701,32 +701,22 @@ impl Lowering<'_> {
             return Some(CollectionMember::List);
         }
         let mut first_spans: BTreeMap<&str, SourceSpan> = BTreeMap::new();
-        let entries = sub
-            .keyed_members
-            .iter()
-            .filter(|entry| match first_spans.get(entry.key.as_str()) {
-                Some(first) => {
-                    self.diagnostics
-                        .push(key_written_again(sub, &entry.key, entry.span, *first));
-                    false
-                }
-                None => {
-                    first_spans.insert(entry.key.as_str(), entry.span);
-                    true
-                }
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|entry| {
-                let instance = WrittenInstance::of_entry(sub, entry);
-                let (arguments, braces) = self.written_instance(&instance, written, own);
-                KeyedEntry {
-                    key: PathKey::new(entry.key.as_str()),
-                    arguments,
-                    braces,
-                }
-            })
-            .collect();
+        let mut entries = Vec::new();
+        for entry in &sub.keyed_members {
+            if let Some(first) = first_spans.get(entry.key.as_str()) {
+                self.diagnostics
+                    .push(key_written_again(sub, &entry.key, entry.span, *first));
+                continue;
+            }
+            first_spans.insert(entry.key.as_str(), entry.span);
+            let instance = WrittenInstance::of_entry(sub, entry);
+            let (arguments, braces) = self.written_instance(&instance, written, own);
+            entries.push(KeyedEntry {
+                key: PathKey::new(entry.key.as_str()),
+                arguments,
+                braces,
+            });
+        }
         Some(CollectionMember::Keyed(entries))
     }
 

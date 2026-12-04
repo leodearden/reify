@@ -208,7 +208,8 @@ impl UnitSink {
         &self.pending[id.index()].compiled
     }
 
-    /// The expression of the unit `id`, which this sink minted.
+    /// Where the expression of the unit `id`, which this sink minted, is
+    /// written.
     pub(crate) fn span(&self, id: UnitId) -> SourceSpan {
         self.pending[id.index()].span
     }
