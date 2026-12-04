@@ -235,8 +235,6 @@ fn an_import_free_document_keeps_the_module_content_hash_as_its_key() {
     assert_eq!(state.last_content_hash(), Some(single_file.content_hash));
 }
 
-const PULLEY_PARTS: &str = "module parts\npub structure def Pulley {\n    param x : Real\n}\n";
-
 /// `Pulley` is referenced in type position, so an import gated out leaves it
 /// an unknown type, a hard Error, as in reify-cli's `cli_check_cfg.rs`.
 const FEATURE_GATED_ENTRY: &str = "module main\n#cfg(feature = \"pulleys\")\nimport parts\n\nstructure def Rig {\n    param marker : Pulley\n}\n";
@@ -253,11 +251,9 @@ fn errors_naming(result: &DiagnosticsResult, name: &str) -> Vec<String> {
 #[test]
 fn a_cfg_gated_import_is_followed_only_under_the_eval_states_cfg() {
     let guard = reify_test_support::prefixed_tempdir("reify-lsp-multifile-");
-    std::fs::write(guard.path().join("parts.ri"), PULLEY_PARTS).expect("write parts.ri");
-    let uri = entry_uri(guard.path());
+    std::fs::write(guard.path().join("parts.ri"), PULLEY_10MM).expect("write parts.ri");
 
-    let host_default =
-        compute_diagnostics_with_state(&mut EvalState::new(), FEATURE_GATED_ENTRY, &uri);
+    let host_default = diagnose(guard.path(), FEATURE_GATED_ENTRY);
     assert!(
         !errors_naming(&host_default, "Pulley").is_empty(),
         "under the host default the gated import is inert, so Pulley must be unknown, got {:?}",
@@ -265,8 +261,11 @@ fn a_cfg_gated_import_is_followed_only_under_the_eval_states_cfg() {
     );
 
     let cfg = CfgSet::from_args(["feature=pulleys"]).expect("valid cfg");
-    let selected =
-        compute_diagnostics_with_state(&mut EvalState::with_session_cfg(cfg), FEATURE_GATED_ENTRY, &uri);
+    let selected = compute_diagnostics_with_state(
+        &mut EvalState::with_session_cfg(cfg),
+        FEATURE_GATED_ENTRY,
+        &entry_uri(guard.path()),
+    );
     let errors: Vec<_> = selected
         .diagnostics
         .iter()
