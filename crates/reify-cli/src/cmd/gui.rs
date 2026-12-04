@@ -1,48 +1,78 @@
 //! `reify gui <file>` (and `gui-debug`): launches the `reify-gui` desktop app.
 
+use std::ffi::OsStr;
+use std::path::Path;
 use std::process::ExitCode;
 
 use crate::help::GUI_USAGE;
 
-pub(crate) fn cmd_gui(args: &[String]) -> ExitCode {
-    // Parse `--debug` / `--mcp` flags (both set the same `debug` boolean) and
-    // strip them from the positional args before extracting the file path.
-    // Any other `--`-prefixed token is rejected explicitly so a typo like
-    // `--debugg` fails loud instead of being silently treated as a file path.
+/// The validated `reify gui` argv: the `.ri` file to open and whether the
+/// MCP debug listener is requested (`--debug`, or its alias `--mcp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuiArgs {
+    file: String,
+    debug: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GuiArgsError {
+    UnknownFlag(String),
+    MissingFile,
+    NotRiFile(String),
+}
+
+impl GuiArgsError {
+    fn report(&self) {
+        match self {
+            GuiArgsError::UnknownFlag(flag) => {
+                eprintln!("Error: unknown flag for `gui`: {}", flag);
+                eprintln!("{GUI_USAGE}");
+            }
+            GuiArgsError::MissingFile => eprintln!("{GUI_USAGE}"),
+            GuiArgsError::NotRiFile(file) => {
+                eprintln!("Error: file must have .ri extension: {}", file);
+            }
+        }
+    }
+}
+
+/// Parse the `reify gui` argv without touching the filesystem. Every flag is
+/// checked before the positional, so an unknown `--` token (a typo such as
+/// `--debugg`) is reported as such rather than as a bad file path. The first
+/// positional is the file.
+fn parse_gui_args(args: &[String]) -> Result<GuiArgs, GuiArgsError> {
     let mut debug = false;
     let mut positional: Vec<&String> = Vec::with_capacity(args.len());
     for a in args {
         match a.as_str() {
             "--debug" | "--mcp" => debug = true,
             flag if flag.starts_with("--") => {
-                eprintln!("Error: unknown flag for `gui`: {}", flag);
-                eprintln!("{GUI_USAGE}");
-                return ExitCode::FAILURE;
+                return Err(GuiArgsError::UnknownFlag(flag.to_string()));
             }
             _ => positional.push(a),
         }
     }
 
-    if positional.is_empty() {
-        eprintln!("{GUI_USAGE}");
-        return ExitCode::FAILURE;
+    let Some(file) = positional.first().map(|f| f.to_string()) else {
+        return Err(GuiArgsError::MissingFile);
+    };
+    if Path::new(&file).extension() != Some(OsStr::new("ri")) {
+        return Err(GuiArgsError::NotRiFile(file));
     }
+    Ok(GuiArgs { file, debug })
+}
 
-    let file = positional[0].as_str();
-    let path = std::path::Path::new(file);
-
-    // Validate .ri extension (checked before existence to give a clear error for wrong file types)
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("ri") => {}
-        _ => {
-            eprintln!("Error: file must have .ri extension: {}", file);
+pub(crate) fn cmd_gui(args: &[String]) -> ExitCode {
+    let gui_args = match parse_gui_args(args) {
+        Ok(gui_args) => gui_args,
+        Err(e) => {
+            e.report();
             return ExitCode::FAILURE;
         }
-    }
+    };
 
-    // Validate file exists
-    if !path.exists() {
-        eprintln!("Error: file does not exist: {}", file);
+    if !Path::new(&gui_args.file).exists() {
+        eprintln!("Error: file does not exist: {}", gui_args.file);
         return ExitCode::FAILURE;
     }
 
@@ -52,7 +82,7 @@ pub(crate) fn cmd_gui(args: &[String]) -> ExitCode {
     // probe line — keeping the test seam off the default error path.
     if std::env::var("REIFY_GUI_SKIP_LAUNCH").is_ok() {
         if std::env::var("REIFY_GUI_DEBUG_PROBE").is_ok() {
-            eprintln!("REIFY_GUI_DEBUG_PROBE: debug={}", debug);
+            eprintln!("REIFY_GUI_DEBUG_PROBE: debug={}", gui_args.debug);
         }
         eprintln!("Error: could not launch reify-gui (launch skipped via REIFY_GUI_SKIP_LAUNCH)");
         return ExitCode::FAILURE;
@@ -71,7 +101,7 @@ pub(crate) fn cmd_gui(args: &[String]) -> ExitCode {
         .filter(|p| p.exists())
         .unwrap_or_else(|| std::path::PathBuf::from(gui_binary_name));
 
-    let mut cmd = build_gui_command(&gui_path, file, debug);
+    let mut cmd = build_gui_command(&gui_path, &gui_args);
     match cmd.status() {
         Ok(status) => {
             if status.success() {
@@ -97,10 +127,10 @@ pub(crate) fn cmd_gui(args: &[String]) -> ExitCode {
 ///
 /// Extracted as a pure helper so it can be unit-tested via `Command::get_envs()`
 /// without spawning a subprocess.
-fn build_gui_command(gui_path: &std::path::Path, file: &str, debug: bool) -> std::process::Command {
+fn build_gui_command(gui_path: &Path, args: &GuiArgs) -> std::process::Command {
     let mut cmd = std::process::Command::new(gui_path);
-    cmd.arg(file);
-    if debug {
+    cmd.arg(&args.file);
+    if args.debug {
         cmd.env("REIFY_DEBUG", "1");
     }
     cmd
