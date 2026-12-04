@@ -350,15 +350,20 @@ pub enum NpdSite { Pivot { dof: usize },            // Direct: faer's non-positi
   `converged` iff `true_rel_residual ≤ tolerance` (Q-D), else `ResidualAboveTolerance`.
 - `prepare` and `solve` never panic on data; contract violations (a wrong RHS length) still assert.
 - The seam is the only caller of faer's Cholesky in reify-solver-elastic besides `SplitCholesky`,
-  and both share one driver (C2).
+  and both share one driver (C2); both eigensolve operators reach it through `SplitCholesky`.
 
 ### C2. Direct tier (`linear_solve/direct.rs`)
 
 - `SplitCholesky`'s symbolic + numeric driving is split into one internal driver
   (`analyse(a, params) -> Symbolic`, `factorize(symbolic, a, par) -> Factor`) that both
   `SplitCholesky` and the Direct tier call (heuristic 11). Every faer call in it passes **`Par::Seq`
-  explicitly**; no code in reify-solver-elastic reads `faer::get_global_parallelism()` afterwards.
-  Eigensolve results are unchanged (the global is `Par::Seq` today).
+  explicitly**. No code in reify-solver-elastic calls `faer::get_global_parallelism()`, and no
+  Cholesky factorisation or Cholesky solve in it reads the global: both eigensolve operators factor
+  through `SplitCholesky` on this driver. The eigensolve still reads the global inside faer in two
+  places: its LU fallback for an indefinite `K − σB` (`sp_lu` and the `Lu` solve), and faer's own
+  Lanczos (`partial_self_adjoint_eigen`, whose inner products use faer's `*` operator). Eigensolve
+  results are therefore bit-stable only while faer is built without `rayon` (the global is
+  `Par::Seq` today); §8 keeps that out of scope.
 - Order: symbolic (AMD, `Side::Lower`) → policy check (C4) → `try_reserve_exact` for `len_val` and
   `MemBuffer::try_new` for the scratch, each failure `OutOfMemory { requested }` (out-of-memory comes
   only from these two reservations; `factorize_numeric_llt` itself returns only the dense `LltError`)
