@@ -4341,7 +4341,7 @@ fn compile_expr_guarded_with_expected_inner(
                             .unwrap_or_else(|| {
                                 // Zero-arg. The legacy warning is TRUE only for
                                 // a name the compiler actually knows (e.g.
-                                // `world`, a real zero-arg builtin still
+                                // `gravity`, a real zero-arg builtin still
                                 // awaiting its registry row). For an unknown
                                 // name, or for a mis-shaped call to a known one,
                                 // it is noise stacked on the stronger claim

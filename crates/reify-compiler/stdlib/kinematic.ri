@@ -32,6 +32,7 @@
 //   - structure def Twist              (spatial velocity — transform_log/exp element)
 //   - structure def JacobianColumn     (dpose/dq column of joint_jacobian)
 //   - structure def BodyId             (opaque body identifier placeholder)
+//   - structure def World     : Joint  (world() ground-frame sentinel; not a joint kind)
 //   - structure def Mechanism          (body+joint-parent graph placeholder)
 //   - structure def Snapshot           (free_values, is_singular)
 //   - structure def SweepDim           (joint, range, steps)
@@ -78,9 +79,11 @@ pub type JointValue = Real
 
 // Joint — root marker trait for all joint kinds in the kinematic hierarchy.
 // Every joint structure (Prismatic, Revolute, Cylindrical, Planar, Spherical,
-// Coupling, Fixed) conforms to this trait. It carries no required members —
-// its sole purpose is to let `param j : Joint` typed slots accept any joint
-// kind, and to make the conformance lattice explicit in the trait registry.
+// Coupling, Fixed) conforms to this trait, and so does World, the world()
+// ground-frame sentinel, which is not a joint kind. It carries no required
+// members — its sole purpose is to let `param j : Joint` typed slots accept
+// any joint kind or the world() ground frame, and to make the conformance
+// lattice explicit in the trait registry.
 //
 // DrivingJoint refines Joint (` : Joint`) so that `satisfies_trait_bound`
 // correctly propagates: a DrivingJoint argument satisfies a `Joint` param.
@@ -353,6 +356,14 @@ structure def JacobianColumn {
 // rejected SIR-α joint-promotion). Declared now so KCC-θ/KCC-ι consumers can
 // reference the type name without introducing a stub in their own modules.
 structure def BodyId { }
+
+// World — the nominal type of the `world()` ground-frame sentinel: the
+// implicit root of every Mechanism DAG and `body()`'s default parent. It is a
+// `Joint`, so `Joint`-typed slots (`body`'s documented `parent : Joint`)
+// accept it; it is NOT a `DrivingJoint`, because the ground frame has no
+// motion variable to bind, sweep or dimension. The runtime value stays the
+// `{kind: "world"}` Map (esc-3845-91). Non-pub, like BodyId/Mechanism.
+structure def World : Joint { }
 
 // JointParent — spanning-tree parent edge; value side of
 // Map<BodyId,JointParent> in Mechanism.joint_parents.

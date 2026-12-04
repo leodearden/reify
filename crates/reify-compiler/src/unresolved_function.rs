@@ -333,7 +333,6 @@ pub(crate) const EVAL_DEFERRED_BUILTIN_NAMES: &[&str] = &[
     // (#8119); the list-valued rest remain deferred here.
     // `piecewise_polynomial` is a permanent `Value::Undef` stub that τ5
     // LEDGERS rather than types.
-    "world",
     "bodies",
     "transform_of",
     "sweep_grid",
