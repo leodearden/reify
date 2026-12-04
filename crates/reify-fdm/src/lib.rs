@@ -16,8 +16,8 @@
 //!   maps that toolpath to per-zone orthotropic constants.
 //!
 //! The crate depends on no evaluator crate (the compute targets that wire it
-//! into evaluation live in the crates that depend on it); its dependencies, and
-//! the reason for each, are listed in its `Cargo.toml`.
+//! into evaluation live in the crates that depend on it). Its `Cargo.toml`
+//! lists its dependencies and gives the reason for each one a module here uses.
 
 pub mod zone;
 
@@ -27,8 +27,7 @@ pub mod as_printed;
 
 pub mod toolpath;
 
-// task η — PrusaSlicer subprocess invocation core (discover / compose / run /
-// slice_body). Symbols are re-exported as they land across steps 2–12.
+// task η — PrusaSlicer subprocess invocation (discover / compose / run / slice_body).
 pub mod slice;
 
 pub use slice::{
