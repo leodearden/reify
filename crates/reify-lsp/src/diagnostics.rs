@@ -1064,8 +1064,8 @@ structure def Assembly { sub b = Bearing<auto: Seal>() }
     /// predicate reaches them through different collections: a guarded member
     /// lives in `CompiledGuardedGroup::members`, never in
     /// `TopologyTemplate::value_cells`, and was measured to slip past the
-    /// predicate's stage-1 absence proof and panic here at
-    /// `crates/reify-eval/src/engine_eval.rs:210` —
+    /// predicate's stage-1 absence proof and panic here in
+    /// `assert_value_cell_types_representable` (crates/reify-eval/src/engine_eval.rs) —
     /// "unrepresentable cell_type: value cell `Bearing.seal` has cell_type
     /// TypeParam(\"T\")". Parameterised over a table rather than copied, so the
     /// two shapes' contracts cannot drift apart; every assertion below is
@@ -1959,7 +1959,7 @@ structure S {
     /// in `violation_diagnostics`.
     ///
     /// The compiler-layer counterpart is `forall_constraint_label_encodes_element_index`
-    /// (crates/reify-compiler/tests/forall_statement_lower_tests.rs).
+    /// (crates/reify-compiler/tests/harness_statement_semantics/forall_statement_lower_tests.rs).
     /// Together the two tests pin the contract end-to-end.
     #[test]
     fn forall_per_element_constraint_violation_surfaces_element_index() {
