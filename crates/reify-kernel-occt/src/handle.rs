@@ -171,18 +171,15 @@ impl OcctKernelHandle {
     }
 }
 
-/// Run `f` where tokio's blocking primitives are allowed: inline when no tokio
-/// runtime is current, otherwise on a scoped helper `std::thread`, because
-/// those primitives panic on an async worker. A panic on the helper thread is
-/// swallowed.
-fn off_async_worker(f: impl FnOnce() + Send) {
+/// Run `f` where tokio's blocking primitives are allowed and return its value:
+/// inline when no tokio runtime is current, otherwise on a scoped helper
+/// `std::thread`, because those primitives panic on an async worker. `None`
+/// only if `f` panicked on the helper thread.
+fn off_async_worker<R: Send>(f: impl FnOnce() -> R + Send) -> Option<R> {
     if tokio::runtime::Handle::try_current().is_err() {
-        f();
-        return;
+        return Some(f());
     }
-    std::thread::scope(|scope| {
-        let _ = scope.spawn(f).join();
-    });
+    std::thread::scope(|scope| scope.spawn(f).join().ok())
 }
 
 impl Drop for OcctKernelHandle {
@@ -530,6 +527,17 @@ impl OcctKernelHandle {
         off_async_worker(|| {
             let _ = self.call(|kernel| kernel.reset());
         });
+    }
+
+    /// Free one shape; the contract is [`GeometryKernel::release`].
+    ///
+    /// Routed over the actor channel so the shape is freed on the kernel's own
+    /// thread. Blocks until the kernel confirms; safe from both sync and async
+    /// contexts (via `off_async_worker`). Unlike [`Self::reset`], a dead kernel
+    /// thread is an error: the caller must learn the shape was not released.
+    pub fn release(&self, handle: GeometryHandleId) -> Result<(), GeometryError> {
+        off_async_worker(|| self.call(move |kernel| kernel.release(handle)))
+            .unwrap_or(Err(ChannelDied))?
     }
 
     // --- Async companion methods ---
@@ -1047,6 +1055,11 @@ impl GeometryKernel for OcctKernelHandle {
     /// needs `&self`).
     fn reset(&mut self) {
         OcctKernelHandle::reset(self)
+    }
+
+    /// Delegates to the channel-routed inherent `OcctKernelHandle::release`.
+    fn release(&mut self, handle: GeometryHandleId) -> Result<(), GeometryError> {
+        OcctKernelHandle::release(self, handle)
     }
 
     fn query(&self, query: &GeometryQuery) -> Result<Value, QueryError> {
