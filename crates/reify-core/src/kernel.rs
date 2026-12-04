@@ -64,6 +64,21 @@ impl KernelId {
         }
     }
 
+    /// Whether this kernel may be named by a module's `#kernel(...)` pragma.
+    ///
+    /// The accepted `#kernel(...)` set is [`KernelId::ALL`] filtered by this
+    /// predicate.  Gmsh is excluded: it is a surface→volume mesher, not one
+    /// of the geometry-kernel candidates of
+    /// `docs/reify-implementation-architecture.md` §10.8, so it is never a
+    /// `#kernel(...)` target.  Exhaustive in-crate `match` — adding a variant
+    /// forces a decision here.
+    pub const fn is_pragma_target(self) -> bool {
+        match self {
+            KernelId::Fidget | KernelId::Manifold | KernelId::Occt | KernelId::OpenVdb => true,
+            KernelId::Gmsh => false,
+        }
+    }
+
     /// Inverse of [`as_registry_name`](KernelId::as_registry_name): resolve a
     /// canonical registry name back to its `KernelId`, or `None` if the string
     /// is not a registered kernel name.
@@ -182,5 +197,25 @@ mod tests {
                 "Display for {k:?} must equal as_registry_name()"
             );
         }
+    }
+
+    // (f) `#kernel(...)` targets are ALL minus the mesher gmsh, in ALL order
+    //     (the unknown-kernel diagnostic lists them in this order).
+    #[test]
+    fn pragma_targets_are_kernel_id_all_minus_meshers() {
+        let targets: Vec<KernelId> = KernelId::ALL
+            .into_iter()
+            .filter(|k| k.is_pragma_target())
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                KernelId::Fidget,
+                KernelId::Manifold,
+                KernelId::Occt,
+                KernelId::OpenVdb,
+            ],
+            "pragma targets must stay in KernelId::ALL order"
+        );
     }
 }

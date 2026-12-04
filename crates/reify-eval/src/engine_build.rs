@@ -377,8 +377,9 @@ struct RealizationOpsInput<'a> {
     // descriptor supports the demanded (op, repr); absent/unsatisfiable
     // falls through to the existing lex-min scan (PRD §5 "warning, not
     // error"). Callers on the build/tessellate entry-point paths supply
-    // `module.kernel_pragma.as_deref()`; the tolerance-budget query and
-    // the `DispatchTestState` pragma-agnostic tests pass `None`.
+    // `module.kernel_pragma.map(KernelId::as_registry_name)`; the
+    // tolerance-budget query and the `DispatchTestState` pragma-agnostic
+    // tests pass `None`.
     prefer_kernel: Option<&'a str>,
     // Task 3437 (ζ): only the TERMINAL realization of an entity (the one
     // `terminal_realization_index` picks) should probe or insert into the
@@ -4120,7 +4121,7 @@ impl Engine {
                         )
                         // Task #3443: thread module-scope #kernel(...) pragma
                         // from the public entry point into the per-op dispatcher.
-                        .with_prefer_kernel(module.kernel_pragma.as_deref())
+                        .with_prefer_kernel(module.kernel_pragma.map(KernelId::as_registry_name))
                         .with_is_terminal_realization(Some(r_idx) == terminal_idx)
                         // Task 4744 β step-20: feed the real morph inputs
                         // (producer + prior-tick source + new BRep graph),
@@ -4969,7 +4970,7 @@ impl Engine {
                         )
                         // Task #3443: thread module-scope #kernel(...) pragma
                         // from the public entry point into the per-op dispatcher.
-                        .with_prefer_kernel(module.kernel_pragma.as_deref())
+                        .with_prefer_kernel(module.kernel_pragma.map(KernelId::as_registry_name))
                         .with_is_terminal_realization(Some(r_idx) == terminal_idx)
                         // Task 4744 β step-20: feed the real morph inputs
                         // (producer + prior-tick source + new BRep graph),
@@ -7141,7 +7142,7 @@ impl Engine {
                     .with_demanded_boundary(false)
                     // Task #3443: thread module-scope #kernel(...) pragma
                     // from the tessellate entry point into the per-op dispatcher.
-                    .with_prefer_kernel(module.kernel_pragma.as_deref())
+                    .with_prefer_kernel(module.kernel_pragma.map(KernelId::as_registry_name))
                     .with_is_terminal_realization(Some(r_idx) == terminal_idx)
                     // Task 4744 β step-16: tessellate path never demands
                     // VolumeMesh, so the morph arm never fires here.
