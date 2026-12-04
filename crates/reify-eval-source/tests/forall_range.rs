@@ -196,3 +196,61 @@ structure def Asm {
     );
     assert!(over_xs.unit.is_some(), "{over_xs:#?}");
 }
+
+/// A count constraint is recognised against every list collection the table
+/// writes, one in a group's branch or inherited from a trait included, since
+/// the count rules hold for each. What a forall block ranges over is read
+/// from its compile, whose scope holds neither: there the block's compile
+/// reports the name unresolved, and the block ranges over nothing.
+#[test]
+fn a_forall_over_a_collection_no_unit_can_name_is_reported_while_its_count_still_counts() {
+    for (written, source) in [
+        (
+            "in a branch",
+            "structure def Vent { param w : Length = 2mm }\n\
+             structure def Asm {\n    \
+                 param on : Bool = true\n    \
+                 where on { sub xs : List<Vent> }\n    \
+                 constraint xs.count == 2\n    \
+                 forall v in xs : constraint v.w > 1mm\n\
+             }\n",
+        ),
+        (
+            "inherited",
+            "structure def Vent { param w : Length = 2mm }\n\
+             trait HasVents { sub xs : List<Vent> }\n\
+             structure def Asm : HasVents {\n    \
+                 constraint xs.count == 2\n    \
+                 forall v in xs : constraint v.w > 1mm\n\
+             }\n",
+        ),
+    ] {
+        let output = accepted(source);
+        assert_eq!(
+            error_codes(&output),
+            vec![Some(DiagnosticCode::UnresolvedName)],
+            "{written}: {:#?}",
+            output.diagnostics
+        );
+        let asm = &definition(&output, "Asm").members;
+        let [count] = of_kind(asm, MemberKind::CountConstraint)[..] else {
+            panic!("{written}: `Asm` writes one count constraint: {asm:#?}");
+        };
+        assert_eq!(
+            count.collection,
+            Some(CollectionMember::Count {
+                collection: name("xs")
+            }),
+            "{written}"
+        );
+        let [block] = of_kind(asm, MemberKind::ForallConstraint)[..] else {
+            panic!("{written}: `Asm` writes one forall block: {asm:#?}");
+        };
+        assert_eq!(
+            block.collection,
+            Some(CollectionMember::Forall { over: None }),
+            "{written}"
+        );
+        assert_eq!(block.unit, None, "{written}");
+    }
+}
