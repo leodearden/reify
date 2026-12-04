@@ -2944,10 +2944,7 @@ impl EngineSession {
     /// `input_cone_hash` (or sibling hash) that also covers post-process inputs
     /// such as `material.density`, or a forward-dependency query exposed on
     /// `Engine` (`DependencyMap::forward_reachable`, reify-eval deps.rs, exists
-    /// but is not reachable through `Engine`'s public surface). Filed as a
-    /// follow-up under ticket `tkt_0RS0ZAKJPSH78DVB56QJ5E5V13`; deliberately not
-    /// written as a tracked-pattern comment, since the curator assigns the task id
-    /// asynchronously and a cite must resolve to a live task to be valid.
+    /// but is not reachable through `Engine`'s public surface). Owned by #5978.
     fn invalidate_geometry_derived_cache_for_entity(&mut self, entity: &str) {
         self.geometry_derived_cache
             .retain(|id, _| id.entity != entity);
@@ -3111,9 +3108,7 @@ impl EngineSession {
     ///   `contained_rigid_sub_part_is_not_served_as_final_under_the_composed_key`
     ///   and its positive twin (commands_tests.rs), which show the same source
     ///   retaining correctly once the demand key resolves. Closing the upstream key
-    ///   gap is filed under ticket `tkt_0RSRP0RVHF2SMG12S7QB1F9VHT` — a ticket
-    ///   rather than a `#NNNN` cite because the curator assigns the task id
-    ///   asynchronously and a cite must resolve to a live task to be valid.
+    ///   gap is owned by #6470.
     ///
     ///   Under-retention degrades to the pre-#5338 behaviour (the cell reads
     ///   `Undef`), never to a stale value served as Final, so it fails safe.
@@ -5548,10 +5543,7 @@ fn surface_geometry_derived_cells(
     // the edited entity, leaving reachable only an op failure in an entity OTHER
     // than the edited one — an extension of the cross-entity residual documented on
     // that method. Closing it needs reify-eval to report the dispatched-realization
-    // set on `TessellateResult` directly (out of this task's locked scope); filed as
-    // a follow-up under ticket `tkt_0RSMMRJ9E6HZHWYYYRFJP028ST`, not as a
-    // tracked-pattern comment, since the curator assigns the task id asynchronously
-    // and a cite must resolve to a live task to be valid.
+    // set on `TessellateResult` directly; owned by #5978.
     let mut dispatched_entities: Option<HashSet<String>> = None;
     // Task #6962: the declared dimension each surfaced cell is formatted under,
     // built LAZILY on the first surfaced cell for the same reason as

@@ -363,8 +363,8 @@ fn refuse_unless_entry_file(engine: &Mutex<EngineSession>, path: &str) -> Result
 /// a second acquisition, after `with_engine_lock` has converted the panic to `Err`.
 ///
 /// Every GUI writer is serialized by the `EvalQueue`'s single drainer; the
-/// REIFY_DEBUG debug server is still a concurrent writer
-/// (tkt_0RV0J0HK8TK4WRS6YJVYEFP93C), which the in-lock recording covers too.
+/// REIFY_DEBUG debug server is still a concurrent writer (owned by #8954),
+/// which the in-lock recording covers too.
 fn reload_recording_failure(
     engine: &Mutex<EngineSession>,
     path: &str,
@@ -1092,10 +1092,7 @@ pub fn open_file_evaluation(
 /// resolve where the frontend reads it — at `build_gui_state`, against the session's
 /// canonical `file_path` — which changes `files[].path` for every `get_initial_state`
 /// consumer (including the live-edit `file_key` join in `build_files_with_live_edit`)
-/// and is therefore out of scope here. Filed as a follow-up under ticket
-/// `tkt_0RSMMJKNAYC6YCYNNNA86P9AYQ`, not as a tracked-pattern comment, since the
-/// curator assigns the task id asynchronously and a cite must resolve to a live task
-/// to be valid.
+/// and is therefore out of scope here; owned by #6257.
 ///
 /// `path` MUST already be canonical — [`resolve_initial_file_path`] is the argv
 /// string → canonical `PathBuf` step and stays the caller's responsibility, and

@@ -132,7 +132,7 @@ fn seeded_rigid_mass_props_kernel(
 /// Reviewer suggestion 4 on task #5338 (escalation `agent-followup-5338`,
 /// `suggestion_hash 5338-mock-kernel-query-failure-seeding`); implemented as
 /// task #6471 because the knob lives in `crates/reify-test-support`, outside
-/// #5338's locked scope. Filed under ticket `tkt_0RSRP1HKTPG0E9XB0YWQVC0RT0`.
+/// #5338's locked scope.
 ///
 /// Returns the session alongside the mock's shared operation log
 /// (`MockGeometryKernel::operations_ref`), fetched BEFORE the kernel is boxed
