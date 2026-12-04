@@ -4764,12 +4764,13 @@ fn law_from_value(
 /// `classify_material`'s own guard so the named-law list lives in exactly
 /// one place outside `law_from_value`'s `match` itself (task #7210 review
 /// round 2 suggestion 2) — adding a third named law only touches that
-/// `match` and this predicate, side by side.
+/// `match` and [`named_anisotropic_law`]'s list, side by side.
 fn is_named_anisotropic_law(type_name: &str) -> bool {
     named_anisotropic_law(type_name).is_some()
 }
 
-/// The named anisotropic law `type_name` spells, if any.
+/// The named anisotropic law `type_name` spells, if any: the one list of
+/// them outside `law_from_value`'s `match`.
 fn named_anisotropic_law(type_name: &str) -> Option<&'static str> {
     [ORTHOTROPIC, TRANSVERSE_ISOTROPIC]
         .into_iter()
