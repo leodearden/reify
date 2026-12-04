@@ -2470,6 +2470,26 @@ fn kernel_pragma_with_unknown_ident_emits_unknown_kernel_error() {
     );
 }
 
+/// `#kernel(gmsh)` names a registered kernel that is not a `#kernel(...)`
+/// target (a mesher), so it gets exactly the unknown-kernel error, worded
+/// byte-for-byte as for any other unknown ident.
+#[test]
+fn kernel_pragma_gmsh_is_rejected_with_the_byte_identical_unknown_kernel_error() {
+    let module = compile_source("#kernel(gmsh)\nstructure S { param x : Real }");
+
+    let errors = errors_only(&module);
+    assert_eq!(
+        errors.len(),
+        1,
+        "expected exactly 1 error for #kernel(gmsh), got: {errors:?}"
+    );
+    assert_eq!(errors[0].severity, Severity::Error);
+    assert_eq!(
+        errors[0].message,
+        "unknown kernel 'gmsh'; v0.2 supports {fidget, manifold, occt, openvdb}"
+    );
+}
+
 /// `#kernel` (no args) emits exactly one warning whose message contains
 /// `#kernel`, `expected`, and `occt` (the canonical valid value); zero errors;
 /// `kernel_pragma` stays None. Mirrors the no-args branch of
