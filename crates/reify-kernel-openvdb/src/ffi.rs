@@ -96,8 +96,8 @@ pub mod ffi {
         fn grid_voxel_sizes(h: &OpenVdbGridHandle) -> [f64; 3];
         fn grid_units(h: &OpenVdbGridHandle) -> String;
         // Pure read of the cached MetaMap-backed grid name. No lazy init,
-        // no tree walk — safe to call from `&self` callers under the Sync
-        // audit list at `src/kernel_real.rs:220-260`. Used by the
+        // no tree walk — safe to call from `&self` callers under the
+        // `unsafe impl Sync` maintenance contract in `src/kernel_real.rs`. Used by the
         // test-only `OpenVdbKernel::grid_name_for_test` accessor to pin
         // the no-mutation invariant for `write_vdb_grid` (regression
         // guard against in-place `setName` reverts).
