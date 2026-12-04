@@ -17,11 +17,29 @@ use std::fmt;
 /// inert, like every other PDOCCOVER input).
 pub const BASELINE_PATH: &str = "crates/reify-audit/pdoccover-baseline.txt";
 
+/// The one home of the generator's invocation from the repo root.
+macro_rules! generator_invocation {
+    () => {
+        "cargo run -p reify-audit --bin pdoccover-baseline-gen -- --project-root ."
+    };
+}
+
+macro_rules! regenerate_command {
+    () => {
+        concat!(generator_invocation!(), " --write")
+    };
+}
+
+/// The command that rewrites [`BASELINE_PATH`] in place, shrink-only. The
+/// stale-baseline-entry remedy and [`BASELINE_HEADER`] quote it.
+pub const REGENERATE_COMMAND: &str = regenerate_command!();
+
 /// The preamble [`render_baseline`] writes above the rows. Every line is a
 /// `#` comment, so [`parse_baseline`] reads none of it as a row — which is
 /// also why stripping it would go unnoticed without a byte comparison against
 /// this constant.
-pub const BASELINE_HEADER: &str = "\
+pub const BASELINE_HEADER: &str = concat!(
+    "\
 # PDOCCOVER baseline — accepted registry<->chunk name-drift debt.
 #
 # Two row kinds, one per line:
@@ -30,7 +48,9 @@ pub const BASELINE_HEADER: &str = "\
 #                        stdlib source declares (fabricated-name)
 #
 # GENERATED — do not hand-edit. Regenerate with:
-#   cargo run -p reify-audit --bin pdoccover-baseline-gen -- --project-root . --write
+#   ",
+    regenerate_command!(),
+    "
 # Never redirect its stdout into this file: the shell truncates it first.
 #
 # The default regeneration only DROPS stale rows. `--admit-new` is the only way
@@ -45,9 +65,12 @@ pub const BASELINE_HEADER: &str = "\
 # merge, amend or cherry-pick is a different tree and invalidates it. Re-verify
 # on the COMMITTED tree:
 #   git status --porcelain    # must be empty
-#   cargo run -p reify-audit --bin pdoccover-baseline-gen -- --project-root . \\
+#   ",
+    generator_invocation!(),
+    " \\
 #     | diff -u crates/reify-audit/pdoccover-baseline.txt -
-";
+"
+);
 
 /// One line of the ledger.
 ///
