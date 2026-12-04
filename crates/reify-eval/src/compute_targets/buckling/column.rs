@@ -112,3 +112,66 @@ impl ColumnMesh {
         f
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The consistent P1 load of a constant traction is `A_tri / 3` per vertex
+    /// per incident triangle, and every top quad is split by one diagonal of
+    /// the same direction. An interior node therefore gets `A_q / A` of the
+    /// total and a non-corner edge node `A_q / (2 A)`, with `A_q = A / (nx ny)`.
+    #[test]
+    fn end_load_is_the_uniform_traction_of_the_total_load() {
+        const EXTENT: [f64; 3] = [0.02, 0.03, 0.01];
+        const TOTAL: f64 = 1000.0;
+        let [lx, ly, lz] = EXTENT;
+        let tol = 1e-9 * lx.max(ly).max(lz);
+
+        for counts in [[8, 8, 2], [2, 2, 2]] {
+            let [nx, ny, _] = counts;
+            let mesh = ColumnMesh::new(EXTENT, counts);
+            let f = mesh.end_load(TOTAL);
+
+            assert_eq!(f.len(), 3 * mesh.nodes.len(), "counts {counts:?}");
+
+            let on_boundary = |coord: f64, extent: f64| coord < tol || coord > extent - tol;
+            let share = |n: usize| -f[3 * n + 2];
+            let relative_error =
+                |actual: f64, expected: f64| ((actual - expected) / expected).abs();
+
+            let mut total_axial = 0.0;
+            for (n, &[x, y, z]) in mesh.nodes.iter().enumerate() {
+                assert_eq!(f[3 * n], 0.0, "counts {counts:?}: f_x at node {n}");
+                assert_eq!(f[3 * n + 1], 0.0, "counts {counts:?}: f_y at node {n}");
+                total_axial += f[3 * n + 2];
+
+                if z < lz - tol {
+                    assert_eq!(
+                        f[3 * n + 2],
+                        0.0,
+                        "counts {counts:?}: node {n} below the top face carries load"
+                    );
+                    continue;
+                }
+                let boundary_coords = on_boundary(x, lx) as usize + on_boundary(y, ly) as usize;
+                let expected = match boundary_coords {
+                    0 => TOTAL / (nx * ny) as f64,
+                    1 => TOTAL / (2 * nx * ny) as f64,
+                    _ => continue, // corner shares depend on the split diagonal
+                };
+                assert!(
+                    relative_error(share(n), expected) < 1e-12,
+                    "counts {counts:?}: top-face node {n} at ({x}, {y}) carries {} of {TOTAL}, \
+                     expected {expected}",
+                    share(n),
+                );
+            }
+            assert!(
+                (total_axial + TOTAL).abs() < 1e-12 * TOTAL,
+                "counts {counts:?}: sum of f_z is {total_axial}, expected {}",
+                -TOTAL
+            );
+        }
+    }
+}
