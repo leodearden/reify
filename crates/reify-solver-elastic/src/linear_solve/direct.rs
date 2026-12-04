@@ -154,6 +154,12 @@ impl Factor {
     pub(crate) fn values(&self) -> &[f64] {
         &self.values
     }
+
+    /// `rhs ← A⁻¹·rhs`. `Err(requested)` when the solve scratch cannot be
+    /// reserved.
+    pub(crate) fn solve_in_place(&self, rhs: MatMut<'_, f64>) -> Result<(), u64> {
+        self.symbolic.solve_in_place(&self.values, rhs)
+    }
 }
 
 /// The symbolic analysis of `a`'s lower triangle.

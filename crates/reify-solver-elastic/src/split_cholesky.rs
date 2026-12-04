@@ -1,10 +1,11 @@
-//! A sparse Cholesky factor `A = G·Gᵀ` whose two halves, `G⁻¹` and `G⁻ᵀ`,
-//! can be applied SEPARATELY.
+//! A sparse Cholesky factor `A = G·Gᵀ`, applied composed as `A⁻¹` or as its
+//! two halves `G⁻¹` and `G⁻ᵀ` SEPARATELY.
 //!
 //! faer's `Llt` keeps its `L` factor private and exposes only the composed
 //! solve `A⁻¹ = G⁻ᵀ·G⁻¹`. A Cholesky-symmetrized Lanczos needs the two halves
 //! on either side of an operator, so this type factors through the crate's
-//! shared Cholesky driver (`linear_solve::direct`) and keeps the factor.
+//! shared Cholesky driver (`linear_solve::direct`), keeps the factor, and
+//! applies it either way.
 //!
 //! Convention: faer factors `A = Pᵀ·L·Lᵀ·P` with a fill-reducing permutation
 //! `P`, so `G = Pᵀ·L`, `G⁻¹·x = L⁻¹·(P·x)` and `G⁻ᵀ·y = Pᵀ·(L⁻ᵀ·y)`.
@@ -49,6 +50,14 @@ impl SplitCholesky {
     /// The dimension of the factored matrix.
     pub fn n(&self) -> usize {
         self.factor.symbolic().nrows()
+    }
+
+    /// `out ← A⁻¹·out = G⁻ᵀ·G⁻¹·out`, column by column.
+    pub fn solve_in_place(&self, out: MatMut<'_, f64>) {
+        assert_eq!(out.nrows(), self.n(), "SplitCholesky: rhs row count");
+        if let Err(requested) = self.factor.solve_in_place(out) {
+            panic!("SplitCholesky: the {requested}-byte solve scratch could not be reserved");
+        }
     }
 
     /// `out ← G⁻¹·out`, column by column.
