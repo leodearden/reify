@@ -56,9 +56,9 @@ const FEASIBLE_OPT_ITERS_PER_DIM: u64 = 500;
 ///
 /// Because the cost is quadratic in the linear residual `d`, a cost-SD floor of `S`
 /// corresponds to a **linear residual floor** of approximately `√S`. To guarantee
-/// that the linear residual (`max_constraint_residual`, compared against
-/// `FEASIBILITY_THRESHOLD = 1e-12` for inequality rows and at the early exit) can
-/// actually reach the threshold, we need:
+/// that a satisfied residual (an `==` leaf's `|l − r|`, which the early exit's
+/// `RowResidual::is_converged` compares against `FEASIBILITY_THRESHOLD = 1e-12`)
+/// can actually reach the threshold, we need:
 ///
 /// ```text
 ///   √(NM_SD_TOLERANCE) ≲ FEASIBILITY_THRESHOLD   →   NM_SD_TOLERANCE ≲ 1e-24
@@ -1047,7 +1047,8 @@ enum SolveRegime {
     /// - CLAMP: the constraint-derived box under [`StrictBound::Dropped`] when
     ///   that synthesis fired, else the base box — see the gate comment
     ///   at the `bounds` binding for why a floor-free solve keeps the raw
-    ///   default box (esc-5618-1).
+    ///   default box (esc-5618-1). Either way the box is a search hint:
+    ///   acceptance rejects a point the checker rejects in every regime.
     RobustnessFloor,
     /// The γ `cost_robustness_tradeoff` blend's three sub-solves (task #4791):
     /// the pure-cost anchor, the Chebyshev-centre robustness anchor, and the
@@ -1060,8 +1061,8 @@ enum SolveRegime {
     ///   Reaching the boundary is this regime's CONTRACT — PRD §8.1's λ=1
     ///   answer is the TRUE constraint boundary, floor-free — and for a strict
     ///   bound the closest representable value that satisfies it IS that
-    ///   boundary answer, made checkable. See the `bounds` match arm for the
-    ///   soundness half of the argument.
+    ///   boundary answer, a value acceptance takes. See the `bounds` match arm
+    ///   for the soundness half of the argument.
     TradeoffBlend,
     /// [`constraints_witness`]' rung-2 probe: one floor-free, objective-free
     /// re-solve looking for a concrete feasible point.
@@ -1161,16 +1162,19 @@ fn solve_core_with_sd_tolerance(
     // so the box the optimiser is clamped into is the FLOORED window, not just the
     // raw constraint box.  That distinction is load-bearing, not cosmetic: a
     // penalty method minimising `q + PENALTY_WEIGHT·(floor − q)²` places its
-    // unconstrained minimiser ~5e-7 BELOW the floor and can never satisfy it to
-    // `FEASIBILITY_THRESHOLD = 1e-12`; only clamping to the floored bound snaps
-    // that undershoot onto the feasible optimum.  Deriving from the RAW box
+    // unconstrained minimiser ~5e-7 BELOW the floor, a point acceptance rejects;
+    // only clamping to the floored bound snaps that undershoot onto the feasible
+    // optimum.  Deriving from the RAW box
     // instead yields a feasible-but-badly-suboptimal answer (the seed, returned
     // via the drift fallback).
     //
-    // `StrictBound::Dropped`: a clamp target is a value the solver will actually
-    // return, so a `Gt`-sourced bound must never become one.  The floor's slack
-    // constraints are `Ge`, and the floored bound is strictly interior to the
-    // original `>`/`>=` bound by construction, so the clamp still receives it.
+    // `StrictBound::Dropped`: a clamp edge is a value the solve lands on, and a
+    // `Gt`-sourced bound itself is one acceptance rejects (it compares exactly,
+    // as `reify check` does), so the side is dropped.  The box policy keeps the
+    // solve from falling back to its seed; acceptance keeps it from returning a
+    // point `reify check` rejects.  The floor's slack constraints are `Ge`, and
+    // the floored bound is strictly interior to the original `>`/`>=` bound by
+    // construction, so the clamp still receives it.
     //
     // GATED on `floor_applied` (esc-5618-1); plan.json originally specified an
     // UNCONDITIONAL clamp.  Rationale (untouched by #5711 — this task does not
@@ -1231,13 +1235,15 @@ fn solve_core_with_sd_tolerance(
         // doc names the CLAMP box as one of the consumers requiring exactly
         // this property.
         //
-        // CONTRACT — `StrictBound::SteppedInside` here KEEPS the general rule
-        // above it ("a clamp target must never be a value at which the strict
-        // comparison is violated") while still reaching PRD §8.1's stated λ=1
+        // CONTRACT — `StrictBound::SteppedInside` here keeps the clamp edge a
+        // value acceptance takes while still reaching PRD §8.1's stated λ=1
         // answer: pure-cost, floor-free minimisation reaches the TRUE constraint
         // boundary. For a strict `>` bound that infimum is not attained, so the
         // nearest representable value inside it is the boundary answer that
-        // satisfies the model — `reify check` compares exactly (task #7883).
+        // satisfies the model — acceptance compares exactly, as `reify check`
+        // does (task #7883). The box policy keeps the blend from falling back to
+        // its seed; acceptance keeps it from returning a point `reify check`
+        // rejects.
         // Dropping the side instead is not an option here: the base box is only
         // `default_bounds_for(Length) = [1µm, 10m]`, so without this box nothing
         // snaps the penalty minimiser's finite undershoot past the strict bound

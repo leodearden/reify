@@ -45,10 +45,12 @@ pub enum Slack {
     /// The comparison as written (strictness aside: `>`/`<` narrow as their
     /// non-strict closures).
     Exact,
-    /// The solver's own acceptance: an order relation relaxed by the absolute
-    /// `inequality` threshold, and `==` by
+    /// At least as loose as the solver's acceptance, so an empty box is a
+    /// proof that no accepted point exists: `==` by
     /// [`reify_core::scalar_tolerance::equality_band`] at the relation's
-    /// dimension.
+    /// dimension (the solver's equality acceptance, #6653), and an order
+    /// relation by the absolute `inequality` threshold, a relaxation of the
+    /// solver's order acceptance, which is exact.
     Acceptance { inequality: f64 },
 }
 

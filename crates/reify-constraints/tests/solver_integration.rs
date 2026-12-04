@@ -648,8 +648,8 @@ fn maximize_with_feasible_initial_point() {
                 "maximized x should be near 50mm upper bound, got {} m",
                 si
             );
-            // The box constraint x <= 50mm holds to the solver's acceptance:
-            // a solved point's residual is at most FEASIBILITY_THRESHOLD (1e-12).
+            // Acceptance compares x <= 50mm exactly, as the checker does; the
+            // assertion keeps a 1e-12 margin for the 50mm literal's rounding.
             assert!(
                 si <= 0.050 + 1e-12,
                 "maximized x should not exceed param upper bound (50mm), got {} m",
@@ -1944,7 +1944,7 @@ fn infeasible_residual_diagnostic_carries_constraint_unsatisfiable_code() {
 // ── interval refutation before any solve (task #6655) ─────────────────────────
 //
 // An HC4 contraction of every original constraint from the whole real line,
-// relaxed by the solver's own acceptance, that empties the box is a PROOF of
+// relaxed by at least the solver's acceptance, that empties the box is a PROOF of
 // infeasibility. It is reported as `ConstraintRefuted` naming the narrowing
 // constraint, before Nelder-Mead evaluates anything.
 
@@ -2153,7 +2153,7 @@ fn interval_refutation_covers_the_ranked_multistart_path() {
 }
 
 #[test]
-fn feasible_and_within_acceptance_models_are_not_refuted() {
+fn feasible_and_within_refutation_slack_models_are_not_refuted() {
     let feasible = refutation_problem(
         "Plate",
         vec![strict_length_auto("Plate", "w")],
@@ -2177,7 +2177,7 @@ fn feasible_and_within_acceptance_models_are_not_refuted() {
     );
     assert_not_refuted(
         &DimensionalSolver.solve(&within_threshold),
-        "a contradiction within FEASIBILITY_THRESHOLD",
+        "a contradiction within the refutation's slack",
     );
 }
 

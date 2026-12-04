@@ -14,23 +14,29 @@ use reify_ir::{AutoParam, Completeness, RankedSolveResult, SolveResult, Value, d
 
 /// What a composed box does with a side that is OPEN (`>`/`<`). One variant
 /// per consumer; a closed side is used at its own value under every variant.
+///
+/// A policy is a SEARCH HINT: it decides whether a solve reaches a value
+/// acceptance takes. Correctness is acceptance's (the solver's
+/// `leaf_verdicts`, the checker's own exact comparison), which rejects a
+/// landing on a strict bound whatever box the solve clamped into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StrictBound {
     /// SEED boxes: the bound's own value — a start point may sit on it.
     Kept,
-    /// The general CLAMP box: the side is dropped — a clamp target must never be a
-    /// value the strict comparison rejects.
+    /// The general CLAMP box: the side is dropped, so the clamp edge is never
+    /// the strict bound itself, a value acceptance rejects.
     Dropped,
     /// The γ CLAMP box: one representable value inside (`f64::next_up` on a low
     /// side, `f64::next_down` on a high side) — the closest value at which a
     /// direct `p OP c` / `c OP p` comparison holds, since the checker compares
-    /// exactly.
+    /// exactly, so the clamp edge is a value acceptance takes.
     ///
     /// That guarantee is exact for the DIRECT shape only. A rearranged shape
     /// (`p − k OP c`, `2·p OP c`, …) is directed-rounded by HC4, so an exact
     /// rearrangement stays exact; an inexact one is settled onto the leaf's own
     /// non-strict verdict (`LeafProbe::settled_edge`), but one step inside it
-    /// is not guaranteed to satisfy the STRICT leaf (task #7959).
+    /// is not guaranteed to satisfy the STRICT leaf (task #7959). Acceptance
+    /// rejects such a landing rather than reporting it Solved.
     SteppedInside,
 }
 
@@ -205,8 +211,9 @@ impl Sides {
 
 /// A proof that no point the solver would accept satisfies the constraints:
 /// the constraint whose narrowing emptied the box. Produced by the domain
-/// producer's contraction, which judges emptiness under the solver's own
-/// acceptance; crossing sides alone are no such proof (see [`ParamDomain`]).
+/// producer's contraction, whose relaxation is at least as loose as
+/// acceptance, so an empty box is a proof; crossing sides alone are no such
+/// proof (see [`ParamDomain`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Refuted {
     narrowing: ConstraintNodeId,
@@ -262,11 +269,13 @@ pub(crate) enum IntRangeRefusal {
 /// box a missing side falls back to.
 ///
 /// Sides that meet or cross are a DEGENERATE domain, not a refutation: the
-/// producer refutes only what its contraction proves empty under the solver's
-/// acceptance, so any crossing left by then lies inside that acceptance
-/// (`x >= 1mm ∧ x <= 1mm − 1e-13` is solved, not refuted). A degenerate domain
-/// has no seed box, clamps to the base box, holds no integer, and reports no
-/// default-bounded side.
+/// producer refutes only what its contraction proves empty, relaxed by at
+/// least acceptance, so any crossing left by then lies inside that
+/// refutation's slack. `x >= 1mm ∧ x <= 1mm − 1e-13` is such a crossing: it
+/// is not refuted, and since acceptance compares order rows exactly, no point
+/// is accepted there either, so the solve reports it Infeasible
+/// (`ConstraintUnsatisfiable`). A degenerate domain has no seed box, clamps to
+/// the base box, holds no integer, and reports no default-bounded side.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ParamDomain {
     lo: Option<Endpoint>,
@@ -716,8 +725,8 @@ mod tests {
 
     // ---- ParamDomain::new: the refutation rule and integrality ----
 
-    /// Crossing sides are left by the producer only inside the solver's
-    /// acceptance, so they are no proof: the domain is degenerate, and every
+    /// Crossing sides are left by the producer only inside the refutation's
+    /// slack, so they are no proof: the domain is degenerate, and every
     /// projection falls back exactly as an empty composed box does.
     #[test]
     fn crossing_or_equal_sides_are_a_degenerate_domain_not_a_refutation() {
