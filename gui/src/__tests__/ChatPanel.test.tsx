@@ -563,5 +563,22 @@ describe('ChatPanel', () => {
       render(() => <ChatPanel store={store} />);
       expect(newConversationButton().disabled).toBe(true);
     });
+
+    it('after Stop it stays disabled until the aborted turn’s done arrives, even past a late delta', () => {
+      const store = makeStore();
+      const msgId = sendTurn(store, 'hi');
+      store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'Hel' });
+      render(() => <ChatPanel store={store} />);
+
+      store.claudeAbort();
+      expect(store.state.sessionStatus).toBe('idle');
+      expect(newConversationButton().disabled).toBe(true);
+
+      store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'lo' });
+      expect(newConversationButton().disabled).toBe(true);
+
+      store.handleOutboundMessage({ type: 'done', id: msgId });
+      expect(newConversationButton().disabled).toBe(false);
+    });
   });
 });

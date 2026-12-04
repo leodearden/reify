@@ -25,6 +25,7 @@ export interface ChatPanelProps {
     sendMessage: (text: string, context: MessageContext) => void;
     claudeAbort: () => void;
     clearSession: () => void;
+    canClearSession: () => boolean;
     decidePermission: (requestId: string, decision: PermissionDecision) => void;
   };
   selectedEntity?: string;
@@ -130,16 +131,6 @@ export const ChatPanel: Component<ChatPanelProps> = (props) => {
 
   const isActive = () => props.store.state.sessionStatus !== 'idle';
 
-  const turnInFlight = () => {
-    const currentId = props.store.state.currentMessageId;
-    return props.store.state.messages.some(
-      (m) => m.role === 'assistant' && m.id === currentId && !m.complete,
-    );
-  };
-
-  const canStartNewConversation = () =>
-    props.store.state.messages.length > 0 && !isActive() && !turnInFlight();
-
   const hasViolatedConstraints = () =>
     (props.engineConstraints ?? []).some((c) => c.status === 'violated');
 
@@ -153,7 +144,7 @@ export const ChatPanel: Component<ChatPanelProps> = (props) => {
           class={styles.newConversationButton}
           aria-label="New conversation"
           title="New conversation"
-          disabled={!canStartNewConversation()}
+          disabled={!props.store.canClearSession()}
           onClick={() => props.store.clearSession()}
         >
           New

@@ -330,6 +330,67 @@ describe('claudeStore', () => {
     });
   });
 
+  describe('canClearSession', () => {
+    function send(store: ReturnType<typeof makeStore>, text: string): string {
+      store.sendMessage(text, {});
+      return store.state.currentMessageId!;
+    }
+
+    it('is false on an empty transcript', () => {
+      expect(makeStore().canClearSession()).toBe(false);
+    });
+
+    it('is false from sendMessage until that turn’s done, then true', () => {
+      const store = makeStore();
+      const id = send(store, 'hi');
+      expect(store.canClearSession()).toBe(false);
+      store.handleOutboundMessage({ type: 'done', id } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('a terminal error for the turn settles it too', () => {
+      const store = makeStore();
+      const id = send(store, 'hi');
+      store.handleOutboundMessage({ type: 'error', id, message: 'boom' } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('stays false after claudeAbort until the aborted turn’s terminal arrives', () => {
+      const store = makeStore();
+      const id = send(store, 'hi');
+      store.claudeAbort();
+      expect(store.canClearSession()).toBe(false);
+      store.handleOutboundMessage({ type: 'done', id } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('the aborted turn’s late done does not settle the turn sent after it', () => {
+      const store = makeStore();
+      const abortedId = send(store, 'first');
+      store.claudeAbort();
+      const nextId = send(store, 'second');
+      store.handleOutboundMessage({ type: 'done', id: abortedId } as OutboundMessage);
+      expect(store.canClearSession()).toBe(false);
+      store.handleOutboundMessage({ type: 'done', id: nextId } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('a sidecar crash settles the in-flight turn', () => {
+      const store = makeStore();
+      send(store, 'hi');
+      store.handleSidecarCrashed('sidecar exited unexpectedly');
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('clearSession settles the turn it discards', () => {
+      const store = makeStore();
+      send(store, 'hi');
+      store.clearSession();
+      store.addSystemMessage('auth', 'Authentication required.');
+      expect(store.canClearSession()).toBe(true);
+    });
+  });
+
   describe('clearSession, then a late delta from the aborted turn', () => {
     withSynchronousRAF();
 
