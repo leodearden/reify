@@ -201,9 +201,9 @@ mod tests {
         );
         let at_path = Finding::at_path(
             Kind::PDiag(PdiagKind::Ratchet),
-            Severity::Low,
-            "crates/x",
-            "crates/x imports crates/y",
+            Severity::High,
+            "crates/x/src/a.rs",
+            "crates/x/src/a.rs has 2 code-less Diagnostic::error/warning site(s)",
         );
         let for_task = Finding::for_task(Kind::P5PhantomDone, Severity::Medium, "7", "no provenance")
             .with_evidence(file("b.rs"));
@@ -258,13 +258,14 @@ mod tests {
             (
                 Pattern::PDiag,
                 Kind::PDiag(PdiagKind::Ratchet),
-                Severity::Low,
-                Subject::Path("crates/x".to_string()),
-                "crates/x".to_string(),
-                "crates/x imports crates/y".to_string(),
-                vec![file("crates/x")],
+                Severity::High,
+                Subject::Path("crates/x/src/a.rs".to_string()),
+                "crates/x/src/a.rs".to_string(),
+                "crates/x/src/a.rs has 2 code-less Diagnostic::error/warning site(s)".to_string(),
+                vec![file("crates/x/src/a.rs")],
                 None,
-                "pdiag-ratchet: crates/x imports crates/y".to_string(),
+                "pdiag-ratchet: crates/x/src/a.rs has 2 code-less Diagnostic::error/warning site(s)"
+                    .to_string(),
             ),
         );
         assert_eq!(

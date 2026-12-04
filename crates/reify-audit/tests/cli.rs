@@ -2043,6 +2043,15 @@ mod cli {
         );
     }
 
+    /// `--pattern PUNTESTED` against a mock jcodemunch answering with bare
+    /// `application/json` bodies (the default transport) surfaces the canned
+    /// untested symbol as exactly one `PUntested/Low` finding: a canned
+    /// `tools/call` row travels through the real binary and out as a finding.
+    #[test]
+    fn puntested_dispatch_forwards_canned_untested_symbol() {
+        assert_one_canned_untested_symbol(&run_puntested_with_canned_symbol(Framing::Json));
+    }
+
     /// `--pattern PUNTESTED` against a mock jcodemunch answering `initialize`
     /// and `tools/call` as `text/event-stream` frames surfaces the canned
     /// untested symbol as exactly one `PUntested/Low` finding. Proves the
