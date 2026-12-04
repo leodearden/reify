@@ -607,3 +607,52 @@ pub fn slots_reading_their_arguments() -> Family {
         places: Vec::new(),
     }
 }
+
+/// A call over x = 2 whose "when" is the input "when": true declares its
+/// child at site 1, a cell given the call's sum - 2 = 0, and false
+/// declares nothing. Either way the call answers 2, and so does r, which
+/// reads the call and its child (2 + 0, or 2 with the child absent), so
+/// the call's record of the children its run declared changes between
+/// two snapshots while its content does not. Its fault class: an
+/// inherited child left at its old answer when its declarer answers alike
+/// and declares it otherwise (contract 7.1). r keeps the child besides
+/// its declarer, and asking the child alone leaves its declarer unkept,
+/// so a next snapshot inherits the child without it. "when" and the
+/// unrelated input vary.
+pub fn a_call_declaring_its_child_only_when_on() -> Family {
+    let child = Binding::Declarer(vec![Step::named("call"), child_at(1)]);
+    let call = toy::call([toy::input("x")], toy::input("calls")).bind("when", toy::input("when"));
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("call", call),
+            ("r", toy::cell_over([toy::sibling(&["call"]), child])),
+        ]),
+    );
+    Family {
+        name: "a call declaring its child only when on",
+        fixed: vec![
+            members,
+            root,
+            toy::named("x", 2_i64),
+            (InputKey::named("calls"), calls(1, -2).expect("a value")),
+        ],
+        varied: vec![
+            varied(
+                "when",
+                vec![
+                    ("true", Some(toy::input_of(true))),
+                    ("false", Some(toy::input_of(false))),
+                ],
+            ),
+            unrelated(),
+        ],
+        asked: vec![
+            toy::member("r"),
+            toy::member("call"),
+            toy::member("call").child(child_at(1)),
+        ],
+        never_asked: vec![toy::member("nothing")],
+        places: Vec::new(),
+    }
+}
