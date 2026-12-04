@@ -240,11 +240,16 @@ impl ExpandedObjectiveRefs {
 /// and outside this task's lock set. This function governs only the
 /// invisible-auto delta, where the routing-safety reading is the useful one.
 ///
-/// Pinned by `an_int_auto_behind_a_bool_cell_stays_logical` (the enumerable
-/// case) and its `..._unbounded_...` / `..._a_string_auto_...` /
-/// `..._a_variantless_enum_...` siblings (the rejected cases), and — for the
-/// arm ORDER specifically, which every one of those passes regardless because
-/// they all sit on a `Logical` base — by
+/// The enumerable-`Int` arm is pinned at `domain_of_auto` level, not at
+/// component level, by
+/// `an_engine_int_auto_bounded_on_both_sides_by_its_constraints_is_enumerable`:
+/// no component can show it, since a constraint that bounds the auto reads it
+/// syntactically and so is never `Logical`. The rejected cases are pinned at
+/// component level by `an_unbounded_int_auto_behind_a_bool_cell_goes_cross_domain`,
+/// `a_string_auto_behind_a_bool_cell_goes_cross_domain` and
+/// `a_variantless_enum_auto_behind_a_bool_cell_goes_cross_domain`. The arm
+/// ORDER, which every one of those passes regardless because they all sit on a
+/// `Logical` base, is pinned by
 /// `an_enumerable_enum_auto_behind_a_numeric_cell_does_not_stay_dimensional`.
 fn domain_of_auto<'d>(
     param: &AutoParam,
@@ -1075,7 +1080,10 @@ mod tests {
         );
     }
 
-    /// The three NEGATIVE siblings of `an_int_auto_behind_a_bool_cell_stays_logical`.
+    /// The fixture of the three NEGATIVE routing tests, whose positive
+    /// discriminator is
+    /// `an_engine_int_auto_bounded_on_both_sides_by_its_constraints_is_enumerable`
+    /// (a direct `domain_of_auto` call: no component shows the enumerable case).
     ///
     /// Each builds the SAME `let ok = <predicate over the auto>; constraint ok
     /// == true` shape, differing only in the auto's type/bounds, and each picks

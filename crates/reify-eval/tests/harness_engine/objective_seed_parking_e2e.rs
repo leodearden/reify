@@ -10,7 +10,7 @@
 //!   "Merge task/6341 into main", 2026-08-28T19:52:47+01:00), branch `task/6756`.
 //! * Instrument: this file —
 //!   `cargo test -p reify-eval --test harness_engine objective_seed_parking_e2e`.
-//! * Solver-level probe set (P1–P6, P8):
+//! * Solver-level probe set (P1–P5, P8; P6 is historical, see the table below):
 //!   `crates/reify-constraints/tests/objective_seed_parking_triage.rs`.
 //! * Write-up: `docs/notes/objective-seed-parking-triage-2026-08-27.md`.
 //!
@@ -21,9 +21,9 @@
 //! this file is written to be read later, by the owners of `#5711`/`#6678`/`#6654`.
 //! Grep the symbol first; a range that no longer matches it is stale, not a finding.
 //!
-//! # What this probe adds over P1–P6
+//! # What this probe adds over P1–P5
 //!
-//! P1–P6 build a [`reify_ir::ResolutionProblem`] directly. P7 goes through the real
+//! P1–P5 build a [`reify_ir::ResolutionProblem`] directly. P7 goes through the real
 //! driver — `compile_source_with_stdlib` → `Engine::eval` — so it proves the parking is
 //! reachable from ordinary `.ri` source, not an artefact of a hand-built problem. It
 //! reuses the inline-`&str` harness at
@@ -51,7 +51,13 @@
 //! | shape | clamp wall inside the constraint region? | outcome |
 //! |---|---|---|
 //! | P1–P4, P7 (**production** shape) | no | parks at the seed, bit-exactly |
-//! | P6 (the shape of `optimize_with_feasible_initial_point`, `solver_integration.rs:498`) | yes (5mm–100mm) | real progress to the 5mm floor |
+//! | P6, historical (the shape of `optimize_with_feasible_initial_point`, `solver_integration.rs:498`) | yes (5mm–100mm) | real progress to the 5mm floor |
+//!
+//! The P6 row is history, measured at the HEAD above. Its wall was an explicit
+//! `AutoParam.bounds` box, a configuration no `.ri` model can reach, and the probe
+//! went with that field (#9267). `optimize_with_feasible_initial_point` now states
+//! its wall as constraints, parks at its feasible seed like every production-shape
+//! row, and is `#[ignore]`d as blocked on #6678; no live test shows that progress.
 //!
 //! # Candidate (c) needs no probe of its own
 //!
