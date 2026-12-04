@@ -4,6 +4,7 @@
 //! levels. Uses a custom tracing::Subscriber that counts events by level,
 //! following the pattern established in concurrent_eval.rs.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -197,4 +198,105 @@ fn event_counter_ignores_foreign_targets() {
         "EventCounter should ignore warn events from foreign targets, got {}",
         warns
     );
+}
+
+fn nan_length() -> reify_ir::Value {
+    meters(f64::NAN)
+}
+
+/// The executor.run() error path, reached through a NaN seed: every simplex
+/// vertex is NaN (`build_simplex`'s clamp keeps a NaN), so the bound penalty
+/// `(val − val.clamp(lo, hi))²` and the cost are NaN, and argmin's NelderMead
+/// errors with "Reached unreachable point". The reason must carry that error
+/// as "solver error: ...".
+#[test]
+fn executor_error_returns_no_progress_with_reason() {
+    let x_id = vcid("Part", "x");
+    let mut current = ValueMap::new();
+    current.insert(x_id.clone(), nan_length());
+
+    let problem = ResolutionProblem {
+        dependent_cells: Vec::new(),
+        auto_params: vec![AutoParam {
+            id: x_id,
+            param_type: Type::length(),
+            free: false,
+        }],
+        constraints: vec![(
+            cnid("Part", 0),
+            gt(value_ref("Part", "x"), literal(mm(1.0))),
+        )],
+        current_values: current,
+        objective: None,
+        functions: vec![].into(),
+    };
+
+    match DimensionalSolver.solve(&problem) {
+        SolveResult::NoProgress { reason } => assert!(
+            reason.starts_with("solver error: "),
+            "executor error reason should start with 'solver error: ', got: {reason}"
+        ),
+        other => panic!("a NaN seed must reach the executor-error path; got {other:?}"),
+    }
+}
+
+/// A NaN-valued bound constraint is a typed failure, never a panic: no clamp
+/// box is built from it, and the solve reports NoProgress or Infeasible.
+#[test]
+fn a_nan_bound_is_a_typed_failure_never_a_panic() {
+    let x = || value_ref("Part", "x");
+    let mut five_mm_seed = ValueMap::new();
+    five_mm_seed.insert(vcid("Part", "x"), mm(5.0));
+    let cases = [
+        (
+            "free x > NaN m",
+            true,
+            vec![gt(x(), literal(nan_length()))],
+            ValueMap::new(),
+        ),
+        (
+            "strict x > NaN m",
+            false,
+            vec![gt(x(), literal(nan_length()))],
+            ValueMap::new(),
+        ),
+        (
+            "free x < NaN m and x > 1mm",
+            true,
+            vec![and(
+                lt(x(), literal(nan_length())),
+                gt(x(), literal(mm(1.0))),
+            )],
+            ValueMap::new(),
+        ),
+        (
+            "free x > NaN m from a 5mm seed",
+            true,
+            vec![gt(x(), literal(nan_length()))],
+            five_mm_seed,
+        ),
+    ];
+    for (label, free, constraints, current_values) in cases {
+        let problem = ResolutionProblem {
+            dependent_cells: Vec::new(),
+            auto_params: vec![AutoParam {
+                id: vcid("Part", "x"),
+                param_type: Type::length(),
+                free,
+            }],
+            constraints: constraints
+                .into_iter()
+                .zip(0..)
+                .map(|(expr, index)| (cnid("Part", index), expr))
+                .collect(),
+            current_values,
+            objective: None,
+            functions: vec![].into(),
+        };
+        match catch_unwind(AssertUnwindSafe(|| DimensionalSolver.solve(&problem))) {
+            Ok(SolveResult::NoProgress { .. } | SolveResult::Infeasible { .. }) => {}
+            Ok(other) => panic!("{label}: expected NoProgress or Infeasible; got {other:?}"),
+            Err(_) => panic!("{label}: the solve panicked"),
+        }
+    }
 }

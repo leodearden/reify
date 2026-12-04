@@ -875,6 +875,82 @@ mod tests {
         );
     }
 
+    // ---- every projection is a box `f64::clamp(lo, hi)` accepts ----
+
+    fn assert_finite_and_ordered(label: &str, (lo, hi): (f64, f64)) {
+        assert!(
+            lo.is_finite() && hi.is_finite() && lo < hi,
+            "{label}: ({lo}, {hi}) is not a finite lo < hi box"
+        );
+    }
+
+    /// `build_simplex`, the cost's bound penalty and the final clamp each call
+    /// `f64::clamp(lo, hi)` on a projected box, which panics on a NaN or
+    /// inverted box: whatever sides the producer derives (NaN, ±inf, open or
+    /// closed, crossing), every projection must be finite with lo < hi.
+    #[test]
+    fn every_box_projection_is_finite_and_ordered_whatever_the_sides() {
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        let side_pairs = [
+            (Some(closed(nan, 0)), None),
+            (None, Some(open(nan, 1))),
+            (Some(open(nan, 0)), Some(closed(nan, 1))),
+            (Some(closed(nan, 0)), Some(closed(0.003, 1))),
+            (Some(closed(inf, 0)), None),
+            (None, Some(closed(-inf, 1))),
+            (Some(open(-inf, 0)), Some(open(inf, 1))),
+            (Some(closed(-inf, 0)), Some(closed(inf, 1))),
+            (Some(open(inf, 0)), Some(open(-inf, 1))),
+            (Some(open(0.001, 0)), Some(open(inf, 1))),
+            (Some(closed(0.005, 0)), Some(closed(0.003, 1))),
+            (Some(open(0.005, 0)), Some(open(0.003, 1))),
+        ];
+        let types = [Type::length(), Type::dimensionless_scalar(), Type::angle()];
+        let mut autos = Vec::new();
+        let mut table_sides = Vec::new();
+        for param_type in &types {
+            for (index, (lo, hi)) in side_pairs.iter().enumerate() {
+                let label = format!("{param_type:?} {lo:?} / {hi:?}");
+                let built = domain(param_type.clone(), lo.clone(), hi.clone());
+                for policy in EVERY_POLICY {
+                    assert_finite_and_ordered(
+                        &format!("{label}: clamp_box({policy:?})"),
+                        built.clamp_box(policy),
+                    );
+                }
+                if let Some(seed) = built.seed_box() {
+                    assert_finite_and_ordered(&format!("{label}: seed_box"), seed);
+                }
+                autos.push(AutoParam {
+                    id: ValueCellId::new("Part", &format!("{param_type:?}_{index}")),
+                    ..auto(param_type.clone())
+                });
+                table_sides.push(sides(lo.clone(), hi.clone()));
+            }
+        }
+
+        let table = DomainTable::new(&autos, table_sides, HashSet::new());
+        let nan_sides = vec![sides(Some(closed(nan, 2)), Some(open(nan, 3))); autos.len()];
+        let narrowed = table.narrowed_by(&nan_sides);
+        let mut projections = vec![
+            ("seed_boxes".to_string(), table.seed_boxes()),
+            ("default_boxes".to_string(), table.default_boxes()),
+        ];
+        for policy in EVERY_POLICY {
+            projections.push((format!("clamp_boxes({policy:?})"), table.clamp_boxes(policy)));
+            projections.push((
+                format!("narrowed_by(NaN).clamp_boxes({policy:?})"),
+                narrowed.clamp_boxes(policy),
+            ));
+        }
+        for (projection, boxes) in projections {
+            assert_eq!(boxes.len(), autos.len(), "{projection}: one box per auto");
+            for (param, projected) in autos.iter().zip(boxes) {
+                assert_finite_and_ordered(&format!("{projection} of {:?}", param.id), projected);
+            }
+        }
+    }
+
     // ---- int_range: the one strict-to-integer rule ----
 
     #[test]
