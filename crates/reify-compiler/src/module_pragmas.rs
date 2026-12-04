@@ -47,7 +47,7 @@ const COMPILER_SUPPORTED_VERSION: (u16, u16) = (0, 1);
 /// list is `docs/reify-implementation-architecture.md` §10.8. Both the
 /// happy-path acceptance and the unknown-kernel error's supported list read
 /// this one set.
-fn known_v02_kernels() -> impl Iterator<Item = KernelId> {
+fn kernel_pragma_targets() -> impl Iterator<Item = KernelId> {
     KernelId::ALL.into_iter().filter(|k| k.is_pragma_target())
 }
 
@@ -688,9 +688,9 @@ fn apply_solver_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
 /// the named kernel on `module.kernel_pragma`. See `docs/prds/pragmas.md` §4
 /// and `docs/reify-implementation-architecture.md` §10.8.
 ///
-/// v0.2 accepts any ident in `known_v02_kernels()` (`{fidget, manifold, occt,
-/// openvdb}`); any other ident emits an error-level diagnostic ("unknown
-/// kernel '<name>'; v0.2 supports {fidget, manifold, occt, openvdb}") so an
+/// The accepted idents are the registry names of [`kernel_pragma_targets`].
+/// Any other ident emits an error-level diagnostic ("unknown kernel '<name>';
+/// v0.2 supports {<those registry names, comma-separated>}") so an
 /// unknown-kernel typo is discoverable, and stores nothing. Malformed shapes
 /// (zero args, key=value-first, non-Ident bare values) warn and store
 /// nothing.
@@ -712,14 +712,14 @@ fn apply_kernel_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
 
         match pragma.args.as_slice() {
             [PragmaArg::Bare(PragmaValue::Ident(name))] => {
-                match known_v02_kernels().find(|k| k.as_registry_name() == name) {
+                match kernel_pragma_targets().find(|k| k.as_registry_name() == name) {
                     Some(kernel) => {
                         module.kernel_pragma = Some(kernel);
                     }
                     // Unknown ident: error-level (not warning) so an
                     // unknown-kernel typo is discoverable.
                     None => {
-                        let supported = known_v02_kernels()
+                        let supported = kernel_pragma_targets()
                             .map(KernelId::as_registry_name)
                             .collect::<Vec<_>>()
                             .join(", ");
@@ -733,9 +733,8 @@ fn apply_kernel_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
                 }
             }
             // Zero args: `#kernel` with no arg list. Warning per PRD §4 (NOT
-            // error — the error-level diagnostic is reserved for non-occt
-            // idents to keep the v0.1 limitation discoverable). Leaves
-            // `kernel_pragma` as None.
+            // error — the error-level diagnostic is reserved for an ident
+            // that names no `#kernel` target). Leaves `kernel_pragma` as None.
             [] => {
                 module.diagnostics.push(
                     Diagnostic::warning("#kernel: expected #kernel(occt); ignored")
@@ -743,7 +742,7 @@ fn apply_kernel_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
                 );
             }
             // Bare Number / Bool / String / Quantity as the (only) first arg.
-            // The Ident cases were matched above; this arm catches the
+            // The single-Ident case was matched above; this arm catches the
             // remaining bare scalar variants. v0.1 deliberately rejects the
             // string form `#kernel("occt")` — only the Ident grammar is valid.
             [PragmaArg::Bare(_)] => {
