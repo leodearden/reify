@@ -1,4 +1,8 @@
-use super::*;
+use reify_core::{Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
+use reify_ir::CompiledFunction;
+
+use crate::scope::CompilationScope;
+use crate::types::{SolverHint, SolverHintKind};
 
 pub(crate) mod display;
 pub(crate) mod materialize;
@@ -403,6 +407,9 @@ pub(crate) fn emit_deprecation_warning(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use reify_core::Type;
+    use reify_ir::CompiledFnBody;
 
     fn ann(name: &str, args: Vec<reify_ir::AnnotationArg>) -> reify_ir::Annotation {
         reify_ir::Annotation {

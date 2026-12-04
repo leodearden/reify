@@ -126,6 +126,7 @@ pub(crate) use annotations::*;
 pub(crate) use arg_check::*;
 pub(crate) use conformance::*;
 pub(crate) use connect::*;
+#[allow(unused_imports)]
 pub(crate) use entity::*;
 pub(crate) use expr::*;
 pub(crate) use flexure_signatures::*;

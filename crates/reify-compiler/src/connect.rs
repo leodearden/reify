@@ -1,5 +1,19 @@
-use super::*;
 use std::collections::{HashMap, HashSet};
+
+use reify_core::{
+    ConstraintNodeId, ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan, Type,
+    ValueCellId,
+};
+use reify_ir::{CompiledExpr, CompiledFunction, Value};
+
+use crate::entity::trait_satisfies;
+use crate::expr::{compile_expr, extract_auto_free};
+use crate::port_path::PortPath;
+use crate::scope::CompilationScope;
+use crate::types::{
+    CompiledConnection, CompiledConstraint, CompiledPort, CompiledTrait, GuardState,
+    SubComponentDecl, ValueCellDecl, ValueCellKind, Visibility,
+};
 
 /// The flat port name of a connect endpoint outside any `forall` binding.
 pub(crate) fn resolve_port_name(expr: &reify_ast::Expr) -> Option<String> {
