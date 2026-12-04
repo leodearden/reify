@@ -14,7 +14,7 @@
 //! at every call site.
 
 use reify_compiler::CompiledModule;
-use reify_core::{DiagnosticCode, Type};
+use reify_core::{DiagnosticCode, Severity, Type};
 use reify_test_support::{compile_source_with_stdlib, errors_only, get_let_expr_in, warnings_only};
 
 /// Every diagnostic of `module` as `[severity] message (code)`, for failure
@@ -69,5 +69,76 @@ fn task_repro_compiles_with_no_warning() {
          infer return type\" text nor {:?}; diagnostics: {:#?}",
         DiagnosticCode::UnresolvedFunction,
         all_diagnostics(&module)
+    );
+}
+
+/// `World` conforms to `Joint`, so `world()` is accepted where a `Joint` is
+/// required: `docs/reify-stdlib-reference.md` §13.2 documents `fn world() ->
+/// Joint` and `body(..., parent: Joint = world(), ...)`. Without the bound,
+/// fn-arg conformance would reject this call with `TypeNotConformingToTrait`.
+#[test]
+fn world_is_accepted_where_a_joint_is_required() {
+    let module = compile_source_with_stdlib(
+        r#"
+        import std.kinematic
+
+        fn attach(parent : Joint) -> Real { 0.0 }
+
+        structure def J {
+            let b = attach(world())
+        }
+    "#,
+    );
+    assert!(
+        !module
+            .diagnostics
+            .iter()
+            .any(|d| d.code == Some(DiagnosticCode::TypeNotConformingToTrait)),
+        "world() must satisfy a `Joint` parameter; diagnostics: {:#?}",
+        all_diagnostics(&module)
+    );
+    assert!(
+        errors_only(&module).is_empty(),
+        "passing world() to a `Joint` parameter must compile with no error; \
+         diagnostics: {:#?}",
+        all_diagnostics(&module)
+    );
+}
+
+/// The ground frame has no motion variable, so `World` is a `Joint` but not a
+/// `DrivingJoint`, and binding it is rejected at compile time.
+#[test]
+fn binding_world_as_a_driven_joint_is_rejected_at_compile_time() {
+    let module = compile_source_with_stdlib(
+        r#"
+        import std.kinematic
+
+        structure def B {
+            let c = bind(world(), 1.0)
+        }
+    "#,
+    );
+    let non_driving: Vec<_> = module
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::MechanismNonDrivingJoint))
+        .collect();
+    assert_eq!(
+        non_driving.len(),
+        1,
+        "bind(world(), …) must draw exactly one MechanismNonDrivingJoint; \
+         diagnostics: {:#?}",
+        all_diagnostics(&module)
+    );
+    assert_eq!(
+        non_driving[0].severity,
+        Severity::Error,
+        "MechanismNonDrivingJoint must be an Error; diagnostics: {:#?}",
+        all_diagnostics(&module)
+    );
+    assert!(
+        non_driving[0].message.contains("World"),
+        "the diagnostic must name `World`; got: {}",
+        non_driving[0].message
     );
 }
