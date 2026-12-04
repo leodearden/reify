@@ -33,7 +33,7 @@ The repo has zero committed binary fixtures (convention: generate at runtime).
 tempdir automatically when you run:
 
 ```
-cargo test -p reify-cli --test cli_imported_field_eval -- openvdb_stress_cli_eval_prints_sampled_values
+cargo test -p reify-cli --test harness_cli -- openvdb_stress_cli_eval_prints_sampled_values
 ```
 
 ## Generating the fixture manually
@@ -48,7 +48,11 @@ half_width  = 3.0    # narrow-band width in voxels (band ≈ ±0.3)
 grid_name   = "vonMises"
 ```
 
-The corresponding Rust code (from the smoke test) is:
+`write_vdb_grid` is a test-fixtures probe: it is reachable only with
+`reify-kernel-openvdb = { ..., features = ["test-fixtures"] }`, in practice
+from a test target as the CLI smoke test does, so the `cargo test -p reify-cli
+...` command above remains the easiest route. The corresponding Rust code
+(from the smoke test) is:
 
 ```rust
 let mut kernel = reify_kernel_openvdb::OpenVdbKernel::new();
