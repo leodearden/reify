@@ -42,18 +42,20 @@ impl GuiArgsError {
 /// positional is the file.
 fn parse_gui_args(args: &[String]) -> Result<GuiArgs, GuiArgsError> {
     let mut debug = false;
-    let mut positional: Vec<&String> = Vec::with_capacity(args.len());
+    let mut file: Option<&String> = None;
     for a in args {
         match a.as_str() {
             "--debug" | "--mcp" => debug = true,
             flag if flag.starts_with("--") => {
                 return Err(GuiArgsError::UnknownFlag(flag.to_string()));
             }
-            _ => positional.push(a),
+            _ => {
+                file.get_or_insert(a);
+            }
         }
     }
 
-    let Some(file) = positional.first().map(|f| f.to_string()) else {
+    let Some(file) = file.cloned() else {
         return Err(GuiArgsError::MissingFile);
     };
     if Path::new(&file).extension() != Some(OsStr::new("ri")) {
@@ -232,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_gui_args_does_not_touch_the_filesystem() {
+    fn parse_gui_args_accepts_nonexistent_ri_path() {
         assert_eq!(
             parse_gui_args(&argv(&["definitely/not/here.ri"])),
             Ok(gui_args("definitely/not/here.ri", false))
@@ -272,12 +274,13 @@ mod tests {
         // asserts that build_gui_command does not add an override of its own.
         let path = std::path::Path::new("/tmp/fake-reify-gui");
         let cmd = build_gui_command(path, &gui_args("x.ri", false));
-        let has_reify_debug = cmd
-            .get_envs()
+        let has_reify_debug = child_envs(&cmd)
+            .iter()
             .any(|(k, _)| k == std::ffi::OsStr::new("REIFY_DEBUG"));
         assert!(
             !has_reify_debug,
-            "REIFY_DEBUG must NOT be set in Command env when debug=false"
+            "REIFY_DEBUG must NOT be set in Command env when debug=false; got envs: {:?}",
+            child_envs(&cmd)
         );
     }
 
