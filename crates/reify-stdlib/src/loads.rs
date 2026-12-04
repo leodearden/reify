@@ -12,12 +12,6 @@
 //! via `CompiledExprKind::StructureInstanceCtor`.  `gravity` is retained as a
 //! builtin because its 0-arg Earth-default and scalar→−Z constructor logic
 //! cannot be replicated by a plain structure-def field bundle.
-//!
-//! Selector-target validation is delegated to
-//! [`crate::helpers::validate_selector_target`].  Selector targets are
-//! validated as a narrow placeholder set (`Value::Map` or `Value::String`)
-//! until the topology-selector variants land — see that helper's doc-comment
-//! for the full narrowed contract and PRD task 16 deadline reference.
 
 use reify_core::DimensionVector;
 use reify_ir::Value;
@@ -26,64 +20,6 @@ use crate::helpers::{make_kind_map, validate_dimensioned_scalar, validate_dimens
 
 /// Earth standard gravity in m/s² (CGPM 1901 definition).
 pub(crate) const EARTH_GRAVITY: f64 = 9.80665;
-
-/// Canonical set of load kinds recognized by this module.
-///
-/// Analogous to `joints::JOINT_KINDS`.  Consumed by `is_load_value` and
-/// guarded by the `load_kinds_all_dispatched_by_eval_loads` partition test to
-/// prevent silent drift between this list and `eval_loads`'s dispatch arms.
-///
-/// Not yet referenced by any external caller — the FEA solver (PRD task 16)
-/// will wire this up when it lands.
-///
-/// task 3540 (SIR-α wave-1, step-20): `"point_load"` retired here — the
-/// `structure def PointLoad : Load { ... }` declaration in
-/// `crates/reify-compiler/stdlib/fea_multi_case.ri` takes over via the
-/// `CompiledExprKind::StructureInstanceCtor` lowering. `eval_loads`'s arm is
-/// removed in lockstep so this list and its partition guard stay in sync.
-///
-/// task 3544 (SIR-β-load, step-4): `"pressure_load"` retired here — the
-/// `structure def PressureLoad : Load { ... }` declaration in
-/// `crates/reify-compiler/stdlib/fea_multi_case.ri` takes over via the same
-/// `CompiledExprKind::StructureInstanceCtor` lowering. `eval_loads`'s arm is
-/// removed in lockstep so this list and its partition guard stay in sync.
-///
-/// task 2881 (FEA-2, step-4): `"traction_load"` retired here — the
-/// `structure def TractionLoad : Load { ... }` declaration in
-/// `crates/reify-compiler/stdlib/fea_multi_case.ri` takes over via the same
-/// `CompiledExprKind::StructureInstanceCtor` lowering. `eval_loads`'s arm is
-/// removed in lockstep so this list and its partition guard stay in sync.
-///
-/// task 2881 (FEA-2, step-8): `"body_force"` retired here — the
-/// `structure def BodyForce : Load { ... }` declaration in
-/// `crates/reify-compiler/stdlib/fea_multi_case.ri` takes over via the same
-/// `CompiledExprKind::StructureInstanceCtor` lowering. `eval_loads`'s arm is
-/// removed in lockstep so this list and its partition guard stay in sync.
-/// LOAD_KINDS is now exactly `["gravity"]`.
-#[allow(dead_code)]
-pub(crate) const LOAD_KINDS: &[&str] = &["gravity"];
-
-/// Returns `true` if `v` is a load `Value::Map` produced by this module —
-/// i.e., a Map with a `kind` field whose value is one of `LOAD_KINDS`.
-///
-/// Analogous to `joints::is_joint_value`.  Used by the FEA solver (PRD
-/// task 16) once it lands; not yet called from any external module.
-#[allow(dead_code)]
-pub(crate) fn is_load_value(v: &Value) -> bool {
-    match v {
-        Value::Map(m) => m
-            .get(&Value::String("kind".to_string()))
-            .and_then(|k| {
-                if let Value::String(s) = k {
-                    Some(s.as_str())
-                } else {
-                    None
-                }
-            })
-            .is_some_and(|s| LOAD_KINDS.contains(&s)),
-        _ => false,
-    }
-}
 
 /// Evaluate a loads stdlib function by name.
 ///
@@ -264,10 +200,6 @@ mod tests {
     // and eval into a `Value::StructureInstance`. The
     // `eval_builtin("traction_load", ...)` Rust API path returns `Value::Undef`
     // because the dispatch arm in `eval_loads` is removed.
-    //
-    // RED: this test currently fails because `eval_builtin("traction_load", ...)`
-    // returns a `Value::Map` (the pre-retirement happy path). Step-4 retires
-    // the arm and updates `LOAD_KINDS` so the partition guard stays green.
 
     #[test]
     fn traction_load_eval_builtin_returns_undef_post_retirement() {
@@ -333,10 +265,6 @@ mod tests {
     // and eval into a `Value::StructureInstance`. The
     // `eval_builtin("body_force", ...)` Rust API path returns `Value::Undef`
     // because the dispatch arm in `eval_loads` is removed.
-    //
-    // RED: this test currently fails because `eval_builtin("body_force", ...)`
-    // returns a `Value::Map` (the pre-retirement happy path). Step-8 retires
-    // the arm and updates `LOAD_KINDS` so the partition guard stays green.
 
     #[test]
     fn body_force_eval_builtin_returns_undef_post_retirement() {
@@ -561,10 +489,6 @@ mod tests {
     // `Value::StructureInstance`. The `eval_builtin("point_load", ...)` Rust API
     // path (used by tests below) returns `Value::Undef` because the dispatch
     // arm in `eval_loads` is removed.
-    //
-    // RED: this test currently fails because `eval_builtin("point_load", ...)`
-    // returns a `Value::Map` (the pre-retirement happy path). Step-20 retires
-    // the arm and updates `LOAD_KINDS` so the partition guard stays green.
 
     #[test]
     fn point_load_eval_builtin_returns_undef_post_retirement() {
@@ -588,10 +512,6 @@ mod tests {
     // (the precedence path landed in SIR-α step-16) and eval into a
     // `Value::StructureInstance`. The `eval_builtin("pressure_load", ...)` Rust API
     // path returns `Value::Undef` because the dispatch arm in `eval_loads` is removed.
-    //
-    // RED: this test currently fails because `eval_builtin("pressure_load", ...)`
-    // returns a `Value::Map` (the pre-retirement happy path). Step-4 retires
-    // the arm and updates `LOAD_KINDS` so the partition guard stays green.
 
     #[test]
     fn pressure_load_eval_builtin_returns_undef_post_retirement() {
@@ -606,57 +526,5 @@ mod tests {
              return Undef; the structure-instance ctor path replaces the \
              builtin entirely (PRD §8 Phase 2, Q-SIR-4 — rename pressure_load → PressureLoad)"
         );
-    }
-
-    // ── LOAD_KINDS partition test ─────────────────────────────────────────────
-
-    /// Guard that every kind listed in `LOAD_KINDS` is actually dispatched by
-    /// `eval_loads`.  If a kind is renamed or removed in `eval_loads` but not
-    /// updated in `LOAD_KINDS` (or vice versa), this test will catch it.
-    #[test]
-    fn load_kinds_all_dispatched_by_eval_loads() {
-        use super::{LOAD_KINDS, eval_loads, is_load_value};
-
-        // `stub_selector` removed: was needed for `traction_load` / `body_force`
-        // fixture arms, both now retired. `gravity` takes only a dimensioned
-        // value, not a selector.
-        //
-        // `pressure_mag` removed: `pressure_load` retired in SIR-β-load (task
-        // 3544 step-4) — no longer in LOAD_KINDS.
-        // `pressure_vec` removed: `traction_load` retired in FEA-2 (task 2881
-        // step-4) — no longer in LOAD_KINDS.
-        // `fd_vec` removed: `body_force` retired in FEA-2 (task 2881 step-8)
-        // — no longer in LOAD_KINDS. Only `accel_vec` (for `gravity`) remains.
-        let accel_vec = make_scalar_vec3([0.0, 0.0, -9.81], DimensionVector::ACCELERATION);
-
-        for kind in LOAD_KINDS {
-            // `point_load` retired in SIR-α wave-1 (step-20) — no longer in LOAD_KINDS.
-            // `pressure_load` retired in SIR-β-load (task 3544 step-4) — same.
-            // `traction_load` retired in FEA-2 (task 2881 step-4) — same.
-            // `body_force` retired in FEA-2 (task 2881 step-8) — same.
-            let result = match *kind {
-                "gravity" => eval_loads(kind, std::slice::from_ref(&accel_vec)),
-                other => panic!(
-                    "LOAD_KINDS contains '{}' but no fixture is defined for it — \
-                     add a fixture arm to this test and an arm to eval_loads",
-                    other
-                ),
-            };
-
-            assert!(
-                result.is_some(),
-                "eval_loads('{}', ...) returned None — LOAD_KINDS is out of sync \
-                 with eval_loads dispatch arms",
-                kind
-            );
-
-            // Also verify the returned Map is recognized by is_load_value.
-            let value = result.unwrap();
-            assert!(
-                is_load_value(&value),
-                "is_load_value should recognize a Map produced by eval_loads('{}', ...)",
-                kind
-            );
-        }
     }
 }
