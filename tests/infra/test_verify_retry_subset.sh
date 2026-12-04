@@ -58,6 +58,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 # For nextest_available_ambient (the plan-header availability probe below).
 # Sourcing the lib installs no trap and builds no environment — only
@@ -422,7 +424,11 @@ fi
 echo ""
 echo "--- Test 6: attempt-0 merge plan stamps reify-verify-attempt.json before the first pass (survives red); retry & task do not ---"
 
-MERGE_PLAN="$(DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null | grep -v '^#')" || true
+MERGE_PLAN_FULL=""
+capture_print_plan MERGE_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null || true
+assert "merge attempt-0: plan capture is complete" plan_capture_complete "$MERGE_PLAN_FULL"
+MERGE_PLAN="$(plan_strip_comments "$MERGE_PLAN_FULL")"
 
 assert "merge attempt-0: a plan line writes reify-verify-attempt.json via 'git rev-parse HEAD:'" \
     bash -c 'printf "%s\n" "$1" | grep -F "reify-verify-attempt.json" | grep -qF "git rev-parse HEAD:"' \
@@ -516,8 +522,13 @@ mkdir -p "$RED_DIR/target"
 # `test -d target` guard) closes that gap.
 RED_SIDECAR="$RED_DIR/target/red-pin.json"
 
-RED_PLAN="$(REIFY_VERIFY_ATTEMPT_SIDECAR="$RED_SIDECAR" \
-    DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null | grep -v '^#')" || true
+RED_PLAN_FULL=""
+capture_print_plan RED_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_VERIFY_ATTEMPT_SIDECAR="$RED_SIDECAR" \
+    DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null || true
+assert "red attempt-0 (sidecar override): plan capture is complete" \
+    plan_capture_complete "$RED_PLAN_FULL"
+RED_PLAN="$(plan_strip_comments "$RED_PLAN_FULL")"
 
 # Anchor on "tree_oid" (part of the printf's own format string) rather than the
 # sidecar filename: RED_SIDECAR is deliberately renamed off the default above,
@@ -601,15 +612,24 @@ fi
 
 # (b) A retry (scope=failed_only) merge run must NOT re-stamp (DF re-runs a full
 # attempt-0 for a new tree; a full-fallback retry deliberately does not stamp).
-MERGE_RETRY_PLAN="$(REIFY_VERIFY_RETRY_SCOPE=failed_only \
-    DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null | grep -v '^#')" || true
+MERGE_RETRY_PLAN_FULL=""
+capture_print_plan MERGE_RETRY_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env REIFY_VERIFY_RETRY_SCOPE=failed_only \
+    DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null || true
+assert "merge retry (scope=failed_only): plan capture is complete" \
+    plan_capture_complete "$MERGE_RETRY_PLAN_FULL"
+MERGE_RETRY_PLAN="$(plan_strip_comments "$MERGE_RETRY_PLAN_FULL")"
 
 assert "merge retry (scope=failed_only): NO reify-verify-attempt.json stamp line" \
     bash -c '! printf "%s\n" "$1" | grep -qF "reify-verify-attempt.json"' \
     _ "$MERGE_RETRY_PLAN"
 
 # (c) A per-task plan (role=task) must be byte-unchanged — no stamp line.
-TASK_PLAN="$(bash "$VERIFY" test --scope all --print-plan 2>/dev/null | grep -v '^#')" || true
+TASK_PLAN_FULL=""
+capture_print_plan TASK_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$VERIFY" test --scope all --print-plan 2>/dev/null || true
+assert "task plan: plan capture is complete" plan_capture_complete "$TASK_PLAN_FULL"
+TASK_PLAN="$(plan_strip_comments "$TASK_PLAN_FULL")"
 
 assert "task plan: NO reify-verify-attempt.json stamp line (per-task plans unchanged)" \
     bash -c '! printf "%s\n" "$1" | grep -qF "reify-verify-attempt.json"' \

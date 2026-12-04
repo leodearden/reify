@@ -12,11 +12,10 @@
 #   (B) KNOB-NAME / VALUE CROSS-CHECK -- always runs (bash grep, no python needed):
 #       `sequential_lint_first: true` and `concurrent_verify: false` are both cited
 #       verbatim in the yaml, and lint_command routes through `./scripts/verify.sh lint`.
-#   (C) STRICT-SUPERSET CROSS-CHECK -- verify.sh's own --print-plan oracle (reusing the
-#       LINT_PLAN idiom from test_release_mode_in_test_command.sh) proves the `--scope
-#       all` lint plan still emits the full-workspace strict-clippy invocation. A pure
-#       yaml grep of lint_command's string cannot catch a regression that narrows clippy
-#       below --workspace or drops -D warnings inside verify.sh; this cross-check can.
+#   (C) STRICT-SUPERSET CROSS-CHECK -- verify.sh's own --print-plan oracle proves the
+#       `--scope all` lint plan still emits the full-workspace strict-clippy invocation.
+#       A pure yaml grep of lint_command's string cannot catch a regression that narrows
+#       clippy below --workspace or drops -D warnings inside verify.sh; this cross-check can.
 #
 # (A) is SKIPPED if python3 + PyYAML are unavailable (mirrors the SKIP idiom used by
 #     test_cpu_governance_config.sh / test_cargo_incremental_lane_decision.sh:25).
@@ -36,6 +35,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== merge-role sequential_lint_first seam contract tests (rider 1 / task 5271) ==="
 
@@ -123,9 +124,12 @@ assert "lint_command routes through './scripts/verify.sh lint'" \
 # ---------------------------------------------------------------------------
 echo "--- (C) lint_command strict-superset cross-check (verify.sh --print-plan oracle) ---"
 
-# Reuses the LINT_PLAN idiom from test_release_mode_in_test_command.sh:30 -- --scope all
-# forces the full plan; comment lines are stripped via `grep -v '^#'`.
-LINT_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --print-plan | grep -v '^#')"
+# --scope all forces the full plan.
+LINT_PLAN_FULL=""
+capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --print-plan || true
+assert "(C) lint plan capture is complete" plan_capture_complete "$LINT_PLAN_FULL"
+LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"
 export LINT_PLAN_SEGS
 
 assert "lint plan (--scope all) contains the full-workspace strict-clippy invocation (K1 superset claim)" \
