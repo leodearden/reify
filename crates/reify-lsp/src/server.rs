@@ -2731,12 +2731,8 @@ mod tests {
     /// `RecordingSink::probe_state`. Co-located rather than split into its
     /// own test because the poisoning dance above is the whole cost of the
     /// scenario, and a second copy of it would be two tests obliged to stay
-    /// in lockstep for one extra assertion. Its sibling probe lives in
-    /// `crates/reify-lsp/tests/in_process_bridge.rs`
-    /// (`log_message_is_never_called_while_the_state_write_lock_is_held`),
-    /// which covers `did_change`'s unknown-URI site; between them they cover
-    /// both log sites reachable from the public handler surface, and the
-    /// third inherits this one's verdict — see
+    /// in lockstep for one extra assertion. The server's log sites, and
+    /// which probe covers each, are enumerated once, in
     /// [`NotificationSink::log_message`].
     #[tokio::test]
     async fn eval_state_poison_recovery_is_reported_on_the_log_channel() {
@@ -2807,9 +2803,10 @@ mod tests {
             );
         }
 
-        // THE ORDERING INVARIANT at this log site: `lock_eval_state` reports
-        // recovery from inside `evaluate_and_forward_logs`, which both
-        // handlers call between their two brief `state` write-lock scopes.
+        // THE ORDERING INVARIANT at this log site: every caller of
+        // `lock_eval_state` invokes it outside every `state` write-lock scope
+        // (see its doc); the two handlers driven here reach it through
+        // `evaluate_and_forward_logs`, between their two brief scopes.
         // A call arriving with that lock held would queue every other
         // did_open/did_change/did_close behind an arbitrary sink
         // implementation — in the GUI, one that re-enters the Tauri event

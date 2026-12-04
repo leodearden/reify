@@ -1364,8 +1364,8 @@ async fn log_message_is_never_called_while_the_state_write_lock_is_held() {
         assert!(
             while_locked.is_empty(),
             "a NotificationSink::log_message call ran while did_change or initialize held the \
-             `state` WRITE lock. That lock must guard ONLY the document-store mutation: holding it across a \
-             log call re-queues every other did_open/did_change/did_close behind an arbitrary \
+             `state` WRITE lock. That lock must guard ONLY each handler's own brief state \
+             mutation: holding it across a log call re-queues every other did_open/did_change/did_close behind an arbitrary \
              sink implementation (in the GUI, one that re-enters the Tauri event bus). This is \
              the hazard task #6162 fixed by narrowing the lock scope and task #6329 pinned \
              here — move the log call back below the `let known = {{ ... }};` block (for \
