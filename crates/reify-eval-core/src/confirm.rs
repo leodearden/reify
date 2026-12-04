@@ -20,9 +20,9 @@
 //! declared the way down, links nothing, so the walk covers it: an answer
 //! whose record of declared children differs at a step makes the entry at
 //! that step dirty, whatever became of its content; a changed declaration,
-//! and an entry deferred or gone from the index while dirty, make their
-//! back readers dirty; and an entry whose back-read node was not inherited
-//! with it starts dirty (`kept`). A child is re-checked only through its
+//! an entry deferred, and an entry that left the index not yet confirmed
+//! make their back readers dirty; and an entry whose back-read node was not
+//! inherited with it starts dirty (`kept`). A child is re-checked only through its
 //! declarer: a reader deferred is no reason to re-check what it read.
 //! Where the walk re-checks a child on its declarer's behalf, or the
 //! declarer's re-check reaches its read of the child, the declarer read
@@ -198,17 +198,22 @@ impl Walk {
         self.working.iter().copied()
     }
 
+    /// Makes dirty the back readers of each of `left`, inherited entries
+    /// that left the index not yet confirmed: what they back-read is gone,
+    /// or is answered afresh.
+    pub fn left_index(&mut self, left: &[PathId], index: &Index) {
+        for path in left {
+            self.dirty_back_readers_of(*path, index);
+        }
+    }
+
     /// The next dirty entry to decide on, the one of least key of those
     /// still inherited and not yet confirmed, not deferred and not being
-    /// worked on; none when no dirty entry is left. A dirty entry that
-    /// left the index unanswered makes its back readers dirty.
+    /// worked on; none when no dirty entry is left.
     pub fn next(&mut self, index: &Index) -> Option<PathId> {
         while let Some((order, path)) = self.queue.pop_first() {
             let Some(entry) = index.unconfirmed(path) else {
                 self.dirty.remove(&path);
-                if index.entry(path).is_none() {
-                    self.dirty_back_readers_of(path, index);
-                }
                 continue;
             };
             if entry.order() != order {

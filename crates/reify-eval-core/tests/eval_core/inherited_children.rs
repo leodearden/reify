@@ -895,3 +895,66 @@ fn a_declarer_re_checked_for_its_demanded_child_declares_that_child_again() {
         "resolutions, body runs and store lookups: {with_child:?} against {fan_alone:?}"
     );
 }
+
+/// R's members: top, a toy call over the input when, whose one child, at
+/// call step [1], is a toy call whose one child, at call step [1], is a
+/// cell over the input c = 5; and w, a cell over that grandchild.
+fn a_grandchild_read_beside_its_declarers(when: bool) -> Vec<(InputKey, Input)> {
+    let site = |callee: Declaration| toy::CallSite {
+        sites: vec![1],
+        each: false,
+        offset: 0,
+        argument: String::from("given"),
+        callee,
+    };
+    let inner = Calls(vec![site(toy::cell(&["c"]))]);
+    let middle = toy::call([], toy::input("inner"));
+    let outer = Calls(vec![site(middle)]);
+    let top = toy::call([], toy::input("outer")).bind("when", toy::input("when"));
+    let step = toy::call_step(&[1], None);
+    let w = toy::cell_over([Binding::Declarer(vec![
+        Step::named("top"),
+        step.clone(),
+        step,
+    ])]);
+    let mut inputs = vec![
+        toy::named("when", when),
+        toy::named("c", 5_i64),
+        toy::named("inner", inner),
+        toy::named("outer", outer),
+    ];
+    inputs.extend(toy::root_scope("R", toy::members([("top", top), ("w", w)])));
+    inputs
+}
+
+/// A child whose declarer's run stops declaring it leaves the index once
+/// that declarer's new answer is filed, as nothing else keeps it, before
+/// the walk can make it dirty. Its own child, kept by w, back-reads it, so
+/// the walk must re-check that grandchild: absent now, as a fresh core
+/// answers, and so is w's term.
+#[test]
+fn a_kept_grandchild_under_a_child_no_longer_declared_is_absent() {
+    let mut core = builder().build();
+    let top = toy::below("R", &["top"]);
+    let w = toy::below("R", &["w"]);
+    let demand = [top.clone(), w.clone()];
+    let s1 = core.snapshot(a_grandchild_read_beside_its_declarers(true));
+    let (first, events) = toy::evaluate_to_idle(&mut core, &s1, &[&top, &w]);
+    assert_eq!(
+        told_i64(&events, &first, &demand),
+        [5, 5],
+        "top and w are c"
+    );
+    let s2 = edited(&s1, [toy::named("when", false)]);
+    let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &[&top, &w]);
+    let told = told_i64(&events, &second, &demand);
+    assert_eq!(told, [0, 0], "top declares nothing, and w's term is absent");
+    let fresh = fresh_i64(
+        builder(),
+        a_grandchild_read_beside_its_declarers(false),
+        &demand,
+    );
+    assert_eq!(told, fresh, "a fresh core's answers");
+    core.end(first);
+    core.end(second);
+}

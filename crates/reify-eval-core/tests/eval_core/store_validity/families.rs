@@ -656,3 +656,54 @@ pub fn a_call_declaring_its_child_only_when_on() -> Family {
         places: Vec::new(),
     }
 }
+
+/// As `a_call_declaring_its_child_only_when_on`, one level deeper: the
+/// call's child at site 1 is itself a call, given the call's sum - 2 = 0,
+/// whose own child at site 1 is a cell given 0. Either way the call
+/// answers 2, and so does r, which reads the call and that grandchild
+/// (2 + 0, or 2 with the grandchild absent). Its fault class: an inherited
+/// entry left at its old answer when the node it back-reads leaves the
+/// index unconfirmed (contract 7.1, 4.4). r keeps the grandchild, and only
+/// the call keeps its child, so the call answered again with "when" false
+/// drops the child from the index before the walk could make it dirty.
+/// "when" and the unrelated input vary.
+pub fn a_grandchild_under_a_call_declaring_its_child_only_when_on() -> Family {
+    let grandchild = Binding::Declarer(vec![Step::named("call"), child_at(1), child_at(1)]);
+    let call = toy::call([toy::input("x")], toy::input("calls")).bind("when", toy::input("when"));
+    let middle = toy::call([], toy::input("inner"));
+    let outer = toy::Calls(vec![toy::site(&[1], false, -2, middle)]);
+    let [members, root] = toy::root_scope(
+        "root",
+        toy::members([
+            ("call", call),
+            ("r", toy::cell_over([toy::sibling(&["call"]), grandchild])),
+        ]),
+    );
+    Family {
+        name: "a grandchild under a call declaring its child only when on",
+        fixed: vec![
+            members,
+            root,
+            toy::named("x", 2_i64),
+            toy::named("calls", outer),
+            (InputKey::named("inner"), calls(1, 0).expect("a value")),
+        ],
+        varied: vec![
+            varied(
+                "when",
+                vec![
+                    ("true", Some(toy::input_of(true))),
+                    ("false", Some(toy::input_of(false))),
+                ],
+            ),
+            unrelated(),
+        ],
+        asked: vec![
+            toy::member("r"),
+            toy::member("call"),
+            toy::member("call").child(child_at(1)).child(child_at(1)),
+        ],
+        never_asked: vec![toy::member("nothing")],
+        places: Vec::new(),
+    }
+}

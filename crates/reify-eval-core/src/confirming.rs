@@ -246,9 +246,11 @@ impl Confirming {
             .map(move |path| NodeKey { state, path })
     }
 
-    /// Takes the walk of `snapshot` on, while it works on no entry: decides
-    /// on the next dirty entry, deferring each it can until it starts a
-    /// re-check, and ends once none is left and nothing is being worked on.
+    /// Takes the walk of `snapshot` on, while it works on no entry: makes
+    /// dirty the back readers of each inherited entry that has left the
+    /// index not yet confirmed since, then decides on the next dirty entry,
+    /// deferring each it can until it starts a re-check, and ends once none
+    /// is left and nothing is being worked on.
     /// Each entry in `stalled`, one it was working on that is no longer in
     /// progress, its new answer not worked out, is deferred first. Once no
     /// live request is on the snapshot it is abandoned instead, and the
@@ -273,14 +275,16 @@ impl Confirming {
             self.dropped(*key, indexes);
         }
         loop {
+            let left = indexes.take_left_unconfirmed(state);
+            let index = indexes.of(state);
             let walk = self
                 .walks
                 .get_mut(&snapshot)
                 .expect("a confirmation going on");
+            walk.left_index(&left, index);
             if walk.current().is_some() {
                 return WalkOn::Waiting { moved };
             }
-            let index = indexes.of(state);
             let Some(path) = walk.next(index) else {
                 if walk.is_working() {
                     return WalkOn::Waiting { moved };

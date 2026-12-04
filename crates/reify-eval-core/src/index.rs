@@ -8,6 +8,7 @@
 //! opened it runs and holds the view's handle.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::sync::Arc;
 
 use imbl::{OrdMap, OrdSet};
@@ -338,6 +339,10 @@ pub(crate) struct Index {
     /// afresh. Until then a read of an inherited entry waits. None once
     /// every entry counts.
     settled: Option<BTreeSet<PathId>>,
+    /// The inherited entries some kept entry back-reads that have left
+    /// the index not yet confirmed, since the walk confirming it last took
+    /// them: their back readers can no longer be confirmed through them.
+    left_unconfirmed: Vec<PathId>,
 }
 
 impl Index {
@@ -489,10 +494,14 @@ impl Index {
 
     /// Lets the entry at `path` go from the kept entries, forgetting it as
     /// a reader. An inherited entry not yet confirmed leaves the index with
-    /// it, since it was never given as an answer. Gives the paths its reads
-    /// kept, each to lose a keeper, and whether it left the index.
+    /// it, since it was never given as an answer, and is noted for the walk
+    /// if some kept entry back-reads it. Gives the paths its reads kept,
+    /// each to lose a keeper, and whether it left the index.
     fn unkeep(&mut self, path: PathId, paths: &PathTable) -> (Vec<PathId>, bool) {
         let left = !self.is_settled(path) && self.entries.remove(&path).is_some();
+        if left && self.is_back_read(path) {
+            self.left_unconfirmed.push(path);
+        }
         let Some(entry) = self.kept.entries.remove(&path) else {
             return (Vec::new(), left);
         };
@@ -747,6 +756,7 @@ impl Indexes {
                 opened: None,
                 kept: Kept::default(),
                 settled: None,
+                left_unconfirmed: Vec::new(),
             });
     }
 
@@ -771,6 +781,7 @@ impl Indexes {
             opened: None,
             kept: source.kept.clone(),
             settled: Some(BTreeSet::new()),
+            left_unconfirmed: Vec::new(),
         };
         self.by_state.insert(StateId::of(snapshot.id()), index);
     }
@@ -813,6 +824,7 @@ impl Indexes {
             }),
             kept: Kept::default(),
             settled: None,
+            left_unconfirmed: Vec::new(),
         };
         self.views += 1;
         let state = StateId {
@@ -954,7 +966,20 @@ impl Indexes {
     ///
     /// If the index of `state` was never opened or has been dropped.
     pub fn end_confirming(&mut self, state: StateId) {
-        self.of_mut(state).settled = None;
+        let index = self.of_mut(state);
+        index.settled = None;
+        index.left_unconfirmed.clear();
+    }
+
+    /// Takes the inherited entries of the index of `state` some kept entry
+    /// back-reads that have left it not yet confirmed since they were last
+    /// taken.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `state` was never opened or has been dropped.
+    pub fn take_left_unconfirmed(&mut self, state: StateId) -> Vec<PathId> {
+        mem::take(&mut self.of_mut(state).left_unconfirmed)
     }
 
     fn of_mut(&mut self, state: StateId) -> &mut Index {
