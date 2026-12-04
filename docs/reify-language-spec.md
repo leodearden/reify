@@ -2998,7 +2998,7 @@ fn_decl         ::= 'pub'? 'fn' IDENT type_params? '(' fn_params? ')' '->' type_
                      fn_body
 
 fn_params       ::= fn_param (',' fn_param)*
-fn_param        ::= IDENT ':' type_expr
+fn_param        ::= IDENT ':' type_expr ('=' expr)?
 
 fn_body         ::= '{' fn_let_decl* expr '}' | '=' expr
 fn_let_decl     ::= 'let' IDENT (':' type_expr)? '=' expr ';'
