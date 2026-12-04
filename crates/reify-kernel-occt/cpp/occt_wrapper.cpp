@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -2484,8 +2485,8 @@ std::unique_ptr<LoftOpHistory> make_loft_with_history(
         // the lateral side face in the result; look up the result face's
         // 0-based index in `result_face_map` and emit a record
         // `{parent_index = i, parent_subshape_index = edge_idx_in_section,
-        //  result_subshape_index = result_face_idx}`. `parent_index` is a
-        // `uint8_t`, so a section index above 255 wraps, as it always has.
+        //  result_subshape_index = result_face_idx}`. A record whose section
+        // index does not fit `parent_index` (a `uint8_t`) throws.
         //
         // CANNOT REUSE `emit_sweep_generated_cross_type` because that
         // helper hard-codes `parent_index = 0` (single-parent contract);
@@ -2504,6 +2505,13 @@ std::unique_ptr<LoftOpHistory> make_loft_with_history(
                 Standard_Integer one_based = result_face_map.FindIndex(generated_face);
                 if (one_based < 1) {
                     continue;
+                }
+                if (i > std::numeric_limits<uint8_t>::max()) {
+                    throw std::runtime_error(
+                        "make_loft_with_history: section " + std::to_string(i) + " of " +
+                        std::to_string(n_sections) +
+                        " generated a face, but a record's parent_index holds at most " +
+                        std::to_string(std::numeric_limits<uint8_t>::max()));
                 }
                 FfiHistoryRecord record;
                 record.parent_index = static_cast<uint8_t>(i);
