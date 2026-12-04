@@ -168,7 +168,10 @@ pub struct EvalProgress {
     pub outstanding: usize,
 }
 
-/// Whether the queue has edits or evaluations in hand.
+/// Whether evaluation work is in hand. The queue reports it for its own edits
+/// and evaluations; [`crate::engine_activity::EngineActivity::eval_activity`]
+/// reads it for the whole engine lane, engine-lock holders outside the queue
+/// included, so `Evaluating` does not imply anything is outstanding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalActivity {
     Evaluating,

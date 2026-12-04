@@ -33,6 +33,8 @@ impl EngineActivity {
         self.engine_lock_held || self.queue.outstanding > 0
     }
 
+    /// [`Self::busy`] in the phase vocabulary, so an engine-lock holder outside
+    /// the queue also reads `Evaluating`, even with nothing outstanding.
     pub fn eval_activity(&self) -> EvalActivity {
         if self.busy() {
             EvalActivity::Evaluating
