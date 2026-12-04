@@ -653,11 +653,7 @@ async fn mcp_tool_call(
         })
         .with_selection(Arc::clone(&state.selection))
         .build();
-    evals
-        .submit(reify_gui::mcp_context::mcp_tool_call_evaluation(
-            ctx, engine, name, params,
-        ))
-        .await
+    reify_gui::mcp_context::submit_mcp_tool_call(evals.inner(), ctx, engine, name, params).await
 }
 
 /// Task 5772: dispatched on a persistent large-stack LSP lane rather than on the
