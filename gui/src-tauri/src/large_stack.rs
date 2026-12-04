@@ -17,8 +17,8 @@
 //!
 //! * **Per-call — [`spawn_on_large_stack`].** For work that does not go through
 //!   a lane: `debug_server::run_on_engine`'s engine closures, which still bypass
-//!   the evaluation queue (owned by #8954), and a job that
-//!   [`post`] or [`dispatch_async`] got back from a dead lane.
+//!   the evaluation queue (routing them through it is owned by #8954), and a
+//!   job that [`post`] or [`dispatch_async`] got back from a dead lane.
 //!   [`run_on_large_stack`] is its awaitable form, for compiler work that
 //!   belongs to no lane: `commands::create_new_file_on_large_stack`, whose
 //!   template parse can be the process's first stdlib compile.

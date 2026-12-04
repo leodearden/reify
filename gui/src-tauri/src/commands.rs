@@ -363,8 +363,8 @@ fn refuse_unless_entry_file(engine: &Mutex<EngineSession>, path: &str) -> Result
 /// a second acquisition, after `with_engine_lock` has converted the panic to `Err`.
 ///
 /// Every GUI writer is serialized by the `EvalQueue`'s single drainer; the
-/// REIFY_DEBUG debug server is still a concurrent writer (owned by #8954),
-/// which the in-lock recording covers too.
+/// REIFY_DEBUG debug server is still a concurrent writer, which the in-lock
+/// recording covers too; routing it through the `EvalQueue` is owned by #8954.
 fn reload_recording_failure(
     engine: &Mutex<EngineSession>,
     path: &str,

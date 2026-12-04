@@ -3114,8 +3114,7 @@ impl EngineSession {
     ///   `Undef`), never to a stale value served as Final, so it fails safe.
     ///
     /// Closing either would need an explicit `ValueCellId` → realization
-    /// association rather than a string join, which is a reify-eval-side change
-    /// out of this task's scope.
+    /// association rather than a string join, which is a reify-eval-side change.
     pub fn sync_demand(&mut self, visible_realizations: &[String]) {
         // Parse ONCE, with `parse_realization_key` as the single definition of a
         // valid key: a key that is malformed for the demand roots must also be
