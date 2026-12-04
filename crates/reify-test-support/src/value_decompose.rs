@@ -141,6 +141,31 @@ fn leaf_node_parts<'a>(
     }
 }
 
+/// The SI magnitude of a resolved [`reify_ir::Value::Scalar`].
+///
+/// `what` is a caller-supplied label naming the cell under test; it is the
+/// only fixture-specific context the panic carries, so each call site keeps
+/// the diagnostic wording its own assertion needs. The `dimension` is
+/// deliberately NOT validated — this projects the magnitude and nothing more.
+/// A caller that needs a dimension check must assert it separately.
+///
+/// `#[track_caller]` keeps the panic's reported location at the test line
+/// rather than inside this file; without it the promotion would be a
+/// diagnostic regression against the inline matches it replaces, which
+/// naturally report at the call site (task #6524).
+///
+/// # Panics
+/// Panics if `value` is not a `Value::Scalar`; the message names both `what`
+/// and the value actually observed. An unresolved `auto` surfaces here as
+/// `Value::Undef`.
+#[track_caller]
+pub fn scalar_si(value: &reify_ir::Value, what: &str) -> f64 {
+    match value {
+        reify_ir::Value::Scalar { si_value, .. } => *si_value,
+        other => panic!("{what}: expected a resolved Value::Scalar, got {other:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use reify_core::dimension::DimensionVector;

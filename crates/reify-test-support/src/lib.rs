@@ -19,7 +19,6 @@ mod eval_helpers;
 pub mod examples_corpus;
 pub mod finite_difference;
 pub mod fixtures;
-pub mod helpers;
 pub mod ignore_hygiene;
 pub mod kernel_assertions;
 pub mod lsp_fixtures;
@@ -81,8 +80,8 @@ pub use diagnostics::*;
 #[cfg(feature = "eval-helpers")]
 pub use eval_helpers::*;
 pub use fixtures::*;
-pub use helpers::*;
 pub use lsp_fixtures::*;
+pub use mesh_fixtures::mesh_aabb;
 pub use mocks::*;
 pub use module_lookup::*;
 pub use orphan_audit::*;

@@ -1,4 +1,4 @@
-//! Box / cube / cylinder mesh fixtures, and the tolerance they share
+//! Box / cube / cylinder mesh fixtures, the tolerance they share, and the `mesh_aabb` measure
 //!
 //! Hoisted from `crates/reify-kernel-gmsh/tests/common/mod.rs` by task #6387,
 //! completing the dedup that #6200 deliberately deferred (that module's own doc
@@ -237,6 +237,31 @@ pub fn tessellated_cylinder_mesh(r: f32, h: f32, n: usize) -> Mesh {
 /// independent closed form rather than against itself.
 pub fn tessellated_cylinder_volume(r: f64, h: f64, n: usize) -> f64 {
     0.5 * (n as f64) * r * r * (2.0 * std::f64::consts::PI / n as f64).sin() * h
+}
+
+/// Compute the axis-aligned bounding box of a tessellated [`reify_ir::Mesh`]
+/// by scanning its flat `[x0,y0,z0,x1,y1,z1,...]` vertex buffer.
+///
+/// Shared replacement for the private `mesh_aabb` copies duplicated across
+/// `reify-eval`'s e2e tests (task 4959; surfaced by task 3963 code review).
+///
+/// Uses `chunks_exact(3)` to walk the buffer, so if `mesh.vertices.len()` is
+/// not a multiple of 3 the trailing partial vertex is silently ignored (see
+/// `test_mesh_aabb_ignores_trailing_partial_vertex`).
+///
+/// # Panics
+/// Panics if `mesh.vertices` is empty.
+pub fn mesh_aabb(mesh: &reify_ir::Mesh) -> ([f32; 3], [f32; 3]) {
+    assert!(!mesh.vertices.is_empty(), "mesh_aabb: vertex buffer is empty");
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for v in mesh.vertices.chunks_exact(3) {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(v[axis]);
+            max[axis] = max[axis].max(v[axis]);
+        }
+    }
+    (min, max)
 }
 
 #[cfg(test)]

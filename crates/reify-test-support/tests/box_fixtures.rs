@@ -23,10 +23,9 @@
 
 use reify_ir::Mesh;
 use reify_test_support::mesh_fixtures::{
-    F32_STORAGE_REL, assert_rel, prismatic_box_mesh, tessellated_cylinder_mesh,
+    F32_STORAGE_REL, assert_rel, mesh_aabb, prismatic_box_mesh, tessellated_cylinder_mesh,
     tessellated_cylinder_volume, unwelded_prismatic_box_mesh,
 };
-use reify_test_support::helpers::mesh_aabb;
 
 /// Enclosed volume of a closed, outward-wound triangle surface, by the
 /// divergence theorem: `sum over triangles of v0 · ((v1 - v0) × (v2 - v0)) / 6`.
