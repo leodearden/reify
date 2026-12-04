@@ -263,7 +263,8 @@ impl ShapeStore {
     }
 
     /// The 0-based positions of `selection` in `parent`'s canonical `kind`
-    /// enumeration, in selection order; `None` selects every sub-shape.
+    /// enumeration, in selection order; `None` selects every sub-shape. A
+    /// selected id that is not resident (released) is `InvalidReference`.
     ///
     /// [`Self::sub_shapes`], the `get_edges`/`get_faces` getters and the
     /// `OcctShape` edge/face maps share one `TopExp::MapShapes` order, so a
@@ -292,6 +293,7 @@ impl ShapeStore {
         selection
             .iter()
             .map(|h| {
+                self.repr_of(*h)?;
                 index_of.get(h).copied().ok_or_else(|| {
                     GeometryError::OperationFailed(format!(
                         "{label}: {} {h:?} does not belong to solid {parent:?}",
