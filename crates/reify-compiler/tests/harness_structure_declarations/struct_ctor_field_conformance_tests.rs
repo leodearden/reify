@@ -2259,6 +2259,23 @@ fn assert_single_arg_type_mismatch_error_in<'a>(
     param_name: &str,
     label: &str,
 ) -> Vec<&'a Diagnostic> {
+    assert_single_ctor_conformance_error_in(
+        module,
+        DiagnosticCode::ArgTypeMismatch,
+        param_name,
+        label,
+    )
+}
+
+/// Code-parameterized core of [`assert_single_arg_type_mismatch_error_in`]:
+/// exactly one ctor-conformance diagnostic, `Error`-severity, carrying `code`
+/// and naming `param_name`.
+fn assert_single_ctor_conformance_error_in<'a>(
+    module: &'a CompiledModule,
+    code: DiagnosticCode,
+    param_name: &str,
+    label: &str,
+) -> Vec<&'a Diagnostic> {
     let diags = ctor_conformance_diags(module);
     assert_eq!(
         diags.len(),
@@ -2273,8 +2290,8 @@ fn assert_single_arg_type_mismatch_error_in<'a>(
     );
     assert_eq!(
         diags[0].code,
-        Some(DiagnosticCode::ArgTypeMismatch),
-        "{label}: expected ArgTypeMismatch, got: {:?}",
+        Some(code),
+        "{label}: expected {code:?}, got: {:?}",
         diags[0].code
     );
     assert!(
@@ -2810,7 +2827,16 @@ const SPELLABLE_BASE_UNITS: [&str; 10] =
 /// Assert `source`'s sole rejection carries the hint AND names the dimension
 /// `type_name` resolves to, using that dimension's own `canonical_name()`.
 fn assert_hint_names_dimension(source: &str, type_name: &str, label: &str) {
-    let message = sole_ctor_conformance_message(source, label);
+    assert_message_hint_names_dimension(
+        &sole_ctor_conformance_message(source, label),
+        type_name,
+        label,
+    );
+}
+
+/// Message-level half of [`assert_hint_names_dimension`], for a probe that has
+/// already compiled its fixture and holds the rejection.
+fn assert_message_hint_names_dimension(message: &str, type_name: &str, label: &str) {
     assert!(
         message.contains(HINT_CLAUSE_PREFIX),
         "{label}: rejection at a dimensioned slot must carry the migration hint \
@@ -2940,6 +2966,99 @@ fn g_migration_hint_example_round_trips_for_every_named_dimension() {
          (`Frequency`, s⁻¹) — either the registry lost every such dimension (then \
          delete the escape hatch) or the derivation stopped declining them (then it is \
          offering a signed-power example the hint does not intend)"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// task 6240: wrong-kind actuator-limit pairing (stdlib trajectory)
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// A limit or shaper of the wrong joint kind is rejected at the ctor call site
+// by two existing mechanisms, neither of which reads a trait: #5627's strict
+// DimensionVector equality at the limit's `max_force` slot, and the nominal
+// StructureRef check at each shaper's concrete `actuator_limits` element type.
+
+const SRC_REVOLUTE_LIMIT_GIVEN_FORCE: &str = r#"module test.revolute_limit_given_force
+structure def Root { let l = RevoluteJointLimit(joint: 0.0, max_force: 2.0N) }
+"#;
+
+const SRC_PRISMATIC_LIMIT_GIVEN_TORQUE: &str = r#"module test.prismatic_limit_given_torque
+structure def Root { let l = JointLimit(joint: 0.0, max_force: 2.0Nm) }
+"#;
+
+const SRC_PRISMATIC_SHAPER_GIVEN_REVOLUTE_LIMITS: &str = r#"module test.prismatic_shaper_given_revolute_limits
+structure def Root {
+    let s = TOTSShaper(modes: [], actuator_limits: [RevoluteJointLimit(joint: 0.0, max_force: 2.0Nm)], velocity_limit: 300mm/s, acceleration_limit: 5000mm/s/s, vibration_tolerance: 0.05)
+}
+"#;
+
+const SRC_REVOLUTE_SHAPER_GIVEN_PRISMATIC_LIMITS: &str = r#"module test.revolute_shaper_given_prismatic_limits
+structure def Root {
+    let s = RevoluteTOTSShaper(modes: [], actuator_limits: [JointLimit(joint: 0.0, max_force: 2.0N)], velocity_limit: 1.0rad/1.0s, acceleration_limit: 1.0rad/1.0s/1.0s, vibration_tolerance: 0.05)
+}
+"#;
+
+const SRC_MATCHED_ACTUATOR_LIMIT_KINDS: &str = r#"module test.matched_actuator_limit_kinds
+structure def Root {
+    let prismatic_limit = JointLimit(joint: 0.0, max_force: 2.0N)
+    let revolute_limit = RevoluteJointLimit(joint: 0.0, max_force: 2.0Nm)
+    let prismatic_shaper = TOTSShaper(modes: [], actuator_limits: [JointLimit(joint: 0.0, max_force: 2.0N)], velocity_limit: 300mm/s, acceleration_limit: 5000mm/s/s, vibration_tolerance: 0.05)
+    let revolute_shaper = RevoluteTOTSShaper(modes: [], actuator_limits: [RevoluteJointLimit(joint: 0.0, max_force: 2.0Nm)], velocity_limit: 1.0rad/1.0s, acceleration_limit: 1.0rad/1.0s/1.0s, vibration_tolerance: 0.05)
+}
+"#;
+
+/// A limit given the other kind's `max_force` dimension: one `ArgTypeMismatch`
+/// naming `max_force`, whose hint names the dimension the slot wanted.
+fn assert_wrong_kind_limit_rejected(source: &str, expected_dimension: &str, label: &str) {
+    let module = compile_source_with_stdlib(source);
+    let diags = assert_single_arg_type_mismatch_error_in(&module, "max_force", label);
+    assert_message_hint_names_dimension(&diags[0].message, expected_dimension, label);
+}
+
+/// A shaper given the other kind's limits: one `TypeNotConformingToStructureRef`
+/// naming `actuator_limits`.
+fn assert_wrong_kind_shaper_limits_rejected(source: &str, label: &str) {
+    assert_single_ctor_conformance_error_in(
+        &compile_source_with_stdlib(source),
+        DiagnosticCode::TypeNotConformingToStructureRef,
+        "actuator_limits",
+        label,
+    );
+}
+
+#[test]
+fn revolute_wrong_kind_actuator_limits_are_rejected() {
+    assert_wrong_kind_limit_rejected(
+        SRC_REVOLUTE_LIMIT_GIVEN_FORCE,
+        "Torque",
+        "RevoluteJointLimit.max_force ← Force",
+    );
+    assert_wrong_kind_shaper_limits_rejected(
+        SRC_REVOLUTE_SHAPER_GIVEN_PRISMATIC_LIMITS,
+        "RevoluteTOTSShaper.actuator_limits ← [JointLimit]",
+    );
+}
+
+#[test]
+fn prismatic_wrong_kind_actuator_limits_are_rejected() {
+    assert_wrong_kind_limit_rejected(
+        SRC_PRISMATIC_LIMIT_GIVEN_TORQUE,
+        "Force",
+        "JointLimit.max_force ← Torque",
+    );
+    assert_wrong_kind_shaper_limits_rejected(
+        SRC_PRISMATIC_SHAPER_GIVEN_REVOLUTE_LIMITS,
+        "TOTSShaper.actuator_limits ← [RevoluteJointLimit]",
+    );
+}
+
+/// Non-vacuity floor for the two tests above: the same four ctors with MATCHED
+/// kinds are clean, so each rejection there is caused by the kind mismatch alone.
+#[test]
+fn matched_kind_actuator_limits_are_accepted() {
+    assert_well_formed_and_no_ctor_conformance_diags(
+        SRC_MATCHED_ACTUATOR_LIMIT_KINDS,
+        "matched actuator-limit kinds",
     );
 }
 
