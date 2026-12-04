@@ -3,11 +3,13 @@
 //!
 //! faer's own `Llt` exposes only the composed solve `A⁻¹ = G⁻ᵀG⁻¹`; a
 //! Cholesky-symmetrized Lanczos needs the two halves on either side of an
-//! operator. These tests pin the two halves by what they must compose to,
-//! never by the factor's internal layout:
+//! operator. These tests pin the solves by what they must compose to, never
+//! by the factor's internal layout:
 //!
-//! - `G⁻¹·A·G⁻ᵀ = I` (the symmetric reduction the Lanczos relies on), and
-//! - `G⁻ᵀ·G⁻¹ = A⁻¹` (agreement with faer's own composed solve),
+//! - `G⁻¹·A·G⁻ᵀ = I` (the symmetric reduction the Lanczos relies on),
+//! - `G⁻ᵀ·G⁻¹ = A⁻¹` (agreement with faer's own composed solve), and
+//! - the composed solve `A⁻¹` is faer's own, bit for bit (under faer's
+//!   `Par::Seq` global, PRD C2),
 //!
 //! each on a fixture that faer factors SIMPLICIALLY and one it factors
 //! SUPERNODALLY. Which arm a fixture takes is asserted through faer's public
@@ -168,6 +170,31 @@ fn assert_halves_compose_to_the_inverse(a: &SparseRowMat<usize, f64>, label: &st
     );
 }
 
+/// (c) `SplitCholesky`'s composed solve is faer's own `A⁻¹·R`, bit for bit.
+fn assert_composed_solve_is_faers_bit_for_bit(a: &SparseRowMat<usize, f64>, label: &str) {
+    let g = SplitCholesky::try_new(a).expect("fixture is SPD");
+    let r = two_column_rhs(a.nrows());
+
+    let mut ours = r.clone();
+    g.solve_in_place(ours.as_mut());
+
+    let llt = a.sp_cholesky(Side::Lower).expect("fixture is SPD");
+    let mut faers = r.clone();
+    SolveCore::<f64>::solve_in_place_with_conj(&llt, Conj::No, faers.as_mut());
+
+    for j in 0..r.ncols() {
+        for i in 0..r.nrows() {
+            assert_eq!(
+                ours[(i, j)].to_bits(),
+                faers[(i, j)].to_bits(),
+                "{label}: (A⁻¹R)[({i}, {j})] = {:.17e} from SplitCholesky, {:.17e} from faer's Llt",
+                ours[(i, j)],
+                faers[(i, j)],
+            );
+        }
+    }
+}
+
 #[test]
 fn simplicial_fixture_takes_the_simplicial_arm() {
     assert!(
@@ -220,6 +247,16 @@ fn supernodal_symmetric_reduction_is_the_identity() {
 #[test]
 fn supernodal_halves_compose_to_the_inverse() {
     assert_halves_compose_to_the_inverse(&supernodal_banded(), "supernodal");
+}
+
+#[test]
+fn simplicial_composed_solve_is_faers_bit_for_bit() {
+    assert_composed_solve_is_faers_bit_for_bit(&tridiagonal(80), "simplicial");
+}
+
+#[test]
+fn supernodal_composed_solve_is_faers_bit_for_bit() {
+    assert_composed_solve_is_faers_bit_for_bit(&supernodal_banded(), "supernodal");
 }
 
 /// (d) An indefinite matrix is a NUMERIC failure — the same discrimination
