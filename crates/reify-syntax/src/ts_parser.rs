@@ -13,7 +13,8 @@ mod fault_diagnosis;
 mod unit_exponent;
 
 use fault_diagnosis::{
-    MAX_DIAGNOSTICS, collect_let_anchors, faults_strictly_inside, last_let_anchor_before,
+    MAX_DIAGNOSTICS, collect_let_anchors, fault_backstop, faults_strictly_inside,
+    first_error_or_missing_descendant, is_faulty, last_let_anchor_before, node_ids,
 };
 
 /// Check a child node for errors before lowering it. If the node has errors, refuse it
@@ -70,7 +71,7 @@ pub fn parse_with_prelude_enums<'a>(
     let root = tree.root_node();
 
     let mut lowering = Lowering::with_prelude_enums(source, prelude_enum_names);
-    lowering.lower_source_file(root);
+    let debris = lowering.lower_source_file(root);
 
     // INV-SF-7 (#7094): report member-list bodies where a member silently
     // absorbed the following line. All logic lives in `member_continuation`;
@@ -80,68 +81,22 @@ pub fn parse_with_prelude_enums<'a>(
         lowering.push_error(message, span);
     }
 
+    let backstop = fault_backstop(root, &debris, &lowering.errors.borrow());
+    lowering.errors.get_mut().extend(backstop);
+    let errors = lowering.errors.into_inner();
+    let safety_half =
+        "INV-SF-7 parse-is-value-faithful (safety half): a CST fault yielded no ParseError";
+    debug_assert!(!root.has_error() || !errors.is_empty(), "{safety_half}");
+
     let content_hash = ContentHash::of_str(source);
 
     ParsedModule {
         path: module_path,
         declarations: lowering.declarations,
-        errors: lowering.errors.into_inner(),
+        errors,
         content_hash,
         pragmas: lowering.module_pragmas,
         declared_module_path: lowering.declared_module_path,
-    }
-}
-
-// ── Tree-walk helpers ────────────────────────────────────────────────────────
-
-/// Walk `node`'s descendants depth-first and return the first node whose
-/// `is_error()` or `is_missing()` is true, pruning subtrees where
-/// `has_error()` is false for O(1) early-out on clean branches.
-///
-/// Uses an iterative `TreeCursor` pre-order walk (goto_first_child /
-/// goto_next_sibling / goto_parent) rather than recursion, so deeply-nested
-/// type-arg trees cannot cause a stack overflow — matching the iterative
-/// tree-walk pattern used elsewhere in this file.
-///
-/// Uses the same `is_error() || is_missing()` predicate as the test-only
-/// `count_errors` helper (`ts_parser::tests`) and the production guards
-/// in struct/connect lowering — keeping the predicate shape canonical.
-///
-/// Returns `None` only when the subtree contains no ERROR or MISSING node.
-/// Under the `has_error()` precondition at its sole call site this cannot
-/// happen, so `None` is a purely defensive fallback.
-fn first_error_or_missing_descendant(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    if node.is_error() || node.is_missing() {
-        return Some(node);
-    }
-    if !node.has_error() {
-        return None; // O(1) prune — no error anywhere in this subtree
-    }
-    // Iterative pre-order DFS: descend into subtrees that contain an error,
-    // skip clean subtrees in O(1), and terminate when we ascend back to `node`.
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return None; // defensive: has_error() true but node has no children
-    }
-    loop {
-        let cur = cursor.node();
-        if cur.is_error() || cur.is_missing() {
-            return Some(cur);
-        }
-        // Descend only into subtrees that contain an error (O(1) per node).
-        if cur.has_error() && cursor.goto_first_child() {
-            continue;
-        }
-        // No error in this subtree (or no children); advance to next sibling,
-        // ascending as needed until we find one or return to the starting node.
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
-            if !cursor.goto_parent() || cursor.node() == node {
-                return None;
-            }
-        }
     }
 }
 
@@ -246,7 +201,9 @@ impl<'a> Lowering<'a> {
 
     /// Push a parse error diagnostic.
     fn push_error(&self, message: String, span: SourceSpan) {
-        self.errors.borrow_mut().push(ParseError { message, span });
+        self.errors
+            .borrow_mut()
+            .push(ParseError::new(message, span));
     }
 
     /// Push a parse error for a faulty subtree, narrowing the span to the first
@@ -304,7 +261,7 @@ impl<'a> Lowering<'a> {
     /// node's first fault (see [`Self::push_fault_error_with_excerpt`] — INV-SF-7, tasks
     /// #5392 and #6156).
     fn refuse_if_faulty(&self, node: tree_sitter::Node, label: &str) -> bool {
-        let faulty = node.is_error() || node.has_error();
+        let faulty = is_faulty(node);
         if faulty {
             self.push_fault_error_with_excerpt(node, &format!("invalid {label}"));
         }
@@ -342,12 +299,20 @@ impl<'a> Lowering<'a> {
     /// wording from [`fault_diagnosis::LetAnchor::in_fn_body`], which is a property of the
     /// anchoring `let` itself.
     ///
+    /// `skipped` names direct children of `node` whose faults are reported elsewhere; neither
+    /// the fault walk nor the `let` walk enters them (see [`Self::diagnose_error_root`]).
+    ///
     /// The CST-walking half of this — innermost-fault selection, the `let` anchor table and
     /// its search, and the [`MAX_DIAGNOSTICS`] budget — lives in [`fault_diagnosis`]; what
     /// stays here is the policy that reads those facts and decides which fault earns which
     /// message, which is the only part that needs `self`.
-    fn diagnose_error_node(&self, node: tree_sitter::Node, context: &str) {
-        let mut faults = faults_strictly_inside(node);
+    fn diagnose_error_node(
+        &self,
+        node: tree_sitter::Node,
+        skipped: &[tree_sitter::Node],
+        context: &str,
+    ) {
+        let mut faults = faults_strictly_inside(node, skipped);
         if faults.is_empty() {
             // An `ERROR` leaf with nothing broken below it is its own single fault.
             faults.push(node);
@@ -356,7 +321,7 @@ impl<'a> Lowering<'a> {
         // Hoisted out of the fault loop: one walk for the whole `ERROR` node, then a binary
         // search per fault. Re-walking the subtree per fault made a badly broken file cost
         // O(faults × nodes) on the LSP's per-keystroke path.
-        let let_anchors = collect_let_anchors(node);
+        let let_anchors = collect_let_anchors(node, skipped);
 
         // Classify every fault before emitting any of it, so the budget can be spent on the
         // reports worth keeping rather than on whichever faults the walk reached first.
@@ -480,7 +445,7 @@ impl<'a> Lowering<'a> {
     /// A well-formed bodyless `function_signature` is not faulty and lowers unchanged to
     /// `body: None`.
     fn lower_function_checked(&self, node: tree_sitter::Node) -> Option<FnDef> {
-        if !(node.is_error() || node.has_error()) {
+        if !is_faulty(node) {
             return self.lower_function(node);
         }
         let before = self.errors.borrow().len();
@@ -601,7 +566,13 @@ impl<'a> Lowering<'a> {
 
     // ── Top-level lowering ──────────────────────────────────
 
-    fn lower_source_file(&mut self, node: tree_sitter::Node) {
+    /// Lower every top-level declaration of `node`, returning its recovery debris: the
+    /// non-extra children of an `ERROR` root that were not dispatched (empty for any other
+    /// root), which `fault_backstop` covers as one unit.
+    fn lower_source_file<'t>(
+        &mut self,
+        node: tree_sitter::Node<'t>,
+    ) -> Vec<tree_sitter::Node<'t>> {
         // First pass: collect enum names for disambiguation of member_access
         // vs EnumAccess in expressions, and the module-namespace bindings this
         // file's imports introduce. This enables order-independent declarations.
@@ -624,6 +595,8 @@ impl<'a> Lowering<'a> {
         // `pending_cfg` and drained into the import's `cfg_predicates` field.
         let mut pending_annotations: Vec<Annotation> = Vec::new();
         let mut pending_cfg: Vec<Pragma> = Vec::new();
+        let root_is_error = node.is_error();
+        let mut debris: Vec<tree_sitter::Node> = Vec::new();
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             match child.kind() {
@@ -806,14 +779,16 @@ impl<'a> Lowering<'a> {
                         let dotted = segments.join(".");
                         let span = self.span(child);
                         // Only treat this as a valid top-of-file declaration if
-                        // no declarations or errors have been accumulated yet.
-                        // When tree-sitter error-recovers by wrapping preceding
-                        // content in an ERROR node, that ERROR arm runs first and
-                        // pushes a parse error, so `errors` is non-empty here —
-                        // in that case we emit an error for the misplaced decl
-                        // and leave `declared_module_path` as `None`.
+                        // nothing precedes it: no declaration, no error and no
+                        // recovery debris. Content that tree-sitter's recovery
+                        // wrapped in an ERROR before this line was either
+                        // diagnosed already, so `errors` is non-empty, or, under
+                        // an ERROR root, collected as `debris` for the diagnosis
+                        // after this loop. Either way we emit an error for the
+                        // misplaced decl and leave `declared_module_path` as `None`.
                         let is_at_top = self.declarations.is_empty()
-                            && self.errors.borrow().is_empty();
+                            && self.errors.borrow().is_empty()
+                            && debris.is_empty();
                         if is_at_top {
                             let module_decl = ModuleDecl {
                                 path: dotted.clone(),
@@ -838,10 +813,54 @@ impl<'a> Lowering<'a> {
                     // leak past a syntax error to the next successfully-parsed declaration.
                     let _ = std::mem::take(&mut pending_annotations);
                     let _ = std::mem::take(&mut pending_cfg);
-                    self.diagnose_error_node(child, "source file");
+                    if root_is_error {
+                        debris.push(child);
+                    } else {
+                        self.diagnose_error_node(child, &[], "source file");
+                    }
+                }
+                _ if root_is_error => {
+                    if !child.is_extra() {
+                        debris.push(child);
+                    }
                 }
                 _ => self.warn_unexpected_child(child, "source file"),
             }
+        }
+        if root_is_error {
+            self.diagnose_error_root(node, &debris);
+        }
+        debris
+    }
+
+    /// Diagnose an `ERROR` root once, after its declarations were dispatched, reading only
+    /// its `debris`: the non-extra children `lower_source_file` did not dispatch.
+    ///
+    /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md),
+    /// docs/prds/v0_6/syntax-lowering-contract.md D2: under an `ERROR` root the unhandled
+    /// top-level children are recovery debris, so reporting each as an unexpected child names
+    /// tokens rather than the break. A dispatched declaration is left out of the walk: its own
+    /// lowering reports its faults (and `fault_backstop` covers any it misses), and its
+    /// well-formed `let`s are not anchors for a break outside it.
+    ///
+    /// When some debris node faults, one walk over the root minus the dispatched declarations
+    /// locates it; one walk, not one per `ERROR` child, because the `let` that absorbed a
+    /// missing `;` can be a sibling of the `ERROR` holding the fault. When no debris faults (an
+    /// unclosed body at end of input), the root's only fault is the root, whose span is the
+    /// whole file from line 1, so the first debris node (the start of the construct left open)
+    /// is the report. With no debris at all there is nothing beyond the dispatched
+    /// declarations to report.
+    fn diagnose_error_root(&self, root: tree_sitter::Node, debris: &[tree_sitter::Node]) {
+        if debris.iter().copied().any(is_faulty) {
+            let debris_ids = node_ids(debris);
+            let mut cursor = root.walk();
+            let dispatched: Vec<_> = root
+                .children(&mut cursor)
+                .filter(|child| !child.is_extra() && !debris_ids.contains(&child.id()))
+                .collect();
+            self.diagnose_error_node(root, &dispatched, "source file");
+        } else if let Some(&open) = debris.first() {
+            self.diagnose_error_node(open, &[], "source file");
         }
     }
 
@@ -1415,7 +1434,7 @@ impl<'a> Lowering<'a> {
     /// base is inserted as a zero-width `identifier` (so `child_by_field_name("base")`
     /// returns `Some(missing)` and the `Some` arm fires instead).  This helper
     /// exists as a defensive guard aligned with the file's no-stack-overflow norm
-    /// (see the iterative `first_error_or_missing_descendant` walk, ts_parser.rs:84-133).
+    /// (see the iterative walk in `fault_diagnosis::first_error_or_missing_descendant`).
     fn qualified_type_recovery_base(&self, node: tree_sitter::Node) -> TypeExpr {
         TypeExpr {
             kind: TypeExprKind::Named {
@@ -2600,7 +2619,7 @@ impl<'a> Lowering<'a> {
                     // INV-SF-7 parse-is-value-faithful (docs/legibility/design-invariants.md),
                     // #7809: the twin of `lower_members`' arm.
                     let _ = std::mem::take(&mut pending_annotations);
-                    self.diagnose_error_node(child, "trait body");
+                    self.diagnose_error_node(child, &[], "trait body");
                 }
                 _ => {
                     // Header tokens, braces and comments: drain pending annotations so they
@@ -2753,7 +2772,7 @@ impl<'a> Lowering<'a> {
                 self.lower_forall_statement(child)
             ),
             "ERROR" => {
-                self.diagnose_error_node(child, "structure body");
+                self.diagnose_error_node(child, &[], "structure body");
                 None
             }
             _ => None,
@@ -2795,7 +2814,7 @@ impl<'a> Lowering<'a> {
                     // swallowing the following member. A member fn collapses into an `ERROR`
                     // here exactly as a top-level one collapses in `lower_source_file`, so it
                     // gets the same let-anchored treatment.
-                    self.diagnose_error_node(child, "structure body");
+                    self.diagnose_error_node(child, &[], "structure body");
                 }
                 _ => {
                     // Drain pending annotations before lowering the member.
@@ -2907,7 +2926,7 @@ impl<'a> Lowering<'a> {
                 "ERROR" => {
                     let _ = std::mem::take(&mut pending_annotations);
                     // Shadowed by `check_and_lower!("guarded block")` in `lower_member`.
-                    self.diagnose_error_node(child, "guarded block");
+                    self.diagnose_error_node(child, &[], "guarded block");
                 }
                 _ => {
                     let annotations = std::mem::take(&mut pending_annotations);

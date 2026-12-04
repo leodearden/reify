@@ -1994,6 +1994,15 @@ pub struct ParseError {
 }
 
 impl ParseError {
+    /// The constructor every `ParseError` the parser emits is built through, so that a change
+    /// to what a parse error carries has one construction site to follow.
+    pub fn new(message: impl Into<String>, span: SourceSpan) -> Self {
+        Self {
+            message: message.into(),
+            span,
+        }
+    }
+
     /// Render as `line:col: message`, both 1-based, using the source text the span indexes.
     ///
     /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), task #5392:

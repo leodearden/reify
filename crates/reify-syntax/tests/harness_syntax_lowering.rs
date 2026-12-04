@@ -77,6 +77,8 @@ mod binder_body_precedence_lowering_tests;
 mod enum_named_field_lowering_tests;
 #[path = "harness_syntax_lowering/enum_type_param_lowering_tests.rs"]
 mod enum_type_param_lowering_tests;
+#[path = "harness_syntax_lowering/fault_backstop_lowering_tests.rs"]
+mod fault_backstop_lowering_tests;
 #[path = "harness_syntax_lowering/imaginary_literal_lowering_tests.rs"]
 mod imaginary_literal_lowering_tests;
 #[path = "harness_syntax_lowering/joint_with_lowering_tests.rs"]

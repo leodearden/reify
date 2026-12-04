@@ -5,7 +5,8 @@
 //! which omits every path verify's scope classifier marks inert) must have a
 //! clean Rust tree-sitter CST and an empty `reify_syntax::parse(..).errors`.
 //! Two kinds of file are excepted. A file declared in [`MUST_ERROR_RI_FIXTURES`]
-//! must keep its declared fault, wherever it lives. An undeclared member of
+//! must keep its declared fault, wherever it lives, and a declared `CstFault`
+//! entry must also report a parse error. An undeclared member of
 //! [`UNSWEPT_RI_TREES`] is skipped unread. No entry may be a path the scope
 //! classifier marks inert. When this guard reds, fix the file in the same diff,
 //! or declare it in [`MUST_ERROR_RI_FIXTURES`] with a reason.
@@ -298,6 +299,7 @@ enum Violation {
     UndeclaredCstFault(CstFaultSite),
     UndeclaredErrors { count: usize, first: String },
     DeclaredCstFaultGone,
+    DeclaredCstFaultSilent(CstFaultSite),
     DeclaredErrorsOnlyHasCstFault(CstFaultSite),
     DeclaredErrorsGone,
     Unreadable(String),
@@ -321,6 +323,11 @@ impl fmt::Display for Violation {
                 "declared CstFault, but the Rust CST is clean; remove its \
                  MUST_ERROR_RI_FIXTURES entry (or reclassify it ErrorsOnly if the lowering \
                  still reports)",
+            ),
+            Self::DeclaredCstFaultSilent(site) => write!(
+                f,
+                "declared CstFault, but the lowering reports no parse error for its CST fault \
+                 ({site}); INV-SF-7's safety half requires every CST fault to yield a ParseError"
             ),
             Self::DeclaredErrorsOnlyHasCstFault(site) => write!(
                 f,
@@ -358,7 +365,10 @@ fn violation(expected: Expectation, observed: &Observed) -> Option<Violation> {
         (Expectation::MustError(MustErrorKind::CstFault), None, _) => {
             Some(Violation::DeclaredCstFaultGone)
         }
-        (Expectation::MustError(MustErrorKind::CstFault), Some(_), _) => None,
+        (Expectation::MustError(MustErrorKind::CstFault), Some(site), None) => {
+            Some(Violation::DeclaredCstFaultSilent(site.clone()))
+        }
+        (Expectation::MustError(MustErrorKind::CstFault), Some(_), Some(_)) => None,
         (Expectation::MustError(MustErrorKind::ErrorsOnly), Some(site), _) => {
             Some(Violation::DeclaredErrorsOnlyHasCstFault(site.clone()))
         }
@@ -550,6 +560,23 @@ fn declared_cst_fault_holds_only_while_the_cst_is_faulty() {
         Some(Violation::DeclaredCstFaultGone),
         "a clean CST breaks a CstFault declaration even while the lowering reports"
     );
+}
+
+/// Built directly: `parse` can no longer produce a faulty CST with no errors.
+#[test]
+fn declared_cst_fault_needs_a_parse_error_too() {
+    let declared = Expectation::MustError(MustErrorKind::CstFault);
+    let silent = Observed {
+        cst_fault: Some(faulty_site()),
+        errors: vec![],
+    };
+    assert_eq!(
+        violation(declared, &silent),
+        Some(Violation::DeclaredCstFaultSilent(faulty_site()))
+    );
+    assert_eq!(violation(declared, &observe(FAULTY)), None);
+    let message = Violation::DeclaredCstFaultSilent(faulty_site()).to_string();
+    assert!(message.contains("INV-SF-7"), "{message}");
 }
 
 #[test]
