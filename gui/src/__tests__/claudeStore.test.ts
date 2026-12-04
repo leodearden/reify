@@ -8,12 +8,20 @@ describe('claudeStore', () => {
     onSend?: ReturnType<typeof vi.fn>;
     onAbort?: ReturnType<typeof vi.fn>;
     onPermissionDecision?: ReturnType<typeof vi.fn>;
+    onClearSession?: ReturnType<typeof vi.fn>;
   }) {
     const onSend = overrides?.onSend ?? vi.fn();
     const onAbort = overrides?.onAbort ?? vi.fn();
     const onPermissionDecision = overrides?.onPermissionDecision ?? vi.fn();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return { ...createClaudeStore({ onSend, onAbort, onPermissionDecision } as any), onSend, onAbort, onPermissionDecision };
+    const onClearSession = overrides?.onClearSession ?? vi.fn();
+    return {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ...createClaudeStore({ onSend, onAbort, onPermissionDecision, onClearSession } as any),
+      onSend,
+      onAbort,
+      onPermissionDecision,
+      onClearSession,
+    };
   }
 
   // ─── rAF mock helpers ──────────────────────────────────────────────────────
@@ -306,6 +314,19 @@ describe('claudeStore', () => {
       expect(state.messages.length).toBeGreaterThan(0);
       clearSession();
       expect(state.messages).toEqual([]);
+    });
+
+    it('calls onClearSession once, with no arguments, after the local reset', () => {
+      let messagesWhenCalled: number | undefined;
+      const onClearSession = vi.fn(() => {
+        messagesWhenCalled = store.state.messages.length;
+      });
+      const store = makeStore({ onClearSession });
+      store.sendMessage('hello', {});
+      store.clearSession();
+      expect(onClearSession).toHaveBeenCalledTimes(1);
+      expect(onClearSession).toHaveBeenCalledWith();
+      expect(messagesWhenCalled).toBe(0);
     });
   });
 

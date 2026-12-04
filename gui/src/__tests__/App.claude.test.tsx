@@ -108,6 +108,64 @@ describe('App Claude error handling', () => {
   });
 });
 
+describe('App new conversation', () => {
+  let consoleSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+  afterEach(() => {
+    consoleSpy?.mockRestore();
+    consoleSpy = undefined;
+  });
+
+  /** Render App, send one chat turn and complete it, so the New conversation button is enabled. */
+  async function renderWithCompletedTurn(): Promise<HTMLButtonElement> {
+    let claudeHandler: ((msg: any) => void) | undefined;
+    vi.mocked(bridge.subscribeToClaudeEvents).mockImplementation(async (handler) => {
+      claudeHandler = handler;
+      return () => {};
+    });
+
+    render(() => <App />);
+    await waitFor(() => expect(screen.getByTestId('app-layout')).toBeTruthy());
+    await waitFor(() => expect(claudeHandler).toBeDefined());
+
+    fireEvent.input(screen.getByTestId('chat-input'), { target: { value: 'hi' } });
+    fireEvent.click(screen.getByTestId('send-button'));
+    await waitFor(() => expect(bridge.claudeSendMessage).toHaveBeenCalledTimes(1));
+    const id = vi.mocked(bridge.claudeSendMessage).mock.calls[0][0];
+    claudeHandler!({ type: 'done', id });
+
+    const button = screen.getByTestId('new-conversation-button') as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    return button;
+  }
+
+  it('clears the transcript and asks the sidecar for a fresh session', async () => {
+    const button = await renderWithCompletedTurn();
+
+    fireEvent.click(button);
+
+    expect(bridge.claudeClearSession).toHaveBeenCalledTimes(1);
+    expect(within(screen.getByTestId('chat-panel')).queryAllByTestId('user-message')).toHaveLength(0);
+  });
+
+  it('shows an error toast when claudeClearSession is refused', async () => {
+    const refusal = new Error('sidecar not ready (still starting)');
+    vi.mocked(bridge.claudeClearSession).mockRejectedValue(refusal);
+    consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const button = await renderWithCompletedTurn();
+
+    fireEvent.click(button);
+
+    await waitFor(() => {
+      const toast = screen
+        .getAllByTestId('toast')
+        .find((t) => t.textContent?.includes('New conversation failed: sidecar not ready (still starting)'));
+      expect(toast).toBeTruthy();
+      expect(toast!.dataset.type).toBe('error');
+    });
+  });
+});
+
 // The turn id a backend puts on the sidecar line: the one it was handed, else one it minted itself.
 function backendTurnId(args: unknown): string {
   const handed = (args as { id?: unknown } | undefined)?.id;
