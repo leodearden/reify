@@ -88,7 +88,8 @@ pub enum Unbuilt {
     /// A read through a binder (#10652).
     ReadThroughBinder,
     /// A step that opens a cell's value as an instance, or a member read on
-    /// a structure value that is not itself a read (#10652).
+    /// a structure value that the second output's walk did not type
+    /// (#10652).
     OpeningAValue,
     /// The unknown an `auto` argument stands for (#10655, #10656).
     ArgumentUnknown,

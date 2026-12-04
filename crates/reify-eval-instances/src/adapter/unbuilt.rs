@@ -80,20 +80,32 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
     }
 }
 
-/// A member read on a structure value that is not itself a read: the
-/// compiler lowers `<receiver>.<member>` on a structure-typed receiver to an
-/// index by the member's name. Opening a value in mid-expression is κ₃'s
-/// (#10652); a read whose index is computed from data is #10886's. A
-/// binder's member read stays built: its receiver is a read.
+/// The type the existing compile gives an element of a structural query and
+/// a purpose's generic subject: a copy of reify-compiler's
+/// `WILDCARD_STRUCTURE_KIND`, recorded in PRD section 16.
+const WILDCARD_STRUCTURE: &str = "Structure";
+
+/// A member read on a structure value that the second output's walk did not
+/// type: the compiler lowers `<receiver>.<member>` on a structure-typed
+/// receiver to an index by the member's name. Only a parameter read through
+/// a read of a concrete structure type stays built, since the walk routes
+/// every other member of such a receiver to a reference. A receiver that is
+/// not a read, or a read typed as the wildcard structure (an element of
+/// `self.children` and its kin) or as a trait object, is opening a value
+/// (#10652); an index computed from data is #10886's.
 fn opens_a_structure_value(node: &CompiledExpr) -> bool {
     let CompiledExprKind::IndexAccess { object, index } = &node.kind else {
         return false;
     };
-    matches!(
-        object.result_type,
-        Type::StructureRef(_) | Type::TraitObject(_)
-    ) && matches!(index.kind, CompiledExprKind::Literal(Value::String(_)))
-        && !matches!(object.kind, CompiledExprKind::ValueRef(_))
+    if !matches!(index.kind, CompiledExprKind::Literal(Value::String(_))) {
+        return false;
+    }
+    let read = matches!(object.kind, CompiledExprKind::ValueRef(_));
+    match &object.result_type {
+        Type::StructureRef(name) => !read || name == WILDCARD_STRUCTURE,
+        Type::TraitObject(_) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
