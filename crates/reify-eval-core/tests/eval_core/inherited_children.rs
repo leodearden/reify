@@ -537,23 +537,19 @@ fn a_child_whose_declarer_its_reader_left_answers_as_a_fresh_core_does() {
     core.end(second);
 }
 
-/// R's members: p1 = 5, p2 = 7, and maker, whose binding b names R's
-/// member `b`.
-fn maker_members(b: &str) -> Members {
+/// R's members: p1 = 5, p2 = 7, and maker, whose binding b is `b`.
+fn maker_members(b: Binding) -> Members {
     toy::members([
         ("p1", toy::cell(&["five"])),
         ("p2", toy::cell(&["seven"])),
-        (
-            "maker",
-            Declaration::new(Maker::ID).bind("b", toy::sibling(&[b])),
-        ),
+        ("maker", Declaration::new(Maker::ID).bind("b", b)),
     ])
 }
 
 /// Root scope R with `maker_members(b)`; the scope maker's run declares
 /// has the member m, a cell over the scope's binding b, which the scope
 /// passes along from maker's own.
-fn passed_through_a_made_scope(b: &str) -> Vec<(InputKey, Input)> {
+fn passed_through_a_made_scope(b: Binding) -> Vec<(InputKey, Input)> {
     let m = toy::cell_over([Binding::Passed(Ref::binding("b"))]);
     let mut inputs = vec![
         toy::named("five", 5_i64),
@@ -574,20 +570,48 @@ fn repointing_a_binding_passed_through_a_declared_child_reaches_its_member() {
     let m = toy::below("R", &["maker"])
         .child(made_step())
         .child(Step::named("m"));
-    let s1 = core.snapshot(passed_through_a_made_scope("p1"));
+    let s1 = core.snapshot(passed_through_a_made_scope(toy::sibling(&["p1"])));
     let (first, answer) = live_i64(&mut core, &s1, &m);
     assert_eq!(answer, value(5), "m reads R/p1");
 
-    let [members, _] = toy::root_scope("R", maker_members("p2"));
+    let [members, _] = toy::root_scope("R", maker_members(toy::sibling(&["p2"])));
     let s2 = edited(&s1, [members]);
     let (second, answer) = live_i64(&mut core, &s2, &m);
     assert_eq!(answer, value(7), "m reads R/p2 now");
     let fresh = fresh_i64(
         builder(),
-        passed_through_a_made_scope("p2"),
+        passed_through_a_made_scope(toy::sibling(&["p2"])),
         std::slice::from_ref(&m),
     );
     assert_eq!(fresh, [7], "a fresh core's answer");
+    core.end(first);
+    core.end(second);
+}
+
+/// Maker kept and inherited, with m: maker's binding b names an input,
+/// which m reads through its passed binding. Re-pointing b answers maker
+/// again with the same content and record of children and another
+/// declaration, which m reads only through that binding, a back read that
+/// keeps nothing, and nothing else m reads changes: the walk must make m
+/// dirty for the declaration.
+#[test]
+fn a_kept_declarer_s_changed_declaration_reaches_the_member_its_child_passes_it_to() {
+    let mut core = builder().build();
+    let maker = toy::below("R", &["maker"]);
+    let m = maker.child(made_step()).child(Step::named("m"));
+    let demand = [maker.clone(), m.clone()];
+    let s1 = core.snapshot(passed_through_a_made_scope(toy::input("five")));
+    let (first, events) = toy::evaluate_to_idle(&mut core, &s1, &[&maker, &m]);
+    assert_eq!(told_i64(&events, &first, &demand), [1, 5], "m reads five");
+
+    let [members, _] = toy::root_scope("R", maker_members(toy::input("seven")));
+    let s2 = edited(&s1, [members]);
+    let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &[&maker, &m]);
+    let told = told_i64(&events, &second, &demand);
+    assert_eq!(told, [1, 7], "m reads seven now");
+    let s2_inputs = passed_through_a_made_scope(toy::input("seven"));
+    let fresh = fresh_i64(builder(), s2_inputs, &demand);
+    assert_eq!(told, fresh, "a fresh core's answers");
     core.end(first);
     core.end(second);
 }
@@ -783,20 +807,23 @@ fn fan_inputs(count: usize) -> Vec<(InputKey, Input)> {
 }
 
 /// The work for S2 when a fan of `count` children, kept, is edited by
-/// `changed`; its answer in S2 is a fresh core's.
-fn work_after_a_fan_edit(count: usize, changed: &[(InputKey, Input)]) -> Work {
+/// `changed`, with the fan demanded and, beside it, its children
+/// `children`; its answers in S2 are a fresh core's.
+fn work_after_a_fan_edit(count: usize, children: &[u64], changed: &[(InputKey, Input)]) -> Work {
     let mut core = builder().build();
     let fan = toy::below("R", &["fan"]);
-    let fans = std::slice::from_ref(&fan);
+    let mut demand = vec![fan.clone()];
+    demand.extend(children.iter().map(|i| fan.child(fan_step(*i))));
+    let demanded: Vec<&Path> = demand.iter().collect();
     let inputs = fan_inputs(count);
     let s1 = core.snapshot(inputs.clone());
-    let (first, _) = toy::evaluate_to_idle(&mut core, &s1, &[&fan]);
+    let (first, _) = toy::evaluate_to_idle(&mut core, &s1, &demanded);
     let before = Work::of(&core);
     let s2 = edited(&s1, changed.iter().cloned());
-    let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &[&fan]);
+    let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &demanded);
     let work = Work::of(&core).since(before);
-    let fresh = fresh_i64(builder(), with_changed(&inputs, changed), fans);
-    assert_eq!(told_i64(&events, &second, fans), fresh, "N = {count}");
+    let fresh = fresh_i64(builder(), with_changed(&inputs, changed), &demand);
+    assert_eq!(told_i64(&events, &second, &demand), fresh, "N = {count}");
     core.end(first);
     core.end(second);
     work
@@ -835,7 +862,7 @@ fn an_edit_inside_a_call_with_n_children_costs_work_independent_of_n() {
     ];
     for (what, change, parts) in edits {
         let changed = [change];
-        let works = FAN_SIZES.map(|count| work_after_a_fan_edit(count, &changed));
+        let works = FAN_SIZES.map(|count| work_after_a_fan_edit(count, &[], &changed));
         for (part, of) in parts {
             let at_each = works.map(|work| of(&work));
             assert!(
@@ -844,4 +871,27 @@ fn an_edit_inside_a_call_with_n_children_costs_work_independent_of_n() {
             );
         }
     }
+}
+
+/// Contract 7.1 (O2): a fan of two children kept with its first child,
+/// both demanded, and an edit inside that child that leaves its answer
+/// alike. The walk re-checks the child for its demand, and the child
+/// awaits its declarer for its own declaration; the declarer's re-check,
+/// reaching its read of the child with every read before it as it was,
+/// declares the child again as recorded. So the edit costs the
+/// resolutions, body runs and store lookups it costs with the fan alone
+/// demanded, where the walk re-checks the child on the fan's behalf: the
+/// child alone is resolved, looked up and run, and the fan is confirmed
+/// without being looked up. Only the fan's own re-check touches more.
+#[test]
+fn a_declarer_re_checked_for_its_demanded_child_declares_that_child_again() {
+    let changed = [toy::named("x0", 31_i64)];
+    let fan_alone = work_after_a_fan_edit(2, &[], &changed);
+    let with_child = work_after_a_fan_edit(2, &[0], &changed);
+    let costs = |work: &Work| (work.resolved, work.runs, work.lookups);
+    assert_eq!(
+        costs(&with_child),
+        costs(&fan_alone),
+        "resolutions, body runs and store lookups: {with_child:?} against {fan_alone:?}"
+    );
 }
