@@ -568,8 +568,6 @@ trait Shaper { }
 // Explicitly NOT constrained:
 // `joint : Real` — placeholder for an entity-handle type; no meaningful scalar
 // predicate on a handle.
-//
-// Refines no trait.
 structure def JointLimit {
     param joint : Real
     param max_force : Scalar<Force>
