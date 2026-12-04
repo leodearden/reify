@@ -14,6 +14,8 @@ pub mod ctor_conformance_debt;
 pub mod declaration_diagnostics;
 pub mod design_files;
 mod diagnostics;
+#[cfg(feature = "eval-helpers")]
+mod eval_helpers;
 pub mod examples_corpus;
 pub mod finite_difference;
 pub mod fixtures;
