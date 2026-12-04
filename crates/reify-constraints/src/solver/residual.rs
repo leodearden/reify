@@ -1,16 +1,21 @@
-//! Constraint residuals and violations at a value map: the acceptance verdict
+//! Constraint verdicts and violations at a value map: the acceptance verdict
 //! and the penalty cost's violation sum.
 
 use reify_core::ConstraintNodeId;
+use reify_expr::EvalContext;
+use reify_expr::kleene::{KBool, KleeneOp};
 use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, Value, ValueMap};
 
-use crate::inequality::for_each_inequality_leaf;
+use crate::inequality::{for_each_inequality_leaf, for_each_leaf_conjunct};
 use crate::trial::ctx_with;
 
-/// Absolute acceptance slack for INEQUALITY rows, and the bound under which
-/// the early exit treats a seed as already converged. EQUALITY rows are
-/// accepted by the `==` verdict itself (`reify_expr::eval_eq`, i.e.
-/// `reify_core::scalar_tolerance`; task #6653), see [`RowResidual`].
+/// The convergence bound on SATISFIED residuals: the early exit treats a seed
+/// as already converged only when every leaf is satisfied with a residual at
+/// most this (see [`LeafVerdict::Satisfied`]). Also the order-row relaxation
+/// of the pre-solve refutation (`Walk::refute_by_contraction` in derive.rs).
+/// It is no acceptance slack: an order row is accepted exactly, as the
+/// checker compares, and an equality row by the toleranced `==` verdict
+/// (`reify_expr::eval_eq`, i.e. `reify_core::scalar_tolerance`; task #6653).
 pub(super) const FEASIBILITY_THRESHOLD: f64 = 1e-12;
 
 // `NM_SD_TOLERANCE` guarantees only that a converged residual reaches
@@ -21,126 +26,183 @@ const _: () = assert!(
     "every dimension's equality floor must admit the solver's reachable residual"
 );
 
-/// The residual of a constraint row at a candidate point, and of the part of
-/// it the solver REJECTS there. Rejection is never inferred from `magnitude`:
-/// equality rows are judged by the `==` verdict (`reify_expr::eval_eq`),
-/// inequality rows against [`FEASIBILITY_THRESHOLD`].
+/// One leaf conjunct's verdict at a candidate point, by the language's own
+/// comparison semantics: a leaf is Satisfied exactly when the checker
+/// evaluates it true.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum LeafVerdict {
+    /// The leaf holds. `residual` is `|l − r|` for an `==` leaf, which holds
+    /// within the toleranced `==` verdict, and 0 for every other leaf: what
+    /// convergence is judged on, never acceptance.
+    Satisfied { residual: f64 },
+    /// The leaf fails, missing by `magnitude`: `|l − r|` for a numeric order
+    /// or `==` leaf, and 1.0 where there is no distance (`!=`, non-numeric
+    /// operands, a false boolean row).
+    Violated { magnitude: f64 },
+    /// The leaf has no verdict: a NaN or Undef operand, or operands the
+    /// comparison cannot judge. Never accepted.
+    Undecidable,
+}
+
+impl LeafVerdict {
+    fn of_truth(value: Value) -> Self {
+        match value {
+            Value::Bool(true) => Self::Satisfied { residual: 0.0 },
+            Value::Bool(false) => Self::Violated { magnitude: 1.0 },
+            _ => Self::Undecidable,
+        }
+    }
+
+    fn truth(self) -> KBool {
+        match self {
+            Self::Satisfied { .. } => KBool::True,
+            Self::Violated { .. } => KBool::False,
+            Self::Undecidable => KBool::Undef,
+        }
+    }
+
+    fn number(self) -> Option<f64> {
+        match self {
+            Self::Satisfied { residual } => Some(residual),
+            Self::Violated { magnitude } => Some(magnitude),
+            Self::Undecidable => None,
+        }
+    }
+
+    /// `self op other` for an `And` or `Or` nested inside one leaf. The truth
+    /// is the evaluator's own Kleene table; the number folds the sides that
+    /// decide it: the closer of an `Or`'s sides, the worse of an `And`'s.
+    fn connect(self, op: KleeneOp, other: Self) -> Self {
+        let truth = op.apply(self.truth(), other.truth());
+        let pick = if op == KleeneOp::Or {
+            f64::min
+        } else {
+            f64::max
+        };
+        let deciding = [self, other]
+            .into_iter()
+            .filter(|side| side.truth() == truth)
+            .filter_map(Self::number)
+            .reduce(pick);
+        match (truth, deciding) {
+            (KBool::True, Some(residual)) => Self::Satisfied { residual },
+            (KBool::False, Some(magnitude)) => Self::Violated { magnitude },
+            _ => Self::Undecidable,
+        }
+    }
+}
+
+/// The verdict on the comparison `lv op rv`: THE comparison table, the
+/// checker's own (`reify_expr::eval_comparison`). A NaN operand has no
+/// verdict, and neither has a non-comparison `op`.
+pub(super) fn comparison_verdict(op: BinOp, lv: &Value, rv: &Value) -> LeafVerdict {
+    let numeric = lv.as_f64().zip(rv.as_f64());
+    if numeric.is_some_and(|(l, r)| l.is_nan() || r.is_nan()) {
+        return LeafVerdict::Undecidable;
+    }
+    let distance = numeric
+        .filter(|_| op != BinOp::Ne)
+        .map(|(l, r)| if l == r { 0.0 } else { (l - r).abs() });
+    match reify_expr::eval_comparison(op, lv, rv) {
+        Some(Value::Bool(true)) => LeafVerdict::Satisfied {
+            residual: distance.filter(|_| op == BinOp::Eq).unwrap_or(0.0),
+        },
+        Some(Value::Bool(false)) => LeafVerdict::Violated {
+            magnitude: distance.unwrap_or(1.0),
+        },
+        _ => LeafVerdict::Undecidable,
+    }
+}
+
+/// The verdict on one leaf conjunct: a comparison by [`comparison_verdict`],
+/// an `And` or `Or` nested inside it by Kleene folding, anything else by its
+/// evaluated truth.
+fn leaf_verdict(expr: &CompiledExpr, ctx: &EvalContext) -> LeafVerdict {
+    let CompiledExprKind::BinOp { op, left, right } = &expr.kind else {
+        return LeafVerdict::of_truth(reify_expr::eval_expr(expr, ctx));
+    };
+    match KleeneOp::try_from(*op) {
+        Ok(connective @ (KleeneOp::And | KleeneOp::Or)) => {
+            leaf_verdict(left, ctx).connect(connective, leaf_verdict(right, ctx))
+        }
+        Ok(KleeneOp::Implies) => LeafVerdict::of_truth(reify_expr::eval_expr(expr, ctx)),
+        Err(op) => comparison_verdict(
+            op,
+            &reify_expr::eval_expr(left, ctx),
+            &reify_expr::eval_expr(right, ctx),
+        ),
+    }
+}
+
+/// One verdict per top-level leaf conjunct of `constraints`, in order: the
+/// solver's acceptance predicate.
+pub(super) fn leaf_verdicts(
+    constraints: &[(ConstraintNodeId, CompiledExpr)],
+    values: &ValueMap,
+    functions: &[CompiledFunction],
+    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
+) -> Vec<LeafVerdict> {
+    let ctx = ctx_with(values, functions, dispatch);
+    let mut verdicts = Vec::new();
+    for (_, expr) in constraints {
+        for_each_leaf_conjunct(expr, &mut |leaf| verdicts.push(leaf_verdict(leaf, &ctx)));
+    }
+    verdicts
+}
+
+/// A set of leaf verdicts read for acceptance and convergence.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct RowResidual {
-    /// Over every row, accepted ones included: what convergence is judged on.
-    magnitude: f64,
-    /// The worst residual among the rejected rows, `None` when every row is
-    /// accepted: what an Infeasible report quotes. A NaN here is kept, never
-    /// folded away, so a rejected row cannot report as a zero residual.
+    /// The worst residual among the satisfied leaves: what convergence is
+    /// judged on.
+    satisfied: f64,
+    /// The worst miss among the rejected leaves, `None` when every leaf is
+    /// satisfied: what an Infeasible report quotes. NaN when any leaf is
+    /// Undecidable: a NaN is kept, never folded away, so a rejected row
+    /// cannot report as a zero residual.
     pub(super) rejected: Option<f64>,
 }
 
 impl RowResidual {
-    fn accepted(magnitude: f64) -> Self {
+    fn of(verdicts: &[LeafVerdict]) -> Self {
+        let satisfied = verdicts
+            .iter()
+            .filter_map(|verdict| match verdict {
+                LeafVerdict::Satisfied { residual } => Some(*residual),
+                _ => None,
+            })
+            .fold(0.0, f64::max);
+        let worst_miss = verdicts
+            .iter()
+            .filter_map(|verdict| match verdict {
+                LeafVerdict::Violated { magnitude } => Some(*magnitude),
+                _ => None,
+            })
+            .reduce(f64::max);
+        let undecidable = verdicts.contains(&LeafVerdict::Undecidable);
         Self {
-            magnitude,
-            rejected: None,
+            satisfied,
+            rejected: if undecidable {
+                Some(f64::NAN)
+            } else {
+                worst_miss
+            },
         }
-    }
-
-    fn rejected(magnitude: f64) -> Self {
-        Self {
-            magnitude,
-            rejected: Some(magnitude),
-        }
-    }
-
-    fn judged(magnitude: f64, accepted: bool) -> Self {
-        if accepted {
-            Self::accepted(magnitude)
-        } else {
-            Self::rejected(magnitude)
-        }
-    }
-
-    /// A NaN magnitude (from a NaN operand) is not a violation, exactly as the
-    /// pre-#6653 `f64::max` fold treated it: inequality acceptance is unchanged.
-    fn inequality(magnitude: f64) -> Self {
-        Self::judged(
-            magnitude,
-            magnitude.is_nan() || magnitude <= FEASIBILITY_THRESHOLD,
-        )
     }
 
     pub(super) fn is_accepted(&self) -> bool {
         self.rejected.is_none()
     }
 
-    /// Accepted, with every row as tight as the inequality slack.
+    /// Accepted, with every satisfied residual within [`FEASIBILITY_THRESHOLD`].
     pub(super) fn is_converged(&self) -> bool {
-        self.is_accepted() && self.magnitude <= FEASIBILITY_THRESHOLD
-    }
-
-    /// Both rows must hold (`And`, and every constraint of a set).
-    fn all(self, other: Self) -> Self {
-        let rejected = match (self.rejected, other.rejected) {
-            (Some(a), Some(b)) if a.is_nan() || b.is_nan() => Some(f64::NAN),
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (one, other) => one.or(other),
-        };
-        Self {
-            magnitude: self.magnitude.max(other.magnitude),
-            rejected,
-        }
-    }
-
-    /// Either row suffices (`Or`).
-    fn any(self, other: Self) -> Self {
-        let rejected = match (self.rejected, other.rejected) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            _ => None,
-        };
-        Self {
-            magnitude: self.magnitude.min(other.magnitude),
-            rejected,
-        }
-    }
-}
-
-/// Compute the absolute (L1) residual for a single comparison expression.
-///
-/// The magnitude is the absolute distance by which the comparison misses, or
-/// 0.0 for a satisfied inequality. No squaring, no epsilon offset. Used for
-/// accurate feasibility checking (not for optimization cost).
-fn comparison_residual(
-    op: BinOp,
-    left: &CompiledExpr,
-    right: &CompiledExpr,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> RowResidual {
-    let ctx = ctx_with(values, functions, dispatch);
-    let lv = reify_expr::eval_expr(left, &ctx);
-    let rv = reify_expr::eval_expr(right, &ctx);
-    let (Some(l), Some(r)) = (lv.as_f64(), rv.as_f64()) else {
-        return RowResidual::rejected(1.0);
-    };
-    if let Some(holds) = order_holds(op, l, r) {
-        return RowResidual::inequality(if holds { 0.0 } else { (l - r).abs() });
-    }
-
-    match op {
-        BinOp::Eq => RowResidual::judged(
-            (l - r).abs(),
-            reify_expr::eval_eq(&lv, &rv) == Value::Bool(true),
-        ),
-        BinOp::Ne if reify_expr::eval_eq(&lv, &rv) == Value::Bool(false) => {
-            RowResidual::accepted(0.0)
-        }
-        _ => RowResidual::rejected(1.0),
+        self.is_accepted() && self.satisfied <= FEASIBILITY_THRESHOLD
     }
 }
 
 /// `l OP r` as f64 compares it, for an order comparison (`>`, `>=`, `<`,
-/// `<=`); `None` for any other op. The one verdict that both a residual row
-/// ([`comparison_residual`]) and a derived bound's check (`LeafProbe`)
-/// apply, before any acceptance threshold. A NaN operand never holds.
+/// `<=`); `None` for any other op: a derived bound's check (`LeafProbe`). A
+/// NaN operand never holds.
 pub(super) fn order_holds(op: BinOp, l: f64, r: f64) -> Option<bool> {
     match op {
         BinOp::Gt => Some(l > r),
@@ -217,48 +279,6 @@ fn comparison_violation(
     }
 }
 
-/// Compute the absolute (L1) residual for a single constraint expression.
-///
-/// Same decomposition structure as `constraint_violation` but returns
-/// absolute residual values. An And composite needs both sub-rows
-/// ([`RowResidual::all`]); an Or composite needs one ([`RowResidual::any`]).
-fn constraint_residual(
-    expr: &CompiledExpr,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> RowResidual {
-    match &expr.kind {
-        CompiledExprKind::BinOp { op, left, right } => match op {
-            BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ne => {
-                comparison_residual(*op, left, right, values, functions, dispatch)
-            }
-            BinOp::And => constraint_residual(left, values, functions, dispatch)
-                .all(constraint_residual(right, values, functions, dispatch)),
-            BinOp::Or => constraint_residual(left, values, functions, dispatch)
-                .any(constraint_residual(right, values, functions, dispatch)),
-            _ => boolean_row_residual(expr, values, functions, dispatch),
-        },
-        _ => boolean_row_residual(expr, values, functions, dispatch),
-    }
-}
-
-/// Residual of a row the solver cannot decompose into a comparison: its
-/// evaluated truth value, with an undefined row weighted heaviest.
-fn boolean_row_residual(
-    expr: &CompiledExpr,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> RowResidual {
-    match reify_expr::eval_expr(expr, &ctx_with(values, functions, dispatch)) {
-        Value::Bool(true) => RowResidual::accepted(0.0),
-        Value::Bool(false) => RowResidual::rejected(1.0),
-        Value::Undef => RowResidual::rejected(10.0),
-        _ => RowResidual::rejected(1.0),
-    }
-}
-
 /// Compute the violation for a single constraint expression.
 ///
 /// Tries to decompose comparison expressions for continuous violation.
@@ -310,21 +330,15 @@ fn constraint_violation(
     }
 }
 
-/// Compute the maximum absolute residual across all constraints (L1 feasibility).
-///
-/// The magnitude is the worst-case per-constraint absolute residual; the set
-/// is accepted only when every row is. Used for binary feasibility decisions
-/// instead of sum-of-squares (which can mask small violations).
+/// The constraint set's [`leaf_verdicts`] at `values`, read for acceptance:
+/// the set is accepted only when every leaf is Satisfied.
 pub(super) fn max_constraint_residual(
     constraints: &[(ConstraintNodeId, CompiledExpr)],
     values: &ValueMap,
     functions: &[CompiledFunction],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> RowResidual {
-    constraints
-        .iter()
-        .map(|(_, expr)| constraint_residual(expr, values, functions, dispatch))
-        .fold(RowResidual::accepted(0.0), RowResidual::all)
+    RowResidual::of(&leaf_verdicts(constraints, values, functions, dispatch))
 }
 
 /// Compute the total violation across all constraints.

@@ -4057,12 +4057,9 @@ fn eval_binop(op: BinOp, left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalCo
         BinOp::Div => eval_div(&lv, &rv),
         BinOp::Mod => eval_mod(&lv, &rv),
         BinOp::Pow => eval_pow(&lv, &rv),
-        BinOp::Eq => eval_eq(&lv, &rv),
-        BinOp::Ne => eval_ne(&lv, &rv),
-        BinOp::Lt => eval_cmp(&lv, &rv, |a, b| a < b),
-        BinOp::Le => eval_cmp(&lv, &rv, |a, b| a <= b),
-        BinOp::Gt => eval_cmp(&lv, &rv, |a, b| a > b),
-        BinOp::Ge => eval_cmp(&lv, &rv, |a, b| a >= b),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            eval_comparison(op, &lv, &rv).expect("every comparison op has a verdict")
+        }
         BinOp::And | BinOp::Or | BinOp::Implies => unreachable!(),
     };
     // Push OpContractFailed when the result is Undef AND a sink is attached.
@@ -5243,6 +5240,25 @@ pub(crate) fn eval_ne(lv: &Value, rv: &Value) -> Value {
         Value::Bool(b) => Value::Bool(!b),
         other => other,
     }
+}
+
+/// The language's verdict on the comparison `lv op rv` for the six comparison
+/// ops (`==` `!=` `<` `<=` `>` `>=`), `None` for any other op: the one
+/// comparison table, which `eval_binop` routes through. Public so the
+/// DimensionalSolver's acceptance calls the checker's own verdict, as it
+/// calls [`eval_eq`] for equality rows (#6653), instead of re-deriving the
+/// dimension and Enum dispatch.
+pub fn eval_comparison(op: BinOp, lv: &Value, rv: &Value) -> Option<Value> {
+    let verdict = match op {
+        BinOp::Eq => eval_eq(lv, rv),
+        BinOp::Ne => eval_ne(lv, rv),
+        BinOp::Lt => eval_cmp(lv, rv, |a, b| a < b),
+        BinOp::Le => eval_cmp(lv, rv, |a, b| a <= b),
+        BinOp::Gt => eval_cmp(lv, rv, |a, b| a > b),
+        BinOp::Ge => eval_cmp(lv, rv, |a, b| a >= b),
+        _ => return None,
+    };
+    Some(verdict)
 }
 
 /// The language's order verdict on two evaluated operands: `Undef` when
