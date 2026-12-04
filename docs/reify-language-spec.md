@@ -2005,7 +2005,7 @@ All name resolution is lexical. A name reference resolves to the lexically enclo
 
 ### 8.2 Order-Independence
 
-All declarations within a body are mutually visible regardless of textual order. A constraint may reference a parameter declared below it. The language is declarative. Import statements are conventionally placed at the top but need not precede the declarations that use them.
+All declarations within a body are mutually visible regardless of textual order. A constraint may reference a parameter declared below it. The language is declarative. Import statements are conventionally placed at the top but need not precede the declarations that use them. The one exception is a free `fn`'s body and parameter defaults, which see only the same-module `structure def`s declared above the `fn` (§4.3, `StructureDeclaredAfterFunction`).
 
 ### 8.3 Downward Visibility
 
