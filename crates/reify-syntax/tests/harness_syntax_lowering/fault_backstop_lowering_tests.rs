@@ -7,6 +7,7 @@
 //! rather than passing or failing for the wrong reason. Sources are inlined: a fixture is
 //! named by its stem only.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -675,26 +676,31 @@ fn an_error_root_past_the_cap_reports_nothing_after_its_suppression_note() {
 /// second report on a row the diagnosis already covered.
 #[test]
 fn error_root_fixtures_carry_at_most_one_error_per_row() {
+    let mut violations = Vec::new();
     for (origin, source) in [
         ("slc_root_error", SLC_ROOT_ERROR),
         ("#7810 root-ERROR fixture", ROOT_ERROR_7810),
     ] {
         assert_root_is_error(source);
         let module = parse(source);
-        let mut rows: Vec<usize> = module
-            .errors
-            .iter()
-            .map(|e| source[..e.span.start as usize].matches('\n').count())
+        let mut errors_per_row: BTreeMap<usize, usize> = BTreeMap::new();
+        for error in &module.errors {
+            let row = source[..error.span.start as usize].matches('\n').count();
+            *errors_per_row.entry(row).or_default() += 1;
+        }
+        let doubled_rows: Vec<usize> = errors_per_row
+            .into_iter()
+            .filter(|&(_, count)| count > 1)
+            .map(|(row, _)| row)
             .collect();
-        let total = rows.len();
-        rows.dedup();
-        assert_eq!(
-            rows.len(),
-            total,
-            "{origin}: a row carries more than one error: {:#?}",
-            module.render_errors(source),
-        );
+        if !doubled_rows.is_empty() {
+            violations.push(format!(
+                "{origin}: rows {doubled_rows:?} carry more than one error: {:#?}",
+                module.render_errors(source),
+            ));
+        }
     }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
 
 /// Debris whose fault the root diagnosis attributed to a `let` anchor is covered by that
