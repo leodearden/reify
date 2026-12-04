@@ -249,16 +249,18 @@ fn make_appearance(color: Value, finish: &str, metalness: f64, roughness: f64) -
 ///
 /// Returns `None` when `coating.process == Uncoated` (inert sentinel: preserves B5
 /// back-compat — any body with a defaulted Uncoated coating resolves identically to
-/// the pre-β material/neutral path).
+/// the pre-β material/neutral path), and also when the process is missing or is not a
+/// declared `CoatingProcess` variant (out-of-contract; falls through like a malformed
+/// coating). Every declared variant has an arm below, pinned against
+/// `stdlib/surface_finish.ri` by `every_stdlib_coating_process_projects_or_is_uncoated`.
 ///
-/// For all non-Uncoated processes returns `Some(Appearance)` where:
+/// For all other processes returns `Some(Appearance)` where:
 /// - `color`: `coating.color` when meaningful (named non-empty OR any of r/g/b nonzero),
 ///   else a process-characteristic default `Color` so egress never sees a silent black.
 /// - `finish` / `metalness` / `roughness`: editorial PBR projection (PRD §OQ2):
 ///   Anodize → Matte, dielectric, rougher;
-///   PowderCoat/Paint → color pass-through, dielectric, Satin/Gloss (S4);
-///   Electroplate → metallic (S4); Passivate → subtle (S4).
-///   S2 implements Anodize fully; other arms default to Satin/dielectric/0.5 (S4).
+///   PowderCoat/Paint → color pass-through, dielectric, Satin/Gloss;
+///   Electroplate → metallic; Passivate → subtle.
 ///
 /// `pub`: mirrors `resolve_color` as a named seam fn consumed by `resolve_appearance_opt`.
 pub fn coating_appearance(coating: &Value) -> Option<Value> {
@@ -327,8 +329,9 @@ pub fn coating_appearance(coating: &Value) -> Option<Value> {
             0.4_f64,
             make_color("", 0.75, 0.78, 0.72), // near-substrate light grey
         ),
-        // Unknown future variants: safe dielectric mid-grey default.
-        _ => ("Satin", 0.0_f64, 0.5_f64, make_color("", 0.5, 0.5, 0.5)),
+        // Not a declared `CoatingProcess` variant: out-of-contract, handled like a
+        // malformed coating (falls through to the finish/material layers).
+        _ => return None,
     };
 
     let color_field = if is_meaningful {
@@ -393,10 +396,11 @@ pub fn finish_modulation(finish_process: &Value, base_appearance: &Value) -> Val
 ///
 /// ## Precedence (all three checks performed in order):
 ///
-/// 1. **Coating** (`body.coating`): if the field is a non-Uncoated `Coating`
-///    StructureInstance → `coating_appearance(coating)` is returned (producer even
-///    without a material, overrides material color/finish).  Uncoated is the inert
-///    sentinel and falls through to the next layer.
+/// 1. **Coating** (`body.coating`): if `coating_appearance(coating)` returns `Some`
+///    (a `Coating` whose process is a declared, non-Uncoated variant) it is returned
+///    (producer even without a material, overrides material color/finish).  Uncoated,
+///    malformed and unrecognised coatings yield `None` and fall through to the next
+///    layer.
 /// 2. **Finish-process modulation** (`body.finish_process`): if non-AsMachined AND a
 ///    material appearance was found → `Some(finish_modulation(fp, material_app))`.
 ///    AsMachined is the inert sentinel (falls through).  No material → no modulation
