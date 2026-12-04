@@ -1442,15 +1442,9 @@ fn stdlib_compile_error_messages(source: &str) -> Vec<String> {
 ///
 /// Reading `.max_force` off a limit yields a value carrying that limit's
 /// declared dimension, so arithmetic against a matching-dimension literal
-/// unifies and arithmetic against any other family is REJECTED. This is
-/// arithmetic-site dimension unification — deliberately independent of
-/// ctor-ARG checking, which does not yet reject a cross-dimension scalar at a
-/// `Scalar<Q>` param slot.
-///
-/// Scope boundary: the wrong-kind-PAIRING diagnostic ("a Force-dimensioned
-/// `max_force` supplied to a RevoluteJointLimit ctor must error") is task
-/// #6240's (dep-gated on #5627) and is deliberately NOT asserted here — it
-/// would be a doomed RED today.
+/// unifies and arithmetic against any other family is REJECTED. This test pins
+/// that field-READ signal; the ctor-ARG wrong-kind pairing is pinned in
+/// crates/reify-compiler/tests/harness_structure_declarations/struct_ctor_field_conformance_tests.rs.
 ///
 /// The prismatic rows are the CONTROL: they prove the linear half kept its
 /// `Scalar<Force>` spelling and that the two halves reject each other

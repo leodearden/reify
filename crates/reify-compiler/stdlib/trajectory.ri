@@ -582,11 +582,12 @@ trait ActuatorLimit { }
 // (`Prismatic.spring_rate : Option<TranslationalStiffness>` vs
 // `Revolute.spring_rate : Option<RotationalStiffness>`).
 //
-// Supplying a Force-dimensioned limit to a revolute joint (or vice versa) is
-// a wrong-kind PAIRING; DIAGNOSING that at the ctor call site is task #6240's
-// (dep-gated on #5627) and is deliberately not enforced here. What IS enforced
-// today is the field-READ dimension: `limit.max_force` carries the declared
-// dimension, so arithmetic against the wrong family is rejected.
+// A wrong-kind PAIRING is rejected at the ctor call site by struct-ctor field
+// conformance: strict DimensionVector equality on `max_force`, and the
+// concrete `List<…JointLimit>` element type on the shapers. Pinned in
+// crates/reify-compiler/tests/harness_structure_declarations/struct_ctor_field_conformance_tests.rs;
+// the field-READ dimension of `limit.max_force` is pinned in
+// crates/reify-compiler/tests/harness_mechanics/trajectory_stdlib_compile.rs.
 //
 // Fields:
 //   - joint     : Real   — TODO(joint-type): placeholder for the future // ptodo:allow type-placeholder; no live owner (future type-system PRD)

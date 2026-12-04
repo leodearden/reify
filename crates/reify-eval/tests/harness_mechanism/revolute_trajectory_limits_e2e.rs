@@ -37,10 +37,9 @@
 //!
 //! ## Scope boundary
 //!
-//! The wrong-kind PAIRING diagnostic — supplying a `Scalar<Force>` max_force
-//! to a `RevoluteJointLimit` ctor — is task #6240's (dep-gated on #5627) and
-//! is deliberately NOT asserted here; ctor args are not dimension-checked
-//! today, so such an assertion would be a doomed RED.
+//! This file covers evaluated values. The compile-time wrong-kind PAIRING
+//! diagnostic is pinned at the compiler level in
+//! crates/reify-compiler/tests/harness_structure_declarations/struct_ctor_field_conformance_tests.rs.
 
 // Value::Map uses BTreeMap<Value, Value>; Value's interior-mutable SampledField
 // (AtomicBool) trips clippy::mutable_key_type, but Ord/Hash on Value are by-design.
