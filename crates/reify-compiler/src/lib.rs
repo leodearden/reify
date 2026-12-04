@@ -135,10 +135,14 @@ pub(crate) use forall_elaborate::*;
 #[allow(unused_imports)]
 pub(crate) use functions::*;
 pub(crate) use geometry::*;
+#[allow(unused_imports)]
 pub(crate) use geometry_boolean::*;
+#[allow(unused_imports)]
 pub(crate) use geometry_curve::*;
 pub(crate) use geometry_list::*;
+#[allow(unused_imports)]
 pub(crate) use geometry_modify::*;
+#[allow(unused_imports)]
 pub(crate) use geometry_transform::*;
 pub(crate) use guards::*;
 pub(crate) use ice::*;
