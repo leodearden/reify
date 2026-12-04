@@ -1439,9 +1439,9 @@ fn migrated_hydro_conformer_port_body_stays_clean() {
 // section of `crates/reify-core/src/ty.rs`.)
 //
 // A scalar at a Point slot is a different cell: it is rejected by the family
-// check whatever its dimension — see
-// `bare_numeric_literal_at_point_param_errors_arg_type_mismatch` and its four
-// siblings further down this file.
+// check whatever its dimension — see `point_rejects_scalar_args` in
+// acceptance_divergence_parity_tests.rs and the "Point ← a scalar of any kind"
+// section further down this file.
 //
 // Shape taken from examples/anisotropic_bar.ri and the five
 // examples/tensegrity_*.ri files.
@@ -1551,31 +1551,12 @@ fn list_of_point_param_given_matching_dimensioned_point3_calls_stays_clean() {
 // A scalar is not a point, whatever its dimension: an `Int`, a `Scalar` of any
 // dimension (the point's own included), a scalar-returning call, and a
 // dimension-generic `Scalar<Q>` all fail the `Point` arm's family check before
-// any quantity is compared. Each probe below reads one leg on the same
-// `Point3<Length>` param, and pins the WHOLE-TYPE message ("has type"), which is
+// any quantity is compared. The `let`-form legs (`5`, `5kg`, `abs(-5kg)`) are
+// pinned at every site by `point_rejects_scalar_args` in
+// acceptance_divergence_parity_tests.rs. The probes below add the two legs that
+// test does not reach, and pin the WHOLE-TYPE message ("has type"), which is
 // what separates the family rejection from the quantity-slot one ("has
 // quantity").
-
-const SRC_BARE_NUMERIC_AT_POINT_PARAM: &str = r#"module test.bare_numeric_at_point
-structure def Anchor { param origin : Point3<Length> }
-structure def Root {
-    let a = Anchor(origin: 5)
-}
-"#;
-
-const SRC_DIMENSIONED_SCALAR_AT_POINT_PARAM: &str = r#"module test.dim_scalar_at_point
-structure def Anchor { param origin : Point3<Length> }
-structure def Root {
-    let a = Anchor(origin: 5kg)
-}
-"#;
-
-const SRC_SCALAR_CALL_AT_POINT_PARAM: &str = r#"module test.scalar_call_at_point
-structure def Anchor { param origin : Point3<Length> }
-structure def Root {
-    let a = Anchor(origin: abs(-5kg))
-}
-"#;
 
 const SRC_MATCHING_DIMENSION_SCALAR_SUB_AT_POINT_PARAM: &str = r#"module test.matching_scalar_sub_at_point
 structure def Anchor { param origin : Point3<Length> }
@@ -1607,37 +1588,6 @@ fn assert_scalar_rejected_at_point_param(source: &str, arg_type: &str, label: &s
             && message.contains("requires type 'Point3<Scalar[m]>'"),
         "{label}: expected the whole-type form naming '{arg_type}' and \
          'Point3<Scalar[m]>', got: {message:?}"
-    );
-}
-
-/// A bare numeric literal is not a point.
-#[test]
-fn bare_numeric_literal_at_point_param_errors_arg_type_mismatch() {
-    assert_scalar_rejected_at_point_param(
-        SRC_BARE_NUMERIC_AT_POINT_PARAM,
-        "Int",
-        "Point3<Length> ← 5",
-    );
-}
-
-/// A scalar of another dimension is not a point.
-#[test]
-fn dimensioned_scalar_at_point_param_errors_arg_type_mismatch() {
-    assert_scalar_rejected_at_point_param(
-        SRC_DIMENSIONED_SCALAR_AT_POINT_PARAM,
-        "Scalar[kg]",
-        "Point3<Length> ← 5kg",
-    );
-}
-
-/// A scalar-returning call is judged by its result type, so it is rejected
-/// like the literal it returns.
-#[test]
-fn scalar_returning_call_at_point_param_errors_arg_type_mismatch() {
-    assert_scalar_rejected_at_point_param(
-        SRC_SCALAR_CALL_AT_POINT_PARAM,
-        "Scalar[kg]",
-        "Point3<Length> ← abs(-5kg)",
     );
 }
 
