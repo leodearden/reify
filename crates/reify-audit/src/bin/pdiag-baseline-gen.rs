@@ -7,7 +7,7 @@
 //! both generation and enforcement is what makes drift structurally
 //! impossible: a freshly regenerated baseline is, by construction, one the
 //! ratchet accepts. (The same reason `ptodo-baseline-gen` calls
-//! `ptodo::fingerprint` rather than re-deriving fingerprints, and the reason
+//! `Finding::fingerprint` rather than re-deriving fingerprints, and the reason
 //! neither has a `sed`/`awk` recipe.)
 //!
 //! Usage:
@@ -30,15 +30,14 @@
 //! on `-h`/`--help`, which produces no census either: exit 0 is reserved for a
 //! run that actually rendered a manifest, so no invocation can leave the
 //! redirect target truncated AND report success.
-//! `3` on a DEGENERATE census: `git ls-files` reached zero swept files, so
-//! stdout stays empty and the recipe above cannot truncate the ratchet's own
-//! manifest to a header-only file. `RealGitOps::ls_files` degrades to an empty
-//! list on ANY git failure — spawn error, non-zero exit, non-UTF-8 output — so
-//! without that branch, running this outside the worktree or with a mistyped
-//! `--project-root` would silently wipe the baseline and still exit 0. The
-//! symmetric guard on the enforcement side is `pdiag::check`'s
-//! `pdiag-census-empty` High; both halves of the ratchet now fail loud when
-//! their census vanishes.
+//! `3` when nothing can be rendered, and before anything reaches stdout, so
+//! the recipe above cannot truncate the ratchet's own manifest to a
+//! header-only file. Two cases: `git ls-files` cannot enumerate the tree (not
+//! a git work-tree, a mistyped `--project-root`, a git failure, or nothing
+//! tracked), or the census reached zero swept files. The symmetric guards on
+//! the enforcement side are the dispatcher's run-level `unexamined` High and
+//! `pdiag::check`'s `pdiag-census-empty` High; both halves of the ratchet fail
+//! loud when their census vanishes.
 //!
 //! **Regenerating is not a remediation.** Rerunning this after adding a
 //! code-less diagnostic simply re-blesses it. The remediation triad — attach a
@@ -49,13 +48,15 @@
 //! the move and so have nothing to edit (§3(d) there).
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 // `NoopJCodemunchOps` is the library's: PDIAG is a purely structural lane
-// (`ls_files` plus working-tree reads) and never touches the jcodemunch seam,
-// but `AuditContext` requires the field.
+// (the tree's listing plus working-tree reads) and never touches the
+// jcodemunch seam, but `AuditContext` requires the field.
+use reify_audit::ratchet_ledger::regenerator::enumerate_or_refuse;
 use reify_audit::{AuditContext, NoopJCodemunchOps, RealGitOps};
 
-fn main() {
+fn main() -> ExitCode {
     // Minimal arg parse: `--project-root <path>` (default "."). A bare first
     // positional argument is also accepted as the project root for convenience.
     let mut project_root = ".".to_string();
@@ -99,27 +100,28 @@ fn main() {
 
     let root = PathBuf::from(&project_root);
     let git = RealGitOps::new(root.clone());
+    // Enumerated BEFORE anything reaches stdout, for the same truncation reason
+    // as the `swept == 0` refusal below.
+    let tracked = match enumerate_or_refuse(
+        "pdiag-baseline-gen",
+        &git,
+        &root,
+        "crates/reify-audit/pdiag-baseline.txt",
+    ) {
+        Ok(tracked) => tracked,
+        Err(refused) => return refused,
+    };
     // `conn`/`task_metadata` are inert placeholders the PDIAG lane never reads.
     let conn = rusqlite::Connection::open_in_memory()
         .expect("in-memory sqlite connection for AuditContext placeholder");
     let jc = NoopJCodemunchOps;
-    let ctx = AuditContext {
-        project_root: root,
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: std::collections::HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
+    let ctx = AuditContext::new(root, &conn, &git, &jc);
 
     // `census_summary` is `live_counts` plus the swept-file count: the counts
     // already omit zero-count files and yield ascending path order, which is
     // exactly the manifest's grammar — hence "thin renderer" — while `swept`
     // is what distinguishes a clean tree from a census that never happened.
-    let (swept, counts) = reify_audit::pdiag::census_summary(&ctx);
+    let (swept, counts) = reify_audit::pdiag::census_summary(&ctx, &tracked);
 
     // The generator's half of the fail-loud-on-a-vanished-census posture.
     // Checked BEFORE anything reaches stdout: the documented recipe redirects
@@ -130,13 +132,12 @@ fn main() {
     // end state the ratchet is aimed at.
     if swept == 0 {
         eprintln!(
-            "pdiag-baseline-gen: git enumeration returned no swept files — refusing to \
-             emit a manifest that would truncate crates/reify-audit/pdiag-baseline.txt \
-             to its header. Check that the run is inside the git worktree, that \
-             --project-root ({project_root:?}) points at it, and that `git ls-files` \
-             succeeds there; regenerate only once enumeration works again."
+            "pdiag-baseline-gen: the tracked tree holds no swept file — refusing to emit a \
+             manifest that would truncate crates/reify-audit/pdiag-baseline.txt to its \
+             header. Check that --project-root ({project_root:?}) points at the reify \
+             worktree and that the swept scope still matches it."
         );
-        std::process::exit(3);
+        return ExitCode::from(3);
     }
 
     // Both halves — the census AND the `#` preamble plus row rendering — are
@@ -153,4 +154,5 @@ fn main() {
         "pdiag-baseline-gen: {swept} swept file(s), {} with rows, {sites} code-less site(s)",
         counts.len()
     );
+    ExitCode::SUCCESS
 }

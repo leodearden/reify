@@ -4,6 +4,7 @@ use reify_core::hash::ContentHash;
 use reify_core::identity::ValueCellId;
 use reify_core::ty::Type;
 use crate::value::Value;
+use std::ops::ControlFlow;
 
 /// A compiled expression tree — fully resolved, ready for evaluation.
 /// Shared by reify-eval and reify-constraints (via reify-expr).
@@ -26,7 +27,8 @@ pub enum SelectorKind {
 }
 
 /// The kinds of compiled expression nodes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, strum::EnumDiscriminants)]
+#[strum_discriminants(name(CompiledExprKindDiscriminants), derive(strum::EnumIter, Hash))]
 pub enum CompiledExprKind {
     /// Literal value.
     Literal(Value),
@@ -173,8 +175,8 @@ pub enum CompiledExprKind {
     /// - `type_id`: a baked `StructureTypeId(0)` PLACEHOLDER. The compiler
     ///   cannot know the per-Engine id; authoritative identity is
     ///   `(type_name, version)` (esc-3540-173). Any site needing registry
-    ///   side-table access re-stamps the real id by name (esc-3540-177
-    ///   RULING 2) — that re-stamp is NOT on SIR-α's critical path.
+    ///   side-table access resolves by name (esc-3540-177 RULING 2) through
+    ///   [`StructureRegistry::meta_for`](crate::StructureRegistry::meta_for).
     /// - `version`: read from `template.version()` (the `@version(N)`
     ///   accessor, esc-3540-176) at lowering time.
     /// - `ordered_args`: positionally-bound supplied args, `(param_name,
@@ -182,7 +184,7 @@ pub enum CompiledExprKind {
     /// - `defaults`: `(param_name, default_expr)` for params NOT covered by
     ///   `ordered_args`, captured once at lowering time.
     StructureInstanceCtor {
-        type_id: crate::structure_registry::StructureTypeId,
+        type_id: crate::structure_type_id::StructureTypeId,
         type_name: String,
         version: u32,
         ordered_args: Vec<(String, CompiledExpr)>,
@@ -190,10 +192,16 @@ pub enum CompiledExprKind {
         /// Template `Let` cells to eagerly materialize at construction time
         /// (task-4342). Each entry is `(member_name, compiled_expr)` in
         /// declaration order.  These reference template-local `ValueCellId`s
-        /// (`entity == type_name`) and are intentionally NOT traversed by
-        /// `walk` / `collect_value_refs_inner` / `remap_entity` / `remap_cell`
-        /// — those operations act on surrounding-scope refs only.
+        /// (`entity == type_name`) and are NOT children
+        /// (`CompiledExpr::try_for_each_child`), so the child accessors and
+        /// every pass built on them (`walk`, `try_for_each_value_ref`,
+        /// `remap_entity`, `remap_cell`, …) skip them — those passes act on
+        /// surrounding-scope refs only.
         lets: Vec<(String, CompiledExpr)>,
+        /// Template geometry `let`s the evaluator places in the instance's
+        /// member scope as symbolic handles (task 10352), in value-cell order.
+        /// Template-local like `lets`, so NOT children.
+        geometry_lets: Vec<CtorGeometryLet>,
         /// The `.ri` source span of the constructor call site (task 4089,
         /// FEA result-model R2), populated by the compiler from the AST
         /// `FunctionCall` node's own span. `None` for synthetic ctors with no
@@ -207,6 +215,18 @@ pub enum CompiledExprKind {
         /// (`StructureInstanceData::with_source_span`, value.rs), which is
         /// likewise excluded from value-level identity via `user_fields()`.
         span: Option<SourceSpan>,
+    },
+    /// Runtime constructor for a data-carrying enum variant (task 7456).
+    ///
+    /// Emitted by reify-compiler's `variant_construct` for a payload variant
+    /// whose field values are not all literals (an all-literal construction
+    /// folds to a `Literal(Value::Enum)` instead). `payload` is in the
+    /// variant's DECLARATION order; reify-expr evaluates it pointwise into a
+    /// `Value::Enum` with the same field names and order.
+    VariantCtor {
+        type_name: String,
+        variant: String,
+        payload: Vec<(String, CompiledExpr)>,
     },
     /// Compiler-inserted Selector→`List<Geometry>` coercion node (task 4118, γ).
     ///
@@ -307,6 +327,17 @@ impl CompiledPattern {
             }
         }
     }
+}
+
+/// A template geometry `let` a structure ctor places in the constructed
+/// instance's member scope as a symbolic `GeometryHandle`, never as a field
+/// (docs/prds/v0_6/uniform-member-access.md D5). `upstream_args` are the
+/// realization ops' scalar args the handle's upstream-values hash folds over.
+#[derive(Debug, Clone)]
+pub struct CtorGeometryLet {
+    pub member: String,
+    pub realization: reify_core::identity::RealizationNodeId,
+    pub upstream_args: Vec<(String, CompiledExpr)>,
 }
 
 /// A compiled match arm.
@@ -451,47 +482,104 @@ pub struct CompiledFnBody {
     pub result_expr: CompiledExpr,
 }
 
+/// One declared `CompiledExpr` tag: its byte, and the compile-error message
+/// raised if that byte repeats an earlier tag's.
+struct TagEntry {
+    byte: u8,
+    reuse_message: &'static str,
+}
+
 /// Content-hash tag bytes for each `CompiledExprKind` variant.
 ///
 /// Each constructor seeds its hash with its tag so structurally-different
 /// expression kinds cannot collide on identical sub-hashes.
 ///
-/// Bytes `[20]`–`[23]` are reserved by `CachedResult::content_hash` in
-/// `reify-eval/src/cache.rs` (a distinct hash domain; sharing bytes would
-/// confuse future readers). Next new `CompiledExpr` variant: use `[29]`.
-pub const TAG_LITERAL: u8 = 0;
-pub const TAG_VALUE_REF: u8 = 1;
-pub const TAG_BIN_OP: u8 = 2;
-pub const TAG_UN_OP: u8 = 3;
-pub const TAG_FUNCTION_CALL: u8 = 4;
-pub const TAG_CONDITIONAL: u8 = 5;
-pub const TAG_USER_FUNCTION_CALL: u8 = 6;
-pub const TAG_LAMBDA: u8 = 7;
-pub const TAG_LIST_LITERAL: u8 = 8;
-pub const TAG_SET_LITERAL: u8 = 9;
-pub const TAG_MAP_LITERAL: u8 = 10;
-pub const TAG_INDEX_ACCESS: u8 = 11;
-pub const TAG_METHOD_CALL: u8 = 12;
-pub const TAG_QUANTIFIER: u8 = 13;
-pub const TAG_OPTION_SOME: u8 = 14;
-pub const TAG_OPTION_NONE: u8 = 15;
-pub const TAG_META_ACCESS: u8 = 16;
-pub const TAG_DETERMINACY_PREDICATE: u8 = 17;
-pub const TAG_RANGE_CONSTRUCTOR: u8 = 18;
-pub const TAG_AD_HOC_SELECTOR: u8 = 19;
-/// task 3540: compile-time structure-instance constructor node. Tags 20–23
-/// were free (TAG_MATCH jumped to 24); 20 is the next sequential slot.
-pub const TAG_STRUCTURE_INSTANCE_CTOR: u8 = 20;
-pub const TAG_MATCH: u8 = 24;
-pub const TAG_PURPOSE_REFLECTIVE_AGGREGATION: u8 = 25;
-pub const TAG_REFLECTIVE_CELL_LIST: u8 = 26;
-pub const TAG_CROSS_SUB_GEOMETRY_REF: u8 = 27;
-/// task 4118 (γ): compiler-inserted Selector→`List<Geometry>` coercion node.
-/// Uses `[28]` per the header note above — bytes `[20]`–`[23]` are
-/// convention-reserved for `CachedResult::content_hash`'s distinct domain, so
-/// the next free `CompiledExpr` tag after `TAG_CROSS_SUB_GEOMETRY_REF` (27) is
-/// 28. (The plan's draft cited 21; superseded by the in-code reservation.)
-pub const TAG_RESOLVE_SELECTOR: u8 = 28;
+/// The bytes form a `CompiledExpr`-only hash domain. `Value::content_hash` and
+/// reify-eval's `CachedResult::content_hash` choose their bytes independently,
+/// and their hashes are never compared with a `CompiledExpr` hash, so reusing a
+/// byte across domains is harmless. Within this domain every byte must be
+/// distinct, which the const assertion over `COMPILED_EXPR_TAGS` enforces.
+///
+/// Declaring a tag here emits its public `TAG_*` constant and registers it in
+/// `COMPILED_EXPR_TAGS`. A new tag is declared inside the macro invocation
+/// with any unused byte.
+macro_rules! compiled_expr_tags {
+    ( $( $(#[$attr:meta])* $name:ident = $byte:literal; )* ) => {
+        $(
+            /// `CompiledExpr` content-hash tag; see `compiled_expr_tags!` for the domain rule.
+            $(#[$attr])*
+            pub const $name: u8 = $byte;
+        )*
+
+        const COMPILED_EXPR_TAGS: &[TagEntry] = &[
+            $( TagEntry {
+                byte: $name,
+                reuse_message: concat!(
+                    "CompiledExpr tag byte reused: ",
+                    stringify!($name),
+                    " = ",
+                    stringify!($byte)
+                ),
+            } ),*
+        ];
+    };
+}
+
+compiled_expr_tags! {
+    TAG_LITERAL = 0;
+    TAG_VALUE_REF = 1;
+    TAG_BIN_OP = 2;
+    TAG_UN_OP = 3;
+    TAG_FUNCTION_CALL = 4;
+    TAG_CONDITIONAL = 5;
+    TAG_USER_FUNCTION_CALL = 6;
+    TAG_LAMBDA = 7;
+    TAG_LIST_LITERAL = 8;
+    TAG_SET_LITERAL = 9;
+    TAG_MAP_LITERAL = 10;
+    TAG_INDEX_ACCESS = 11;
+    TAG_METHOD_CALL = 12;
+    TAG_QUANTIFIER = 13;
+    TAG_OPTION_SOME = 14;
+    TAG_OPTION_NONE = 15;
+    TAG_META_ACCESS = 16;
+    TAG_DETERMINACY_PREDICATE = 17;
+    TAG_RANGE_CONSTRUCTOR = 18;
+    TAG_AD_HOC_SELECTOR = 19;
+    /// task 3540: compile-time structure-instance constructor node.
+    TAG_STRUCTURE_INSTANCE_CTOR = 20;
+    TAG_MATCH = 24;
+    TAG_PURPOSE_REFLECTIVE_AGGREGATION = 25;
+    TAG_REFLECTIVE_CELL_LIST = 26;
+    TAG_CROSS_SUB_GEOMETRY_REF = 27;
+    /// task 4118 (γ): compiler-inserted Selector→`List<Geometry>` coercion node.
+    TAG_RESOLVE_SELECTOR = 28;
+    /// task 7456: runtime data-carrying enum variant constructor.
+    TAG_VARIANT_CTOR = 29;
+}
+
+/// The reuse message of the first tag whose byte repeats an earlier tag's byte.
+const fn first_reused_tag(tags: &[TagEntry]) -> Option<&'static str> {
+    let mut later = 1;
+    while later < tags.len() {
+        let mut earlier = 0;
+        while earlier < later {
+            if tags[later].byte == tags[earlier].byte {
+                return Some(tags[later].reuse_message);
+            }
+            earlier += 1;
+        }
+        later += 1;
+    }
+    None
+}
+
+/// CompiledExpr content-hash tag bytes must be distinct: a repeated byte lets
+/// two expression kinds collide on identical sub-hashes. The compile error
+/// message names this invariant, the repeated constant and its byte.
+const _: () = if let Some(reuse_message) = first_reused_tag(COMPILED_EXPR_TAGS) {
+    panic!("{}", reuse_message)
+};
 
 impl CompiledExpr {
     /// Create a literal expression.
@@ -561,129 +649,225 @@ impl CompiledExpr {
         }
     }
 
-    /// Recursively walk the expression tree, calling `f` on each node (pre-order).
+    /// Call `f` on each DIRECT child expression in evaluation order, stopping
+    /// at the first `Break`. A child is a sub-expression evaluated in this
+    /// node's scope; `StructureInstanceCtor.lets` are template-local and are
+    /// NOT children.
     ///
-    /// This is the canonical traversal for `CompiledExprKind`. All callers
-    /// that need to visit expression nodes should use this method rather than
-    /// implementing their own match on `CompiledExprKind`. This ensures that
-    /// when new variants are added, only this single method needs updating.
-    pub fn walk(&self, f: &mut impl FnMut(&CompiledExpr)) {
-        f(self);
+    /// This match is THE statement of each variant's child shape:
+    /// `for_each_child` derives from it and `for_each_child_mut` mirrors it
+    /// arm for arm (pinned by `crates/reify-ir/tests/child_enumeration.rs`).
+    pub fn try_for_each_child<'a, B>(
+        &'a self,
+        f: &mut dyn FnMut(&'a CompiledExpr) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         match &self.kind {
-            CompiledExprKind::Literal(_) => {}
-            CompiledExprKind::ValueRef(_) | CompiledExprKind::CrossSubGeometryRef(_) => {}
+            CompiledExprKind::Literal(_)
+            | CompiledExprKind::ValueRef(_)
+            | CompiledExprKind::CrossSubGeometryRef(_)
+            | CompiledExprKind::OptionNone
+            | CompiledExprKind::MetaAccess { .. }
+            | CompiledExprKind::DeterminacyPredicate { .. }
+            | CompiledExprKind::PurposeReflectiveAggregation { .. } => {}
             CompiledExprKind::BinOp { left, right, .. } => {
-                left.walk(f);
-                right.walk(f);
+                f(left)?;
+                f(right)?;
             }
-            CompiledExprKind::UnOp { operand, .. } => {
-                operand.walk(f);
-            }
-            CompiledExprKind::FunctionCall { args, .. } => {
-                for arg in args {
-                    arg.walk(f);
-                }
+            CompiledExprKind::UnOp { operand, .. } => f(operand)?,
+            CompiledExprKind::FunctionCall { args, .. }
+            | CompiledExprKind::UserFunctionCall { args, .. } => {
+                args.iter().try_for_each(&mut *f)?;
             }
             CompiledExprKind::Conditional {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                condition.walk(f);
-                then_branch.walk(f);
-                else_branch.walk(f);
+                f(condition)?;
+                f(then_branch)?;
+                f(else_branch)?;
             }
             CompiledExprKind::Match { discriminant, arms } => {
-                discriminant.walk(f);
-                for arm in arms {
-                    arm.body.walk(f);
-                }
+                f(discriminant)?;
+                arms.iter().try_for_each(|arm| f(&arm.body))?;
             }
-            CompiledExprKind::UserFunctionCall { args, .. } => {
-                for arg in args {
-                    arg.walk(f);
-                }
-            }
-            CompiledExprKind::Lambda { body, .. } => {
-                body.walk(f);
-            }
-            CompiledExprKind::ListLiteral(elements) => {
-                for elem in elements {
-                    elem.walk(f);
-                }
-            }
-            CompiledExprKind::ReflectiveCellList(elements) => {
-                for elem in elements {
-                    elem.walk(f);
-                }
-            }
-            CompiledExprKind::SetLiteral(elements) => {
-                for elem in elements {
-                    elem.walk(f);
-                }
+            CompiledExprKind::Lambda { body, .. } => f(body)?,
+            CompiledExprKind::ListLiteral(elements)
+            | CompiledExprKind::SetLiteral(elements)
+            | CompiledExprKind::ReflectiveCellList(elements) => {
+                elements.iter().try_for_each(&mut *f)?;
             }
             CompiledExprKind::MapLiteral(entries) => {
                 for (key, val) in entries {
-                    key.walk(f);
-                    val.walk(f);
+                    f(key)?;
+                    f(val)?;
                 }
             }
             CompiledExprKind::IndexAccess { object, index } => {
-                object.walk(f);
-                index.walk(f);
+                f(object)?;
+                f(index)?;
             }
             CompiledExprKind::MethodCall { object, args, .. } => {
-                object.walk(f);
-                for arg in args {
-                    arg.walk(f);
-                }
+                f(object)?;
+                args.iter().try_for_each(&mut *f)?;
             }
             CompiledExprKind::Quantifier {
                 collection,
                 predicate,
                 ..
             } => {
-                collection.walk(f);
-                predicate.walk(f);
+                f(collection)?;
+                f(predicate)?;
             }
-            CompiledExprKind::OptionSome(inner) => {
-                inner.walk(f);
-            }
-            CompiledExprKind::OptionNone => {}
-            CompiledExprKind::MetaAccess { .. } => {}
-            CompiledExprKind::DeterminacyPredicate { .. } => {}
+            CompiledExprKind::OptionSome(inner) => f(inner)?,
             CompiledExprKind::RangeConstructor { lower, upper, .. } => {
                 if let Some(lo) = lower {
-                    lo.walk(f);
+                    f(lo)?;
                 }
                 if let Some(hi) = upper {
-                    hi.walk(f);
+                    f(hi)?;
                 }
             }
             CompiledExprKind::AdHocSelector { base, args, .. } => {
-                base.walk(f);
-                for arg in args {
-                    arg.walk(f);
-                }
+                f(base)?;
+                args.iter().try_for_each(&mut *f)?;
             }
-            // Placeholder is a leaf — no children to traverse.
-            CompiledExprKind::PurposeReflectiveAggregation { .. } => {}
             CompiledExprKind::StructureInstanceCtor {
                 ordered_args,
                 defaults,
                 ..
             } => {
-                for (_, arg) in ordered_args {
-                    arg.walk(f);
-                }
-                for (_, def) in defaults {
-                    def.walk(f);
-                }
+                ordered_args.iter().try_for_each(|(_, arg)| f(arg))?;
+                defaults.iter().try_for_each(|(_, def)| f(def))?;
             }
-            CompiledExprKind::ResolveSelector { selector } => {
-                selector.walk(f);
+            CompiledExprKind::VariantCtor { payload, .. } => {
+                payload.iter().try_for_each(|(_, field)| f(field))?;
             }
+            CompiledExprKind::ResolveSelector { selector } => f(selector)?,
         }
+        ControlFlow::Continue(())
+    }
+
+    /// Call `f` on each direct child expression in evaluation order; see
+    /// `try_for_each_child` for what a child is.
+    pub fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a CompiledExpr)) {
+        let ControlFlow::Continue(()) =
+            self.try_for_each_child::<std::convert::Infallible>(&mut |child| {
+                f(child);
+                ControlFlow::Continue(())
+            });
+    }
+
+    /// Mutable mirror of `try_for_each_child`, which states the child shape.
+    pub fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut CompiledExpr)) {
+        match &mut self.kind {
+            CompiledExprKind::Literal(_)
+            | CompiledExprKind::ValueRef(_)
+            | CompiledExprKind::CrossSubGeometryRef(_)
+            | CompiledExprKind::OptionNone
+            | CompiledExprKind::MetaAccess { .. }
+            | CompiledExprKind::DeterminacyPredicate { .. }
+            | CompiledExprKind::PurposeReflectiveAggregation { .. } => {}
+            CompiledExprKind::BinOp { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            CompiledExprKind::UnOp { operand, .. } => f(operand),
+            CompiledExprKind::FunctionCall { args, .. }
+            | CompiledExprKind::UserFunctionCall { args, .. } => {
+                args.iter_mut().for_each(&mut *f);
+            }
+            CompiledExprKind::Conditional {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                f(condition);
+                f(then_branch);
+                f(else_branch);
+            }
+            CompiledExprKind::Match { discriminant, arms } => {
+                f(discriminant);
+                arms.iter_mut().for_each(|arm| f(&mut arm.body));
+            }
+            CompiledExprKind::Lambda { body, .. } => f(body),
+            CompiledExprKind::ListLiteral(elements)
+            | CompiledExprKind::SetLiteral(elements)
+            | CompiledExprKind::ReflectiveCellList(elements) => {
+                elements.iter_mut().for_each(&mut *f);
+            }
+            CompiledExprKind::MapLiteral(entries) => {
+                for (key, val) in entries {
+                    f(key);
+                    f(val);
+                }
+            }
+            CompiledExprKind::IndexAccess { object, index } => {
+                f(object);
+                f(index);
+            }
+            CompiledExprKind::MethodCall { object, args, .. } => {
+                f(object);
+                args.iter_mut().for_each(&mut *f);
+            }
+            CompiledExprKind::Quantifier {
+                collection,
+                predicate,
+                ..
+            } => {
+                f(collection);
+                f(predicate);
+            }
+            CompiledExprKind::OptionSome(inner) => f(inner),
+            CompiledExprKind::RangeConstructor { lower, upper, .. } => {
+                if let Some(lo) = lower {
+                    f(lo);
+                }
+                if let Some(hi) = upper {
+                    f(hi);
+                }
+            }
+            CompiledExprKind::AdHocSelector { base, args, .. } => {
+                f(base);
+                args.iter_mut().for_each(&mut *f);
+            }
+            CompiledExprKind::StructureInstanceCtor {
+                ordered_args,
+                defaults,
+                ..
+            } => {
+                ordered_args.iter_mut().for_each(|(_, arg)| f(arg));
+                defaults.iter_mut().for_each(|(_, def)| f(def));
+            }
+            CompiledExprKind::VariantCtor { payload, .. } => {
+                payload.iter_mut().for_each(|(_, field)| f(field));
+            }
+            CompiledExprKind::ResolveSelector { selector } => f(selector),
+        }
+    }
+
+    /// Recursively walk the expression tree, calling `f` on each node
+    /// (pre-order: the node, then each child from `for_each_child` in turn).
+    ///
+    /// This is the canonical whole-tree traversal; each variant's child shape
+    /// is stated once, in `try_for_each_child`.
+    pub fn walk(&self, f: &mut impl FnMut(&CompiledExpr)) {
+        f(self);
+        self.for_each_child(&mut |child| child.walk(f));
+    }
+
+    /// True if a `CrossSubGeometryRef` occurs anywhere in this tree.
+    ///
+    /// `eval_expr` `unreachable!`s on that variant (task 3616), so a fold over
+    /// a realization's scalar args skips any arg that contains one.
+    pub fn contains_cross_sub_geometry_ref(&self) -> bool {
+        fn visit(expr: &CompiledExpr) -> ControlFlow<()> {
+            if matches!(expr.kind, CompiledExprKind::CrossSubGeometryRef(_)) {
+                return ControlFlow::Break(());
+            }
+            expr.try_for_each_child(&mut visit)
+        }
+        visit(self).is_break()
     }
 
     /// Rewrite every `ValueRef` cell ID in this expression tree by applying
@@ -697,9 +881,10 @@ impl CompiledExpr {
     /// structurally fresh expression. This is the contract the runtime
     /// per-element forall emission relies on.
     ///
-    /// Variant coverage MUST match `walk()` arm-for-arm — adding a new
-    /// `CompiledExprKind` variant should fail to compile here so the new
-    /// variant is forced through this transform's hash-rebuilding path.
+    /// Variant coverage MUST match `try_for_each_child`'s child shape arm-for-arm
+    /// — adding a new `CompiledExprKind` variant should fail to compile here so
+    /// the new variant is forced through this transform's hash-rebuilding path
+    /// (pinned by `crates/reify-ir/tests/child_enumeration.rs`).
     ///
     /// On `Literal` and other leaf nodes (`OptionNone`, `MetaAccess`,
     /// `DeterminacyPredicate` w/o ValueRef cell rewrite, `PurposeReflectiveAggregation`),
@@ -930,6 +1115,7 @@ impl CompiledExpr {
                 ordered_args,
                 defaults,
                 lets,
+                geometry_lets,
                 span,
             } => {
                 // Rebuild via the constructor so content_hash is recomputed
@@ -942,17 +1128,18 @@ impl CompiledExpr {
                     .into_iter()
                     .map(|(n, e)| (n, e.map_value_refs(f)))
                     .collect();
-                // `lets` reference template-local ValueCellIds (entity ==
-                // type_name) — do NOT apply `f`, which remaps surrounding-scope
-                // refs.  Pass through cloned-unchanged so lets survive the
-                // map_value_refs rebuild without being dropped or wrongly remapped.
+                // `lets` and `geometry_lets` reference template-local
+                // ValueCellIds (entity == type_name) — do NOT apply `f`, which
+                // remaps surrounding-scope refs.  Pass through unchanged so they
+                // survive the map_value_refs rebuild without being dropped or
+                // wrongly remapped.
                 //
                 // INVARIANT ENFORCEMENT (suggestion 4): assert in debug/test builds
                 // that every ValueRef inside a let expr has entity == type_name.
                 // This makes the "no-traverse" contract visible and loud (rather than
                 // silently-wrong) if a future let ever captures a surrounding-scope ref.
-                // Walk + collect_value_refs_inner intentionally skip `lets` (they use
-                // `..`), so any cross-scope ref there would be missed by dependency
+                // Walk + try_for_each_value_ref skip `lets` because lets are not
+                // children, so any cross-scope ref there would be missed by dependency
                 // analysis and remapping — this assert fires before that can happen.
                 #[cfg(debug_assertions)]
                 for (let_name, let_expr) in &lets {
@@ -974,9 +1161,21 @@ impl CompiledExpr {
                     new_args,
                     new_defaults,
                     lets,
+                    geometry_lets,
                     span,
                     result_type,
                 )
+            }
+            CompiledExprKind::VariantCtor {
+                type_name,
+                variant,
+                payload,
+            } => {
+                let new_payload: Vec<(String, CompiledExpr)> = payload
+                    .into_iter()
+                    .map(|(n, e)| (n, e.map_value_refs(f)))
+                    .collect();
+                CompiledExpr::variant_ctor(type_name, variant, new_payload, result_type)
             }
             CompiledExprKind::ResolveSelector { selector } => {
                 // Rebuild via `resolve_selector` so the variant (and its fixed
@@ -1000,147 +1199,96 @@ impl CompiledExpr {
         }
     }
 
-    /// Collect all ValueRef ValueCellIds from this expression tree.
-    ///
-    /// For Lambda nodes, emits `captures` only — does NOT recurse into body.
-    /// This is the correct behavior for dependency tracking: a lambda's
-    /// dependencies are its captures, not the refs inside its body.
+    /// Every cell this expression depends on, in visit order with duplicates
+    /// kept — the cells `try_for_each_value_ref` reports.
     pub fn collect_value_refs(&self) -> Vec<ValueCellId> {
         let mut refs = Vec::new();
-        self.collect_value_refs_inner(&mut refs);
+        let _ = self.try_for_each_value_ref(&mut |id| {
+            refs.push(id.clone());
+            ControlFlow::Continue(())
+        });
         refs
     }
 
-    fn collect_value_refs_inner(&self, refs: &mut Vec<ValueCellId>) {
+    /// Whether this expression depends on a cell satisfying `f`, under the
+    /// dependency semantics of `try_for_each_value_ref`. Short-circuits on the
+    /// first match and allocates nothing.
+    ///
+    /// This, not `walk`, is the reachability question a proof that a subtree
+    /// cannot move with some set of cells must ask.
+    pub fn contains_value_ref_matching(&self, mut f: impl FnMut(&ValueCellId) -> bool) -> bool {
+        self.try_for_each_value_ref(&mut |id| {
+            if f(id) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
+    /// Report each cell this expression depends on to `f`, stopping at the
+    /// first `Break`.
+    ///
+    /// Dependency semantics, deliberately different from a `walk` over
+    /// `ValueRef` nodes:
+    /// - a `Lambda` depends on its `captures` only — its body is not visited;
+    /// - a `Quantifier` depends on every ref in its `collection`, and on the
+    ///   refs in its `predicate` other than its bound `variable_id` (hidden at
+    ///   every depth below, including nested lambda captures);
+    /// - a `DeterminacyPredicate` depends on the `cell` it probes;
+    /// - a `StructureInstanceCtor` depends on its `ordered_args` and
+    ///   `defaults`, never on its template-local `lets`.
+    ///
+    /// `dyn` because the quantifier arm recurses with a wrapping closure.
+    fn try_for_each_value_ref(
+        &self,
+        f: &mut dyn FnMut(&ValueCellId) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         match &self.kind {
-            CompiledExprKind::ValueRef(id) | CompiledExprKind::CrossSubGeometryRef(id) => {
-                refs.push(id.clone())
-            }
-            CompiledExprKind::Literal(_) => {}
-            CompiledExprKind::BinOp { left, right, .. } => {
-                left.collect_value_refs_inner(refs);
-                right.collect_value_refs_inner(refs);
-            }
-            CompiledExprKind::UnOp { operand, .. } => {
-                operand.collect_value_refs_inner(refs);
-            }
-            CompiledExprKind::FunctionCall { args, .. } => {
-                for arg in args {
-                    arg.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::Conditional {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                condition.collect_value_refs_inner(refs);
-                then_branch.collect_value_refs_inner(refs);
-                else_branch.collect_value_refs_inner(refs);
-            }
-            CompiledExprKind::Match { discriminant, arms } => {
-                discriminant.collect_value_refs_inner(refs);
-                for arm in arms {
-                    arm.body.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::UserFunctionCall { args, .. } => {
-                for arg in args {
-                    arg.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::Lambda { captures, .. } => {
-                for cap in captures {
-                    refs.push(cap.clone());
-                }
-            }
-            CompiledExprKind::ListLiteral(elements) => {
-                for elem in elements {
-                    elem.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::ReflectiveCellList(elements) => {
-                for elem in elements {
-                    elem.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::SetLiteral(elements) => {
-                for elem in elements {
-                    elem.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::MapLiteral(entries) => {
-                for (key, val) in entries {
-                    key.collect_value_refs_inner(refs);
-                    val.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::IndexAccess { object, index } => {
-                object.collect_value_refs_inner(refs);
-                index.collect_value_refs_inner(refs);
-            }
-            CompiledExprKind::MethodCall { object, args, .. } => {
-                object.collect_value_refs_inner(refs);
-                for arg in args {
-                    arg.collect_value_refs_inner(refs);
-                }
-            }
+            CompiledExprKind::ValueRef(id) | CompiledExprKind::CrossSubGeometryRef(id) => f(id),
+            CompiledExprKind::DeterminacyPredicate { cell, .. } => f(cell),
+            CompiledExprKind::Lambda { captures, .. } => captures.iter().try_for_each(&mut *f),
             CompiledExprKind::Quantifier {
                 variable_id,
                 collection,
                 predicate,
                 ..
             } => {
-                // Collection refs are always dependencies
-                collection.collect_value_refs_inner(refs);
-                // Predicate refs excluding the bound variable
-                let mut pred_refs = Vec::new();
-                predicate.collect_value_refs_inner(&mut pred_refs);
-                for r in pred_refs {
-                    if r != *variable_id {
-                        refs.push(r);
+                collection.try_for_each_value_ref(f)?;
+                predicate.try_for_each_value_ref(&mut |id| {
+                    if id == variable_id {
+                        ControlFlow::Continue(())
+                    } else {
+                        f(id)
                     }
-                }
+                })
             }
-            CompiledExprKind::OptionSome(inner) => {
-                inner.collect_value_refs_inner(refs);
-            }
-            CompiledExprKind::OptionNone => {}
-            CompiledExprKind::MetaAccess { .. } => {}
-            CompiledExprKind::DeterminacyPredicate { cell, .. } => {
-                refs.push(cell.clone());
-            }
-            CompiledExprKind::RangeConstructor { lower, upper, .. } => {
-                if let Some(lo) = lower {
-                    lo.collect_value_refs_inner(refs);
-                }
-                if let Some(hi) = upper {
-                    hi.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::AdHocSelector { base, args, .. } => {
-                base.collect_value_refs_inner(refs);
-                for arg in args {
-                    arg.collect_value_refs_inner(refs);
-                }
-            }
-            // Placeholder carries no concrete cell IDs — activation will
-            // expand it before any dependency-tracking pass runs.
-            CompiledExprKind::PurposeReflectiveAggregation { .. } => {}
-            CompiledExprKind::StructureInstanceCtor {
-                ordered_args,
-                defaults,
-                ..
-            } => {
-                for (_, arg) in ordered_args {
-                    arg.collect_value_refs_inner(refs);
-                }
-                for (_, def) in defaults {
-                    def.collect_value_refs_inner(refs);
-                }
-            }
-            CompiledExprKind::ResolveSelector { selector } => {
-                selector.collect_value_refs_inner(refs);
+            // No dependency of their own (Match's VariantBind binders
+            // included); they depend on what their children depend on.
+            CompiledExprKind::Literal(_)
+            | CompiledExprKind::BinOp { .. }
+            | CompiledExprKind::UnOp { .. }
+            | CompiledExprKind::FunctionCall { .. }
+            | CompiledExprKind::Conditional { .. }
+            | CompiledExprKind::Match { .. }
+            | CompiledExprKind::UserFunctionCall { .. }
+            | CompiledExprKind::ListLiteral(_)
+            | CompiledExprKind::SetLiteral(_)
+            | CompiledExprKind::MapLiteral(_)
+            | CompiledExprKind::IndexAccess { .. }
+            | CompiledExprKind::MethodCall { .. }
+            | CompiledExprKind::OptionSome(_)
+            | CompiledExprKind::OptionNone
+            | CompiledExprKind::MetaAccess { .. }
+            | CompiledExprKind::RangeConstructor { .. }
+            | CompiledExprKind::AdHocSelector { .. }
+            | CompiledExprKind::PurposeReflectiveAggregation { .. }
+            | CompiledExprKind::ReflectiveCellList(_)
+            | CompiledExprKind::StructureInstanceCtor { .. }
+            | CompiledExprKind::VariantCtor { .. }
+            | CompiledExprKind::ResolveSelector { .. } => {
+                self.try_for_each_child(&mut |child| child.try_for_each_value_ref(f))
             }
         }
     }
@@ -1199,10 +1347,8 @@ impl CompiledExpr {
     /// cell-iteration trigger fires only on placeholder-derived lists.
     pub fn reflective_cell_list(elements: Vec<CompiledExpr>, result_type: Type) -> Self {
         // Invariant (task-2552, follow-up to task-2544): every element must be a
-        // `ValueRef`. The split no-op arm for `ReflectiveCellList` in
-        // `expand_purpose_reflective_placeholders` (reify-eval) elides recursion on
-        // the basis of this invariant — a non-ValueRef element here would silently
-        // skip placeholder expansion in release builds.
+        // `ValueRef` — `eval_quantifier`'s cell-iteration mode (reify-expr) reads
+        // each element's cell and treats any other shape as unreachable.
         debug_assert!(
             elements
                 .iter()
@@ -1350,154 +1496,50 @@ impl CompiledExpr {
     /// `purpose:<name>:constraint:<i>`). Same caveat applies to `remap_cell`
     /// and to `engine_purposes::expand_purpose_reflective_placeholders`.
     pub fn remap_entity(&mut self, from_entity: &str, to_entity: &str) {
+        let remap = |id: &mut ValueCellId| {
+            if id.entity == from_entity {
+                id.entity = to_entity.to_string();
+            }
+        };
         match &mut self.kind {
-            CompiledExprKind::ValueRef(id) | CompiledExprKind::CrossSubGeometryRef(id) => {
-                if id.entity == from_entity {
-                    id.entity = to_entity.to_string();
-                }
-            }
-            CompiledExprKind::Literal(_) => {}
-            CompiledExprKind::BinOp { left, right, .. } => {
-                left.remap_entity(from_entity, to_entity);
-                right.remap_entity(from_entity, to_entity);
-            }
-            CompiledExprKind::UnOp { operand, .. } => {
-                operand.remap_entity(from_entity, to_entity);
-            }
-            CompiledExprKind::FunctionCall { args, .. } => {
-                for arg in args {
-                    arg.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::Conditional {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                condition.remap_entity(from_entity, to_entity);
-                then_branch.remap_entity(from_entity, to_entity);
-                else_branch.remap_entity(from_entity, to_entity);
-            }
-            CompiledExprKind::Match { discriminant, arms } => {
-                discriminant.remap_entity(from_entity, to_entity);
-                for arm in arms {
-                    arm.body.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::UserFunctionCall { args, .. } => {
-                for arg in args {
-                    arg.remap_entity(from_entity, to_entity);
-                }
-            }
+            CompiledExprKind::ValueRef(id) | CompiledExprKind::CrossSubGeometryRef(id) => remap(id),
             CompiledExprKind::Lambda {
-                body,
                 captures,
                 param_ids,
                 ..
-            } => {
-                body.remap_entity(from_entity, to_entity);
-                for cap in captures {
-                    if cap.entity == from_entity {
-                        cap.entity = to_entity.to_string();
-                    }
-                }
-                for pid in param_ids {
-                    if pid.entity == from_entity {
-                        pid.entity = to_entity.to_string();
-                    }
-                }
-            }
-            CompiledExprKind::ListLiteral(elements) => {
-                for elem in elements {
-                    elem.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::ReflectiveCellList(elements) => {
-                for elem in elements {
-                    elem.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::SetLiteral(elements) => {
-                for elem in elements {
-                    elem.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::MapLiteral(entries) => {
-                for (key, val) in entries {
-                    key.remap_entity(from_entity, to_entity);
-                    val.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::IndexAccess { object, index } => {
-                object.remap_entity(from_entity, to_entity);
-                index.remap_entity(from_entity, to_entity);
-            }
-            CompiledExprKind::MethodCall { object, args, .. } => {
-                object.remap_entity(from_entity, to_entity);
-                for arg in args {
-                    arg.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::Quantifier {
-                variable_id,
-                collection,
-                predicate,
-                ..
-            } => {
-                if variable_id.entity == from_entity {
-                    variable_id.entity = to_entity.to_string();
-                }
-                collection.remap_entity(from_entity, to_entity);
-                predicate.remap_entity(from_entity, to_entity);
-            }
-            CompiledExprKind::OptionSome(inner) => {
-                inner.remap_entity(from_entity, to_entity);
-            }
-            CompiledExprKind::OptionNone => {}
+            } => captures.iter_mut().chain(param_ids).for_each(remap),
+            CompiledExprKind::Quantifier { variable_id, .. } => remap(variable_id),
+            CompiledExprKind::DeterminacyPredicate { cell, .. } => remap(cell),
             CompiledExprKind::MetaAccess { entity, .. } => {
                 if entity == from_entity {
                     *entity = to_entity.to_string();
                 }
             }
-            CompiledExprKind::DeterminacyPredicate { cell, .. } => {
-                if cell.entity == from_entity {
-                    cell.entity = to_entity.to_string();
-                }
-            }
-            CompiledExprKind::RangeConstructor { lower, upper, .. } => {
-                if let Some(lo) = lower {
-                    lo.remap_entity(from_entity, to_entity);
-                }
-                if let Some(hi) = upper {
-                    hi.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::AdHocSelector { base, args, .. } => {
-                base.remap_entity(from_entity, to_entity);
-                for arg in args {
-                    arg.remap_entity(from_entity, to_entity);
-                }
-            }
-            // Placeholder carries no entity-bearing cell IDs; the activation
-            // walk in `engine_purposes::activate_purpose` resolves it against
-            // the bound entity directly. No-op here.
-            CompiledExprKind::PurposeReflectiveAggregation { .. } => {}
-            CompiledExprKind::StructureInstanceCtor {
-                ordered_args,
-                defaults,
-                ..
-            } => {
-                for (_, arg) in ordered_args {
-                    arg.remap_entity(from_entity, to_entity);
-                }
-                for (_, def) in defaults {
-                    def.remap_entity(from_entity, to_entity);
-                }
-            }
-            CompiledExprKind::ResolveSelector { selector } => {
-                selector.remap_entity(from_entity, to_entity);
-            }
+            // No entity of their own rewritten here (Match's VariantBind
+            // binders included); their children are remapped below.
+            CompiledExprKind::Literal(_)
+            | CompiledExprKind::BinOp { .. }
+            | CompiledExprKind::UnOp { .. }
+            | CompiledExprKind::FunctionCall { .. }
+            | CompiledExprKind::Conditional { .. }
+            | CompiledExprKind::Match { .. }
+            | CompiledExprKind::UserFunctionCall { .. }
+            | CompiledExprKind::ListLiteral(_)
+            | CompiledExprKind::SetLiteral(_)
+            | CompiledExprKind::MapLiteral(_)
+            | CompiledExprKind::IndexAccess { .. }
+            | CompiledExprKind::MethodCall { .. }
+            | CompiledExprKind::OptionSome(_)
+            | CompiledExprKind::OptionNone
+            | CompiledExprKind::RangeConstructor { .. }
+            | CompiledExprKind::AdHocSelector { .. }
+            | CompiledExprKind::PurposeReflectiveAggregation { .. }
+            | CompiledExprKind::ReflectiveCellList(_)
+            | CompiledExprKind::StructureInstanceCtor { .. }
+            | CompiledExprKind::VariantCtor { .. }
+            | CompiledExprKind::ResolveSelector { .. } => {}
         }
+        self.for_each_child_mut(&mut |child| child.remap_entity(from_entity, to_entity));
     }
 
     /// Rewrite every `ValueCellId` equal to `from` to `to`, traversing all
@@ -1506,155 +1548,54 @@ impl CompiledExpr {
     /// cell ID into a quantifier predicate (e.g. `DeterminacyPredicate { cell }`)
     /// after binding the synthetic loop var to the iterated cell (task-2289).
     ///
-    /// Mirrors the structure of `remap_entity` arm-for-arm so future variant
-    /// additions touch one place.
+    /// Like `remap_entity`, the node-local match names every variant, so a new
+    /// variant must decide whether it owns a cell; its children come from
+    /// `for_each_child_mut`.
     ///
     /// CONTRACT — content-hash staleness: same as `remap_entity`. This walk
     /// rewrites cell IDs in place but does not rebuild ancestor `content_hash`
     /// values. Callers that consume the rewritten tree's hash must reseed it.
     pub fn remap_cell(&mut self, from: &ValueCellId, to: &ValueCellId) {
+        let remap = |id: &mut ValueCellId| {
+            if id == from {
+                *id = to.clone();
+            }
+        };
         match &mut self.kind {
-            CompiledExprKind::ValueRef(id) | CompiledExprKind::CrossSubGeometryRef(id) => {
-                if id == from {
-                    *id = to.clone();
-                }
-            }
-            CompiledExprKind::Literal(_) => {}
-            CompiledExprKind::BinOp { left, right, .. } => {
-                left.remap_cell(from, to);
-                right.remap_cell(from, to);
-            }
-            CompiledExprKind::UnOp { operand, .. } => {
-                operand.remap_cell(from, to);
-            }
-            CompiledExprKind::FunctionCall { args, .. } => {
-                for arg in args {
-                    arg.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::Conditional {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                condition.remap_cell(from, to);
-                then_branch.remap_cell(from, to);
-                else_branch.remap_cell(from, to);
-            }
-            CompiledExprKind::Match { discriminant, arms } => {
-                discriminant.remap_cell(from, to);
-                for arm in arms {
-                    arm.body.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::UserFunctionCall { args, .. } => {
-                for arg in args {
-                    arg.remap_cell(from, to);
-                }
-            }
+            CompiledExprKind::ValueRef(id) | CompiledExprKind::CrossSubGeometryRef(id) => remap(id),
             CompiledExprKind::Lambda {
-                body,
                 captures,
                 param_ids,
                 ..
-            } => {
-                body.remap_cell(from, to);
-                for cap in captures {
-                    if cap == from {
-                        *cap = to.clone();
-                    }
-                }
-                for pid in param_ids {
-                    if pid == from {
-                        *pid = to.clone();
-                    }
-                }
-            }
-            CompiledExprKind::ListLiteral(elements) => {
-                for elem in elements {
-                    elem.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::ReflectiveCellList(elements) => {
-                for elem in elements {
-                    elem.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::SetLiteral(elements) => {
-                for elem in elements {
-                    elem.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::MapLiteral(entries) => {
-                for (key, val) in entries {
-                    key.remap_cell(from, to);
-                    val.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::IndexAccess { object, index } => {
-                object.remap_cell(from, to);
-                index.remap_cell(from, to);
-            }
-            CompiledExprKind::MethodCall { object, args, .. } => {
-                object.remap_cell(from, to);
-                for arg in args {
-                    arg.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::Quantifier {
-                variable_id,
-                collection,
-                predicate,
-                ..
-            } => {
-                if variable_id == from {
-                    *variable_id = to.clone();
-                }
-                collection.remap_cell(from, to);
-                predicate.remap_cell(from, to);
-            }
-            CompiledExprKind::OptionSome(inner) => {
-                inner.remap_cell(from, to);
-            }
-            CompiledExprKind::OptionNone => {}
-            CompiledExprKind::MetaAccess { .. } => {}
-            CompiledExprKind::DeterminacyPredicate { cell, .. } => {
-                if cell == from {
-                    *cell = to.clone();
-                }
-            }
-            CompiledExprKind::RangeConstructor { lower, upper, .. } => {
-                if let Some(lo) = lower {
-                    lo.remap_cell(from, to);
-                }
-                if let Some(hi) = upper {
-                    hi.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::AdHocSelector { base, args, .. } => {
-                base.remap_cell(from, to);
-                for arg in args {
-                    arg.remap_cell(from, to);
-                }
-            }
-            // Placeholder has no cell to rewrite — activation expands it.
-            CompiledExprKind::PurposeReflectiveAggregation { .. } => {}
-            CompiledExprKind::StructureInstanceCtor {
-                ordered_args,
-                defaults,
-                ..
-            } => {
-                for (_, arg) in ordered_args {
-                    arg.remap_cell(from, to);
-                }
-                for (_, def) in defaults {
-                    def.remap_cell(from, to);
-                }
-            }
-            CompiledExprKind::ResolveSelector { selector } => {
-                selector.remap_cell(from, to);
-            }
+            } => captures.iter_mut().chain(param_ids).for_each(remap),
+            CompiledExprKind::Quantifier { variable_id, .. } => remap(variable_id),
+            CompiledExprKind::DeterminacyPredicate { cell, .. } => remap(cell),
+            // No cell of their own rewritten here (Match's VariantBind binders
+            // included); their children are remapped below.
+            CompiledExprKind::Literal(_)
+            | CompiledExprKind::BinOp { .. }
+            | CompiledExprKind::UnOp { .. }
+            | CompiledExprKind::FunctionCall { .. }
+            | CompiledExprKind::Conditional { .. }
+            | CompiledExprKind::Match { .. }
+            | CompiledExprKind::UserFunctionCall { .. }
+            | CompiledExprKind::ListLiteral(_)
+            | CompiledExprKind::SetLiteral(_)
+            | CompiledExprKind::MapLiteral(_)
+            | CompiledExprKind::IndexAccess { .. }
+            | CompiledExprKind::MethodCall { .. }
+            | CompiledExprKind::OptionSome(_)
+            | CompiledExprKind::OptionNone
+            | CompiledExprKind::MetaAccess { .. }
+            | CompiledExprKind::RangeConstructor { .. }
+            | CompiledExprKind::AdHocSelector { .. }
+            | CompiledExprKind::PurposeReflectiveAggregation { .. }
+            | CompiledExprKind::ReflectiveCellList(_)
+            | CompiledExprKind::StructureInstanceCtor { .. }
+            | CompiledExprKind::VariantCtor { .. }
+            | CompiledExprKind::ResolveSelector { .. } => {}
         }
+        self.for_each_child_mut(&mut |child| child.remap_cell(from, to));
     }
 
     /// Create a method call expression.
@@ -1813,12 +1754,13 @@ impl CompiledExpr {
     /// field doc on `CompiledExprKind::StructureInstanceCtor::span`.
     #[allow(clippy::too_many_arguments)]
     pub fn structure_instance_ctor(
-        type_id: crate::structure_registry::StructureTypeId,
+        type_id: crate::structure_type_id::StructureTypeId,
         type_name: String,
         version: u32,
         ordered_args: Vec<(String, CompiledExpr)>,
         defaults: Vec<(String, CompiledExpr)>,
         lets: Vec<(String, CompiledExpr)>,
+        geometry_lets: Vec<CtorGeometryLet>,
         span: Option<SourceSpan>,
         result_type: Type,
     ) -> Self {
@@ -1843,6 +1785,19 @@ impl CompiledExpr {
                 .combine(ContentHash::of_str(name))
                 .combine(let_expr.content_hash);
         }
+        // Empty geometry_lets fold nothing, so a geometry-free ctor's hash is
+        // unchanged (task 10352, the task-4342 precedent above).
+        for geometry_let in &geometry_lets {
+            content_hash = content_hash
+                .combine(ContentHash::of_str(&geometry_let.member))
+                .combine(ContentHash::of_str(&geometry_let.realization.entity))
+                .combine(ContentHash::of(&geometry_let.realization.index.to_le_bytes()));
+            for (name, arg) in &geometry_let.upstream_args {
+                content_hash = content_hash
+                    .combine(ContentHash::of_str(name))
+                    .combine(arg.content_hash);
+            }
+        }
         CompiledExpr {
             kind: CompiledExprKind::StructureInstanceCtor {
                 type_id,
@@ -1851,7 +1806,39 @@ impl CompiledExpr {
                 ordered_args,
                 defaults,
                 lets,
+                geometry_lets,
                 span,
+            },
+            result_type,
+            content_hash,
+        }
+    }
+
+    /// Create a runtime enum-variant constructor expression (task 7456).
+    ///
+    /// Hash fold: `TAG_VARIANT_CTOR || type_name || variant || for each
+    /// payload entry: name || expr.content_hash`, in stored (declaration)
+    /// order — the `structure_instance_ctor` scheme. The tag keeps it distinct
+    /// from a folded `Literal(Value::Enum)` over the same values.
+    pub fn variant_ctor(
+        type_name: String,
+        variant: String,
+        payload: Vec<(String, CompiledExpr)>,
+        result_type: Type,
+    ) -> Self {
+        let mut content_hash = ContentHash::of(&[TAG_VARIANT_CTOR])
+            .combine(ContentHash::of_str(&type_name))
+            .combine(ContentHash::of_str(&variant));
+        for (name, field) in &payload {
+            content_hash = content_hash
+                .combine(ContentHash::of_str(name))
+                .combine(field.content_hash);
+        }
+        CompiledExpr {
+            kind: CompiledExprKind::VariantCtor {
+                type_name,
+                variant,
+                payload,
             },
             result_type,
             content_hash,
@@ -2205,54 +2192,6 @@ mod tests {
         );
     }
 
-    /// Regression guard: Match must not share any occupied tag byte.
-    ///
-    /// This test reconstructs the hash that Match *would* produce using each
-    /// tag byte from [0] through [23] (all CompiledExpr tags [0..=19] plus the
-    /// [20..=23] range reserved for `CachedResult` in `reify-eval`) and asserts
-    /// that the actual `match_expr` hash is different from every one of them.
-    ///
-    /// This guards against two classes of regression:
-    /// - Accidentally reverting to [6] (the pre-fix UserFunctionCall collision).
-    /// - Accidentally picking any other already-occupied tag byte for Match.
-    ///
-    /// The test fails against the pre-fix code (where Match used [6]) and passes
-    /// once Match is assigned tag [24].
-    #[test]
-    fn match_expr_does_not_share_tag_byte_with_user_function_call() {
-        let disc = CompiledExpr::literal(Value::Int(0), Type::Int);
-        let body = CompiledExpr::literal(Value::Int(1), Type::Int);
-
-        // Capture sub-hashes before the values are moved into the constructor.
-        let disc_hash = disc.content_hash;
-        let body_hash = body.content_hash;
-        let pattern_hash = ContentHash::of_str("p");
-
-        let arm = CompiledMatchArm {
-            patterns: vec![CompiledPattern::variant("p")],
-            body,
-        };
-        let match_expr = CompiledExpr::match_expr(disc, vec![arm], Type::Int);
-
-        // For every tag byte in [0..=23], reconstruct the hash using the same
-        // combine formula as `match_expr` and assert the actual hash differs.
-        // ContentHash is Copy, so disc_hash/body_hash/pattern_hash can be reused
-        // across loop iterations.
-        for tag in 0u8..=23 {
-            let hypothetical = ContentHash::of(&[tag])
-                .combine(disc_hash)
-                .combine(pattern_hash)
-                .combine(body_hash);
-            assert_ne!(
-                match_expr.content_hash, hypothetical,
-                "Match hash must not equal the hash produced by tag byte [{}] \
-                 (Match must use a unique tag to avoid collisions with existing \
-                 CompiledExpr or CachedResult variants)",
-                tag
-            );
-        }
-    }
-
     // --- S5 RED: INV-6 byte-stability guards (GREEN immediately — hash_token already correct) ---
 
     /// INV-6 byte-stability: `CompiledPattern::Variant{name}` hash_token must
@@ -2339,45 +2278,51 @@ mod tests {
         assert_eq!(refs.len(), 4);
     }
 
-    /// Assert that every TAG_* constant carries the expected byte value.
-    ///
-    /// This test is the "red" step: it fails to compile until the 21 `TAG_*`
-    /// constants are defined (step 2).  Once they exist, the assertions lock
-    /// their values so no future edit can silently change the byte assigned to
-    /// a variant.
+    /// Pins every tag's byte: changing one shifts persisted content hashes (INV-6).
+    /// The `COMPILED_EXPR_TAGS` registry behind the const uniqueness assertion must
+    /// hold exactly these tags, in this order.
     #[test]
     fn tag_byte_constants_have_expected_values() {
-        use super::{
-            TAG_AD_HOC_SELECTOR, TAG_BIN_OP, TAG_CONDITIONAL, TAG_DETERMINACY_PREDICATE,
-            TAG_FUNCTION_CALL, TAG_INDEX_ACCESS, TAG_LAMBDA, TAG_LIST_LITERAL, TAG_LITERAL,
-            TAG_MAP_LITERAL, TAG_MATCH, TAG_META_ACCESS, TAG_METHOD_CALL, TAG_OPTION_NONE,
-            TAG_OPTION_SOME, TAG_QUANTIFIER, TAG_RANGE_CONSTRUCTOR, TAG_REFLECTIVE_CELL_LIST,
-            TAG_SET_LITERAL, TAG_UN_OP, TAG_USER_FUNCTION_CALL, TAG_VALUE_REF,
-        };
+        let pinned_tags: [(u8, u8); 27] = [
+            (TAG_LITERAL, 0),
+            (TAG_VALUE_REF, 1),
+            (TAG_BIN_OP, 2),
+            (TAG_UN_OP, 3),
+            (TAG_FUNCTION_CALL, 4),
+            (TAG_CONDITIONAL, 5),
+            (TAG_USER_FUNCTION_CALL, 6),
+            (TAG_LAMBDA, 7),
+            (TAG_LIST_LITERAL, 8),
+            (TAG_SET_LITERAL, 9),
+            (TAG_MAP_LITERAL, 10),
+            (TAG_INDEX_ACCESS, 11),
+            (TAG_METHOD_CALL, 12),
+            (TAG_QUANTIFIER, 13),
+            (TAG_OPTION_SOME, 14),
+            (TAG_OPTION_NONE, 15),
+            (TAG_META_ACCESS, 16),
+            (TAG_DETERMINACY_PREDICATE, 17),
+            (TAG_RANGE_CONSTRUCTOR, 18),
+            (TAG_AD_HOC_SELECTOR, 19),
+            (TAG_STRUCTURE_INSTANCE_CTOR, 20),
+            (TAG_MATCH, 24),
+            (TAG_PURPOSE_REFLECTIVE_AGGREGATION, 25),
+            (TAG_REFLECTIVE_CELL_LIST, 26),
+            (TAG_CROSS_SUB_GEOMETRY_REF, 27),
+            (TAG_RESOLVE_SELECTOR, 28),
+            (TAG_VARIANT_CTOR, 29),
+        ];
+        let (declared_bytes, pinned_bytes): (Vec<u8>, Vec<u8>) = pinned_tags.into_iter().unzip();
+        assert_eq!(
+            declared_bytes, pinned_bytes,
+            "a TAG_* byte changed: persisted content hashes would shift (INV-6)"
+        );
 
-        assert_eq!(TAG_LITERAL, 0u8);
-        assert_eq!(TAG_VALUE_REF, 1u8);
-        assert_eq!(TAG_BIN_OP, 2u8);
-        assert_eq!(TAG_UN_OP, 3u8);
-        assert_eq!(TAG_FUNCTION_CALL, 4u8);
-        assert_eq!(TAG_CONDITIONAL, 5u8);
-        assert_eq!(TAG_USER_FUNCTION_CALL, 6u8);
-        assert_eq!(TAG_LAMBDA, 7u8);
-        assert_eq!(TAG_LIST_LITERAL, 8u8);
-        assert_eq!(TAG_SET_LITERAL, 9u8);
-        assert_eq!(TAG_MAP_LITERAL, 10u8);
-        assert_eq!(TAG_INDEX_ACCESS, 11u8);
-        assert_eq!(TAG_METHOD_CALL, 12u8);
-        assert_eq!(TAG_QUANTIFIER, 13u8);
-        assert_eq!(TAG_OPTION_SOME, 14u8);
-        assert_eq!(TAG_OPTION_NONE, 15u8);
-        assert_eq!(TAG_META_ACCESS, 16u8);
-        assert_eq!(TAG_DETERMINACY_PREDICATE, 17u8);
-        assert_eq!(TAG_RANGE_CONSTRUCTOR, 18u8);
-        assert_eq!(TAG_AD_HOC_SELECTOR, 19u8);
-        assert_eq!(TAG_MATCH, 24u8);
-        // task-2458: new variant tag byte
-        assert_eq!(TAG_REFLECTIVE_CELL_LIST, 26u8);
+        let registered_bytes: Vec<u8> = COMPILED_EXPR_TAGS.iter().map(|tag| tag.byte).collect();
+        assert_eq!(
+            registered_bytes, pinned_bytes,
+            "COMPILED_EXPR_TAGS must register every TAG_* constant once, in declaration order"
+        );
 
         // Lock: constructing via the public API and reconstructing via TAG_*
         // must produce the same content hash.
@@ -2409,6 +2354,36 @@ mod tests {
             match_e.content_hash, expected_match,
             "match_expr hash must equal TAG_MATCH-based reconstruction"
         );
+    }
+
+    fn tag_entries(bytes_and_messages: &[(u8, &'static str)]) -> Vec<TagEntry> {
+        bytes_and_messages
+            .iter()
+            .map(|&(byte, reuse_message)| TagEntry {
+                byte,
+                reuse_message,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn first_reused_tag_returns_none_for_distinct_bytes() {
+        assert_eq!(
+            first_reused_tag(&[]),
+            None,
+            "an empty registry has no repeat"
+        );
+        let distinct = tag_entries(&[(0, "A = 0"), (1, "B = 1"), (7, "C = 7")]);
+        assert_eq!(first_reused_tag(&distinct), None);
+    }
+
+    #[test]
+    fn first_reused_tag_names_the_later_entry_of_a_repeat() {
+        let non_adjacent = tag_entries(&[(0, "A = 0"), (1, "B = 1"), (0, "C = 0")]);
+        assert_eq!(first_reused_tag(&non_adjacent), Some("C = 0"));
+
+        let adjacent = tag_entries(&[(3, "A = 3"), (3, "B = 3")]);
+        assert_eq!(first_reused_tag(&adjacent), Some("B = 3"));
     }
 
     /// step-1 (task-2289): `remap_cell` rewrites every occurrence of a target
@@ -3035,6 +3010,44 @@ mod tests {
         assert_eq!(remapped.result_type, Type::Geometry);
     }
 
+    #[test]
+    fn contains_cross_sub_geometry_ref_detects_top_level_ref() {
+        let xref = CompiledExpr::cross_sub_geometry_ref(
+            ValueCellId::new("Parent.sub", "body"),
+            Type::Geometry,
+        );
+        assert!(xref.contains_cross_sub_geometry_ref());
+    }
+
+    #[test]
+    fn contains_cross_sub_geometry_ref_detects_ref_nested_in_larger_node() {
+        let xref = CompiledExpr::cross_sub_geometry_ref(
+            ValueCellId::new("Parent.sub", "body"),
+            Type::Geometry,
+        );
+        let scalar = CompiledExpr::value_ref(ValueCellId::new("E", "width"), Type::Bool);
+        let in_operand = CompiledExpr::binop(BinOp::Gt, xref.clone(), scalar, Type::Bool);
+        assert!(in_operand.contains_cross_sub_geometry_ref());
+
+        let in_call_arg = make_function_call(
+            "translate",
+            vec![CompiledExpr::literal(Value::Int(1), Type::Int), in_operand],
+            Type::Geometry,
+        );
+        assert!(in_call_arg.contains_cross_sub_geometry_ref());
+    }
+
+    #[test]
+    fn contains_cross_sub_geometry_ref_is_false_for_ref_free_tree() {
+        let plain = CompiledExpr::binop(
+            BinOp::Gt,
+            CompiledExpr::value_ref(ValueCellId::new("E", "a"), Type::Bool),
+            CompiledExpr::literal(Value::Int(3), Type::Int),
+            Type::Bool,
+        );
+        assert!(!plain.contains_cross_sub_geometry_ref());
+    }
+
     // ── task-3760 tests ───────────────────────────────────────────────────────
 
     /// `CompiledFunction::no_defaults_for` produces the canonical
@@ -3101,7 +3114,7 @@ mod tests {
     /// `lets` parameter and the variant has no `lets` field.
     #[test]
     fn structure_instance_ctor_lets_stored_and_preserved() {
-        let placeholder_type_id = crate::structure_registry::StructureTypeId(0);
+        let placeholder_type_id = crate::structure_type_id::StructureTypeId(0);
         let ref_a = CompiledExpr::value_ref(ValueCellId::new("MyStruct", "a"), Type::length());
         let ref_b = CompiledExpr::value_ref(ValueCellId::new("MyStruct", "b"), Type::length());
         let derived_expr =
@@ -3115,6 +3128,7 @@ mod tests {
             vec![("a".to_string(), ref_a.clone()), ("b".to_string(), ref_b.clone())],
             vec![],
             vec![("derived".to_string(), derived_expr.clone())], // <-- NEW lets param
+            Vec::new(),
             None,
             Type::Bool, // placeholder result type
         );
@@ -3151,6 +3165,7 @@ mod tests {
             vec![("a".to_string(), ref_a.clone()), ("b".to_string(), ref_b.clone())],
             vec![],
             vec![], // no lets
+            Vec::new(),
             None,
             Type::Bool,
         );
@@ -3181,6 +3196,117 @@ mod tests {
         );
     }
 
+    // ── task 10352: StructureInstanceCtor.geometry_lets ───────────────────────
+
+    fn body_geometry_let(index: u32, width: CompiledExpr) -> CtorGeometryLet {
+        CtorGeometryLet {
+            member: "body".to_string(),
+            realization: reify_core::identity::RealizationNodeId::new("Beam", index),
+            upstream_args: vec![("width".to_string(), width)],
+        }
+    }
+
+    fn beam_ctor(geometry_lets: Vec<CtorGeometryLet>) -> CompiledExpr {
+        let tip = make_function_call(
+            "vertex",
+            vec![CompiledExpr::value_ref(ValueCellId::new("Beam", "body"), Type::Geometry)],
+            Type::Geometry,
+        );
+        CompiledExpr::structure_instance_ctor(
+            crate::structure_type_id::StructureTypeId(0),
+            "Beam".to_string(),
+            1,
+            vec![],
+            vec![("len".to_string(), CompiledExpr::literal(Value::Int(1), Type::Int))],
+            vec![("tip".to_string(), tip)],
+            geometry_lets,
+            None,
+            Type::Bool,
+        )
+    }
+
+    fn geometry_lets_of(expr: &CompiledExpr) -> &[CtorGeometryLet] {
+        match &expr.kind {
+            CompiledExprKind::StructureInstanceCtor { geometry_lets, .. } => geometry_lets,
+            other => panic!("expected StructureInstanceCtor, got {other:?}"),
+        }
+    }
+
+    fn len_ref() -> CompiledExpr {
+        CompiledExpr::value_ref(ValueCellId::new("Beam", "len"), Type::length())
+    }
+
+    #[test]
+    fn structure_instance_ctor_stores_geometry_lets_verbatim() {
+        let ctor = beam_ctor(vec![body_geometry_let(0, len_ref())]);
+        let stored = geometry_lets_of(&ctor);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].member, "body");
+        assert_eq!(
+            stored[0].realization,
+            reify_core::identity::RealizationNodeId::new("Beam", 0)
+        );
+        assert_eq!(stored[0].upstream_args.len(), 1);
+        assert_eq!(stored[0].upstream_args[0].0, "width");
+        assert_eq!(
+            stored[0].upstream_args[0].1.content_hash,
+            len_ref().content_hash
+        );
+    }
+
+    #[test]
+    fn map_value_refs_passes_geometry_lets_through_unremapped() {
+        let ctor = beam_ctor(vec![body_geometry_let(0, len_ref())]);
+
+        let identity = ctor.clone().map_value_refs(&mut |id| id);
+        assert_eq!(identity.content_hash, ctor.content_hash);
+
+        let remapped = ctor.map_value_refs(&mut |id| ValueCellId::new("Elsewhere", id.member));
+        let kept = geometry_lets_of(&remapped);
+        assert_eq!(kept.len(), 1, "geometry_lets must survive the rebuild");
+        match &kept[0].upstream_args[0].1.kind {
+            CompiledExprKind::ValueRef(id) => assert_eq!(
+                *id,
+                ValueCellId::new("Beam", "len"),
+                "template-local upstream args must not be remapped"
+            ),
+            other => panic!("expected the ValueRef upstream arg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn geometry_lets_fold_into_ctor_content_hash() {
+        let with = beam_ctor(vec![body_geometry_let(0, len_ref())]);
+        let without = beam_ctor(vec![]);
+        let other_realization = beam_ctor(vec![body_geometry_let(1, len_ref())]);
+        let other_arg = beam_ctor(vec![body_geometry_let(
+            0,
+            CompiledExpr::literal(Value::Int(2), Type::Int),
+        )]);
+        assert_ne!(with.content_hash, without.content_hash);
+        assert_ne!(with.content_hash, other_realization.content_hash);
+        assert_ne!(with.content_hash, other_arg.content_hash);
+    }
+
+    #[test]
+    fn geometry_let_upstream_args_are_not_children() {
+        let marker = ValueCellId::new("Beam", "only_in_upstream_arg");
+        let ctor = beam_ctor(vec![body_geometry_let(
+            0,
+            CompiledExpr::value_ref(marker.clone(), Type::length()),
+        )]);
+        let mut visited_marker = false;
+        ctor.walk(&mut |node| {
+            if matches!(&node.kind, CompiledExprKind::ValueRef(id) if *id == marker) {
+                visited_marker = true;
+            }
+        });
+        assert!(!visited_marker, "no traversal may enter geometry_lets");
+        let mut direct = 0;
+        ctor.for_each_child(&mut |_| direct += 1);
+        assert_eq!(direct, 1, "only the `len` default is a child");
+    }
+
     // ── task 4089 step-3 RED: StructureInstanceCtor.span ─────────────────────
     //
     // The construction-site `span` must be excluded from `content_hash` —
@@ -3191,7 +3317,7 @@ mod tests {
     // parameter and the variant has no `span` field. Fails until step-4.
     #[test]
     fn structure_instance_ctor_span_excluded_from_content_hash() {
-        let placeholder_type_id = crate::structure_registry::StructureTypeId(0);
+        let placeholder_type_id = crate::structure_type_id::StructureTypeId(0);
         let ref_a = CompiledExpr::value_ref(ValueCellId::new("MyStruct", "a"), Type::length());
 
         let ctor_with_span = CompiledExpr::structure_instance_ctor(
@@ -3201,6 +3327,7 @@ mod tests {
             vec![("a".to_string(), ref_a.clone())],
             vec![],
             vec![],
+            Vec::new(),
             Some(SourceSpan::new(10, 25)),
             Type::Bool,
         );
@@ -3211,6 +3338,7 @@ mod tests {
             vec![("a".to_string(), ref_a.clone())],
             vec![],
             vec![],
+            Vec::new(),
             None,
             Type::Bool,
         );

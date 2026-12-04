@@ -1,0 +1,34 @@
+// Fixture: S15 T7, a PressureLoad on a face the synthetic box does not have.
+//
+// PRD: docs/prds/v0_6/trampoline-decode-and-result-build.md (S15 γ, task
+// #8683). The load names face(body, "nonexistent"), which is none of the six
+// faces the elastic solve's synthetic box knows (x_min, x_max, y_min, y_max,
+// z_min, z_max). The compiler accepts the name, so the fault is first seen
+// by the solve.
+//
+// Signal: `reify eval` exits 0, and the result carries one Warning coded
+// FeaPressureFaceUnresolved naming PressureLoad.face. The load is not
+// applied.
+//
+// Before-image (main 7095cf067a): `reify eval` exits 0 with no diagnostic
+// about the face. The load is dropped in silence and max_von_mises is 0 Pa.
+
+module s15_pressure_face_unresolved
+
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
+structure S15PressureFaceUnresolved {
+    param length : Length = 1000mm
+    param width  : Length = 100mm
+    param height : Length = 100mm
+    let material = Steel_AISI_1045()
+    let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "nonexistent"), direction: PressureDirection.Normal)
+    let mount = FixedSupport(target: face(body, "root"))
+    let result = solve_elastic_static(
+        material, length, width, height, [pressure], [mount], ElasticOptions()
+    )
+    let body = box(length, width, height)
+}

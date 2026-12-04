@@ -35,6 +35,7 @@
 use reify_eval::register_shell_extract_compute_fns;
 use reify_ir::{FeatureId, InterpolationKind, SampledField, SampledGridKind, StructureInstanceData, Value};
 use reify_test_support::make_simple_engine;
+use reify_test_support::stdlib_defaults::stdlib_default_instance;
 
 // ── Shared fixture (copied verbatim; see file header) ─────────────────────────
 
@@ -79,7 +80,7 @@ fn dispatch_shell_extract() -> Value {
     let mut engine = make_simple_engine();
     register_shell_extract_compute_fns(&mut engine);
 
-    let options = Value::Undef;
+    let options = stdlib_default_instance("ElasticOptions");
     let sdf_value = Value::SampledField(synthetic_slab_field());
 
     let (result, _diags) = engine

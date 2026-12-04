@@ -41,6 +41,18 @@ use reify_ir::boundary_attachment::{
     BoundaryAssociation as BoundaryAssociationMod, NodeAttachment as NodeAttachmentMod,
 };
 
+// ── boundary_topology (flat form) ────────────────────────────────────────────
+use reify_ir::{
+    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
+};
+
+// ── boundary_topology (module-path form, under geometry) ─────────────────────
+use reify_ir::geometry::boundary_topology::{
+    BoundaryTopology as BoundaryTopologyMod, EdgeKind as EdgeKindMod, EdgePath as EdgePathMod,
+    TessellatedBody as TessellatedBodyMod, TopologyBuildError as TopologyBuildErrorMod,
+    TopologyInvariant as TopologyInvariantMod,
+};
+
 // ── constraint (flat form) ───────────────────────────────────────────────────
 use reify_ir::{
     AutoParam, ConstraintChecker, ConstraintDiagnostics, ConstraintDomain, ConstraintInput,
@@ -139,12 +151,12 @@ use reify_ir::geometry::{
 };
 
 // ── indeterminate (flat form) ────────────────────────────────────────────────
-use reify_ir::{IndeterminateReason, StructuralReason, TransientReason};
+use reify_ir::{IndeterminateReason, RefusedOperation, StructuralReason, TransientReason};
 
 // ── indeterminate (module-path form) ─────────────────────────────────────────
 use reify_ir::indeterminate::{
-    IndeterminateReason as IndeterminateReasonMod, StructuralReason as StructuralReasonMod,
-    TransientReason as TransientReasonMod,
+    IndeterminateReason as IndeterminateReasonMod, RefusedOperation as RefusedOperationMod,
+    StructuralReason as StructuralReasonMod, TransientReason as TransientReasonMod,
 };
 
 // ── kernel_validation (flat form) ────────────────────────────────────────────
@@ -193,8 +205,10 @@ use reify_ir::{StructureMeta, StructureRegistry, StructureTypeId};
 // ── structure_registry (module-path form) ────────────────────────────────────
 use reify_ir::structure_registry::{
     StructureMeta as StructureMetaMod, StructureRegistry as StructureRegistryMod,
-    StructureTypeId as StructureTypeIdMod,
 };
+
+// ── structure_type_id (module-path form) ─────────────────────────────────────
+use reify_ir::structure_type_id::StructureTypeId as StructureTypeIdMod;
 
 // ── traits (flat form) ───────────────────────────────────────────────────────
 use reify_ir::{EnumDef, EnumVariantDef, VariantPayload, TraitBound, TraitDef, TraitMember, TraitRef, TypeParam};
@@ -207,16 +221,11 @@ use reify_ir::traits::{
 };
 
 // ── ri_literal (flat form) ───────────────────────────────────────────────────
-use reify_ir::{
-    RiLiteralError, UnitScope, value_to_ri_literal, value_to_ri_literal_in_scope,
-    value_to_ri_literal_with_unit,
-};
+use reify_ir::{RiLiteralError, value_to_ri_literal, value_to_ri_literal_with_unit};
 
 // ── ri_literal (module-path form) ────────────────────────────────────────────
 use reify_ir::ri_literal::{
-    RiLiteralError as RiLiteralErrorMod, UnitScope as UnitScopeMod,
-    value_to_ri_literal as value_to_ri_literal_mod,
-    value_to_ri_literal_in_scope as value_to_ri_literal_in_scope_mod,
+    RiLiteralError as RiLiteralErrorMod, value_to_ri_literal as value_to_ri_literal_mod,
     value_to_ri_literal_with_unit as value_to_ri_literal_with_unit_mod,
 };
 
@@ -345,6 +354,22 @@ fn boundary_attachment_types_in_scope() {
     let _: fn() -> Option<NodeAttachment> = || None;
     let _: fn() -> Option<BoundaryAssociationMod> = || None;
     let _: fn() -> Option<NodeAttachmentMod> = || None;
+}
+
+#[test]
+fn boundary_topology_types_in_scope() {
+    let _: fn() -> Option<BoundaryTopology> = || None;
+    let _: fn() -> Option<EdgeKind> = || None;
+    let _: fn() -> Option<EdgePath> = || None;
+    let _: fn() -> Option<TessellatedBody> = || None;
+    let _: fn() -> Option<TopologyInvariant> = || None;
+    let _: fn() -> Option<TopologyBuildError> = || None;
+    let _: fn() -> Option<BoundaryTopologyMod> = || None;
+    let _: fn() -> Option<EdgeKindMod> = || None;
+    let _: fn() -> Option<EdgePathMod> = || None;
+    let _: fn() -> Option<TessellatedBodyMod> = || None;
+    let _: fn() -> Option<TopologyInvariantMod> = || None;
+    let _: fn() -> Option<TopologyBuildErrorMod> = || None;
 }
 
 #[test]
@@ -588,9 +613,11 @@ fn indeterminate_types_in_scope() {
     let _: fn() -> Option<IndeterminateReason> = || None;
     let _: fn() -> Option<TransientReason> = || None;
     let _: fn() -> Option<StructuralReason> = || None;
+    let _: fn() -> Option<RefusedOperation> = || None;
     let _: fn() -> Option<IndeterminateReasonMod> = || None;
     let _: fn() -> Option<TransientReasonMod> = || None;
     let _: fn() -> Option<StructuralReasonMod> = || None;
+    let _: fn() -> Option<RefusedOperationMod> = || None;
 }
 
 #[test]
@@ -653,6 +680,12 @@ fn structure_registry_types_in_scope() {
     let _: fn() -> Option<StructureMetaMod> = || None;
     let _: fn() -> Option<StructureRegistryMod> = || None;
     let _: fn() -> Option<StructureTypeIdMod> = || None;
+
+    const _: StructureTypeId = StructureTypeId::REGISTRY_FREE;
+    let _: fn(&'static str, PersistentMap<String, Value>) -> StructureInstanceData =
+        StructureInstanceData::registry_free;
+    let _: for<'r> fn(&'r StructureRegistry, &StructureInstanceData) -> Option<&'r StructureMeta> =
+        StructureRegistry::meta_for;
 }
 
 #[test]
@@ -808,6 +841,7 @@ fn ir_gamma_widened_types_in_scope() {
         doc: None,
         // β: type_params reuses the IDENTICAL TypeParam struct as TraitDef (INV-1).
         type_params: vec![TypeParam { name: "T".into(), bounds: vec![], default: None }],
+        is_pub: true,
     };
     assert!(edef.contains_variant("Circle"));
     assert!(!edef.contains_variant("Triangle"));
@@ -888,32 +922,6 @@ fn ri_literal_flat_and_module_path() {
         e,
         RiLiteralError::UnsupportedValueKind { kind: "Undef" }
     );
-
-    // The opt-in COMPOUND regime (task #6400), in both spellings. The
-    // `UnitScope` argument is what a caller must consciously supply to assert
-    // the target module's registry seeds the SI base symbols, so its
-    // reachability is part of the contract, not incidental.
-    //
-    // The annotation below is load-bearing: it fails to compile if the scope
-    // parameter is dropped, reordered, or widened to a non-`Copy` handle.
-    let in_scope: fn(&Value, Option<&str>, UnitScope) -> Result<String, RiLiteralError> =
-        value_to_ri_literal_in_scope;
-    let area = Value::Scalar {
-        si_value: 2.5,
-        dimension: reify_core::DimensionVector::AREA,
-    };
-    let seeded = in_scope(&area, None, UnitScope::SiBaseUnitsSeeded);
-    assert!(seeded.is_ok(), "AREA must be emittable under SiBaseUnitsSeeded");
-    assert_eq!(
-        value_to_ri_literal_in_scope_mod(&area, None, UnitScopeMod::SiBaseUnitsSeeded),
-        seeded
-    );
-    // …and the shipped scope is unchanged.
-    assert_eq!(
-        in_scope(&area, None, UnitScope::BareBuiltinsOnly),
-        value_to_ri_literal(&area)
-    );
-    assert_eq!(UnitScope::BareBuiltinsOnly, UnitScopeMod::BareBuiltinsOnly);
 }
 
 

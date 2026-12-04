@@ -1,0 +1,9 @@
+// direction-typing §6 B10 (task 9651): MassProperties has no `origin` field.
+module direction_b10_mass_properties_origin_rejected
+
+import std.dynamics
+import std.si_units
+
+structure def B10R {
+    let props = MassProperties(mass: 2.5kg, com: point3(0mm, 0mm, 0mm), inertia: [[1kg*m^2, 0kg*m^2, 0kg*m^2], [0kg*m^2, 1kg*m^2, 0kg*m^2], [0kg*m^2, 0kg*m^2, 1kg*m^2]], origin: frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1)))
+}

@@ -36,9 +36,9 @@
 //!
 //! (D) **fixture git-env hygiene** — always-on. Pins that the two fixture
 //!   command builders (C) drives the real binary through strip every
-//!   `reify_audit::git_env::REPO_REDIRECT_VARS` entry, and replays (C) under a
+//!   `reify_git_env::REPO_REDIRECT_VARS` entry, and replays (C) under a
 //!   real ambient hook git environment. Rationale lives in
-//!   `reify_test_support::git_env`; not restated here.
+//!   `reify_git_env`; not restated here.
 //!
 //! User-observable signal:
 //!   `cargo test -p reify-audit --test ptodo_baseline`   (A + A′ + C + D)
@@ -46,7 +46,7 @@
 //! Regenerating the baseline — use the canonical generator
 //! (`src/bin/ptodo-baseline-gen.rs`), DB-absent, in any worktree. It is the
 //! SINGLE source of truth: it maps `ptodo::check` findings through the SAME
-//! `ptodo::fingerprint` the ratchet uses, so generation and the ratchet check
+//! `Finding::fingerprint` the ratchet uses, so generation and the ratchet check
 //! can never drift (PRD §6.6). Do NOT hand-derive fingerprints with `sed`/`jq`.
 //!   ```text
 //!   REIFY_PTODO_TASKS_DB=/dev/null/tasks.db \
@@ -60,11 +60,11 @@ use reify_audit::ptodo::{STRUCTURAL_KINDS, is_allowlisted, is_swept_ext};
 use std::path::Path;
 use std::process::Command;
 
-/// Resolve the path to `ptodo-baseline.txt`:
-///   CARGO_MANIFEST_DIR = `crates/reify-audit` → `./ptodo-baseline.txt`
+use reify_test_support::test_package;
+
+/// `crates/reify-audit/ptodo-baseline.txt`.
 fn baseline_path() -> std::path::PathBuf {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    Path::new(manifest_dir).join("ptodo-baseline.txt")
+    test_package::manifest_dir().join("ptodo-baseline.txt")
 }
 
 /// A `REIFY_PTODO_TASKS_DB` override that can never resolve: no path beneath a
@@ -105,8 +105,8 @@ fn check_baseline_line(line: &str) -> Result<(), String> {
         return Err("empty kind field".to_string());
     }
     if fp_text.is_empty() {
-        // The no-colon fingerprint() branch emits exactly this shape; rejecting it
-        // here is what keeps such a finding out of the committed baseline.
+        // An all-whitespace detail fingerprints to exactly this shape; rejecting
+        // it here is what keeps such a finding out of the committed baseline.
         return Err("empty text field".to_string());
     }
     if !STRUCTURAL_KINDS.contains(&fp_kind) {
@@ -203,10 +203,7 @@ fn baseline_is_well_formed() {
 //
 // These hermetic unit tests drive crafted content straight through the SAME
 // `validate_baseline_content` validator, so every grammar/taxonomy/sort rule has
-// real coverage that does not depend on what the committed file contains. They
-// were written while the baseline was empty — when `baseline_is_well_formed`
-// alone would have exercised only the `path.exists()` branch — and they remain
-// the permanent home of that coverage now that it is not.
+// real coverage that does not depend on what the committed file contains.
 // -----------------------------------------------------------------------
 
 #[test]
@@ -274,7 +271,7 @@ fn validate_rejects_wrong_field_count() {
 
 #[test]
 fn validate_rejects_empty_text_field() {
-    // Exactly the shape the no-colon fingerprint() branch emits — it must be
+    // Exactly the shape an all-whitespace detail fingerprints to — it must be
     // rejected so such a finding can never silently enter the baseline.
     assert!(validate_baseline_content("crates/x/y.rs :: untracked :: \n").is_err());
 }
@@ -344,9 +341,8 @@ fn cited_marker(id: u32, body: &str) -> String {
 /// A `git` command targeting the fixture repo at `root`.
 ///
 /// Built through the shared `git -C <root>` constructor, as this crate's
-/// sibling git-fixture test binaries are. The rule lives in
-/// [`reify_audit::git_env`] and the failure mode it prevents in
-/// [`reify_test_support::git_env`]; neither is restated here.
+/// sibling git-fixture test binaries are. The rule and the failure mode it
+/// prevents live in [`reify_git_env`]; neither is restated here.
 fn fixture_git_cmd(root: &Path) -> Command {
     common::git_env::git_cmd(root)
 }
@@ -387,16 +383,16 @@ fn staged_fixture(files: &[(&str, String)]) -> tempfile::TempDir {
 /// removed (the β liveness lane then degrades fail-soft, which is what a
 /// hermetic fixture wants).
 ///
-/// Sanitized DIRECTLY rather than built through [`reify_audit::git_env`]'s
+/// Sanitized DIRECTLY rather than built through [`reify_git_env`]'s
 /// `git -C <root>` constructor: the program here is a reify binary that runs
 /// git internally, not git itself, which is the other-shape case
-/// [`reify_test_support::git_env::sanitize`] sanctions.
+/// [`reify_git_env::sanitize`] sanctions.
 fn generator_cmd(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ptodo-baseline-gen"));
+    let mut cmd = Command::new(test_package::bin_exe("ptodo-baseline-gen"));
     cmd.arg("--project-root")
         .arg(root)
         .env_remove("REIFY_PTODO_TASKS_DB");
-    reify_audit::git_env::sanitize(&mut cmd);
+    reify_git_env::sanitize(&mut cmd);
     cmd
 }
 
@@ -591,6 +587,72 @@ fn generator_emits_scan_evidence_on_a_marker_free_repo() {
     );
 }
 
+/// `--help` / `-h` render no baseline, so they must not report success: the
+/// documented `> ptodo-baseline.txt` redirect has already truncated the file
+/// by the time the generator runs, and exit 0 would bless that empty baseline.
+/// Usage stays on stderr, so nothing lands IN the redirect target.
+#[test]
+fn ptodo_baseline_gen_help_exits_2_with_empty_stdout() {
+    for flag in ["--help", "-h"] {
+        let mut cmd = Command::new(test_package::bin_exe("ptodo-baseline-gen"));
+        cmd.arg(flag);
+        reify_git_env::sanitize(&mut cmd);
+        let out = cmd.output().expect("ptodo-baseline-gen spawns");
+
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flag} renders no baseline, so it must exit 2; stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{flag} must keep usage text on stderr; got stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Usage:"),
+            "{flag} must still print its usage, on stderr"
+        );
+    }
+}
+
+/// A root git cannot enumerate renders no baseline: the generator exits 3
+/// before anything reaches stdout, names the enumeration failure, and emits
+/// no `@@PTODO_SCAN@@` line, since no scan ran.
+#[test]
+fn ptodo_baseline_gen_refuses_a_root_git_cannot_enumerate() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("ptodo_baseline: skipping enumeration-refusal test — git not available");
+        return;
+    }
+    let not_a_repo = tempfile::tempdir().expect("tempdir");
+    std::fs::write(not_a_repo.path().join("lib.rs"), "// TODO: wire this\n")
+        .expect("write fixture file");
+
+    let out = run_generator(not_a_repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a failed enumeration must exit 3, not report a baseline; stderr:\n{stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "nothing may reach the baseline stream; got stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("cannot enumerate the tree") && stderr.contains("ls-files"),
+        "stderr must name the enumeration failure; got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("@@PTODO_SCAN@@"),
+        "no scan ran, so no scan evidence may be emitted; got:\n{stderr}"
+    );
+}
+
 /// (C3) EXTENSIBILITY, parser level — `parse_scan_line` IGNORES an unrecognised
 /// `key=value` token and still returns the two required counters.
 ///
@@ -734,7 +796,7 @@ fn generator_emits_scan_evidence_tasks_db_absent_when_override_is_unresolvable()
 // (C) above drives the real generator over hermetic tempdir git fixtures, and
 // these tests run ALWAYS-ON under `hooks/pre-commit` -> `hooks/project-checks`
 // -> `scripts/verify.sh` — i.e. inside a git process tree, which is exactly the
-// ambient condition `reify_test_support::git_env` documents. The failure mode
+// ambient condition `reify_git_env` documents. The failure mode
 // and its measured signatures are argued there and are deliberately not
 // restated here.
 // ---------------------------------------------------------------------------
@@ -742,11 +804,11 @@ fn generator_emits_scan_evidence_tasks_db_absent_when_override_is_unresolvable()
 /// (D1) Both fixture command builders must remove EVERY repo-redirect git env
 /// var, iterating the canonical set rather than a local copy.
 ///
-/// Iterating `reify_audit::git_env::REPO_REDIRECT_VARS` is the point: the set
+/// Iterating `reify_git_env::REPO_REDIRECT_VARS` is the point: the set
 /// may GROW without editing this test (its deletion guard already lives at the
 /// definition site, `repo_redirect_vars_covers_the_removal_floor`), and a local
 /// list of names here would be precisely the "re-derive `REPO_REDIRECT_VARS` by
-/// hand" step that `reify_test_support::git_env::sanitize`'s doc names as how
+/// hand" step that `reify_git_env::sanitize`'s doc names as how
 /// this bug class reaches a new helper.
 ///
 /// Removals are read through `removed_vars` — `std` encodes `env_remove` as a
@@ -763,8 +825,8 @@ fn fixture_commands_remove_every_repo_redirect_var() {
         ("fixture_git_cmd", fixture_git_cmd(root)),
         ("generator_cmd", generator_cmd(root)),
     ] {
-        let removed = reify_test_support::git_env::removed_vars(&cmd);
-        for var in reify_audit::git_env::REPO_REDIRECT_VARS {
+        let removed = reify_git_env::removed_vars(&cmd);
+        for var in reify_git_env::REPO_REDIRECT_VARS {
             assert!(
                 removed.iter().any(|r| r == var),
                 "{label}() must REMOVE `{var}` (env_remove -> `(key, None)`), not \
@@ -776,7 +838,7 @@ fn fixture_commands_remove_every_repo_redirect_var() {
     // Separately: the hermeticity property (C1)/(C2) rest on. An ambient tasks
     // DB would wake the β liveness lane and change the fingerprint set, so a
     // rewrite of `generator_cmd` may not silently drop this removal.
-    let removed = reify_test_support::git_env::removed_vars(&generator_cmd(root));
+    let removed = reify_git_env::removed_vars(&generator_cmd(root));
     assert!(
         removed.iter().any(|r| r == "REIFY_PTODO_TASKS_DB"),
         "generator_cmd() must REMOVE `REIFY_PTODO_TASKS_DB` so the fixture stays \
@@ -805,5 +867,5 @@ fn fixture_commands_remove_every_repo_redirect_var() {
 /// not vacuous.
 #[test]
 fn hook_env_replay_of_generator_scan_evidence_tests() {
-    common::git_env::replay_self_under_hook_git_env(&["generator_emits_scan_evidence"], 4);
+    common::replay::replay_self_under_hook_git_env(&["generator_emits_scan_evidence"], 4);
 }

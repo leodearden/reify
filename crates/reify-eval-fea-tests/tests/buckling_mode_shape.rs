@@ -58,20 +58,16 @@ fn make_scalar_length(si_value: f64) -> Value {
     }
 }
 
+/// `BucklingOptions()` evaluated from the `.ri`, with the given solve knobs.
 fn make_buckling_options(n_modes: i64, tol: f64, max_iters: i64) -> Value {
-    let fields: PersistentMap<String, Value> = [
-        ("n_modes".to_string(), Value::Int(n_modes)),
-        ("tol".to_string(), Value::Real(tol)),
-        ("max_iters".to_string(), Value::Int(max_iters)),
-    ]
-    .into_iter()
-    .collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "BucklingOptions".to_string(),
-        version: 1,
-        fields,
-    }))
+    reify_test_support::stdlib_defaults::with_fields(
+        reify_test_support::stdlib_defaults::stdlib_default_instance("BucklingOptions"),
+        &[
+            ("n_modes", Value::Int(n_modes)),
+            ("tol", Value::Real(tol)),
+            ("max_iters", Value::Int(max_iters)),
+        ],
+    )
 }
 
 fn extract_field(result: &Value, field: &str) -> Option<Value> {

@@ -1,6 +1,6 @@
 # PRD — Implicit solids: the `sdf_*` field algebra and `implicit()` realization
 
-**Status:** deferred · **Milestone:** v0.6 · **Authored:** 2026-10-08
+**Status:** held (Leo, 2026-12-02; see "Held" below) · **Milestone:** v0.6 · **Authored:** 2026-10-08
 **Type:** contract PRD completing `docs/initial-design/geometry-engine-design-decisions.md` §10.6 and
 `docs/reify-implementation-architecture.md` §10.6 (the field-to-geometry bridge); supersedes the
 `.ri`-level signal of `docs/prds/v0_3/multi-kernel-phase-3.md` §8 **task κ** (delivered at kernel level by
@@ -13,6 +13,20 @@ reify-kernel-openvdb, reify-kernel-occt, reify-geometry, reify-stdlib, reify-cli
 re-locate lines at implementation time.
 Decompose amendments (2026-10-08, main 586b793377): see §12; in-place corrections in §1–§11 are listed there.
 **Decomposed** 2026-10-08: α #8389 … ω #8410 (22 leaves, §8), out-of-plan milestone #8411, existing #7393 rescoped; landed via docs carrier #8388.
+
+**Held 2026-12-02 (Leo: "Hold all of it").** Nothing more of this PRD is built until the geometry and compute
+design of the new evaluation engine (migration step 5, milestone #10611) has said what implicit solids become
+there. This suspends the 2026-10-08 ruling to build it (esc-8010-4). The design rulings of §4 stand unless that
+design reopens one.
+
+- γ #8391 and ε #8395 are old-orchestration work by what they change (`docs/notes/old-evaluation-core-hold.md`).
+  Each carries an edge on the holder #10510, as φ #8396, η #8398 and υ #8399 already did. Every other open leaf
+  except the three below waits on one of them.
+- α #8389, β #8390 and κ #8402 are kept code. They wait behind the decision gate #10941, which depends on #10611.
+- The geometry PRD's decompose owes each open leaf a disposition (carried, rewritten or retired): #10611's
+  details, section F.
+
+The Status line read "deferred" from the authoring day until 2026-12-02. No ruling stood behind that word.
 
 ---
 

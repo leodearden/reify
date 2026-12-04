@@ -1,0 +1,10 @@
+// direction-typing §6 B25 (task 9651): Vector3 operands at `angle` are check
+// errors ending "write dir(x, y, z)".
+module direction_b25_angle_vector_rejected
+
+structure def B25R {
+    let body = box(10mm, 10mm, 10mm)
+    let a = vec3(1.0, 0, 0)
+    let b = vec3(0, 1.0, 0)
+    let between = angle(a, b)
+}

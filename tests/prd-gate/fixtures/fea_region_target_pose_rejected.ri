@@ -1,0 +1,21 @@
+// PRD probe fixture — docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md
+// §5 π, D1 set-only (task 4833).
+//
+// FEA region targets are region references, not coordinate poses. A coordinate pose at a
+// load field (PressureLoad.face, PointLoad.point) or a support field (FixedSupport.target)
+// is rejected with the struct-ctor chokepoint's pose-vs-set hint "a coordinate pose is not
+// a region target; select a face/edge/vertex instead", one diagnostic per field.
+//
+// Asserted by tests/prd-gate/struct-ctor-conformance-probe-set.json, gated by
+// tests/infra/test_prd_gate_struct_ctor_conformance.sh, and claimed by
+// CTOR_CONFORMANCE_REJECTION_FIXTURES. MUST NOT COMPILE CLEAN, which is why it lives here
+// and not under examples/.
+module fea_region_target_pose_rejected
+
+import std.fea.multi_case
+
+structure def PoseAtFeaRegionTargets {
+    let pressure   = PressureLoad(face: frame3(point3(0mm, 0mm, 0mm), orient_identity()))
+    let point_load = PointLoad(point: frame3(point3(0mm, 0mm, 0mm), orient_identity()))
+    let support    = FixedSupport(target: frame3(point3(0mm, 0mm, 0mm), orient_identity()))
+}

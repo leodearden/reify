@@ -1,24 +1,33 @@
 // DimensionalSolver: Nelder-Mead based constraint solver for auto parameters.
 
-use std::collections::{HashMap, HashSet};
+mod derive;
+mod residual;
 
-use crate::dependent_reads::{CellReads, DependentCellReads};
+use std::collections::HashMap;
+
+use crate::domain::{StrictBound, effective_bounds};
+use crate::inequality::for_each_inequality_leaf;
+use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_contribution};
+use crate::trial::{TrialModel, build_scoring_values, build_trial_values, ctx_with};
 use argmin::core::{CostFunction, Error as ArgminError, Executor, State, TerminationReason};
 use argmin::solver::neldermead::NelderMead;
+use derive::{
+    DefaultBoundedParam, DerivedInterval, Determinedness, default_bounded_after_abstention,
+    derive_param_intervals, derived_seed_box, extract_initial_point, refuted_before_solve,
+    resolve_bounds, seed_box_from_intervals,
+};
 use reify_core::{
     ConstraintNodeId, DiagnosticCode, DimensionVector, Type, ValueCellId, hash::ContentHash,
 };
 use reify_ir::{
     AutoParam, BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, ConstraintSolver,
     ObjectiveCombination, ObjectiveSense, ObjectiveSet, ResolutionProblem, SolveResult,
-    TAG_CONDITIONAL, Value, ValueMap,
+    TAG_CONDITIONAL, Value, ValueMap, dimension_of,
 };
+use residual::{collect_slack_terms, compute_total_violation, max_constraint_residual};
 
 /// Maximum iterations for Nelder-Mead.
 const MAX_ITERS: u64 = 5000;
-
-/// Residual threshold below which we consider constraints satisfied.
-const FEASIBILITY_THRESHOLD: f64 = 1e-12;
 
 /// Penalty weight for constraint violations when optimizing an objective.
 /// Large enough to strongly enforce constraints while allowing the objective
@@ -49,8 +58,8 @@ const FEASIBLE_OPT_ITERS_PER_DIM: u64 = 500;
 /// Because the cost is quadratic in the linear residual `d`, a cost-SD floor of `S`
 /// corresponds to a **linear residual floor** of approximately `√S`. To guarantee
 /// that the linear residual (`max_constraint_residual`, compared against
-/// `FEASIBILITY_THRESHOLD = 1e-12` at the final feasibility check) can actually reach
-/// the threshold, we need:
+/// `FEASIBILITY_THRESHOLD = 1e-12` for inequality rows and at the early exit) can
+/// actually reach the threshold, we need:
 ///
 /// ```text
 ///   √(NM_SD_TOLERANCE) ≲ FEASIBILITY_THRESHOLD   →   NM_SD_TOLERANCE ≲ 1e-24
@@ -102,14 +111,6 @@ struct SolveMeta {
 /// the cost combines the objective value with a weighted penalty term.
 pub struct DimensionalSolver;
 
-/// Extract the DimensionVector from a Type, defaulting to DIMENSIONLESS.
-fn dimension_of(ty: &Type) -> DimensionVector {
-    match ty {
-        Type::Scalar { dimension } => *dimension,
-        _ => DimensionVector::DIMENSIONLESS,
-    }
-}
-
 /// Build the solved-values HashMap from auto params and their f64 solutions.
 ///
 /// Each param is mapped to a Value::Scalar with the correct SI value
@@ -133,732 +134,6 @@ fn build_solved_values(params: &[AutoParam], x: &[f64]) -> HashMap<ValueCellId, 
             )
         })
         .collect()
-}
-
-/// Build the per-trial expression-eval context for this module.
-///
-/// Task #4880: the single place a [`reify_expr::EvalContext`] is constructed in the
-/// solver. With `dispatch: None` this is exactly `EvalContext::new(values, functions)`
-/// — the pre-#4880 code path, byte for byte — so every existing caller and every
-/// existing solver test is unaffected (invariant I1). With `Some(d)`, `@optimized`
-/// function calls appearing inside constraint / objective expressions (e.g.
-/// `solve_elastic_static(..)`) are resolved by `d` instead of body-evaluating to
-/// `Value::Undef`, which is what makes FEA-in-the-loop optimisation possible: the
-/// hook fires on EVERY Nelder-Mead trial point, so the cost surface actually varies
-/// with the auto params the FEA call depends on.
-pub(crate) fn ctx_with<'a>(
-    values: &'a ValueMap,
-    functions: &'a [CompiledFunction],
-    dispatch: Option<&'a dyn reify_ir::ComputeDispatch>,
-) -> reify_expr::EvalContext<'a> {
-    let ctx = reify_expr::EvalContext::new(values, functions);
-    match dispatch {
-        Some(d) => ctx.with_compute_dispatch(d),
-        None => ctx,
-    }
-}
-
-/// Build a ValueMap from a base map with trial auto-param values inserted,
-/// then recompute the cluster's dependent cells AT that trial point.
-///
-/// Clones the base map (O(1) via PersistentMap structural sharing) and
-/// inserts each auto param as a Value::Scalar with the correct dimension.
-/// Maps params directly to avoid the intermediate HashMap allocation that
-/// `build_solved_values` would create — this is the hot path called on
-/// every Nelder-Mead iteration.
-///
-/// # Why the fold exists (task #5189 β, PRD §6.2)
-///
-/// In a whole-model joint drive the objective typically does not read the auto
-/// directly — it reads a DERIVED cell that is a function of the auto (the
-/// stdlib `Costed` trait's `line_cost = unit_cost * quantity_produced` is the
-/// canonical case). Those derived cells are non-auto values living in `base`,
-/// so without this fold every trial point re-reads their STALE base value: the
-/// objective is constant in the auto and Nelder-Mead has no gradient to follow.
-///
-/// `dependent_cells` is consumed IN STORED ORDER, and the `EvalContext` is
-/// rebuilt against the RUNNING map each iteration so an earlier dependent cell
-/// is visible to a later one. That order is a topologically-sorted guarantee
-/// produced once by `build_dependent_cells` (reify-eval) and CONSUMED here —
-/// never re-derived, so the two can never disagree.
-///
-/// # INVARIANTS
-///
-/// - An empty `dependent_cells` skips the fold entirely, leaving the returned
-///   map byte-identical to the pre-β behaviour (PRD §6.2). Every non-clustered
-///   solve therefore takes exactly the path it took before.
-/// - The fold must NEVER overwrite an auto param's trial scalar. Membership
-///   (reify-eval's `build_dependent_cells`) already excludes autos by
-///   construction — stage (a) keeps only non-auto cells — so this is a
-///   backstop against upstream DRIFT, not the primary mechanism. It is
-///   enforced rather than assumed because a clobbered auto is silent: the
-///   solver would go on to report a solved value for a point it never actually
-///   evaluated. A collision is a membership BUG, so debug builds trip a
-///   `debug_assert!` naming the offending cell; release builds skip the entry
-///   and keep the trial point intact.
-pub(crate) fn build_trial_values(
-    base: &ValueMap,
-    params: &[AutoParam],
-    x: &[f64],
-    dependent_cells: &[(ValueCellId, CompiledExpr)],
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> ValueMap {
-    let mut values = base.clone();
-    for (param, &val) in params.iter().zip(x.iter()) {
-        values.insert(
-            param.id.clone(),
-            Value::Scalar {
-                si_value: val,
-                dimension: dimension_of(&param.param_type),
-            },
-        );
-    }
-
-    // Auto-collision guard: a linear scan over `params` beats a HashSet at the
-    // expected 1–3 autos, and this is the per-Nelder-Mead-iteration hot path.
-    fold_dependent_cells(
-        &mut values,
-        dependent_cells,
-        functions,
-        |id| params.iter().any(|p| &p.id == id),
-        dispatch,
-    );
-    values
-}
-
-/// Relative inward nudge applied to a ONE-SIDED constraint-derived seed bound.
-///
-/// A one-sided derivation has no opposing bound to take a midpoint against (the
-/// other side is still the useless `default_bounds_for` end), so the seed is placed
-/// just inside the derived bound instead: `bound ± max(SEED_NUDGE_REL × |bound|,
-/// SEED_NUDGE_ABS)`.
-///
-/// `0.1` is 5× [`REL_MARGIN`], so a one-sided seed clears the synthesised
-/// robustness floor (`slack ≥ max(REL_MARGIN × |bound|, ABS_FLOOR_SI)`) with
-/// headroom rather than landing marginally outside it.
-const SEED_NUDGE_REL: f64 = 0.1;
-
-/// Absolute floor for the one-sided seed nudge, so the nudge stays strictly
-/// positive when the derived bound is ~0 (mirrors [`ABS_FLOOR_SI`]'s role for the
-/// robustness margin).
-const SEED_NUDGE_ABS: f64 = 1e-6;
-
-/// Fold `dependent_cells` into `values` IN STORED ORDER — the single fold
-/// authority shared by the per-trial cost surface ([`build_trial_values`]) and
-/// the post-solve objective scoring ([`build_scoring_values`]).
-///
-/// Having one implementation rather than two copies is the drift guard: it
-/// extends the PRD §6.3 "single authority" principle from the ORDER itself to
-/// its consumers, so the cost surface Nelder-Mead minimises, the score the
-/// ranker reports, and reify-eval's post-solve write-back cannot disagree about
-/// what a dependent cell is worth at a given point.
-///
-/// The `EvalContext` is rebuilt against the RUNNING map on each iteration, so
-/// an earlier dependent cell is visible to a later one — which is exactly what
-/// makes the stored topological order load-bearing rather than incidental.
-///
-/// `is_solver_owned` identifies ids the SOLVER owns at this point (trial autos
-/// for the cost path, solved autos for the scoring path). Such an id must never
-/// be overwritten by the fold: reify-eval's `build_dependent_cells` excludes
-/// autos by construction, so a collision means upstream membership drifted.
-/// Debug builds trip a `debug_assert!` naming the cell; release builds skip the
-/// entry and keep the solver's own value.
-///
-/// An empty `dependent_cells` runs the loop zero times, so it touches neither
-/// `values` nor any of the guard work — which keeps every non-clustered solve
-/// byte-identical to its pre-joint-drive BEHAVIOUR (PRD §6.2).  What the
-/// #5721 split's returned vector costs there is accounted for on
-/// [`fold_dependent_cells_skipping_collisions`].
-///
-/// `dependent_cells` is any stored-order view of the list — a SUBSEQUENCE of
-/// the stored order, never a reordering — so a caller that must fold only some
-/// cells can filter without cloning them.
-///
-/// # Hot-path cost model (task #5720)
-///
-/// This runs on every Nelder-Mead iteration of every multistart, so the cost
-/// model is worth stating precisely — a plausible misreading of it leads
-/// straight into a borrow-checker dead end.
-///
-/// - The list arriving here is PRE-FILTERED per component by
-///   `SolverRegistry::solve_inner`: a component is handed only the cells whose
-///   every transitively-read auto it OWNS. The per-iteration cost is therefore
-///   bounded by that component's own cells, not by the whole model's
-///   `dependent_cells`. Shrinking the list is the only real lever available,
-///   and that filter is it.
-/// - The per-cell `reify_expr::EvalContext::new(values, functions)` is NOT the
-///   cost. It is a struct of two borrowed references, a zeroed recursion
-///   counter and five `None` fields — no allocation, no hashing. The actual
-///   per-iteration costs are the expression evaluation and one
-///   persistent-`ValueMap` insert per cell, both linear in the (now filtered)
-///   list length.
-/// - The context CANNOT be hoisted out of the loop. It borrows `values`
-///   IMMUTABLY for its whole lifetime, while the loop body needs
-///   `values.insert(...)` — a mutable borrow of the same map. A hoist is a
-///   borrow-checker impossibility, not a missed optimisation. It is also
-///   semantically wrong: rebuilding against the RUNNING map each iteration is
-///   exactly what makes an earlier dependent cell visible to a later one, which
-///   is what makes the stored topological order load-bearing.
-///
-/// # Consumers (task #5467)
-///
-/// PRD2 §3 decision 9 mandates ONE fold body, not per-solver twins. There are
-/// now THREE consumer classes, which is why this is `pub(crate)` rather than
-/// private (`mod solver` is crate-private, so this is a no-op on the crate's
-/// public API):
-///
-/// 1. `build_trial_values` — the DimensionalSolver residual/cost hot path.
-/// 2. `build_scoring_values` — post-solve objective scoring.
-/// 3. `cpsat::backtrack_all` — the CP-SAT forward-check, which must
-///    materialise dependent cells per trial assignment or a constraint reading
-///    only a dependent cell evaluates to a non-`Bool` and is never able to
-///    prune. It passes only the cells not yet exact at its depth.
-///
-/// A fourth (ζ's mixed outer loop) is expected. Do NOT copy this body into a
-/// caller: the two invariants a copy silently loses are consumption in STORED
-/// topological order with the `EvalContext` rebuilt against the RUNNING map
-/// each iteration (PRD §6.3 single-authority-on-order), and the
-/// `is_solver_owned` guard that stops a fold from clobbering a trial auto.
-///
-/// # Split into a reporting sibling (task #5721)
-///
-/// The body proper lives in
-/// [`fold_dependent_cells_skipping_collisions`], which RETURNS the ids it
-/// skipped; this function is a thin wrapper that defers the alarm to that
-/// list.  The split exists because the collision contract has two halves —
-/// the ALARM below, and the SKIP that keeps the solver's value — and before
-/// the split only the alarm was reachable under `cargo test`: the per-cell
-/// `debug_assert!(false, ..)` panicked at the FIRST collision, so every
-/// assertion about what the fold does AFTER skipping was dead code in the
-/// debug profile.  Hoisting the decision out makes the skip semantics
-/// assertable unconditionally, in both profiles.
-///
-/// Two consequences of deferring the assert, both deliberate:
-///
-/// * the alarm now reports EVERY colliding cell rather than only the first,
-///   which is strictly more diagnostic for a membership drift that hits
-///   several cells at once;
-/// * in a debug build the panic therefore fires after the whole list has been
-///   folded rather than at the first collision.  That is unobservable: a
-///   `debug_assert!` unwinds, and `values` is a `&mut` borrow the caller drops
-///   on unwind, so no partially-folded map can escape.
-#[inline]
-pub(crate) fn fold_dependent_cells<'c>(
-    values: &mut ValueMap,
-    dependent_cells: impl IntoIterator<Item = &'c (ValueCellId, CompiledExpr)>,
-    functions: &[CompiledFunction],
-    is_solver_owned: impl Fn(&ValueCellId) -> bool,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) {
-    let collisions = fold_dependent_cells_skipping_collisions(
-        values,
-        dependent_cells,
-        functions,
-        is_solver_owned,
-        dispatch,
-    );
-    debug_assert!(
-        collisions.is_empty(),
-        "fold_dependent_cells: dependent cell(s) {collisions:?} — each \
-         collides with an auto param — reify-eval's `build_dependent_cells` \
-         excludes autos by construction, so this means upstream membership \
-         drifted. Skipping the entries to keep the solver's value."
-    );
-}
-
-/// [`fold_dependent_cells`]' body, reporting rather than asserting: folds the
-/// list exactly as the wrapper's contract describes and RETURNS, in stored
-/// order, the ids it skipped because `is_solver_owned` claimed them.
-///
-/// Do NOT call this from production code — every production caller goes
-/// through [`fold_dependent_cells`] and keeps the debug alarm.  That rule is
-/// enforced by the VISIBILITY, not by this paragraph (task #5721 review): the
-/// function is private rather than `pub(crate)`, so a future sibling module —
-/// cpsat already calls the wrapper — cannot pick the alarm-free variant and
-/// quietly drop the drift alarm this split exists to strengthen.  The only
-/// non-production caller is this file's `mod tests`, which reaches it through
-/// `super::`, so private is sufficient.
-///
-/// It exists so the SKIP half of the collision contract — "pass the entry over
-/// and keep the solver's own value" — is assertable in every profile, which it
-/// is not through the wrapper: in debug the wrapper's `debug_assert!` unwinds
-/// before a caller can inspect the map.
-///
-/// An empty returned vector is the ONLY correct steady state; a non-empty one
-/// means reify-eval's `build_dependent_cells` membership drifted.
-///
-/// # What the returned vector costs on the hot path
-///
-/// An empty `dependent_cells` still touches neither `values` nor any of the
-/// guard work, which is what keeps every non-clustered solve behaviourally
-/// unchanged (PRD §6.2).  It does construct and drop an empty `Vec`, which does
-/// not allocate, so a clean fold — the overwhelmingly common case — allocates
-/// nothing; in release the `debug_assert!` that consumes the vector is compiled
-/// out entirely.  Both this function and its wrapper carry `#[inline]`, so the
-/// empty round trip reliably vanishes instead of depending on LLVM to inline an
-/// unannotated call on the Nelder-Mead path.
-///
-/// On a genuinely DRIFTED list a release build now does one `id.clone()` plus
-/// a heap allocation per trial where it previously did nothing at all.  That is
-/// the degraded mode, not the steady state, and it is what buys the release
-/// profile the observable seam its half of the contract is asserted through.
-#[inline]
-fn fold_dependent_cells_skipping_collisions<'c>(
-    values: &mut ValueMap,
-    dependent_cells: impl IntoIterator<Item = &'c (ValueCellId, CompiledExpr)>,
-    functions: &[CompiledFunction],
-    is_solver_owned: impl Fn(&ValueCellId) -> bool,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<ValueCellId> {
-    let mut collisions = Vec::new();
-    for (id, expr) in dependent_cells {
-        if is_solver_owned(id) {
-            collisions.push(id.clone());
-            continue;
-        }
-        let v = reify_expr::eval_expr(expr, &ctx_with(values, functions, dispatch));
-        values.insert(id.clone(), v);
-    }
-    collisions
-}
-
-/// Materialise the ValueMap an objective SCORE is read from: the problem's base
-/// values, overlaid with the solver's `solved` autos, then folded through
-/// `dependent_cells`.
-///
-/// Every post-solve scoring site used to build this map inline and WITHOUT the
-/// fold, which meant they scored a dependent-cell-driven objective at its stale
-/// base value. With the per-trial fold in place that made the optimiser and the
-/// scorer measure different objectives. There were FOUR such sites, and each
-/// failed differently — which is why they are now routed through ONE function
-/// rather than fixed one at a time:
-///
-/// - the multistart scoring loop and `rank_single`: the reported
-///   `objective_score` disagreed with the optimum actually achieved, and a
-///   ranking over identical stale scores degenerated to a tie broken by start
-///   index (PRD §12 Q2);
-/// - `solve_cost_robustness_tradeoff`'s two anchor evaluations: `cost_expr`
-///   returned the identical stale number at BOTH anchors, so `cost_max −
-///   cost_min` collapsed to 0 and [`normalised_blend_term`]'s
-///   [`TRADEOFF_NORMALISATION_RANGE_EPS`] guard dropped the cost axis from the
-///   blend entirely, for every λ, with no diagnostic;
-/// - `solve_lexicographic`'s ε-band anchor in `registry.rs` (esc-5189-7): the
-///   band's `obj*` LITERAL was frozen from a stale map while the band's own
-///   `cost_expr` is evaluated FOLDED by the next stage, so the two sides of one
-///   constraint were measured on different value maps — surfacing as a bogus
-///   `ConstraintUnsatisfiable` on a trivially feasible model when the stale
-///   value sat on the restrictive side, and as a silently-dropped rank ordering
-///   when it sat on the permissive side.
-///
-/// INVARIANT: no site in this CRATE may materialise a scoring map by hand from
-/// `current_values.clone()` overlaid with the solved autos. `SolveResult::Solved`
-/// carries only the AUTOS (`build_solved_values`), so a hand-rolled overlay
-/// always leaves dependent cells stale — the failure is silent every time, and
-/// the fourth occurrence is the argument for enforcing the rule rather than
-/// restating it. A `grep` for `current_values.clone()` outside this function and
-/// [`build_trial_values`] should return nothing.
-///
-/// The invariant is deliberately crate-scoped rather than module-scoped: the
-/// fourth site lived in `registry.rs`, which a module-scoped rule did not
-/// reach. `pub(crate)` exists so that rule is enforceable — a sibling module
-/// needing a scoring map calls this rather than rolling its own.
-pub(crate) fn build_scoring_values(
-    base: &ValueMap,
-    solved: &HashMap<ValueCellId, Value>,
-    dependent_cells: &[(ValueCellId, CompiledExpr)],
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> ValueMap {
-    let mut full = base.clone();
-    for (id, v) in solved {
-        full.insert(id.clone(), v.clone());
-    }
-    fold_dependent_cells(
-        &mut full,
-        dependent_cells,
-        functions,
-        |id| solved.contains_key(id),
-        dispatch,
-    );
-    full
-}
-
-/// Extract initial parameter values from the problem.
-///
-/// Per auto param, the first applicable of:
-///
-/// 1. the current value, when present and numeric;
-/// 2. the midpoint of an explicit [`AutoParam::bounds`];
-/// 3. the **constraint-derived** box (task #5618) — midpoint when both sides were
-///    derived, otherwise nudged inward from the single derived bound by
-///    `max(SEED_NUDGE_REL × |bound|, SEED_NUDGE_ABS)`, clamped into the box;
-/// 4. the fixed `0.01` fallback.
-///
-/// Arm 3 exists because `AutoParam.bounds` is always `None` in production, so arm 2
-/// never fires there and an auto bracketed away from 0 (`q >= 1 ∧ q <= 100`) used to
-/// seed at `0.01` — outside the synthesised robustness floor's window, which made
-/// Nelder-Mead approach the feasible region from the wrong side and report a false
-/// `RobustnessFloorInfeasible`. Strict comparisons DO contribute here
-/// ([`StrictBound::Kept`]): a start point may sit anywhere, unlike a clamp target.
-fn extract_initial_point(
-    problem: &ResolutionProblem,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<f64> {
-    // Derived once per problem, from the ORIGINAL constraints (the synthesised
-    // robustness floor does not exist yet at seed time).
-    let intervals = derive_param_intervals(
-        &problem.auto_params,
-        &problem.constraints,
-        &problem.dependent_cells,
-        &problem.current_values,
-        &problem.functions,
-        dispatch,
-    );
-
-    problem
-        .auto_params
-        .iter()
-        .enumerate()
-        .map(|(i, param)| {
-            // Try current value first
-            if let Some(val) = problem.current_values.get(&param.id)
-                && let Some(f) = val.as_f64()
-            {
-                return f;
-            }
-            // Fall back to bounds midpoint
-            if let Some((lo, hi)) = param.bounds {
-                return (lo + hi) / 2.0;
-            }
-            // Fall back to the constraint-derived box (task #5618).
-            if let Some((box_lo, box_hi)) =
-                compose_interval(param, &intervals[i], StrictBound::Kept)
-            {
-                let nudge = |v: f64| (SEED_NUDGE_REL * v.abs()).max(SEED_NUDGE_ABS);
-                match (intervals[i].lo, intervals[i].hi) {
-                    (Some(_), Some(_)) => return (box_lo + box_hi) / 2.0,
-                    (Some((lo, _)), None) => return (box_lo + nudge(lo)).clamp(box_lo, box_hi),
-                    (None, Some((hi, _))) => return (box_hi - nudge(hi)).clamp(box_lo, box_hi),
-                    (None, None) => {}
-                }
-            }
-            // Default based on dimension
-            0.01
-        })
-        .collect()
-}
-
-/// Compute the absolute (L1) residual for a single comparison expression.
-///
-/// Returns the absolute distance by which the constraint is violated,
-/// or 0.0 if satisfied. No squaring, no epsilon offset. Used for
-/// accurate feasibility checking (not for optimization cost).
-fn comparison_residual(
-    op: BinOp,
-    left: &CompiledExpr,
-    right: &CompiledExpr,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> f64 {
-    let lhs = reify_expr::eval_expr(left, &ctx_with(values, functions, dispatch)).as_f64();
-    let rhs = reify_expr::eval_expr(right, &ctx_with(values, functions, dispatch)).as_f64();
-
-    match (lhs, rhs) {
-        (Some(l), Some(r)) => match op {
-            BinOp::Gt => {
-                if l > r {
-                    0.0
-                } else {
-                    r - l
-                }
-            }
-            BinOp::Ge => {
-                if l >= r {
-                    0.0
-                } else {
-                    r - l
-                }
-            }
-            BinOp::Lt => {
-                if l < r {
-                    0.0
-                } else {
-                    l - r
-                }
-            }
-            BinOp::Le => {
-                if l <= r {
-                    0.0
-                } else {
-                    l - r
-                }
-            }
-            BinOp::Eq => {
-                let d = (l - r).abs();
-                if d < 1e-15 { 0.0 } else { d }
-            }
-            BinOp::Ne if (l - r).abs() > 1e-15 => 0.0,
-            _ => 1.0,
-        },
-        _ => 1.0,
-    }
-}
-
-/// Compute the violation magnitude for a single comparison expression.
-///
-/// For comparison operators (Gt, Ge, Lt, Le), evaluates the left and right
-/// sub-expressions to get numeric values and computes a continuous violation.
-/// Returns 0.0 if satisfied. For non-decomposable boolean constraints,
-/// uses a fixed penalty when violated.
-fn comparison_violation(
-    op: BinOp,
-    left: &CompiledExpr,
-    right: &CompiledExpr,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> f64 {
-    let lhs = reify_expr::eval_expr(left, &ctx_with(values, functions, dispatch)).as_f64();
-    let rhs = reify_expr::eval_expr(right, &ctx_with(values, functions, dispatch)).as_f64();
-
-    match (lhs, rhs) {
-        (Some(l), Some(r)) => match op {
-            // For l > r: violation when l <= r, magnitude = (r - l)
-            BinOp::Gt => {
-                if l > r {
-                    0.0
-                } else {
-                    (r - l + 1e-12).powi(2)
-                }
-            }
-            // For l >= r: violation when l < r
-            BinOp::Ge => {
-                if l >= r {
-                    0.0
-                } else {
-                    (r - l + 1e-12).powi(2)
-                }
-            }
-            // For l < r: violation when l >= r, magnitude = (l - r)
-            BinOp::Lt => {
-                if l < r {
-                    0.0
-                } else {
-                    (l - r + 1e-12).powi(2)
-                }
-            }
-            // For l <= r: violation when l > r
-            BinOp::Le => {
-                if l <= r {
-                    0.0
-                } else {
-                    (l - r + 1e-12).powi(2)
-                }
-            }
-            // For equality: distance squared
-            BinOp::Eq => {
-                let d = l - r;
-                if d.abs() < 1e-15 { 0.0 } else { d.powi(2) }
-            }
-            BinOp::Ne if (l - r).abs() > 1e-15 => 0.0,
-            // Not a comparison
-            _ => 1.0,
-        },
-        // Can't decompose numerically; use fixed penalty
-        _ => 1.0,
-    }
-}
-
-/// Compute the absolute (L1) residual for a single constraint expression.
-///
-/// Same decomposition structure as `constraint_violation` but returns
-/// absolute residual values. For And composites, returns the max of
-/// sub-residuals (both must hold). For Or, returns the min (one suffices).
-fn constraint_residual(
-    expr: &CompiledExpr,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> f64 {
-    match &expr.kind {
-        CompiledExprKind::BinOp { op, left, right } => {
-            match op {
-                BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ne => {
-                    comparison_residual(*op, left, right, values, functions, dispatch)
-                }
-                BinOp::And => {
-                    // AND: worst case (max) of sub-residuals
-                    let lr = constraint_residual(left, values, functions, dispatch);
-                    let rr = constraint_residual(right, values, functions, dispatch);
-                    lr.max(rr)
-                }
-                BinOp::Or => {
-                    // OR: best case (min) of sub-residuals
-                    let lr = constraint_residual(left, values, functions, dispatch);
-                    let rr = constraint_residual(right, values, functions, dispatch);
-                    lr.min(rr)
-                }
-                _ => match reify_expr::eval_expr(expr, &ctx_with(values, functions, dispatch)) {
-                    Value::Bool(true) => 0.0,
-                    Value::Bool(false) => 1.0,
-                    Value::Undef => 10.0,
-                    _ => 1.0,
-                },
-            }
-        }
-        _ => match reify_expr::eval_expr(expr, &ctx_with(values, functions, dispatch)) {
-            Value::Bool(true) => 0.0,
-            Value::Bool(false) => 1.0,
-            Value::Undef => 10.0,
-            _ => 1.0,
-        },
-    }
-}
-
-/// Compute the violation for a single constraint expression.
-///
-/// Tries to decompose comparison expressions for continuous violation.
-/// Falls back to binary penalty for non-decomposable expressions.
-fn constraint_violation(
-    expr: &CompiledExpr,
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> f64 {
-    // First try decomposing into a comparison
-    match &expr.kind {
-        CompiledExprKind::BinOp { op, left, right } => {
-            match op {
-                BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ne => {
-                    comparison_violation(*op, left, right, values, functions, dispatch)
-                }
-                BinOp::And => {
-                    // AND: sum violations of both sides
-                    constraint_violation(left, values, functions, dispatch)
-                        + constraint_violation(right, values, functions, dispatch)
-                }
-                BinOp::Or => {
-                    // OR: minimum violation of both sides
-                    let lv = constraint_violation(left, values, functions, dispatch);
-                    let rv = constraint_violation(right, values, functions, dispatch);
-                    lv.min(rv)
-                }
-                _ => {
-                    // Not a logical/comparison op; evaluate as boolean
-                    match reify_expr::eval_expr(expr, &ctx_with(values, functions, dispatch)) {
-                        Value::Bool(true) => 0.0,
-                        Value::Bool(false) => 1.0,
-                        Value::Undef => 10.0,
-                        _ => 1.0,
-                    }
-                }
-            }
-        }
-        _ => {
-            // Non-binop expression (e.g., literal bool, function call)
-            match reify_expr::eval_expr(expr, &ctx_with(values, functions, dispatch)) {
-                Value::Bool(true) => 0.0,
-                Value::Bool(false) => 1.0,
-                Value::Undef => 10.0,
-                _ => 1.0,
-            }
-        }
-    }
-}
-
-/// Compute the maximum absolute residual across all constraints (L1 feasibility).
-///
-/// Returns the worst-case per-constraint absolute residual. Zero means
-/// all constraints are satisfied. Used for binary feasibility decisions
-/// instead of sum-of-squares (which can mask small violations).
-fn max_constraint_residual(
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> f64 {
-    constraints
-        .iter()
-        .map(|(_, expr)| constraint_residual(expr, values, functions, dispatch))
-        .fold(0.0_f64, f64::max)
-}
-
-/// Compute the total violation across all constraints.
-///
-/// Returns the sum of squared violations. Zero means all constraints
-/// are satisfied.
-fn compute_total_violation(
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> f64 {
-    constraints
-        .iter()
-        .map(|(_, expr)| constraint_violation(expr, values, functions, dispatch))
-        .sum()
-}
-
-/// Recursively collect signed-slack expressions from a single constraint expression.
-///
-/// For each inequality sub-expression, appends a `CompiledExpr` that evaluates
-/// to a positive value when the constraint is interior (satisfied with margin)
-/// and a negative value when violated:
-///
-/// - `BinOp::Ge` / `BinOp::Gt`: slack = `left − right`  (positive when `left ≥ right`)
-/// - `BinOp::Le` / `BinOp::Lt`: slack = `right − left`  (positive when `right ≥ left`)
-/// - `BinOp::And`: recurse into both branches
-/// - `Eq`, `Ne`, `Or`, and all other ops: skip (no well-defined signed interior slack)
-///
-/// **Duplication note**: `engine_eval.rs::has_inequality_slack` mirrors this rule
-/// exactly (same ops, same And-recursion, same skips).  The duplication is intentional
-/// — the two crates cannot share a common helper without adding a reify-eval →
-/// reify-constraints dependency, which would break dependency inversion.  If you change
-/// the decomposition rules here, apply the same change to `has_inequality_slack` and
-/// vice versa (both functions carry the cross-reference comment).
-///
-/// **Op-rule pact (three members, in-crate)**: `collect_floor_terms` and
-/// `derive_from_expr` (task #5618) reuse this exact Ge/Gt/Le/Lt/And decomposition.
-/// Any op-rule change here must be reflected in BOTH of them; all three carry the
-/// cross-reference comment.  `derive_from_expr` holds only the OP half: its `And`
-/// split was factored out to `for_each_leaf_conjunct`, which its two callers
-/// (`derive_param_intervals`, `params_in_underivable_constraints`) drive.  A
-/// change to the `And` rule itself therefore lands in three places, not four —
-/// here, in `collect_floor_terms`, and in `for_each_leaf_conjunct`.
-fn collect_slack_terms(expr: &CompiledExpr, slacks: &mut Vec<CompiledExpr>) {
-    if let CompiledExprKind::BinOp { op, left, right } = &expr.kind {
-        match op {
-            BinOp::Ge | BinOp::Gt => {
-                // Interior slack: left − right > 0 when left ≥ right (satisfied, interior)
-                let slack_type = left.result_type.clone();
-                slacks.push(CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**left).clone(),
-                    (**right).clone(),
-                    slack_type,
-                ));
-            }
-            BinOp::Le | BinOp::Lt => {
-                // Interior slack: right − left > 0 when right ≥ left (satisfied, interior)
-                let slack_type = right.result_type.clone();
-                slacks.push(CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**right).clone(),
-                    (**left).clone(),
-                    slack_type,
-                ));
-            }
-            BinOp::And => {
-                // Recurse: AND composes multiple inequalities
-                collect_slack_terms(left, slacks);
-                collect_slack_terms(right, slacks);
-            }
-            // Eq, Ne, Or, arithmetic ops — no well-defined signed interior slack
-            _ => {}
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -892,86 +167,16 @@ const REL_MARGIN: f64 = 0.02;
 /// Ensures m > 0 even when the bound operand is ~0 (e.g. `x > 0`).
 const ABS_FLOOR_SI: f64 = 1e-9;
 
-/// True iff an `ObjectiveSet` is Money-dimensioned.
+/// Collect `(slack_expr, bound_expr, slack_type)` per inequality leaf of
+/// `expr`'s `And` conjunction, oriented by [`InequalityLeaf::of`](crate::inequality::InequalityLeaf::of).
 ///
-/// An objective is Money-iff it is non-empty AND every term's expression has
-/// `result_type == Scalar { dimension: MONEY }`.
-///
-/// **Duplication note**: `engine_eval.rs::objective_is_money` mirrors this
-/// predicate exactly (same MONEY check, same non-empty guard). The duplication
-/// is intentional — the two crates cannot share a helper without adding a
-/// reify-eval → reify-constraints src dependency, which would break dependency
-/// inversion. If you change the predicate here, apply the same change to
-/// `engine_eval.rs::objective_is_money` and vice versa.
-///
-/// **Structural parity**: uses `matches!(Type::Scalar { dimension } if *dimension == MONEY)`
-/// — the same form as `engine_eval.rs::objective_is_money` — so a reviewer can verify
-/// the two mirrors at a glance.  Non-Scalar result types fail the `matches!` and return
-/// `false` (same outcome as the former `dimension_of(ty)` path, which mapped any
-/// non-Scalar to `DimensionVector::DIMENSIONLESS` ≠ MONEY).
-fn objective_is_money(obj: &ObjectiveSet) -> bool {
-    !obj.terms.is_empty()
-        && obj.terms.iter().all(|t| {
-            matches!(
-                &t.expr.result_type,
-                Type::Scalar { dimension } if *dimension == DimensionVector::MONEY
-            )
-        })
-}
-
-/// Recursively collect (slack_expr, bound_expr, slack_type) tuples from a
-/// constraint expression, using the same Ge/Gt/Le/Lt/And decomposition as
-/// `collect_slack_terms`.
-///
-/// `bound_expr` is the "far operand" of the inequality — the value we compare
-/// against — so `robustness_margin_for` can evaluate it at the seed to derive
-/// `scale_i = |eval(bound)|`.
-///
-/// - `Ge`/`Gt`: slack = left − right, bound = right, type = left.result_type
-/// - `Le`/`Lt`: slack = right − left, bound = left,  type = right.result_type
-/// - `And`: recurse into both branches
-/// - All other ops: skip
-///
-/// **Parallel to `collect_slack_terms`**: any op-rule change there must also be
-/// reflected here — and, since task #5618, in `derive_from_expr` as well. The
-/// cross-reference comment in `collect_slack_terms` records the three-member pact;
-/// keep all three in sync. `derive_from_expr`'s `And` half lives in
-/// `for_each_leaf_conjunct`, so an `And`-rule change lands there rather than in
-/// `derive_from_expr` itself.
+/// `bound_expr` is the "far operand" of the inequality — the lesser side, the
+/// value we compare against — so `robustness_margin_for` can evaluate it at the
+/// seed to derive `scale_i = |eval(bound)|`.
 fn collect_floor_terms(expr: &CompiledExpr, out: &mut Vec<(CompiledExpr, CompiledExpr, Type)>) {
-    if let CompiledExprKind::BinOp { op, left, right } = &expr.kind {
-        match op {
-            BinOp::Ge | BinOp::Gt => {
-                // slack = left − right  (positive when left ≥ right)
-                // bound = right (the limit we must exceed)
-                let slack_type = left.result_type.clone();
-                let slack = CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**left).clone(),
-                    (**right).clone(),
-                    slack_type.clone(),
-                );
-                out.push((slack, (**right).clone(), slack_type));
-            }
-            BinOp::Le | BinOp::Lt => {
-                // slack = right − left  (positive when right ≥ left)
-                // bound = left (the limit we must stay below)
-                let slack_type = right.result_type.clone();
-                let slack = CompiledExpr::binop(
-                    BinOp::Sub,
-                    (**right).clone(),
-                    (**left).clone(),
-                    slack_type.clone(),
-                );
-                out.push((slack, (**left).clone(), slack_type));
-            }
-            BinOp::And => {
-                collect_floor_terms(left, out);
-                collect_floor_terms(right, out);
-            }
-            _ => {}
-        }
-    }
+    for_each_inequality_leaf(expr, |leaf| {
+        out.push((leaf.slack(), leaf.lesser.clone(), leaf.slack_type().clone()));
+    });
 }
 
 /// Compute the robustness margin for one inequality constraint.
@@ -997,9 +202,9 @@ fn robustness_margin_for(
 ///
 /// For each inequality slack collected from `constraints`, appends a synthetic
 /// `Ge(slack_i, literal(m_i, dim_i))` constraint to `effective_constraints`.
-/// Returns `true` if at least one floor constraint was added.
 ///
-/// Called only when `objective_is_money(obj)` is true.  Non-Money objectives
+/// Called only when [`robustness_floor_applies`] holds, which guarantees at
+/// least one constraint and at least one inequality slack.  Any other solve
 /// → no call → `effective_constraints` equals `problem.constraints` verbatim
 /// → bit-identical solve (invariant ii).
 ///
@@ -1013,18 +218,22 @@ fn synthesise_floor_constraints(
     functions: &[CompiledFunction],
     effective_constraints: &mut Vec<(ConstraintNodeId, CompiledExpr)>,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> bool {
+) {
     let mut floor_terms: Vec<(CompiledExpr, CompiledExpr, Type)> = Vec::new();
     for (_, expr) in constraints {
         collect_floor_terms(expr, &mut floor_terms);
     }
-    if floor_terms.is_empty() {
-        return false;
-    }
+    debug_assert!(
+        !floor_terms.is_empty(),
+        "synthesise_floor_constraints: called without robustness_floor_applies"
+    );
 
     // Use the first original constraint's ID as a stable anchor for all floor
-    // constraints (avoids panics; the ID is not diagnostic-significant here).
-    let anchor_id = constraints[0].0.clone();
+    // constraints (the ID is not diagnostic-significant here). No constraint
+    // means no floor term, so there is nothing to append.
+    let Some((anchor_id, _)) = constraints.first() else {
+        return;
+    };
 
     for (slack_expr, bound_expr, slack_type) in floor_terms {
         let margin = robustness_margin_for(&bound_expr, values, functions, dispatch);
@@ -1041,7 +250,6 @@ fn synthesise_floor_constraints(
             CompiledExpr::binop(BinOp::Ge, slack_expr, margin_literal, Type::Bool);
         effective_constraints.push((anchor_id.clone(), floor_constraint));
     }
-    true
 }
 
 /// The worst UNMET robustness-floor term at `values`, as `(achieved, required)`.
@@ -1119,7 +327,7 @@ fn worst_unmet_floor_term(
 ///      evaluation to be told so again.  That is why rung 1 is live for the
 ///      ORIGINALS target only: the floored call comes from an emit site reached
 ///      exactly when the residual against `effective_constraints` ALREADY
-///      exceeds `FEASIBILITY_THRESHOLD`, so offering it that same point would be
+///      fails acceptance, so offering it that same point would be
 ///      a guaranteed-false re-computation of a value in hand.
 ///   2. one bounded FEASIBILITY-ONLY re-solve — floor off, objective dropped.
 ///      A Money objective steep relative to `PENALTY_WEIGHT` parks the floored
@@ -1152,8 +360,7 @@ fn constraints_witness(
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> Option<ValueMap> {
     let satisfies_target = |values: &ValueMap| {
-        max_constraint_residual(target, values, &problem.functions, dispatch)
-            <= FEASIBILITY_THRESHOLD
+        max_constraint_residual(target, values, &problem.functions, dispatch).is_accepted()
     };
 
     // ── rung 1: a point the caller already holds (free) ──────────────────────
@@ -1222,22 +429,16 @@ fn constraints_witness(
         .iter()
         .map(|p| values.get(&p.id).and_then(Value::as_f64))
         .collect::<Option<_>>()?;
-    let witness = build_trial_values(
-        &problem.current_values,
-        &problem.auto_params,
-        &xs,
-        &problem.dependent_cells,
-        &problem.functions,
-        dispatch,
-    );
+    let witness = build_trial_values(&TrialModel::from_problem(problem, dispatch), &xs);
     satisfies_target(&witness).then_some(witness)
 }
 
 /// The `RobustnessFloorInfeasible` diagnostic for a solve that failed WITH the
 /// synthesised floor applied (tasks #5618 step-10, #5714).
 ///
-/// `final_max_residual` is measured against `effective_constraints`, i.e. the
-/// user's constraints PLUS the floor.  On its own it cannot tell the three
+/// `worst_rejected_residual` is the worst residual among the rows of
+/// `effective_constraints`, i.e. the user's constraints PLUS the floor, that
+/// fail acceptance at `final_values`.  On its own it cannot tell the three
 /// situations below apart, and the message used to assert the worst of them in
 /// all cases.  For a tight-but-satisfiable bracket that is simply false, and it
 /// was the original report's sharpest complaint: the diagnostic sent the user
@@ -1281,12 +482,12 @@ fn floor_infeasible_diagnostic(
     problem: &ResolutionProblem,
     effective_constraints: &[(ConstraintNodeId, CompiledExpr)],
     final_values: &ValueMap,
-    final_max_residual: f64,
+    worst_rejected_residual: f64,
     sd_tolerance: f64,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> reify_core::Diagnostic {
-    // `converged: None` — this function is reached only when `final_max_residual`
-    // against `effective_constraints` already exceeds `FEASIBILITY_THRESHOLD`, so
+    // `converged: None` — this function is reached only when the final residual
+    // against `effective_constraints` already fails acceptance, so
     // offering `final_values` as a floored candidate would re-derive a value
     // already in hand and known to fail.  Rung 1 is live for the ORIGINALS search
     // below, where the answer is genuinely unknown.
@@ -1298,10 +499,10 @@ fn floor_infeasible_diagnostic(
         // BOTH halves of the claim below are proved at one concrete point — no
         // inference.  Offer NONE of class 2's remedies: nothing is
         // over-constrained and there is no cost/robustness conflict to trade
-        // off, so all three would be wrong advice.  `final_max_residual` is
+        // off, so all three would be wrong advice.  `worst_rejected_residual` is
         // reported because it describes the point the solve actually REACHED —
-        // at the witness it is 0.0, which would tell the user nothing about the
-        // failure.
+        // at the witness no row is rejected, which would tell the user nothing
+        // about the failure.
         //
         // TODO(#7632): the witness is a verified feasible point and is thrown
         // away — the user gets a hard `Infeasible` on a model this function is
@@ -1317,7 +518,7 @@ fn floor_infeasible_diagnostic(
              absolute residual at the point it reached: {:.2e}); this is \
              a solver convergence limit, not an over-constrained design",
             REL_MARGIN * 100.0,
-            final_max_residual
+            worst_rejected_residual
         ))
         .with_code(DiagnosticCode::RobustnessFloorInfeasible);
     }
@@ -1337,7 +538,7 @@ fn floor_infeasible_diagnostic(
             "infeasible under robustness floor: the floored feasible \
              region is empty (max absolute residual: {:.2e}); relax \
              opposing constraints or widen the tolerance margin",
-            final_max_residual
+            worst_rejected_residual
         ))
         .with_code(DiagnosticCode::RobustnessFloorInfeasible);
     };
@@ -1395,942 +596,24 @@ fn floor_infeasible_diagnostic(
     .with_code(DiagnosticCode::RobustnessFloorInfeasible)
 }
 
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constraint-derived parameter bounds (task #5618)
-//
-// `AutoParam.bounds` is **always `None`** in production — all three construction
-// sites hardcode it (`build_auto_param_list` in `reify-eval/src/engine_eval.rs`,
-// and the inline `AutoParam` literals in `Engine::edit_param` and
-// `Engine::edit_source` in `engine_edit.rs`) and no `.ri` surface sets it.  So
-// `effective_bounds` always degrades to `default_bounds_for`, which for a
-// dimensionless Real is `(-1e6, 1e6)`: useless as
-// a seed source, as a Nelder-Mead step scale, and as a clamp target.  A Money
-// objective over an auto bracketed away from 0 (`q >= 1 ∧ q <= 100`) therefore
-// seeded at the fixed `0.01`, outside the synthesised robustness floor's window,
-// and reported a false `RobustnessFloorInfeasible`.
-//
-// These helpers recover a usable box from the inequality constraints themselves.
-// Three consumers, with different obligations — one [`StrictBound`] variant each:
-//
-//   - the SEED box, derived from `problem.constraints` under [`StrictBound::Kept`]
-//     (a start point may sit anywhere, so every inequality contributes);
-//   - the CLAMP box, derived from `effective_constraints` — i.e. INCLUDING the
-//     synthesised floor — under [`StrictBound::Dropped`].  A clamp target is a value
-//     the solver will actually return, so a `Gt`-sourced bound must never become
-//     one: clamping `x > 5mm` to exactly 5mm violates the strict comparison and
-//     would trade a false Infeasible for a different false Infeasible.  This costs
-//     nothing in the case above: `synthesise_floor_constraints` emits its slack
-//     constraints as `Ge`, and the floored bound is strictly interior to the
-//     original `>`/`>=` bound by construction, so the clamp still gets it.
-//   - the γ CLAMP box (tasks #6465, #7883), under [`SolveRegime::TradeoffBlend`]
-//     only, with [`StrictBound::SteppedInside`].  γ is floor-free by PRD
-//     §2.4/§8.1, so there is no strictly-interior floored bound for the rule above
-//     to fall back on — and γ does not want one: PRD §8.1's λ=1 answer IS the
-//     boundary.  For a strict bound that infimum is not attained, so the box stops
-//     one representable value inside it, and the λ=1 answer SATISFIES the model's
-//     own strict comparison (`reify check` compares exactly).  This is a THIRD
-//     named case, not a widening of the second; see `SolveRegime::TradeoffBlend`'s
-//     variant doc and the `bounds` match arm in `solve_core_with_sd_tolerance`.
-//
-// The clamp is load-bearing, not just the seed.  Minimising `q + PENALTY_WEIGHT ·
-// (1.02 − q)²` places the penalty method's unconstrained minimiser ~5e-7 BELOW the
-// floor: a penalty method converges to a boundary it is pulled onto from the
-// outside and can never satisfy it to `FEASIBILITY_THRESHOLD = 1e-12`.  Only the
-// clamp snaps that undershoot onto the feasible optimum.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A bounding interval derived for one auto param from the inequality constraints.
+/// The strict autos the synthetic centrality objective CORNER-PICKED (#6692):
+/// bounded by the model on one side only, and solved onto the solver-default
+/// edge of the other. Centrality is monotone in such a param, so its argmax is
+/// that edge — an artifact of `default_bounds_for`, not a designed value.
 ///
-/// Each side carries `(value, strict)`, where `strict` is `true` when the tightest
-/// contributing comparison was strict (`Gt`/`Lt`).  `None` means no usable
-/// constraint bounded that side.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DerivedInterval {
-    lo: Option<(f64, bool)>,
-    hi: Option<(f64, bool)>,
-}
-
-impl DerivedInterval {
-    /// Record a candidate lower bound, keeping the tightest (largest) value.
-    ///
-    /// On an exact tie the STRICT candidate wins: `{p > c}` is a proper subset of
-    /// `{p ≥ c}`, so it is the tighter bound. Under [`StrictBound::Dropped`] the
-    /// side is then dropped rather than clamped to `c`, a value the strict twin
-    /// rejects; under [`StrictBound::SteppedInside`] it becomes `next_up(c)`,
-    /// where both hold; under [`StrictBound::Kept`] the value is `c` either way.
-    fn push_lo(&mut self, value: f64, strict: bool) {
-        let tighter = match self.lo {
-            None => true,
-            Some((cur, cur_strict)) => value > cur || (value == cur && strict && !cur_strict),
-        };
-        if tighter {
-            self.lo = Some((value, strict));
-        }
-    }
-
-    /// Record a candidate upper bound, keeping the tightest (smallest) value.
-    /// Same strict-wins tie rule as [`DerivedInterval::push_lo`].
-    fn push_hi(&mut self, value: f64, strict: bool) {
-        let tighter = match self.hi {
-            None => true,
-            Some((cur, cur_strict)) => value < cur || (value == cur && strict && !cur_strict),
-        };
-        if tighter {
-            self.hi = Some((value, strict));
-        }
-    }
-}
-
-/// What a composed box does with a derived side whose tightest bound is STRICT
-/// (`>`/`<`). One variant per consumer named in the section comment above; a
-/// non-strict side is used at its own value under every variant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StrictBound {
-    /// SEED boxes: the bound's own value — a start point may sit on it.
-    Kept,
-    /// The general CLAMP box: the side is dropped — a clamp target must never be a
-    /// value the strict comparison rejects.
-    Dropped,
-    /// The γ CLAMP box: one representable value inside (`f64::next_up` on a low
-    /// side, `f64::next_down` on a high side) — the closest value at which a
-    /// direct `p OP c` / `c OP p` comparison holds, since the checker compares
-    /// exactly.
-    ///
-    /// That guarantee is exact for the DIRECT shape only. For the shifted shapes
-    /// `p − k OP c` / `k − p OP c` the derived bound is itself an f64
-    /// rearrangement (`c + k`, `k − c`), rounded once already, so the edge is not
-    /// guaranteed to satisfy the model's own leaf. The same holds for a
-    /// non-strict side there: it is a pre-existing property of the derivation,
-    /// not of this policy (task #7959).
-    SteppedInside,
-}
-
-impl StrictBound {
-    /// The value one derived side contributes to a composed box, or `None` when
-    /// the side is dropped. `inward` moves a value one representable step into
-    /// the interval from this side.
-    fn side_value(self, side: Option<(f64, bool)>, inward: fn(f64) -> f64) -> Option<f64> {
-        let (value, strict) = side?;
-        match (strict, self) {
-            (false, _) | (true, StrictBound::Kept) => Some(value),
-            (true, StrictBound::Dropped) => None,
-            (true, StrictBound::SteppedInside) => Some(inward(value)),
-        }
-    }
-}
-
-/// Everything the bound-derivation family reads and nothing it mutates:
-/// [`derive_param_intervals`], [`params_in_underivable_constraints`] and the
-/// per-leaf workers they drive ([`derive_from_expr`], [`derive_from_side`],
-/// [`collect_underivable_in_leaf`], [`constant_operand_value`]).
-///
-/// One context rather than a positional quartet repeated at every hop: the
-/// family is six functions deep and each signature used to re-list
-/// `(auto_index, values, functions, dispatch)` verbatim, which is what pushed
-/// [`derive_from_side`] past clippy's argument-count threshold. A lookup the
-/// whole family needs is then a new MEMBER here, not a seventh parameter on six
-/// signatures.
-///
-/// Built once per derivation walk by the two entry points, which are the only
-/// members holding `auto_params`; every inner member takes `&DerivationCtx`.
-///
-/// COST: `auto_reads` is a pure function of `(dependent_cells, auto_params)`,
-/// neither of which changes across a resolution — yet it is rebuilt at every
-/// entry-point call, which over one resolution is `extract_initial_point` +
-/// [`derived_seed_box`] + one per `solve_core_with_sd_tolerance` across the
-/// multistart points + two in `verify_uniqueness`. A model with NO dependent
-/// cells pays nothing (`dependent_cell_auto_reads` early-returns an empty
-/// map), and otherwise the reachability DFS is dwarfed by the Nelder-Mead fold
-/// it precedes — so this is priced, not overlooked. Hoisting it to once per
-/// resolution means threading a prebuilt context through all four consumers,
-/// which is task #7728 rather than part of the fix this context exists to
-/// carry.
-struct DerivationCtx<'a> {
-    /// Position of each auto param within `auto_params` — the index every
-    /// `DerivedInterval` buffer in the family is addressed by, and the family's
-    /// test for "is this ref an auto?".
-    auto_index: HashMap<ValueCellId, usize>,
-    /// Per dependent cell, the autos it reads TRANSITIVELY and whether a fold
-    /// derives it — [`crate::dependent_reads::dependent_cell_auto_reads`]
-    /// verbatim, reused rather than reimplemented.
-    /// [`DerivationCtx::varies_with_solve`] is the only reader and owns what
-    /// each [`CellReads`] answer means here.
-    auto_reads: DependentCellReads,
-    values: &'a ValueMap,
-    functions: &'a [CompiledFunction],
-    dispatch: Option<&'a dyn reify_ir::ComputeDispatch>,
-}
-
-impl<'a> DerivationCtx<'a> {
-    fn new(
-        auto_params: &[AutoParam],
-        dependent_cells: &[(ValueCellId, CompiledExpr)],
-        values: &'a ValueMap,
-        functions: &'a [CompiledFunction],
-        dispatch: Option<&'a dyn reify_ir::ComputeDispatch>,
-    ) -> Self {
-        Self {
-            auto_index: auto_params
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.id.clone(), i))
-                .collect(),
-            auto_reads: crate::dependent_reads::dependent_cell_auto_reads(
-                dependent_cells,
-                auto_params,
-            ),
-            values,
-            functions,
-            dispatch,
-        }
-    }
-
-    /// Does a ref to `id` MOVE when the solver moves?
-    ///
-    /// True for an auto param itself, and for a dependent cell that either
-    /// transitively reads one or is UNFOLDABLE (on or downstream of a cycle).
-    /// All of them are finite numbers in the map the family evaluates against —
-    /// `build_trial_values` binds the autos and folds every cell — so
-    /// evaluating is no evidence of constancy, and this is the only question
-    /// that separates a bound from a snapshot.
-    ///
-    /// An unfoldable cell varies whatever it reads: its folded value is an
-    /// artefact of fold order, not a function of its reads. Resolving it to
-    /// "varies" is the safe direction because the caller is a GUARD, where the
-    /// cost of the two errors is not symmetric: treating a constant as varying
-    /// only widens a box, while treating a varying cell as constant returns a
-    /// wrong answer silently.
-    fn varies_with_solve(&self, id: &ValueCellId) -> bool {
-        if self.auto_index.contains_key(id) {
-            return true;
-        }
-        match self.auto_reads.lookup(id) {
-            CellReads::Foldable(reads) => !reads.is_empty(),
-            CellReads::Unfoldable(_) => true,
-            CellReads::NotACell => false,
-        }
-    }
-
-    /// The expression-evaluation context for a far operand. Assembled per
-    /// operand, exactly as the family did before these three borrows moved into
-    /// the context — [`ctx_with`] is the single place that knows how a
-    /// `dispatch` is attached.
-    fn eval_ctx(&self) -> reify_expr::EvalContext<'a> {
-        ctx_with(self.values, self.functions, self.dispatch)
-    }
-}
-
-/// Evaluate a constraint operand that must be CONSTANT with respect to the auto
-/// params, returning its finite SI value.
-///
-/// Returns `None` when the operand references any auto param (its value would then
-/// vary with the solve, so it is not a bound at all) or when it does not evaluate
-/// to a finite `f64`.
-///
-/// **Reuse note**: this is `robustness_margin_for`'s far-operand evaluation idiom,
-/// but with the opposite failure policy — that function falls back to
-/// `ABS_FLOOR_SI` when the bound is `Undef`, because a margin that cannot be
-/// scaled can still take its absolute floor.  A bound that cannot be evaluated
-/// must never become a clamp, so here the whole constraint is skipped.
-///
-/// The operand's refs come from `CompiledExpr::collect_value_refs()`
-/// (`reify-ir/src/expr.rs`), and each is put to [`DerivationCtx::varies_with_solve`].
-/// This test is load-bearing for the CLAMP box: that box is derived against
-/// `trial_values`, in which the auto params ARE bound and every dependent cell
-/// has been FOLDED to a number, so evaluating successfully proves nothing about
-/// constancy — an operand that moves with the solve evaluates to a perfectly
-/// finite value that is nonetheless not a bound.
-///
-/// `collect_value_refs` alone was not that test (task #6146). It is a purely
-/// SYNTACTIC walk: it recurses into sub-expressions, so an inline
-/// `if up then 3.0 else 5.0` is caught, but it never expands
-/// `dependent_cells`. A derived cell that reads an auto names no auto itself,
-/// so `a >= side` with `side = 3*c` mined this trial's `side` as a HARD lower
-/// bound on `a` — then held `a` to it while `c`, and with it the real value of
-/// `side`, moved away. `varies_with_solve` closes that by following the cell's
-/// transitive auto reads. A cell that reads NO auto (a named alias for a
-/// constant, `let yield_limit = 310MPa`) stays minable: nothing about it moves.
-///
-/// An UNFOLDABLE cell (on or downstream of a cycle) is treated as varying too.
-/// The reads map classifies such a cell rather than omitting it, and each
-/// consumer names its own safe direction: the registry's fold filter drops it,
-/// decomposition couples through it, and this guard refuses to mine it.
-///
-/// The `floor_applied` gate that decides whether a CLAMP box is built at all is
-/// a separate question, settled by task #5711 — not re-litigated here.
-///
-/// # One policy for all four consumers, and what that costs
-///
-/// This rejection is applied UNIFORMLY, though the four consumers do not all
-/// need it. Only the CLAMP box and `verify_uniqueness`' bracketing predicate
-/// require a genuine INVARIANT bound; `extract_initial_point`,
-/// [`derived_seed_box`]/[`multistart_points`] and the perturbation anchors need
-/// only a plausible SEED, for which a trial snapshot of a derived cell would be
-/// harmless — and better than the fallback.
-///
-/// The cost is therefore real and priced, not overlooked: for an auto floored
-/// ONLY by a derived cell, `extract_initial_point` falls through to the fixed
-/// `0.01` and the seed boxes fall back to `default_bounds_for`, giving up
-/// exactly the #5618 improvement those paths exist for. Pinned by
-/// `extract_initial_point_derived_cell_floor_falls_through_to_fixed_default`.
-///
-/// One rule is still preferred over a per-consumer split, on three grounds:
-/// the corpus survey (`docs/notes/derived-cell-bound-derivation-survey.md`)
-/// found ZERO models of that shape, so the loss is latent; the fallback is the
-/// documented pre-#5618 behaviour rather than a new defect; and a second
-/// seed/clamp axis here would cross the one [`resolve_bounds`] already carries
-/// ([`StrictBound`]), leaving two independent switches for a future reader to
-/// keep aligned. If a real model ever pays this cost, the split is a
-/// `snapshot_operands_ok` flag on [`DerivationCtx`] and the test above is the
-/// assertion that should flip.
-fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Option<f64> {
-    if expr
-        .collect_value_refs()
-        .iter()
-        .any(|id| ctx.varies_with_solve(id))
-    {
-        return None;
-    }
-    reify_expr::eval_expr(expr, &ctx.eval_ctx())
-        .as_f64()
-        .filter(|v| v.is_finite())
-}
-
-/// Visit every LEAF CONJUNCT of `expr` — i.e. split on `BinOp::And` all the way
-/// down and hand `f` each non-`And` node, in left-to-right order. A non-`And`
-/// expression is its own single leaf.
-///
-/// THE ONLY `And`-splitting recursion in the derivation family (review
-/// suggestion 3). [`derive_param_intervals`] and
-/// [`params_in_underivable_constraints`] both drive it, so the two cannot
-/// drift apart: before this extraction each carried its own copy, and the
-/// per-conjunct abstention granularity documented on
-/// [`params_in_underivable_constraints`] silently depended on those two copies
-/// agreeing. If a future change teaches the family another STRUCTURAL
-/// connective — splitting `Or`, the blind spot the abstention docs repeatedly
-/// name — it belongs here, once, and both callers inherit it.
-///
-/// Deliberately NOT part of the `collect_slack_terms` op-rule pact: the pact
-/// governs the per-leaf OP RULES (`Ge`/`Gt` vs `Le`/`Lt` vs skip), which
-/// [`collect_slack_terms`], [`collect_floor_terms`] and [`derive_from_expr`]
-/// each still own. This owns only the structural walk down to the leaves.
-fn for_each_leaf_conjunct(expr: &CompiledExpr, f: &mut impl FnMut(&CompiledExpr)) {
-    if let CompiledExprKind::BinOp {
-        op: BinOp::And,
-        left,
-        right,
-    } = &expr.kind
-    {
-        for_each_leaf_conjunct(left, &mut *f);
-        for_each_leaf_conjunct(right, f);
-    } else {
-        f(expr);
-    }
-}
-
-/// Derive one [`DerivedInterval`] per auto param (in `auto_params` order) from the
-/// inequality constraints.
-///
-/// Pure function of its inputs — no RNG, clock or mutation of `problem`.
-fn derive_param_intervals(
-    auto_params: &[AutoParam],
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
-    dependent_cells: &[(ValueCellId, CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<DerivedInterval> {
-    let mut out = vec![DerivedInterval::default(); auto_params.len()];
-    if auto_params.is_empty() {
-        return out;
-    }
-    let ctx = DerivationCtx::new(auto_params, dependent_cells, values, functions, dispatch);
-    for (_, expr) in constraints {
-        for_each_leaf_conjunct(expr, &mut |leaf| {
-            derive_from_expr(leaf, &ctx, &mut out);
-        });
-    }
-    out
-}
-
-/// Per-leaf op-rule worker for [`derive_param_intervals`].
-///
-/// **Third member of the `collect_slack_terms` op-rule pact**: same
-/// `Ge`/`Gt` → left-bounded-below, `Le`/`Lt` → left-bounded-above, everything
-/// else (including `Eq`, `Ne`, `Or`) → skip.  Any op-rule change in
-/// `collect_slack_terms` or `collect_floor_terms` must be reflected here.
-///
-/// Takes ONE leaf conjunct and does not recurse: the pact's `And` → recurse
-/// half lives in [`for_each_leaf_conjunct`], which every caller drives (review
-/// suggestion 3 — [`collect_underivable_in_leaf`] used to carry a second copy
-/// of that recursion). Calling this directly on an `A AND B` node therefore
-/// derives NOTHING, by design; go through [`for_each_leaf_conjunct`].
-fn derive_from_expr(expr: &CompiledExpr, ctx: &DerivationCtx<'_>, out: &mut [DerivedInterval]) {
-    let CompiledExprKind::BinOp { op, left, right } = &expr.kind else {
-        return;
-    };
-    match op {
-        BinOp::Ge | BinOp::Gt => {
-            // left ≥ right → `left` bounded BELOW by right, `right` bounded ABOVE by left.
-            let strict = matches!(op, BinOp::Gt);
-            derive_from_side(left, right, true, strict, ctx, out);
-            derive_from_side(right, left, false, strict, ctx, out);
-        }
-        BinOp::Le | BinOp::Lt => {
-            // left ≤ right → `left` bounded ABOVE by right, `right` bounded BELOW by left.
-            let strict = matches!(op, BinOp::Lt);
-            derive_from_side(left, right, false, strict, ctx, out);
-            derive_from_side(right, left, true, strict, ctx, out);
-        }
-        // And (split upstream by `for_each_leaf_conjunct`, so it cannot appear
-        // here on the intended call path), Eq, Ne, Or and every arithmetic op:
-        // no one-sided bound on a single auto.
-        _ => {}
-    }
-}
-
-/// Match `near` against the linear-in-one-auto shapes and, when `far` is constant,
-/// record the implied bound.
-///
-/// `lower == true` means the inequality bounds `near` from BELOW (`near ≥ far`).
-/// Four shapes are recognised — the last two are REQUIRED, because
-/// `synthesise_floor_constraints` emits exactly that slack form:
-///
-/// - `p OP far`                → bound = `far`,        direction unchanged
-/// - `p − k OP far`            → bound = `far + k`,    direction unchanged
-/// - `k − p OP far`            → bound = `k − far`,    direction FLIPPED
-///
-/// (the "`far OP p`" shape is covered by the caller invoking this function once per
-/// operand side).  Anything else is skipped.
-fn derive_from_side(
-    near: &CompiledExpr,
-    far: &CompiledExpr,
-    lower: bool,
-    strict: bool,
-    ctx: &DerivationCtx<'_>,
-    out: &mut [DerivedInterval],
-) {
-    let Some(far_value) = constant_operand_value(far, ctx) else {
-        return;
-    };
-    match &near.kind {
-        CompiledExprKind::ValueRef(id) => {
-            if let Some(&i) = ctx.auto_index.get(id) {
-                record_bound(&mut out[i], far_value, lower, strict);
-            }
-        }
-        CompiledExprKind::BinOp {
-            op: BinOp::Sub,
-            left,
-            right,
-        } => {
-            // `p − k OP far` → `p OP far + k`
-            if let CompiledExprKind::ValueRef(id) = &left.kind
-                && let Some(&i) = ctx.auto_index.get(id)
-                && let Some(k) = constant_operand_value(right, ctx)
-            {
-                record_bound(&mut out[i], far_value + k, lower, strict);
-                return;
-            }
-            // `k − p OP far` → `p OP′ k − far`  (multiplying by −1 flips the direction)
-            if let CompiledExprKind::ValueRef(id) = &right.kind
-                && let Some(&i) = ctx.auto_index.get(id)
-                && let Some(k) = constant_operand_value(left, ctx)
-            {
-                record_bound(&mut out[i], k - far_value, !lower, strict);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Route one derived bound to the correct side of `iv`, dropping non-finite values.
-fn record_bound(iv: &mut DerivedInterval, value: f64, lower: bool, strict: bool) {
-    if !value.is_finite() {
-        return;
-    }
-    if lower {
-        iv.push_lo(value, strict);
-    } else {
-        iv.push_hi(value, strict);
-    }
-}
-
-/// Intersect one derived interval with the param's pre-existing effective bounds.
-///
-/// Returns `None` when the composed box is empty (`!(lo < hi)`) or non-finite; the
-/// caller then falls back to the pre-existing box WHOLESALE.  That guard is what
-/// keeps a genuinely floor-empty problem reporting `Infeasible` exactly as it does
-/// today: for `x > 10mm ∧ x < 10.3mm` the floored pair inverts (lo ≈ 0.0102 >
-/// hi ≈ 0.0101), so no derived box is used at all.
-///
-/// The base is [`effective_bounds`], not `default_bounds_for`, so an EXPLICIT
-/// `AutoParam.bounds` is intersected rather than widened.  The two coincide on
-/// every production path (`bounds` is always `None` there), so this only ever
-/// tightens behaviour relative to the plain default box.
-///
-/// Each strict side is mapped through `policy` BEFORE the intersection, so a box
-/// that inverts after [`StrictBound::SteppedInside`] (`p > c ∧ p < next_up(c)`,
-/// empty in representable floats) takes the same wholesale fallback.
-fn compose_interval(
-    param: &AutoParam,
-    interval: &DerivedInterval,
-    policy: StrictBound,
-) -> Option<(f64, f64)> {
-    let (base_lo, base_hi) = effective_bounds(param);
-    let lo = policy
-        .side_value(interval.lo, f64::next_up)
-        .map_or(base_lo, |v| v.max(base_lo));
-    let hi = policy
-        .side_value(interval.hi, f64::next_down)
-        .map_or(base_hi, |v| v.min(base_hi));
-    (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
-}
-
-/// Resolve a usable optimiser box per auto param, composing each derived interval
-/// with the param's [`effective_bounds`] and falling back to those bounds
-/// wholesale when the composition is degenerate.
-///
-/// `policy` is [`StrictBound::Dropped`] for the general CLAMP box,
-/// [`StrictBound::Kept`] for SEED boxes and [`StrictBound::SteppedInside`] for the
-/// γ [`SolveRegime::TradeoffBlend`] clamp box — see the section comment above for
-/// all three consumers and why the distinction is load-bearing.
-fn resolve_bounds(
-    auto_params: &[AutoParam],
-    intervals: &[DerivedInterval],
-    policy: StrictBound,
-) -> Vec<(f64, f64)> {
-    auto_params
-        .iter()
-        .enumerate()
-        .map(|(i, param)| {
-            intervals
-                .get(i)
-                .and_then(|iv| compose_interval(param, iv, policy))
-                .unwrap_or_else(|| effective_bounds(param))
-        })
-        .collect()
-}
-
-/// The #5618 constraint-derived SEED box for every `problem.auto_params`
-/// entry: composes each param's [`derive_param_intervals`] interval with its
-/// [`effective_bounds`] via [`resolve_bounds`], under [`StrictBound::Kept`]
-/// since a seed point may sit anywhere a start vector can legally begin —
-/// unlike a CLAMP target ([`StrictBound::Dropped`] /
-/// [`StrictBound::SteppedInside`]), which must never be a value a strict
-/// comparison rejects.
-///
-/// Used by [`multistart_points`] (the multistart corner/midpoint anchors);
-/// `verify_uniqueness` (the perturbation anchor) produces the SAME box, but
-/// derives its intervals itself — it needs them raw for its γ branch too — and
-/// composes them through this function's [`seed_box_from_intervals`] half. Per
-/// task #5711 the two boxes must not diverge: a future change to which
-/// constraint set feeds the derivation, or to the [`StrictBound`] choice, has
-/// exactly one place to land for both call sites.
-fn derived_seed_box(
+/// A projection of `default_bounded_strict_autos`, never a second detector.
+/// The on-edge filter is a trust check on the solve RESULT: a param the
+/// syntactic derivation reads as one-sided, but which a derived cell bounds on
+/// the other side (#7727), resolves off the edge and is not reported.
+fn centrality_corner_picks(
     problem: &ResolutionProblem,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<(f64, f64)> {
-    seed_box_from_intervals(
-        &problem.auto_params,
-        &derive_param_intervals(
-            &problem.auto_params,
-            &problem.constraints,
-            &problem.dependent_cells,
-            &problem.current_values,
-            &problem.functions,
-            dispatch,
-        ),
-    )
-}
-
-/// The COMPOSE half of [`derived_seed_box`], split out for a caller that has
-/// already derived the intervals and needs them for a second purpose (today:
-/// `verify_uniqueness`, whose γ branch reads the RAW `None`s that composing
-/// through [`resolve_bounds`] would erase).
-///
-/// The split exists so that caller can derive ONCE instead of twice while the
-/// [`StrictBound::Kept`] decision — the thing that actually distinguishes a
-/// SEED box from a CLAMP box, and the divergence [`derived_seed_box`]'s doc
-/// warns about — still lives in exactly one place. Deriving separately at each
-/// call site is what would let the two boxes drift; re-COMPOSING from the same
-/// intervals through this one function cannot.
-fn seed_box_from_intervals(
-    auto_params: &[AutoParam],
+    solved_values: &HashMap<ValueCellId, Value>,
     intervals: &[DerivedInterval],
-) -> Vec<(f64, f64)> {
-    resolve_bounds(auto_params, intervals, StrictBound::Kept)
-}
-
-/// Auto-param indices that appear in at least one constraint conjunct the bound
-/// derivation could NOT read as a bound on them (task #5711, esc-5711-3).
-///
-/// **The rule is GENERAL, and its reach is wide.** A param is recorded here
-/// whenever some leaf conjunct MENTIONS it (via
-/// `CompiledExpr::collect_value_refs`, which walks every expression kind) while
-/// yielding NO bound at all for it. That is deliberately not a list of
-/// enumerated shapes: [`derive_from_expr`]/[`derive_from_side`] recognise only
-/// `p OP c`, `p − k OP c` and `k − p OP c` on `Ge`/`Gt`/`Le`/`Lt` with a
-/// CONSTANT, auto-free far operand, so *everything else* a user can legitimately
-/// write derives to `None` and abstains. Examples, NOT an exhaustive taxonomy:
-///
-/// - `Eq` is skipped outright by the op rule, yet `constraint x == 10mm` is the
-///   canonical DSL way to determine a strict auto
-///   (`examples/auto_binding_sites.ri`);
-/// - coefficient/nonlinear forms (`2*t > 3mm`, `t*t > 4`) match no shape;
-/// - a COUPLED bound (`y < 5mm - x`) has a far operand naming another auto, so
-///   [`constant_operand_value`] rejects it for BOTH params;
-/// - `Or` is skipped by the same op rule as `Eq` (it is not split like `And`),
-///   so a disjunctive conjunct abstains for every param it mentions;
-/// - a SUM constraint (`x + y > 1mm`) puts the param inside an unrecognised
-///   near-side expression;
-/// - a DISPATCH-BACKED predicate (`stress(t) < LIMIT`, the FEA shape this
-///   crate's own `fea_binding_problem` fixture uses) is unreadable on BOTH
-///   sides: `derive_from_side` cannot see a `Call` on the near side, and
-///   [`constant_operand_value`] rejects a far side naming the auto.
-///
-/// Those `None`s are derivation BLIND SPOTS, not evidence that the user left a
-/// side unbounded — the distinction [`default_bounded_strict_autos`] needs in
-/// order to reserve an ENTRY for params positively confirmed unbounded.
-///
-/// ACCEPTED CONSEQUENCE (review, robustness): because the rule is general, a γ
-/// model carrying ONE unreadable constraint abstains for every strict auto that
-/// constraint mentions — including one whose sides really are
-/// [`default_bounds_for`]'s. That over-abstention is the deliberate direction of
-/// error: it can only turn a `ConstraintNonUnique` error into a `Solved`
-/// verdict, never the reverse, and the alternative (reading a blind spot as
-/// evidence) was MEASURED to reject valid, bounded models. Narrowing it means
-/// teaching [`derive_from_expr`] the missing shapes, not tightening the test
-/// here.
-///
-/// That consequence is PINNED, not merely narrated (review suggestion 2):
-/// `gamma_one_sided_plus_unreadable_conjunct_abstains_to_solved`
-/// (`tests/cost_robustness_tradeoff_blend.rs`) builds exactly the losing
-/// shape — a genuinely unbounded upper side plus ONE redundant, unreadable
-/// conjunct mentioning the same param — and measures both arms: without the
-/// conjunct every λ errors `ConstraintNonUnique`; with it every λ reports
-/// `Solved { unique: true }`, λ=0 landing on [`default_bounds_for`]'s 10 m
-/// `Length` ceiling. Re-deciding the rule means re-deciding that test.
-///
-/// Conjuncts are split on `And` before the test, by the SAME
-/// [`for_each_leaf_conjunct`] walk [`derive_param_intervals`] drives — one
-/// recursion, so the two cannot disagree about what a leaf is (review
-/// suggestion 3). Granularity is what the split buys: in
-/// `x > 1mm AND y < 5mm - x` the first conjunct is readable and the second is
-/// not, and per-conjunct scoring is what keeps `x` from being called readable
-/// on the strength of a DIFFERENT conjunct while the one that actually
-/// mentions it is opaque.
-///
-/// Pure function of its inputs — no solve, no I/O, no mutation.
-///
-/// # The MENTIONS test stays syntactic, by design and not by oversight
-///
-/// [`collect_underivable_in_leaf`] asks which autos a leaf MENTIONS using the
-/// raw `leaf.collect_value_refs()`, so an auto a constraint reaches only
-/// THROUGH a derived cell is invisible to it. Since task #6146 the far-operand
-/// test on the other side of this family IS transitive
-/// ([`DerivationCtx::varies_with_solve`]), so the two halves are deliberately
-/// asymmetric.
-///
-/// The asymmetry has a cost, pre-dating #6146 and unchanged by it:
-/// `constraint side >= 5` with `side = 3*c` bounds nothing for strict auto `c`
-/// AND never adds `c` to this set, so `c` is neither bracketed nor abstaining
-/// and the γ path reports `ConstraintNonUnique` — the same class of §11.6 false
-/// negative #6146 removed, in the mirror direction.
-///
-/// Widening it is NOT a doc-sized change: `dependent_reads::reach_of` exists
-/// and would supply the reach, but it needs the cycle-tainted treatment
-/// [`DerivationCtx::varies_with_solve`] encodes, and growing this set moves
-/// models from erroring to `Solved` — a §11.6 verdict change that wants its own
-/// regression sweep rather than a ride-along. Tracked as task #7727.
-fn params_in_underivable_constraints(
-    auto_params: &[AutoParam],
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
-    dependent_cells: &[(ValueCellId, CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> HashSet<usize> {
-    let mut out = HashSet::new();
-    if auto_params.is_empty() {
-        return out;
-    }
-    let ctx = DerivationCtx::new(auto_params, dependent_cells, values, functions, dispatch);
-    // One scratch buffer for the whole walk, reset per leaf conjunct rather than
-    // reallocated (review suggestion 1): `collect_underivable` scores EVERY leaf,
-    // so a per-leaf `vec![DerivedInterval::default(); n]` allocated a fresh Vec
-    // for each conjunct of every constraint.
-    let mut scratch = vec![DerivedInterval::default(); auto_params.len()];
-    for (_, expr) in constraints {
-        for_each_leaf_conjunct(expr, &mut |leaf| {
-            collect_underivable_in_leaf(leaf, &ctx, &mut scratch, &mut out);
-        });
-    }
-    out
-}
-
-/// Per-leaf worker for [`params_in_underivable_constraints`]: scores ONE leaf
-/// conjunct by re-running [`derive_from_expr`] on it into a scratch buffer and
-/// comparing what it bounded against what it mentions.
-///
-/// Does not recurse — the caller drives [`for_each_leaf_conjunct`], the single
-/// `And` split shared with [`derive_param_intervals`] (review suggestion 3).
-/// Passing an `A AND B` node here directly would score the conjunction as ONE
-/// leaf and lose the per-conjunct granularity this function exists to provide.
-///
-/// `scratch` is caller-owned and RESET (not reallocated) at each leaf; it must be
-/// `auto_params.len()` long, since `derive_from_expr` indexes it by auto index.
-/// Its contents carry no meaning across leaves — the per-conjunct granularity
-/// documented on [`params_in_underivable_constraints`] depends on the reset.
-fn collect_underivable_in_leaf(
-    leaf: &CompiledExpr,
-    ctx: &DerivationCtx<'_>,
-    scratch: &mut [DerivedInterval],
-    out: &mut HashSet<usize>,
-) {
-    scratch.fill(DerivedInterval::default());
-    derive_from_expr(leaf, ctx, scratch);
-    for id in leaf.collect_value_refs() {
-        if let Some(&i) = ctx.auto_index.get(&id)
-            && scratch
-                .get(i)
-                .is_some_and(|iv| iv.lo.is_none() && iv.hi.is_none())
-        {
-            out.insert(i);
-        }
-    }
-}
-
-/// One strict auto param whose resolved value was fixed on at least one side by
-/// a bound the MODEL never authored — [`effective_bounds`]' fallback to
-/// [`default_bounds_for`].
-///
-/// INVARIANT: at least one of `default_lo` / `default_hi` is `Some`. Enforced at
-/// construction — [`DefaultBoundedParam::new`] returns `None` for a param the
-/// user's constraints bounded on both sides, so a value of this type is always
-/// evidence of something. There is deliberately NO separate `side`
-/// discriminant: the side IS which options are `Some`, so there is nothing that
-/// can disagree with itself (heuristic 11, SPOT).
-///
-/// The values are the bounds the SOLVE ACTUALLY USED, read from
-/// [`effective_bounds`] rather than from [`default_bounds_for`] directly, so a
-/// rendered message can never claim a number the solve did not work with. They
-/// are SI magnitudes of the param's own `dimension`, which travels with them so
-/// the rendered bound carries its unit (`10 m`, not a bare `10`).
-#[derive(Debug)]
-struct DefaultBoundedParam {
-    id: ValueCellId,
-    dimension: DimensionVector,
-    default_lo: Option<f64>,
-    default_hi: Option<f64>,
-}
-
-impl DefaultBoundedParam {
-    /// `Some` when `interval` leaves at least one side of `param` unbounded;
-    /// `None` when the user's constraints supplied both sides.
-    fn new(param: &AutoParam, interval: &DerivedInterval) -> Option<Self> {
-        let (lo, hi) = effective_bounds(param);
-        let default_lo = interval.lo.is_none().then_some(lo);
-        let default_hi = interval.hi.is_none().then_some(hi);
-        (default_lo.is_some() || default_hi.is_some()).then(|| Self {
-            id: param.id.clone(),
-            dimension: dimension_of(&param.param_type),
-            default_lo,
-            default_hi,
-        })
-    }
-
-    /// The user-facing clause naming this param, each side no constraint
-    /// bounded, and the solver-internal bound used there.
-    ///
-    /// ONE rendering path for one, two or both sides — the invariant above makes
-    /// `sides` non-empty, so there is no empty-list case to special-case. Each
-    /// bound renders through `Value`'s `Display`, the same `Value::Scalar` shape
-    /// [`build_solved_values`] reports a resolved value in, so the unit label is
-    /// the one the user sees on every other value.
-    fn clause(&self) -> String {
-        let quantity = |si_value: f64| Value::Scalar {
-            si_value,
-            dimension: self.dimension,
-        };
-        let mut sides = Vec::with_capacity(2);
-        if let Some(lo) = self.default_lo {
-            sides.push(format!("below (solver default {})", quantity(lo)));
-        }
-        if let Some(hi) = self.default_hi {
-            sides.push(format!("above (solver default {})", quantity(hi)));
-        }
-        format!("no constraint bounds `{}` {}", self.id, sides.join(" or "))
-    }
-}
-
-/// [`verify_uniqueness`]' verdict, carrying the EVIDENCE it was reached on.
-///
-/// The verdict and its grounds are one value, so they cannot disagree
-/// (heuristic 10), and [`finalise_uniqueness`] can report the measured cause
-/// wherever one exists instead of one generic sentence for every cause.
-#[derive(Debug)]
-enum Determinedness {
-    /// §11.6 is satisfied, or cannot be shown to be violated.
-    Determined,
-    /// Every listed param is bounded on a side only by a solver-internal
-    /// default — genuine non-determinedness, with the measurement to prove it.
-    ///
-    /// Reachable ONLY from the γ `cost_robustness_tradeoff` branch, which is the
-    /// only route that computes per-param evidence. That is a statement about
-    /// where the evidence comes from, not a general capability: the perturbation
-    /// path answers §11.6 by re-solving, and a re-solve disagreeing says nothing
-    /// about WHICH bound was responsible.
-    DefaultBoundsDetermined(Vec<DefaultBoundedParam>),
-    /// Non-determinedness with no per-param evidence: the perturbation re-solve
-    /// disagreed, or the missing/non-numeric solved-value guard fired.
-    NotDetermined,
-}
-
-/// WHICH strict (`!p.free`) auto params have a side that NO user constraint
-/// bounded — i.e. a side supplied by [`default_bounds_for`] instead?
-///
-/// EMPTY ⇒ every strict auto is bracketed on both sides by the user's own
-/// model. Pure function — no solve, no I/O, no mutation. Answers PRD
-/// `docs/reify-implementation-architecture.md` §11.6 test (2) ("uniquely
-/// optimal under the applicable objective") for the γ `cost_robustness_tradeoff`
-/// path, where the perturbation machinery `verify_uniqueness` normally uses is
-/// structurally inapplicable (see that function's doc for the measured ruling).
-///
-/// - Both sides constraint-derived ⇒ NO entry. The objective's argmin is taken
-///   over an interval the USER authored, so the resolved value is fixed by the
-///   user's model: well-determined.
-/// - A side missing AND the param mentioned in no constraint the derivation
-///   failed to read ⇒ an ENTRY carrying that side's bound. The side is supplied
-///   by [`default_bounds_for`], a solver-internal default the user never wrote,
-///   so the resolved value is DEFAULT-BOUNDS-determined rather than
-///   model-determined: exactly the non-determinedness §11.6 exists to catch.
-///   Returning the bound is what lets [`finalise_uniqueness`] name the
-///   measured cause.
-/// - A side missing but the param present in `underivable` ⇒ ABSTAIN, omitting
-///   the param (esc-5711-3). The `None` there is a derivation BLIND SPOT, not
-///   evidence about the user's model. Everything outside [`derive_from_side`]'s
-///   three recognised shapes is invisible to [`derive_param_intervals`] — `Eq`,
-///   coefficient, nonlinear, coupled, `Or`, sum and dispatch-backed predicates
-///   among them, as EXAMPLES rather than a taxonomy (see
-///   [`params_in_underivable_constraints`] for the general rule). Letting one
-///   masquerade as "the user did not bound this side" converts a valid, bounded
-///   γ model into a user-facing `error: strict auto parameter resolution is not
-///   uniquely determined`. MEASURED before the fix, on this branch: γ +
-///   `1mm<x<4mm ∧ y>1mm ∧ y < 5mm - x` reported `ConstraintNonUnique` even
-///   though the region is bounded (x>1mm ⇒ y<4mm) and the plain-`Minimize` path
-///   accepted the IDENTICAL constraints. An ENTRY is thereby reserved for params
-///   the derivation POSITIVELY confirms are constraint-unbounded on a side.
-///
-/// Abstention is checked per-param against a MISSING SIDE, not against "no
-/// interval data at all": in the coupled example above `x` has a readable
-/// lower bound and only its upper side is opaque, so an all-or-nothing
-/// abstention test would still have errored on it.
-///
-/// MONOTONE in `underivable`: growing that set can only move a param from
-/// "reported" to "abstained", never the reverse, so the returned list can only
-/// SHRINK. `verify_uniqueness` RELIES on this — it evaluates against an empty
-/// set first and only builds the (per-conjunct, eval-heavy) evidence set if that
-/// first answer is NON-EMPTY. Keep the `underivable` filter AHEAD of the
-/// per-param evidence step; a rule that let the evidence set ADD an entry would
-/// silently break that short-circuit.
-/// `default_bounded_strict_autos_abstains_for_underivable_param` pins both
-/// directions on one fixture.
-///
-/// # Known, ACCEPTED gap: a blend that is FLAT over the bracket
-///
-/// This function answers §11.6 test (2) from the CONSTRAINTS alone; it never
-/// evaluates the objective. That is exact only when the blend actually has a
-/// unique argmin over the derived interval. When the γ cost expression does not
-/// reference a bracketed strict auto (or ties across its interval) the argmin is
-/// a SET, not a point, and this reports NO entry — where the non-γ path's
-/// [`classify_uniqueness`] tie arm deliberately reports `NonUnique` for the
-/// analogous flat objective (`flat_objective_over_inequality_bracket_reports_non_unique`).
-/// The two paths therefore give opposite verdicts on the same §11.6 question,
-/// and that divergence is ACCEPTED here rather than fixed:
-///
-/// - the widening is MONOTONE. Before #5711 amendment 2 the γ path was 100%
-///   `ConstraintNonUnique` for every strict auto (see the A/B table on
-///   [`verify_uniqueness`]), so a flat-blend model reported an error then and
-///   reports `Solved` now — no previously-`Solved` γ model changes verdict, and
-///   no non-γ verdict is touched at all;
-/// - closing it means evaluating the blend, and the blend is exactly the
-///   seed-dependent dispatch this branch exists to route AROUND. Sampling it at
-///   the interval endpoints would re-introduce a weaker version of the
-///   measurement error the branch removes (an endpoint tie is not a flat
-///   region, and a non-tie is not uniqueness).
-///
-/// `gamma_flat_blend_over_bracket_is_accepted_as_unique`
-/// (`tests/cost_robustness_tradeoff_blend.rs`) PINS this gap as measured
-/// behaviour rather than leaving it inferred. Deciding it the other way is a
-/// §11.6 policy change for γ, and belongs in a task that can re-measure the
-/// whole γ fixture set — not in a local tightening here.
-///
-/// With a LINEAR cost the two normalised blend terms COINCIDE over part of the
-/// bracket — measured, both equal `(t − 1mm)/1.5mm` on the lower half of
-/// `1mm < t < 4mm`, so the λ=0.5 blend is identically zero on [1mm, 2.5mm] —
-/// and an argmin that is a SET admits no seed-invariant answer at all without a
-/// TIE-BREAK POLICY. Choosing one is a §11.6 policy decision, not a local fix.
-///
-/// Free params are exempt: they carry no §11.6 obligation at all, and
-/// [`finalise_uniqueness`] only reaches `verify_uniqueness` when at least one
-/// param is strict.
-///
-/// PRECEDENCE for a strict param whose index has no corresponding `intervals`
-/// entry (a length mismatch — always a caller bug): ABSTENTION WINS. The
-/// `underivable` filter runs BEFORE the `intervals.get(i)` lookup, so such a
-/// param is OMITTED when it is in the abstention set, and REPORTED (both sides
-/// default-bounded — [`solutions_agree`]'s loud-not-silent contract, rather than
-/// silently reading as bracketed) only when it is not. That is deliberate and
-/// not merely incidental to the filter order: an index the caller never derived
-/// an interval for is evidence about the CALLER, never evidence that the user
-/// left a side unbounded, so it must not override an explicit abstention. In
-/// `verify_uniqueness`'s two-phase evaluation the loud reading is the one that
-/// governs the first (empty-`underivable`) call, which is what keeps the bug
-/// reachable at all rather than masked by an abstention that has not been
-/// computed yet. Because that user-facing reading would ask for constraints the
-/// model may already carry, the mismatch is ALSO reported to developers, as a
-/// `warn!` naming both lengths.
-/// `default_bounded_strict_autos_index_beyond_intervals_is_reported` pins the
-/// loud half and
-/// `default_bounded_strict_autos_abstention_outranks_missing_interval`
-/// the abstaining half.
-///
-/// Bound STRICTNESS is deliberately irrelevant — a `>`/`<` bound supplies its
-/// side just as a `>=`/`<=` one does, mirroring [`derived_seed_box`]'s
-/// [`StrictBound::Kept`]. The question here is "did the user's constraints
-/// supply this side", not "is it a legal clamp target".
-///
-/// Takes `intervals` rather than deriving them, so the caller can pass
-/// [`derive_param_intervals`]' RAW output: composing through [`resolve_bounds`]
-/// (as [`derived_seed_box`] does) substitutes [`effective_bounds`] for a missing
-/// side and would erase exactly the `None`s this function keys on.
-fn default_bounded_strict_autos(
-    auto_params: &[AutoParam],
-    intervals: &[DerivedInterval],
-    underivable: &HashSet<usize>,
 ) -> Vec<DefaultBoundedParam> {
-    if intervals.len() != auto_params.len() {
-        tracing::warn!(
-            "default_bounded_strict_autos: caller bug — {} auto params but {} derived \
-             intervals; a param with no interval is reported as default-bounded on \
-             both sides",
-            auto_params.len(),
-            intervals.len()
-        );
-    }
-    auto_params
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| !p.free)
-        .filter(|(i, _)| !underivable.contains(i))
-        .filter_map(|(i, p)| {
-            // A missing `intervals` entry is read as "no side derived", which is
-            // the loud half of the PRECEDENCE rule above.
-            DefaultBoundedParam::new(p, &intervals.get(i).copied().unwrap_or_default())
-        })
-        .collect()
+    default_bounded_after_abstention(problem, intervals, dispatch, |param| {
+        param.is_one_sided() && param.solved_on_default_edge(solved_values, within_uniqueness_tol)
+    })
 }
 
 /// Build a default Chebyshev-centre (max-min slack) objective for a continuous scope
@@ -2339,23 +622,15 @@ fn default_bounded_strict_autos(
 /// The synthetic objective `Maximize(min_j slack_j)` drives the solver to the
 /// centre of the feasible region, not just any feasible boundary point (PRD η).
 ///
-/// Returns `Some(ObjectiveSet)` when:
-/// - All auto params have finite, valid effective bounds.
-/// - At least one inequality constraint decomposes into a signed-slack expression.
-///
-/// Returns `None` when:
-/// - Any auto param has non-finite (NaN/Inf) effective bounds → degenerate problem,
-///   fall back to first-feasible behaviour to avoid panics in the optimiser's clamp path.
-/// - There are no inequality slacks → pure-feasibility / first-feasible behaviour is
-///   preserved (equality-only or unconstrained scopes are unaffected).
+/// Returns `None` (first-feasible behaviour) unless [`centrality_gate`] holds —
+/// at least one auto, every auto `Type::Scalar` (PRD η, B7: discrete scopes stay
+/// first-feasible), and some inequality slack — and every auto param has finite
+/// effective bounds (a degenerate problem would panic the optimiser's clamp path).
 ///
 /// **Normalisation**: all slacks are used at raw SI scale (UNIFORM — same divisor for
 /// the whole scope). With uniform scale the argmax of `min(slack_0, …, slack_n-1)` is
 /// the Chebyshev centre regardless of the scale value (cancelled terms), so dividing
 /// by any common constant is a no-op and is omitted for simplicity.
-///
-/// **Continuous-only guard**: the discrete-type guard (`Type::Scalar` check, B7) is
-/// added in step-4; at this step the function is called only on Scalar problems.
 ///
 /// `pub` (re-exported from `lib.rs`, mirroring `SolverRegistry` / the loop-closure
 /// items) so the γ cost_robustness_tradeoff blend (task #4791) can use it both
@@ -2366,18 +641,15 @@ pub fn build_centrality_objective(
     auto_params: &[AutoParam],
     constraints: &[(ConstraintNodeId, CompiledExpr)],
 ) -> Option<ObjectiveSet> {
-    // Continuous-only guard (PRD η, B7): return None unless every auto param has
-    // a Scalar type.  Discrete (Int, Bool, Enum, …) scopes stay first-feasible;
-    // the CP-SAT and SolveSpace solvers are separate impls and never reach this
-    // function, so they are naturally unaffected.
-    for param in auto_params {
-        if !matches!(param.param_type, Type::Scalar { .. }) {
-            return None;
-        }
+    if !centrality_gate(
+        auto_params.iter().map(|p| &p.param_type),
+        constraints.iter().map(|(_, e)| e),
+    ) {
+        return None;
     }
 
-    // Degenerate bounds guard: skip synthesis for any problem with non-finite
-    // (NaN, ±Inf) effective bounds.  Such problems are already degenerate; synthesis
+    // Solver-only check: skip synthesis for any problem with non-finite (NaN,
+    // ±Inf) effective bounds.  Such problems are already degenerate; synthesis
     // would proceed to the optimiser, whose `val.clamp(lo, hi)` panics on NaN bounds.
     for param in auto_params {
         let (lo, hi) = effective_bounds(param);
@@ -2386,15 +658,10 @@ pub fn build_centrality_objective(
         }
     }
 
-    // Collect signed-slack sub-expressions from all inequality constraints.
+    // The gate guarantees at least one inequality slack.
     let mut slacks: Vec<CompiledExpr> = Vec::new();
     for (_, expr) in constraints {
         collect_slack_terms(expr, &mut slacks);
-    }
-
-    // No inequality slacks → preserve first-feasible behaviour.
-    if slacks.is_empty() {
-        return None;
     }
 
     // Performance note: the nested-Conditional fold below has O(2^n) expression-tree
@@ -2453,29 +720,13 @@ pub fn build_centrality_objective(
 /// Evaluates constraint violations (and optionally an objective) given
 /// a parameter vector of f64 SI values.
 struct ConstraintCostFunction<'a> {
-    auto_params: &'a [AutoParam],
+    trial: TrialModel<'a>,
     constraints: &'a [(ConstraintNodeId, CompiledExpr)],
-    base_values: &'a ValueMap,
     objective: Option<&'a ObjectiveSet>,
-    functions: &'a [CompiledFunction],
-    /// Clamp box, one entry per `auto_params` entry, from [`resolve_bounds`]
-    /// (task #5618). Was `effective_bounds(param)` computed inline, which for a
-    /// dimensionless Real is the useless `(-1e6, 1e6)`.
+    /// Clamp box, one entry per `trial.auto_params` entry, from
+    /// [`resolve_bounds`] (task #5618). Was `effective_bounds(param)` computed
+    /// inline, which for a dimensionless Real is the useless `(-1e6, 1e6)`.
     bounds: &'a [(f64, f64)],
-    /// Cluster cells that must be recomputed at every trial point — see
-    /// [`build_trial_values`]. Empty for every non-clustered solve, which is
-    /// what keeps the legacy cost surface bit-identical.
-    dependent_cells: &'a [(ValueCellId, CompiledExpr)],
-    /// `@optimized` compute-dispatch hook (task #4880). `None` on every legacy
-    /// path, which makes [`ctx_with`] degenerate to `EvalContext::new` and the
-    /// cost surface byte-identical to pre-#4880. `Some(d)` lets an `@optimized`
-    /// call inside a constraint / objective expression (e.g.
-    /// `solve_elastic_static(..)`) resolve to a REAL value at every Nelder-Mead
-    /// trial point instead of body-evaluating to `Value::Undef`.
-    ///
-    /// `reify_ir::ComputeDispatch: Send + Sync`, so `&dyn ComputeDispatch` keeps
-    /// `ConstraintCostFunction` `Send + Sync` as argmin's `Executor` requires.
-    dispatch: Option<&'a dyn reify_ir::ComputeDispatch>,
 }
 
 /// Why [`eval_objective_set`] could not produce an orderable score.
@@ -2521,8 +772,7 @@ impl ObjectiveAbstention {
 ///   acc = 0.0
 ///   for each term t:
 ///     v = eval(t.expr)           — abstains if Undef or non-finite
-///     Minimize → acc += t.weight * v
-///     Maximize → acc -= t.weight * v
+///     acc += signed_term_contribution(t, v)
 ///
 /// Abstains instead of returning a score in three cases:
 /// [`ObjectiveAbstention::Undefined`] when a term does not evaluate to a number,
@@ -2586,10 +836,7 @@ pub(crate) fn eval_objective_set(
         if !v.is_finite() {
             return Err(ObjectiveAbstention::NonFiniteTerm);
         }
-        match term.sense {
-            ObjectiveSense::Minimize => acc += term.weight * v,
-            ObjectiveSense::Maximize => acc -= term.weight * v,
-        }
+        acc += signed_term_contribution(term, v);
     }
     // Fail-closed (task #6377; PRD docs/prds/compute-fea-hardening.md decision 4
     // taxonomy). The per-term check above guards each `v` — it does NOT guard
@@ -2641,22 +888,20 @@ impl CostFunction for ConstraintCostFunction<'_> {
             clamped.push(cv);
         }
 
-        let values = build_trial_values(
-            self.base_values,
-            self.auto_params,
-            &clamped,
-            self.dependent_cells,
-            self.functions,
-            self.dispatch,
+        let values = build_trial_values(&self.trial, &clamped);
+        let violation = compute_total_violation(
+            self.constraints,
+            &values,
+            self.trial.functions,
+            self.trial.dispatch,
         );
-        let violation =
-            compute_total_violation(self.constraints, &values, self.functions, self.dispatch);
 
         let cost = match self.objective {
             Some(obj) => {
                 // Combine objective with penalty for constraint violations and bounds
-                let obj_value = eval_objective_set(obj, &values, self.functions, self.dispatch)
-                    .unwrap_or(UNDEF_OBJECTIVE_PENALTY);
+                let obj_value =
+                    eval_objective_set(obj, &values, self.trial.functions, self.trial.dispatch)
+                        .unwrap_or(UNDEF_OBJECTIVE_PENALTY);
                 obj_value + PENALTY_WEIGHT * violation + PENALTY_WEIGHT * bound_penalty
             }
             None => {
@@ -2695,25 +940,6 @@ fn build_simplex(initial: &[f64], bounds: &[(f64, f64)]) -> Vec<Vec<f64>> {
     }
 
     simplex
-}
-
-/// Get default bounds based on dimension type when AutoParam.bounds is None.
-fn default_bounds_for(ty: &Type) -> (f64, f64) {
-    let dim = dimension_of(ty);
-    if dim == DimensionVector::LENGTH {
-        (1e-6, 10.0) // 1 micron to 10 meters
-    } else if dim == DimensionVector::ANGLE {
-        (-std::f64::consts::TAU, std::f64::consts::TAU) // -2π to 2π
-    } else {
-        (-1e6, 1e6) // dimensionless or other
-    }
-}
-
-/// Get effective bounds for an AutoParam, falling back to dimension-based defaults.
-fn effective_bounds(param: &AutoParam) -> (f64, f64) {
-    param
-        .bounds
-        .unwrap_or_else(|| default_bounds_for(&param.param_type))
 }
 
 /// Deterministic multistart seed generator for best-of-K multistart
@@ -2876,13 +1102,14 @@ fn solve_core_with_sd_tolerance(
     // floor constraint was added; used below to emit the distinct diagnostic.
     //
     // ORDERING INVARIANT (load-bearing): `effective_constraints` MUST be built
-    // BEFORE the `initially_feasible` check.  A floor-infeasible box that is
+    // BEFORE the seed is judged.  A floor-infeasible box that is
     // feasible without the floor must be seen as infeasible at the initial-point
-    // check, so the `initially_feasible` drift fallback below (in the
-    // `final_max_residual > FEASIBILITY_THRESHOLD` branch) does NOT mask the
+    // check, so the `seed_accepted` drift fallback below (in the
+    // rejected-final-residual branch) does NOT mask the
     // infeasibility by falling back to Solved.
     //
-    // Gate on `problem.objective` money-ness AND [`SolveRegime::RobustnessFloor`]
+    // Gate on [`robustness_floor_applies`] (a Money objective that is not the
+    // tradeoff form, plus an inequality) AND [`SolveRegime::RobustnessFloor`]
     // (task γ #4791: the cost_robustness_tradeoff two-anchor blend runs all three
     // of its sub-solves under `TradeoffBlend` — the tradeoff form REPLACES the
     // floor rather than composing with it, PRD §2.4/§8.1).  NOT the synthetic
@@ -2898,34 +1125,24 @@ fn solve_core_with_sd_tolerance(
     // fallback objective validation when the optimizer drifts infeasible.
     // Building it here before the floor block eliminates the redundant second
     // call that was previously inside the floor synthesis branch.
-    let trial_values = build_trial_values(
-        &problem.current_values,
-        &problem.auto_params,
-        initial,
-        &problem.dependent_cells,
-        &problem.functions,
-        dispatch,
-    );
+    let trial_model = TrialModel::from_problem(problem, dispatch);
+    let trial_values = build_trial_values(&trial_model, initial);
 
     let mut effective_constraints: Vec<(ConstraintNodeId, CompiledExpr)> =
         problem.constraints.clone();
-    let floor_applied = if matches!(regime, SolveRegime::RobustnessFloor)
-        && let Some(obj) = &problem.objective
-    {
-        if objective_is_money(obj) {
-            synthesise_floor_constraints(
-                &problem.constraints,
-                &trial_values, // reuse — no redundant build_trial_values call
-                &problem.functions,
-                &mut effective_constraints,
-                dispatch,
-            )
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let floor_applied = matches!(regime, SolveRegime::RobustnessFloor)
+        && problem.objective.as_ref().is_some_and(|obj| {
+            robustness_floor_applies(obj, problem.constraints.iter().map(|(_, e)| e))
+        });
+    if floor_applied {
+        synthesise_floor_constraints(
+            &problem.constraints,
+            &trial_values, // reuse — no redundant build_trial_values call
+            &problem.functions,
+            &mut effective_constraints,
+            dispatch,
+        );
+    }
     // ─────────────────────────────────────────────────────────────────────────
 
     // Constraint-derived CLAMP box (task #5618).  Derived from
@@ -3017,8 +1234,8 @@ fn solve_core_with_sd_tolerance(
         // `bounds: None` shape `effective_bounds` is only
         // `default_bounds_for(Length) = [1µm, 10m]`, so without this box nothing
         // snaps the penalty minimiser's finite undershoot past the strict bound
-        // back: `final_max_residual` exceeds `FEASIBILITY_THRESHOLD`, the
-        // `initially_feasible` fallback below fires, and the blend reports THE
+        // back: the strict-bound row fails acceptance, the
+        // `seed_accepted` fallback below fires, and the blend reports THE
         // SEED. Pinned by
         // `gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds`.
         SolveRegime::TradeoffBlend => derived_clamp_box(StrictBound::SteppedInside),
@@ -3035,12 +1252,19 @@ fn solve_core_with_sd_tolerance(
     // immediately below, and (2) the fallback objective validation when the
     // optimizer drifts infeasible (see `eval_objective_set(&trial_values, …)`).
     // Do not inline into the feasibility check.
-    let initially_feasible = max_constraint_residual(
+    let seed_residual = max_constraint_residual(
         &effective_constraints,
         &trial_values,
         &problem.functions,
         dispatch,
-    ) <= FEASIBILITY_THRESHOLD;
+    );
+    // The early exit and the warm-start budget need a CONVERGED seed: returning
+    // one whose equality rows are merely within tolerance would let
+    // `verify_uniqueness` compare it against a re-solve converged ~1e-16 away
+    // and report a false `ConstraintNonUnique`. The drift fallback needs only
+    // what the final gate needs of any answer, so it takes an ACCEPTED seed.
+    let seed_converged = seed_residual.is_converged();
+    let seed_accepted = seed_residual.is_accepted();
 
     // Synthesise a default centrality (Chebyshev-centre) objective when the scope has
     // inequality constraints but no explicit user objective (PRD η).  The synthetic
@@ -3048,7 +1272,7 @@ fn solve_core_with_sd_tolerance(
     // user-supplied objective; no new cost branch is added.
     //
     // `synth` lives for the rest of the function so the borrow in `effective_objective`
-    // remains valid.  Discrete-type guard (Type::Scalar check) is added in step-4.
+    // remains valid.
     //
     // Note: we pass `&effective_constraints` here.  When `problem.objective.is_none()`
     // the floor is never synthesised (floor_applied=false → effective_constraints ==
@@ -3066,7 +1290,7 @@ fn solve_core_with_sd_tolerance(
     // Pure feasibility + already feasible → return immediately.
     // Gate on the EFFECTIVE objective so a centrality scope optimises instead of
     // short-circuiting to the first feasible boundary point.
-    if initially_feasible && effective_objective.is_none() {
+    if seed_converged && effective_objective.is_none() {
         let n_params = problem.auto_params.len();
         tracing::debug!(
             n_params,
@@ -3085,9 +1309,9 @@ fn solve_core_with_sd_tolerance(
     // Nelder-Mead needs O(N+1) evaluations per simplex sweep, so scale
     // the budget proportionally to give higher-dimensional problems enough
     // iterations to converge.
-    // After the early-return above for `initially_feasible && effective_objective.is_none()`,
-    // reaching here with `initially_feasible=true` implies `effective_objective.is_some()`.
-    let max_iters = if initially_feasible {
+    // After the early-return above for `seed_converged && effective_objective.is_none()`,
+    // reaching here with `seed_converged=true` implies `effective_objective.is_some()`.
+    let max_iters = if seed_converged {
         debug_assert!(
             effective_objective.is_some(),
             "warm-start budget path reached without objective — early-return invariant violated"
@@ -3099,14 +1323,10 @@ fn solve_core_with_sd_tolerance(
     };
 
     let cost_fn = ConstraintCostFunction {
-        auto_params: &problem.auto_params,
+        trial: trial_model,
         constraints: &effective_constraints,
-        base_values: &problem.current_values,
         objective: effective_objective,
-        functions: &problem.functions,
         bounds: &bounds,
-        dependent_cells: &problem.dependent_cells,
-        dispatch,
     };
 
     // Build simplex from the provided initial point
@@ -3146,7 +1366,8 @@ fn solve_core_with_sd_tolerance(
             n_params,
             max_iters,
             has_objective,
-            initially_feasible,
+            seed_converged,
+            seed_accepted,
             iter_limited,
             "solver completed; hit iteration limit — objective may be suboptimal"
         );
@@ -3156,7 +1377,8 @@ fn solve_core_with_sd_tolerance(
             n_params,
             max_iters,
             has_objective,
-            initially_feasible,
+            seed_converged,
+            seed_accepted,
             iter_limited,
             "solver completed"
         );
@@ -3189,25 +1411,18 @@ fn solve_core_with_sd_tolerance(
 
     // Check feasibility by re-evaluating constraint violations
     // (best_cost may include the objective term, so we check violations separately)
-    let final_values = build_trial_values(
-        &problem.current_values,
-        &problem.auto_params,
-        &clamped,
-        &problem.dependent_cells,
-        &problem.functions,
-        dispatch,
-    );
-    let final_max_residual = max_constraint_residual(
+    let final_values = build_trial_values(&trial_model, &clamped);
+    let final_residual = max_constraint_residual(
         &effective_constraints,
         &final_values,
         &problem.functions,
         dispatch,
     );
-    if final_max_residual > FEASIBILITY_THRESHOLD {
+    if let Some(worst_rejected_residual) = final_residual.rejected {
         // If the initial point was feasible but the optimizer drifted infeasible
         // while chasing an objective, fall back to the initial feasible values
         // rather than reporting a false Infeasible.
-        if initially_feasible {
+        if seed_accepted {
             // Validate that the objective is numeric at the initial point
             // before promoting to Solved. The trial_values ValueMap was built
             // from the same initial point and is still in scope.
@@ -3234,7 +1449,7 @@ fn solve_core_with_sd_tolerance(
             let fallback = build_solved_values(&problem.auto_params, initial);
             tracing::debug!(
                 n_params,
-                final_max_residual,
+                worst_rejected_residual,
                 "optimizer drifted infeasible while chasing objective; \
                  falling back to initial feasible point"
             );
@@ -3253,14 +1468,14 @@ fn solve_core_with_sd_tolerance(
                         problem,
                         &effective_constraints,
                         &final_values,
-                        final_max_residual,
+                        worst_rejected_residual,
                         sd_tolerance,
                         dispatch,
                     )
                 } else {
                     reify_core::Diagnostic::error(format!(
                         "constraints could not be satisfied (max absolute residual: {:.2e})",
-                        final_max_residual
+                        worst_rejected_residual
                     ))
                     .with_code(DiagnosticCode::ConstraintUnsatisfiable)
                 }],
@@ -4012,8 +2227,8 @@ fn score_solution(
 ///
 /// When `problem.objective` carries the γ `cost_robustness_tradeoff` marker
 /// (task #4791) this function does not perturb at all: it reports
-/// [`default_bounded_strict_autos`]' evidence directly, before the re-solve
-/// below, with [`params_in_underivable_constraints`] supplying the abstention
+/// `default_bounded_strict_autos`' evidence directly, before the re-solve
+/// below, with `params_in_underivable_constraints` supplying the abstention
 /// evidence that keeps a derivation blind spot (`Eq`, coefficient, nonlinear
 /// or coupled bounds) from masquerading as an unbounded side (esc-5711-3).
 ///
@@ -4043,7 +2258,7 @@ fn score_solution(
 /// is answerable with NO solve at all: if every strict auto's derived interval
 /// is bounded on BOTH sides, the blend's argmin is fixed by the user's own
 /// constraints plus objective — well-determined, return `true`. If any side is
-/// missing, that side is supplied by [`default_bounds_for`], a solver-internal
+/// missing, that side is supplied by `default_bounds_for`, a solver-internal
 /// default the user never authored, so the resolved value is
 /// DEFAULT-BOUNDS-determined rather than model-determined — genuine
 /// non-determinedness, return `false`.
@@ -4070,7 +2285,7 @@ fn score_solution(
 /// **Do NOT simplify this to `return true` for γ.** A blanket abstention was
 /// MEASURED to turn the one-sided prd-gate fixture's loud `error: strict auto
 /// parameter resolution is not uniquely determined` into a silent
-/// `thickness = 10 m` — 10 m being [`default_bounds_for`]'s `Length` ceiling,
+/// `thickness = 10 m` — 10 m being `default_bounds_for`'s `Length` ceiling,
 /// i.e. a value pinned by a SOLVER-INTERNAL default rather than by the user's
 /// model. That is a second, opposite behaviour change in the very commit meant
 /// to remove one. `gamma_strict_auto_one_sided_stays_non_unique`
@@ -4188,31 +2403,10 @@ fn verify_uniqueness(
         // esc-5711-3: a param whose missing side is attributable to a
         // constraint the derivation could not READ abstains rather than
         // reporting non-uniqueness — see `params_in_underivable_constraints`.
-        //
-        // Computed LAZILY (review suggestion 1). The predicate is MONOTONE in
-        // its `underivable` argument — that set can only move a param from
-        // "not bracketed" to "abstain", never the reverse — so when the raw
-        // derivation already brackets every strict auto the evidence set cannot
-        // change the verdict, and the per-conjunct re-derivation (which re-runs
-        // `derive_from_expr`, and through it `eval_expr`, once per leaf
-        // conjunct) is skipped entirely. That is the common case: the γ models
-        // this branch exists to keep green.
-        let mut default_bounded =
-            default_bounded_strict_autos(&problem.auto_params, &intervals, &HashSet::new());
-        if !default_bounded.is_empty() {
-            default_bounded = default_bounded_strict_autos(
-                &problem.auto_params,
-                &intervals,
-                &params_in_underivable_constraints(
-                    &problem.auto_params,
-                    &problem.constraints,
-                    &problem.dependent_cells,
-                    &problem.current_values,
-                    &problem.functions,
-                    dispatch,
-                ),
-            );
-        }
+        // The common case, where the raw derivation already brackets every
+        // strict auto, skips that evidence set entirely (review suggestion 1).
+        let default_bounded =
+            default_bounded_after_abstention(problem, &intervals, dispatch, |_| true);
         // debug!, deliberately NOT warn!: solver_tracing.rs's
         // `normal_solve_emits_zero_warns` expectation and step-4's exact-WARN-count
         // assertion must both stay untouched by this branch.
@@ -4227,6 +2421,23 @@ fn verify_uniqueness(
         } else {
             Determinedness::DefaultBoundsDetermined(default_bounded)
         };
+    }
+
+    // #6692: with no explicit objective the solve was steered by the synthetic
+    // centrality objective, which drives a one-sided strict auto onto its
+    // default edge — and a perturbation re-solve lands on the same edge and
+    // calls it unique. An explicit objective governs its own solve and is left
+    // to the perturbation path (#5975 owns the unbounded-objective case).
+    if problem.objective.is_none() {
+        let corner_picks = centrality_corner_picks(problem, solved_values, &intervals, dispatch);
+        // debug!, NOT warn!: solver_tracing.rs pins this module's warn counts.
+        tracing::debug!(
+            corner_picks = corner_picks.len(),
+            "uniqueness check: screening for centrality corner-picks of one-sided strict autos"
+        );
+        if !corner_picks.is_empty() {
+            return Determinedness::DefaultBoundsDetermined(corner_picks);
+        }
     }
 
     tracing::debug!(
@@ -4395,11 +2606,12 @@ fn finalise_uniqueness(
                     .with_code(DiagnosticCode::ConstraintNonUnique),
                 ],
             },
-            // The γ branch DID measure a cause, so report it: which param,
-            // which side no constraint bounded, the bound the solve fell back
-            // to, and the fix. The `not uniquely determined` diagnosis phrase is
-            // shared with the arm above, so the diagnosis is ONE phrase rather
-            // than two dialects.
+            // Both producers (γ bracketing, the centrality corner-pick screen)
+            // measured a cause, so report it: which param, which side no
+            // constraint bounded, the bound the solve fell back to, and the
+            // fix. The `not uniquely determined` diagnosis phrase is shared
+            // with the arm above, so the diagnosis is ONE phrase rather than
+            // two dialects.
             //
             // `reify_core::Diagnostic` has no note/help channel and its
             // `candidates` field carries a bare-FQN-only invariant, so the cause
@@ -4514,6 +2726,10 @@ impl DimensionalSolver {
             );
         }
 
+        if let Some(refuted) = refuted_before_solve(problem, dispatch) {
+            return (refuted, SolveMeta::default());
+        }
+
         let initial = extract_initial_point(problem, dispatch);
 
         // γ cost_robustness_tradeoff dispatch (task #4791, PRD §2.4/§8.1): a
@@ -4522,7 +2738,8 @@ impl DimensionalSolver {
         // two-anchor blend. Detected via the `cost_robustness_lambda` marker
         // threaded onto `ObjectiveSet` by the compiler (entity.rs). Every other
         // objective shape falls through to the ordinary `solve_core` path,
-        // unchanged.
+        // unchanged. [`robustness_floor_applies`] is the floor-side statement of
+        // the same λ rule: a tradeoff objective never gets the floor.
         let (result, meta) = match problem
             .objective
             .as_ref()
@@ -4609,6 +2826,12 @@ impl DimensionalSolver {
         if !multistart_eligible {
             let (result, meta) = self.solve_with_meta(problem, dispatch);
             return rank_single(problem, result, meta, dispatch);
+        }
+
+        if let Some(refuted) =
+            refuted_before_solve(problem, dispatch).and_then(SolveResult::into_ranked_pass_through)
+        {
+            return refuted;
         }
 
         // ---- best-of-K multistart (dim>=2 + objective, §5.3/§11 Q4) ----
@@ -4744,7 +2967,24 @@ impl DimensionalSolver {
 mod tests {
     use reify_ir::{ConstraintSolver, ResolutionProblem, SolveResult, TAG_CONDITIONAL, ValueMap};
 
+    use crate::test_support::{
+        CountingDispatch, as_constraints, cmp_ref_lit, fea_binding_problem,
+        joint_drive_dependent_cell_fixture, real_auto_param, real_lit, real_ref, trial_model,
+    };
+
     // ---- shared solver test helpers ----
+
+    /// Returns a `Value::Scalar` with the given `si_value` and `DimensionVector::LENGTH`.
+    /// `solutions_agree_*` and `build_perturbation_anchors_*` tests use `Type::length()`, so a
+    /// fixed-dimension helper avoids repeating the dimension on every call site.
+    fn scalar(v: f64) -> reify_ir::Value {
+        use reify_core::DimensionVector;
+        use reify_ir::Value;
+        Value::Scalar {
+            si_value: v,
+            dimension: DimensionVector::LENGTH,
+        }
+    }
 
     /// Returns a canonical single-param tuple: (`ValueCellId::new("Part","x")`, one-element
     /// `Vec<AutoParam>` with `Type::length()`, bounds `(0.0, 1.0)`, `free: false`).
@@ -4771,18 +3011,6 @@ mod tests {
     /// written against and their expected anchors are unchanged.
     fn effective_bounds_box(params: &[reify_ir::AutoParam]) -> Vec<(f64, f64)> {
         params.iter().map(super::effective_bounds).collect()
-    }
-
-    /// Returns a `Value::Scalar` with the given `si_value` and `DimensionVector::LENGTH`.
-    /// `solutions_agree_*` and `build_perturbation_anchors_*` tests use `Type::length()`, so a
-    /// fixed-dimension helper avoids repeating the dimension on every call site.
-    fn scalar(v: f64) -> reify_ir::Value {
-        use reify_core::DimensionVector;
-        use reify_ir::Value;
-        Value::Scalar {
-            si_value: v,
-            dimension: DimensionVector::LENGTH,
-        }
     }
 
     // ---- end shared solver test helpers ----
@@ -4859,146 +3087,6 @@ mod tests {
         // Verify it can be used as a trait object
         let solver = DimensionalSolver;
         let _boxed: Box<dyn ConstraintSolver> = Box::new(solver);
-    }
-
-    #[test]
-    fn build_trial_values_inserts_auto_params() {
-        use super::build_trial_values;
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{AutoParam, Value};
-
-        let thickness_id = ValueCellId::new("Bracket", "thickness");
-        let width_id = ValueCellId::new("Bracket", "width");
-
-        // Base map has width=80mm
-        let mut base = ValueMap::new();
-        base.insert(
-            width_id.clone(),
-            Value::Scalar {
-                si_value: 0.080,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let params = vec![AutoParam {
-            id: thickness_id.clone(),
-            param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
-            free: false,
-        }];
-
-        let trial = build_trial_values(&base, &params, &[0.005], &[], &[], None);
-
-        // Auto param should be inserted with correct dimension
-        let thickness = trial.get(&thickness_id).expect("thickness should exist");
-        match thickness {
-            &Value::Scalar {
-                si_value,
-                dimension,
-            } => {
-                assert!(
-                    (si_value - 0.005).abs() < 1e-15,
-                    "si_value should be 0.005, got {}",
-                    si_value
-                );
-                assert_eq!(dimension, DimensionVector::LENGTH);
-            }
-            other => panic!("expected Scalar, got {:?}", other),
-        }
-
-        // Non-auto value should be preserved
-        let width = trial.get(&width_id).expect("width should be preserved");
-        match width {
-            &Value::Scalar { si_value, .. } => {
-                assert!((si_value - 0.080).abs() < 1e-15, "width should be 0.080");
-            }
-            other => panic!("expected Scalar, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn build_trial_values_multi_param_regression() {
-        use super::build_trial_values;
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{AutoParam, Value};
-
-        let thickness_id = ValueCellId::new("Bracket", "thickness");
-        let angle_id = ValueCellId::new("Bracket", "angle");
-        let width_id = ValueCellId::new("Bracket", "width");
-
-        // Base map has a pre-existing non-auto value (width=80mm)
-        let mut base = ValueMap::new();
-        base.insert(
-            width_id.clone(),
-            Value::Scalar {
-                si_value: 0.080,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let params = vec![
-            AutoParam {
-                id: thickness_id.clone(),
-                param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
-                free: false,
-            },
-            AutoParam {
-                id: angle_id.clone(),
-                param_type: Type::angle(),
-                bounds: Some((0.0, std::f64::consts::PI)),
-                free: false,
-            },
-        ];
-
-        let trial = build_trial_values(&base, &params, &[0.005, 1.2], &[], &[], None);
-
-        // First auto param: length with correct dimension
-        let thickness = trial.get(&thickness_id).expect("thickness should exist");
-        match thickness {
-            &Value::Scalar {
-                si_value,
-                dimension,
-            } => {
-                assert!(
-                    (si_value - 0.005).abs() < 1e-15,
-                    "thickness si_value should be 0.005, got {}",
-                    si_value
-                );
-                assert_eq!(dimension, DimensionVector::LENGTH);
-            }
-            other => panic!("expected Scalar for thickness, got {:?}", other),
-        }
-
-        // Second auto param: angle with correct dimension
-        let angle = trial.get(&angle_id).expect("angle should exist");
-        match angle {
-            &Value::Scalar {
-                si_value,
-                dimension,
-            } => {
-                assert!(
-                    (si_value - 1.2).abs() < 1e-15,
-                    "angle si_value should be 1.2, got {}",
-                    si_value
-                );
-                assert_eq!(dimension, DimensionVector::ANGLE);
-            }
-            other => panic!("expected Scalar for angle, got {:?}", other),
-        }
-
-        // Non-auto value should be preserved unchanged
-        let width = trial.get(&width_id).expect("width should be preserved");
-        match width {
-            &Value::Scalar { si_value, .. } => {
-                assert!(
-                    (si_value - 0.080).abs() < 1e-15,
-                    "width should remain 0.080, got {}",
-                    si_value
-                );
-            }
-            other => panic!("expected Scalar for width, got {:?}", other),
-        }
     }
 
     // ---- verify_uniqueness integration test ----
@@ -5417,170 +3505,6 @@ mod tests {
             "expected the anchor at 90.1 (inside the supplied box [1, 100]); a value near \
              8e5 means the reflection is still reading the dimensionless default box. got {}",
             perturbed[0]
-        );
-    }
-
-    #[test]
-    fn build_trial_values_empty_params() {
-        use super::build_trial_values;
-        use reify_core::{DimensionVector, ValueCellId};
-        use reify_ir::Value;
-
-        let width_id = ValueCellId::new("Bracket", "width");
-
-        // Base map has one pre-existing value
-        let mut base = ValueMap::new();
-        base.insert(
-            width_id.clone(),
-            Value::Scalar {
-                si_value: 0.080,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        // Empty params slice — should return base unchanged
-        let trial = build_trial_values(&base, &[], &[], &[], &[], None);
-
-        // Base value preserved
-        let width = trial.get(&width_id).expect("width should be preserved");
-        match width {
-            &Value::Scalar { si_value, .. } => {
-                assert!(
-                    (si_value - 0.080).abs() < 1e-15,
-                    "width should remain 0.080, got {}",
-                    si_value
-                );
-            }
-            other => panic!("expected Scalar for width, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn compute_violation_satisfied_constraint() {
-        use super::compute_total_violation;
-        use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // thickness > 2mm, thickness = 5mm → satisfied, violation = 0
-        let thickness_ref =
-            CompiledExpr::value_ref(ValueCellId::new("Bracket", "thickness"), Type::length());
-        let two_mm = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.002,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let expr = CompiledExpr::binop(BinOp::Gt, thickness_ref, two_mm, Type::Bool);
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("Bracket", "thickness"),
-            Value::Scalar {
-                si_value: 0.005,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let constraints = vec![(ConstraintNodeId::new("Bracket", 0), expr)];
-        let violation = compute_total_violation(&constraints, &values, &[], None);
-        assert!(
-            violation.abs() < 1e-15,
-            "satisfied constraint should have zero violation, got {}",
-            violation
-        );
-    }
-
-    #[test]
-    fn compute_violation_violated_constraint() {
-        use super::compute_total_violation;
-        use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // thickness > 2mm, thickness = 1mm → violated
-        let thickness_ref =
-            CompiledExpr::value_ref(ValueCellId::new("Bracket", "thickness"), Type::length());
-        let two_mm = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.002,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let expr = CompiledExpr::binop(BinOp::Gt, thickness_ref, two_mm, Type::Bool);
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("Bracket", "thickness"),
-            Value::Scalar {
-                si_value: 0.001,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let constraints = vec![(ConstraintNodeId::new("Bracket", 0), expr)];
-        let violation = compute_total_violation(&constraints, &values, &[], None);
-        assert!(
-            violation > 0.0,
-            "violated constraint should have positive violation"
-        );
-    }
-
-    #[test]
-    fn compute_violation_multiple_constraints() {
-        use super::compute_total_violation;
-        use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // constraint 1: thickness > 2mm (satisfied, thickness=5mm)
-        let thickness_ref =
-            CompiledExpr::value_ref(ValueCellId::new("Bracket", "thickness"), Type::length());
-        let two_mm = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.002,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let expr1 = CompiledExpr::binop(BinOp::Gt, thickness_ref, two_mm, Type::Bool);
-
-        // constraint 2: width > 100mm (violated, width=80mm)
-        let width_ref =
-            CompiledExpr::value_ref(ValueCellId::new("Bracket", "width"), Type::length());
-        let hundred_mm = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.100,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let expr2 = CompiledExpr::binop(BinOp::Gt, width_ref, hundred_mm, Type::Bool);
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("Bracket", "thickness"),
-            Value::Scalar {
-                si_value: 0.005,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-        values.insert(
-            ValueCellId::new("Bracket", "width"),
-            Value::Scalar {
-                si_value: 0.080,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let constraints = vec![
-            (ConstraintNodeId::new("Bracket", 0), expr1),
-            (ConstraintNodeId::new("Bracket", 1), expr2),
-        ];
-        let violation = compute_total_violation(&constraints, &values, &[], None);
-        // Only the violated constraint contributes
-        assert!(
-            violation > 0.0,
-            "should have positive violation from width constraint"
         );
     }
 
@@ -6062,803 +3986,6 @@ mod tests {
     }
 
     // ---- end classify_uniqueness tests ----
-
-    // ---- default_bounded_strict_autos tests (task #5711, amendment 2) ----
-    //
-    // `default_bounded_strict_autos` is the pure evidence function behind the γ
-    // (`cost_robustness_tradeoff`) branch of `verify_uniqueness`. The
-    // perturbation machinery is STRUCTURALLY INAPPLICABLE on that path —
-    // `solve_cost_robustness_tradeoff` is not seed-invariant where its blend is
-    // FLAT over a sub-interval, so a perturbation check compares f(seed_A)
-    // against f(seed_B) for an f that is not a function of the model there — but
-    // PRD
-    // docs/reify-implementation-architecture.md §11.6 still needs an
-    // answer. Test (2) ("uniquely optimal under the applicable objective") is
-    // answered WITHOUT any solve: if every strict auto's interval is bounded on
-    // BOTH sides by the user's own constraints, the blend's argmin is fixed by
-    // the user's model and the value is well-determined; if a side is missing,
-    // that side comes from `default_bounds_for` — a solver-internal default the
-    // user never authored — so the resolved value is default-bounds-determined,
-    // which is genuine non-determinedness. Each negative fixture below asserts
-    // WHICH side was found missing and WHICH bound the solve would fall back
-    // to, not just that something was wrong.
-    //
-    // `default_bounds_for(Length)` is `(1e-6, 10.0)` and every fixture here uses
-    // the production `bounds: None` shape, so those are the two numbers the
-    // assertions quote.
-    //
-    // The function is PURE: no solve, no I/O, no mutation. These fixtures
-    // therefore build `DerivedInterval` values directly rather than routing
-    // through `derive_param_intervals`.
-
-    /// A strict (`free: false`) auto param named `Part::<name>` with the
-    /// PRODUCTION `bounds: None` shape (solver.rs records that no `.ri` surface
-    /// ever sets `AutoParam.bounds`).
-    fn bracketed_test_param(name: &str, free: bool) -> reify_ir::AutoParam {
-        use reify_core::{Type, ValueCellId};
-        use reify_ir::AutoParam;
-        AutoParam {
-            id: ValueCellId::new("Part", name),
-            param_type: Type::length(),
-            bounds: None,
-            free,
-        }
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_two_sided_is_empty() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![bracketed_test_param("t", false)];
-        // `1mm < t < 4mm` — both sides supplied by the user's constraints.
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-        iv.push_hi(0.004, true);
-
-        assert!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::new()).is_empty(),
-            "a strict auto bracketed on BOTH sides is constraint-determined, so there \
-             is no default-bounds evidence to report"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_missing_hi_reports_the_upper_default() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![bracketed_test_param("t", false)];
-        // The one-sided `t > 1mm` shape (tests/prd-gate/fixtures/
-        // cost_robustness_tradeoff_form.ri): the upper side would come from
-        // `default_bounds_for(Length)`, not from the model.
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-
-        let evidence = default_bounded_strict_autos(&params, &[iv], &HashSet::new());
-        assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
-        assert_eq!(evidence[0].id.to_string(), "Part.t");
-        assert_eq!(
-            (evidence[0].default_lo, evidence[0].default_hi),
-            (None, Some(10.0)),
-            "the model supplied the LOWER side, so only the upper is default-bounded — \
-             and the reported bound is the 10 m ceiling the solve actually used"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_missing_lo_reports_the_lower_default() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![bracketed_test_param("t", false)];
-        let mut iv = DerivedInterval::default();
-        iv.push_hi(0.004, true);
-
-        let evidence = default_bounded_strict_autos(&params, &[iv], &HashSet::new());
-        assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
-        assert_eq!(
-            (evidence[0].default_lo, evidence[0].default_hi),
-            (Some(1e-6), None),
-            "a missing lower side is symmetric with a missing upper side, and the SIDE \
-             reported must be the one the model left open"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_unbounded_reports_both_defaults() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![bracketed_test_param("t", false)];
-
-        let evidence = default_bounded_strict_autos(
-            &params,
-            &[DerivedInterval::default()],
-            &HashSet::new(),
-        );
-        assert_eq!(evidence.len(), 1, "expected one reported param, got {evidence:?}");
-        assert_eq!(
-            (evidence[0].default_lo, evidence[0].default_hi),
-            (Some(1e-6), Some(10.0)),
-            "a strict auto with NEITHER side constrained is entirely \
-             default-bounds-determined, so BOTH sides are reported"
-        );
-    }
-
-    /// The two-sided rendering path, pinned as the WHOLE clause: the lower side
-    /// first, the two joined by `or`, and each bound in the param's own unit —
-    /// a bare `10` would not tell a mm-scale user that the ceiling is 10 m.
-    #[test]
-    fn default_bounded_param_clause_renders_both_sides_with_units() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![bracketed_test_param("t", false)];
-        let evidence =
-            default_bounded_strict_autos(&params, &[DerivedInterval::default()], &HashSet::new());
-        assert_eq!(
-            evidence.len(),
-            1,
-            "expected one reported param, got {evidence:?}"
-        );
-        assert_eq!(
-            evidence[0].clause(),
-            "no constraint bounds `Part.t` below (solver default 0.000001 m) \
-             or above (solver default 10 m)"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_free_params_are_exempt() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        // A bracketed STRICT param alongside an entirely unbracketed FREE one.
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", true),
-        ];
-        let mut bracketed = DerivedInterval::default();
-        bracketed.push_lo(0.001, true);
-        bracketed.push_hi(0.004, true);
-
-        assert!(
-            default_bounded_strict_autos(
-                &params,
-                &[bracketed, DerivedInterval::default()],
-                &HashSet::new()
-            )
-            .is_empty(),
-            "free params carry no §11.6 obligation (finalise_uniqueness only calls \
-             verify_uniqueness when at least one param is strict), so an unbracketed free \
-             param must not appear in the evidence"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_no_strict_params_is_vacuously_empty() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![
-            bracketed_test_param("t", true),
-            bracketed_test_param("u", true),
-        ];
-
-        assert!(
-            default_bounded_strict_autos(
-                &params,
-                &[DerivedInterval::default(), DerivedInterval::default()],
-                &HashSet::new()
-            )
-            .is_empty(),
-            "with no strict params the §11.6 obligation is vacuous and there is nothing \
-             to report"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_index_beyond_intervals_is_reported() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        // Two params, ONE interval — a length mismatch is a bug in the caller.
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", false),
-        ];
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-        iv.push_hi(0.004, true);
-
-        let evidence = default_bounded_strict_autos(&params, &[iv], &HashSet::new());
-        assert_eq!(
-            evidence.len(),
-            1,
-            "only the interval-less param is reported; `t` is bracketed. got {evidence:?}"
-        );
-        assert_eq!(
-            (
-                evidence[0].id.to_string(),
-                evidence[0].default_lo,
-                evidence[0].default_hi,
-            ),
-            ("Part.u".to_string(), Some(1e-6), Some(10.0)),
-            "a strict param with no corresponding interval must be REPORTED on both \
-             sides — preserving solutions_agree's loud-not-silent contract rather than \
-             silently reading as bracketed"
-        );
-    }
-
-    /// The PRECEDENCE between the two "no positive bracketing evidence" inputs:
-    /// a param that is BOTH beyond the `intervals` slice AND in the abstention
-    /// set is OMITTED, because the `underivable` filter runs before the
-    /// `intervals.get(i)` lookup. Pins the half of
-    /// `default_bounded_strict_autos`' doc that the missing-entry test
-    /// above does not reach — the two together are the whole contract.
-    #[test]
-    fn default_bounded_strict_autos_abstention_outranks_missing_interval() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        // Two params, ONE interval: index 1 has no entry at all.
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", false),
-        ];
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-        iv.push_hi(0.004, true);
-
-        assert!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::from([1])).is_empty(),
-            "abstention must outrank a missing `intervals` entry — the `underivable` \
-             filter runs before the `intervals.get(i)` lookup"
-        );
-        assert_eq!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::new()).len(),
-            1,
-            "without that abstention the SAME missing entry must be REPORTED \
-             (the loud-not-silent half)"
-        );
-    }
-
-    #[test]
-    fn default_bounded_strict_autos_strict_bounds_still_count() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![bracketed_test_param("t", false)];
-        // BOTH sides strict (`>` / `<`) — mirroring `derived_seed_box`'s
-        // `StrictBound::Kept`. The question this function answers is "did
-        // the USER's constraints supply this side", NOT "is it a legal clamp
-        // target", so bound strictness is irrelevant.
-        let strict_both = DerivedInterval {
-            lo: Some((0.001, true)),
-            hi: Some((0.004, true)),
-        };
-        // …and the non-strict (`>=` / `<=`) pair must agree.
-        let non_strict_both = DerivedInterval {
-            lo: Some((0.001, false)),
-            hi: Some((0.004, false)),
-        };
-
-        assert!(
-            default_bounded_strict_autos(&params, &[strict_both], &HashSet::new()).is_empty(),
-            "a strict (`>`/`<`) bound still SUPPLIES that side"
-        );
-        assert!(
-            default_bounded_strict_autos(&params, &[non_strict_both], &HashSet::new())
-                .is_empty(),
-            "a non-strict (`>=`/`<=`) bound must give the same verdict as a strict one"
-        );
-    }
-
-    // ---- abstention on an UNREADABLE constraint (esc-5711-3) ----
-    //
-    // `derive_param_intervals` recognises only three syntactic shapes with a
-    // constant far operand, so `Eq`, coefficient/nonlinear and coupled bounds
-    // all derive to `None`. Those `None`s are derivation BLIND SPOTS, and
-    // reading one as "the user did not bound this side" turns a valid, bounded
-    // γ model into `error: strict auto parameter resolution is not uniquely
-    // determined`. `params_in_underivable_constraints` is the evidence source
-    // that keeps the predicate's `false` reserved for params POSITIVELY
-    // confirmed unbounded; the integration-level counterparts live in
-    // `tests/cost_robustness_tradeoff_blend.rs`.
-
-    /// A readable one-sided bound flags NOTHING: `q >= 1.0` is exactly the
-    /// shape `derive_from_side` handles, so the missing upper side really is
-    /// `default_bounds_for`'s and must keep reporting non-determinedness.
-    #[test]
-    fn params_in_underivable_constraints_readable_bound_flags_nothing() {
-        use reify_ir::BinOp;
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let constraints = as_constraints(vec![cmp_ref_lit(BinOp::Ge, &q, 1.0)]);
-
-        assert!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            )
-            .is_empty(),
-            "a bound the derivation CAN read is positive evidence, not a blind spot"
-        );
-    }
-
-    /// `constraint q == 5.0` — skipped outright by `derive_from_expr`'s op rule,
-    /// yet the canonical DSL way to determine a strict auto
-    /// (`examples/auto_binding_sites.ri`). Must be flagged.
-    #[test]
-    fn params_in_underivable_constraints_flags_eq() {
-        use reify_ir::BinOp;
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let constraints = as_constraints(vec![cmp_ref_lit(BinOp::Eq, &q, 5.0)]);
-
-        assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
-            std::collections::HashSet::from([0]),
-            "`Eq` determines the param but derives no interval — a blind spot, not an \
-             unbounded side"
-        );
-    }
-
-    /// A COUPLED bound (`y < 5 - x`) has a far operand naming another auto, so
-    /// `constant_operand_value` rejects it and NEITHER param gets a bound —
-    /// both must be flagged.
-    #[test]
-    fn params_in_underivable_constraints_flags_coupled_pair() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let x = reify_core::ValueCellId::new("Derive", "x");
-        let y = reify_core::ValueCellId::new("Derive", "y");
-        let params = vec![real_auto_param(x.clone()), real_auto_param(y.clone())];
-        // `y < 5 - x`
-        let rhs = CompiledExpr::binop(
-            BinOp::Sub,
-            real_lit(5.0),
-            real_ref(&x),
-            Type::dimensionless_scalar(),
-        );
-        let coupled = CompiledExpr::binop(BinOp::Lt, real_ref(&y), rhs, Type::Bool);
-        let constraints = as_constraints(vec![coupled]);
-
-        assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
-            std::collections::HashSet::from([0, 1]),
-            "a coupled bound is unreadable for BOTH the near and the far param"
-        );
-    }
-
-    /// A COEFFICIENT bound (`2*q > 3`) matches none of the three shapes.
-    #[test]
-    fn params_in_underivable_constraints_flags_coefficient_form() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let scaled = CompiledExpr::binop(
-            BinOp::Mul,
-            real_lit(2.0),
-            real_ref(&q),
-            Type::dimensionless_scalar(),
-        );
-        let constraints = as_constraints(vec![CompiledExpr::binop(
-            BinOp::Gt,
-            scaled,
-            real_lit(3.0),
-            Type::Bool,
-        )]);
-
-        assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &constraints,
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
-            std::collections::HashSet::from([0]),
-            "`2*q > 3` bounds q at 1.5 — the derivation just cannot read it"
-        );
-    }
-
-    /// Conjuncts are scored SEPARATELY: an `And` of two readable bounds flags
-    /// nothing, and mixing in an unreadable conjunct flags only what that
-    /// conjunct mentions opaquely.
-    /// The shared `And` walk both derivation consumers drive (review suggestion
-    /// 3). Pinned directly, not only through its two callers: it is now the
-    /// ONLY structural recursion in the family, so its contract — nested `And`
-    /// flattens left-to-right, anything else is its own single leaf, and no
-    /// `And` node is ever handed to the leaf callback — is what keeps
-    /// `derive_param_intervals` and `params_in_underivable_constraints` from
-    /// disagreeing about what a leaf is.
-    #[test]
-    fn for_each_leaf_conjunct_flattens_nested_ands_and_yields_non_and_verbatim() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-
-        // A non-`And` expression is its own single leaf.
-        let leaf = cmp_ref_lit(BinOp::Ge, &q, 1.0);
-        let mut seen = 0usize;
-        super::for_each_leaf_conjunct(&leaf, &mut |_| seen += 1);
-        assert_eq!(seen, 1, "a non-`And` expression is its own single leaf");
-
-        // `((a AND b) AND c)` → three leaves, left to right, no `And` among them.
-        let a = cmp_ref_lit(BinOp::Ge, &q, 1.0);
-        let b = cmp_ref_lit(BinOp::Le, &q, 4.0);
-        let c = cmp_ref_lit(BinOp::Eq, &q, 2.0);
-        let nested = CompiledExpr::binop(
-            BinOp::And,
-            CompiledExpr::binop(BinOp::And, a, b, Type::Bool),
-            c,
-            Type::Bool,
-        );
-
-        let mut ops = Vec::new();
-        super::for_each_leaf_conjunct(&nested, &mut |leaf| {
-            if let reify_ir::CompiledExprKind::BinOp { op, .. } = &leaf.kind {
-                ops.push(*op);
-            } else {
-                panic!("every leaf here is a BinOp comparison");
-            }
-        });
-        assert_eq!(
-            ops,
-            vec![BinOp::Ge, BinOp::Le, BinOp::Eq],
-            "nested `And`s must flatten left-to-right, and no `And` node may reach the \
-             leaf callback — `derive_from_expr` no longer recurses, so an `And` that \
-             leaked through would derive nothing at all"
-        );
-    }
-
-    #[test]
-    fn params_in_underivable_constraints_splits_conjunctions() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let both_readable = CompiledExpr::binop(
-            BinOp::And,
-            cmp_ref_lit(BinOp::Ge, &q, 1.0),
-            cmp_ref_lit(BinOp::Le, &q, 4.0),
-            Type::Bool,
-        );
-
-        assert!(
-            super::params_in_underivable_constraints(
-                &params,
-                &as_constraints(vec![both_readable]),
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            )
-            .is_empty(),
-            "`And` must be split by `for_each_leaf_conjunct` — the same walk \
-             `derive_param_intervals` drives — not treated as one opaque leaf"
-        );
-
-        let mixed = CompiledExpr::binop(
-            BinOp::And,
-            cmp_ref_lit(BinOp::Ge, &q, 1.0),
-            cmp_ref_lit(BinOp::Eq, &q, 5.0),
-            Type::Bool,
-        );
-
-        assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &as_constraints(vec![mixed]),
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
-            std::collections::HashSet::from([0]),
-            "a readable conjunct must not launder an unreadable sibling that mentions the \
-             same param"
-        );
-    }
-
-    /// A NON-ENUMERATED shape: `Or`. The doc's four named shapes (Eq /
-    /// coefficient / nonlinear / coupled) are EXAMPLES, not a taxonomy — the
-    /// rule is "any conjunct that mentions the param and yields no bound". `Or`
-    /// falls into `derive_from_expr`'s same `_ => {}` arm as `Eq` and is NOT
-    /// split like `And`, so `q >= 1 OR q <= 4` bounds nothing while mentioning
-    /// `q`. Pins the true reach of the abstention rather than leaving it
-    /// inferred from the enumeration (review, robustness).
-    #[test]
-    fn params_in_underivable_constraints_flags_or_disjunction() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let disjunction = CompiledExpr::binop(
-            BinOp::Or,
-            cmp_ref_lit(BinOp::Ge, &q, 1.0),
-            cmp_ref_lit(BinOp::Le, &q, 4.0),
-            Type::Bool,
-        );
-
-        assert_eq!(
-            super::params_in_underivable_constraints(
-                &params,
-                &as_constraints(vec![disjunction]),
-                &[],
-                &ValueMap::new(),
-                &[],
-                None,
-            ),
-            std::collections::HashSet::from([0]),
-            "`Or` is skipped by the same op rule as `Eq` and must NOT be split like `And`: \
-             the disjunction bounds nothing, so it is a blind spot for `q`"
-        );
-    }
-
-    /// A NON-ENUMERATED shape that is also the realistic one: a DISPATCH-BACKED
-    /// predicate, `stress(t) < LIMIT` (this file's own `fea_binding_problem`,
-    /// the FEA fixture from #4880). Unreadable on BOTH sides — `derive_from_side`
-    /// cannot see a `Call` on the near side, and `constant_operand_value` rejects
-    /// a far side naming the auto — so `t` is flagged even though the constraint
-    /// is the model's whole point. Asserted WITH a live dispatch attached, since
-    /// the derivation threads one through and a reader could otherwise assume the
-    /// hook rescues the shape.
-    #[test]
-    fn params_in_underivable_constraints_flags_dispatch_backed_predicate() {
-        use std::sync::atomic::AtomicUsize;
-
-        let (_t_id, problem) = fea_binding_problem();
-        let mock = CountingDispatch {
-            calls: AtomicUsize::new(0),
-            k: 1.0,
-        };
-
-        assert_eq!(
-            super::params_in_underivable_constraints(
-                &problem.auto_params,
-                &problem.constraints,
-                &problem.dependent_cells,
-                &problem.current_values,
-                &problem.functions,
-                Some(&mock),
-            ),
-            std::collections::HashSet::from([0]),
-            "`stress(t) < LIMIT` mentions `t` and bounds neither side, so it abstains — \
-             a dispatch hook does not make the Call-shaped near side readable"
-        );
-    }
-
-    /// The function ABSTAINS (omits the param) for a strict param whose missing
-    /// side is attributable to an unreadable constraint — and only then. Same
-    /// fixture, empty abstention set ⇒ still REPORTED, which is what keeps
-    /// `gamma_strict_auto_one_sided_stays_non_unique` green.
-    #[test]
-    fn default_bounded_strict_autos_abstains_for_underivable_param() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![bracketed_test_param("t", false)];
-        // Lower side readable (`t > 1mm`); upper side opaque.
-        let mut iv = DerivedInterval::default();
-        iv.push_lo(0.001, true);
-
-        assert!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::from([0])).is_empty(),
-            "a missing side traceable to a constraint the derivation could not READ must \
-             abstain, not report non-determinedness"
-        );
-        assert_eq!(
-            default_bounded_strict_autos(&params, &[iv], &HashSet::new()).len(),
-            1,
-            "with no unreadable-constraint evidence the SAME interval must still report \
-             default-bounds-determined"
-        );
-    }
-
-    /// Abstention is per-param and keyed on a MISSING SIDE, not on "no interval
-    /// data at all": one abstaining param must not excuse a sibling the
-    /// derivation positively confirms is one-sided.
-    #[test]
-    fn default_bounded_strict_autos_abstention_does_not_leak_across_params() {
-        use std::collections::HashSet;
-
-        use super::{DerivedInterval, default_bounded_strict_autos};
-
-        let params = vec![
-            bracketed_test_param("t", false),
-            bracketed_test_param("u", false),
-        ];
-        let mut one_sided = DerivedInterval::default();
-        one_sided.push_lo(0.001, true);
-
-        let evidence =
-            default_bounded_strict_autos(&params, &[one_sided, one_sided], &HashSet::from([0]));
-        assert_eq!(
-            evidence.iter().map(|e| e.id.to_string()).collect::<Vec<_>>(),
-            vec!["Part.u".to_string()],
-            "param 1 has no unreadable-constraint evidence, so it must still be \
-             reported — and param 0's abstention must not put IT in the list"
-        );
-    }
-
-    /// CHARACTERISATION (task #6146): the one user-visible verdict this task
-    /// moves, pinned so the next "optimisation" of the derivation guard cannot
-    /// revert it silently.
-    ///
-    /// A STRICT auto whose only constraint is `a >= side`, with `side = 3*c` a
-    /// derived cell varying with auto `c` — the shape #6146's corpus survey
-    /// found ZERO instances of in 715 tracked `.ri` files, which is why this is
-    /// characterisation rather than a regression fixture.
-    ///
-    /// Unlike its neighbours above this routes through the REAL
-    /// `derive_param_intervals` / `params_in_underivable_constraints` rather
-    /// than hand-built `DerivedInterval`s: what changed is which intervals and
-    /// which abstention set those two produce for this model, and a hand-built
-    /// pair would pin the prediction instead of the behaviour.
-    ///
-    /// MEASURED on this branch, same fixture, by flipping only
-    /// `DerivationCtx::varies_with_solve` back to its pre-#6146 body
-    /// (`auto_index.contains_key(id)`) and re-running:
-    ///
-    /// | | `a`'s interval | abstention set | γ verdict |
-    /// |---|---|---|---|
-    /// | BEFORE | `lo = Some((0.0075, false))`, `hi = None` | `{}` | `ConstraintNonUnique` |
-    /// | AFTER  | `lo = None`, `hi = None` | `{0}` | `Solved` |
-    ///
-    /// BEFORE, the bogus bound populated `lo`, so `collect_underivable_in_leaf`
-    /// saw a readable side and withheld the abstention — and the model errored
-    /// on the strength of a bound the user never wrote. AFTER, `a` derives
-    /// neither side, lands in the abstention set, and the esc-5711-3 abstention
-    /// counts it as bracketed.
-    ///
-    /// The direction is MONOTONE, which is the test's actual point: the fix can
-    /// only GROW the abstention set, and `default_bounded_strict_autos` is
-    /// documented monotone in it ("growing that set can only move a param from
-    /// 'reported' to 'abstained', never the reverse"). So no previously-
-    /// `Solved` γ model can newly fail — the evidence list can only SHRINK.
-    ///
-    /// SCOPE: that argument covers the γ branch ONLY. The non-γ path reuses the
-    /// same `intervals` through `seed_box_from_intervals` to build its
-    /// PERTURBATION ANCHORS, and a widened box there re-anchors the confirming
-    /// re-solve, which can land on a different local optimum and so move a
-    /// verdict in EITHER direction. Nothing here pins that; it is latent for
-    /// the same reason the rest of this task is (the corpus survey found no
-    /// model of this shape), and it is a property of the anchor box, not of the
-    /// abstention monotonicity this test asserts.
-    #[test]
-    fn gamma_strict_auto_floored_only_by_a_derived_cell_abstains_not_errors() {
-        use std::collections::HashSet;
-
-        use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{AutoParam, BinOp, CompiledExpr, Value};
-
-        let a = ValueCellId::new("Part", "a");
-        let c = ValueCellId::new("Part", "c");
-        let side = ValueCellId::new("Part", "side");
-        let length_ref = |id: &ValueCellId| CompiledExpr::value_ref(id.clone(), Type::length());
-
-        // `a` is the strict auto under test; `c` is free, so it carries no
-        // §11.6 obligation and the verdict turns on `a` alone.
-        let params = vec![
-            AutoParam {
-                id: a.clone(),
-                param_type: Type::length(),
-                bounds: None,
-                free: false,
-            },
-            AutoParam {
-                id: c.clone(),
-                param_type: Type::length(),
-                bounds: None,
-                free: true,
-            },
-        ];
-        // `side = 3 * c`.
-        let cells = vec![(
-            side.clone(),
-            CompiledExpr::binop(
-                BinOp::Mul,
-                CompiledExpr::literal(
-                    Value::Scalar {
-                        si_value: 3.0,
-                        dimension: DimensionVector::DIMENSIONLESS,
-                    },
-                    Type::dimensionless_scalar(),
-                ),
-                length_ref(&c),
-                Type::length(),
-            ),
-        )];
-        // The model's ONLY constraint on `a`.
-        let constraints = vec![(
-            ConstraintNodeId::new("Part", 0),
-            CompiledExpr::binop(BinOp::Ge, length_ref(&a), length_ref(&side), Type::Bool),
-        )];
-        let values =
-            super::build_trial_values(&ValueMap::new(), &params, &[0.0, 0.0025], &cells, &[], None);
-
-        let intervals =
-            super::derive_param_intervals(&params, &constraints, &cells, &values, &[], None);
-        let underivable = super::params_in_underivable_constraints(
-            &params,
-            &constraints,
-            &cells,
-            &values,
-            &[],
-            None,
-        );
-
-        assert_eq!(
-            (intervals[0].lo, intervals[0].hi),
-            (None, None),
-            "`a >= side` with `side = 3*c` must leave BOTH sides of `a` underived; \
-             before #6146 the lower side held this trial's 0.0075"
-        );
-        assert!(
-            underivable.contains(&0),
-            "a constraint that now derives nothing for `a` is exactly the \
-             unreadable-constraint evidence the abstention keys on, so `a` must \
-             enter the abstention set — before #6146 the bogus `lo` looked like \
-             a readable side and withheld it"
-        );
-        assert!(
-            super::default_bounded_strict_autos(&params, &intervals, &underivable).is_empty(),
-            "`a` abstains, so the γ path reports the model determined rather than \
-             erroring on the strength of a bound the user never wrote"
-        );
-        assert_eq!(
-            super::default_bounded_strict_autos(&params, &intervals, &HashSet::new()).len(),
-            1,
-            "MONOTONICITY, the point of this fixture: the empty-abstention call \
-             `verify_uniqueness` makes FIRST still REPORTS `a`, so the new verdict \
-             comes only from GROWING the abstention set. A larger set can move a \
-             param `reported` → `abstained` and never the reverse, so no \
-             previously-`Solved` γ model can newly fail"
-        );
-    }
-
-    // ---- end default_bounded_strict_autos tests ----
 
     #[test]
     fn single_param_feasibility() {
@@ -7508,416 +4635,6 @@ mod tests {
     }
 
     #[test]
-    fn comparison_residual_gt_violated_small() {
-        use super::comparison_residual;
-        use reify_core::{DimensionVector, Type};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // l=1.9999999, r=2.0: violated by 1e-7
-        let l_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.9999999,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let r_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let values = ValueMap::new();
-        let res = comparison_residual(BinOp::Gt, &l_expr, &r_expr, &values, &[], None);
-        assert!(
-            (res - 1e-7).abs() < 1e-12,
-            "Gt violated by 1e-7 should have residual ~1e-7, got {:.2e}",
-            res
-        );
-    }
-
-    #[test]
-    fn comparison_residual_ge_satisfied() {
-        use super::comparison_residual;
-        use reify_core::{DimensionVector, Type};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        let l_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let r_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let values = ValueMap::new();
-        let res = comparison_residual(BinOp::Ge, &l_expr, &r_expr, &values, &[], None);
-        assert_eq!(res, 0.0, "Ge with l==r should be satisfied (residual=0)");
-    }
-
-    #[test]
-    fn comparison_residual_lt_violated() {
-        use super::comparison_residual;
-        use reify_core::{DimensionVector, Type};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // l=0.010, r=0.005: Lt violated by 0.005
-        let l_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.010,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let r_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.005,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let values = ValueMap::new();
-        let res = comparison_residual(BinOp::Lt, &l_expr, &r_expr, &values, &[], None);
-        assert!(
-            (res - 0.005).abs() < 1e-15,
-            "Lt violated by 0.005 should have residual 0.005, got {}",
-            res
-        );
-    }
-
-    #[test]
-    fn comparison_residual_le_satisfied() {
-        use super::comparison_residual;
-        use reify_core::{DimensionVector, Type};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        let l_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.003,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let r_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 0.005,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let values = ValueMap::new();
-        let res = comparison_residual(BinOp::Le, &l_expr, &r_expr, &values, &[], None);
-        assert_eq!(res, 0.0, "Le with l<r should be satisfied");
-    }
-
-    #[test]
-    fn comparison_residual_eq_difference() {
-        use super::comparison_residual;
-        use reify_core::{DimensionVector, Type};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        let l_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let r_expr = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.000001,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let values = ValueMap::new();
-        let res = comparison_residual(BinOp::Eq, &l_expr, &r_expr, &values, &[], None);
-        assert!(
-            (res - 1e-6).abs() < 1e-12,
-            "Eq with difference 1e-6 should have residual 1e-6, got {:.2e}",
-            res
-        );
-    }
-
-    #[test]
-    fn constraint_residual_single_gt() {
-        use super::constraint_residual;
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // thickness > 2mm, thickness=1.9999999m (violated by 1e-7)
-        let thickness_ref = CompiledExpr::value_ref(ValueCellId::new("B", "t"), Type::length());
-        let two = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let expr = CompiledExpr::binop(BinOp::Gt, thickness_ref, two, Type::Bool);
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("B", "t"),
-            Value::Scalar {
-                si_value: 1.9999999,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let res = constraint_residual(&expr, &values, &[], None);
-        assert!(
-            (res - 1e-7).abs() < 1e-12,
-            "single Gt constraint_residual should delegate correctly, got {:.2e}",
-            res
-        );
-    }
-
-    #[test]
-    fn constraint_residual_and_returns_max() {
-        use super::constraint_residual;
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // And(x > 2.0 [violated by 1e-7], y > 1.0 [violated by 1e-5])
-        let x_ref = CompiledExpr::value_ref(ValueCellId::new("P", "x"), Type::length());
-        let two = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let gt_x = CompiledExpr::binop(BinOp::Gt, x_ref, two, Type::Bool);
-
-        let y_ref = CompiledExpr::value_ref(ValueCellId::new("P", "y"), Type::length());
-        let one = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let gt_y = CompiledExpr::binop(BinOp::Gt, y_ref, one, Type::Bool);
-
-        let and_expr = CompiledExpr::binop(BinOp::And, gt_x, gt_y, Type::Bool);
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("P", "x"),
-            Value::Scalar {
-                si_value: 1.9999999,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-        values.insert(
-            ValueCellId::new("P", "y"),
-            Value::Scalar {
-                si_value: 0.99999,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let res = constraint_residual(&and_expr, &values, &[], None);
-        // max(1e-7, 1e-5) = 1e-5
-        assert!(
-            (res - 1e-5).abs() < 1e-10,
-            "And should return max of sub-residuals, got {:.2e}",
-            res
-        );
-    }
-
-    #[test]
-    fn constraint_residual_or_returns_min() {
-        use super::constraint_residual;
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // Or(x > 2.0 [violated by 1e-3], y > 1.0 [satisfied])
-        let x_ref = CompiledExpr::value_ref(ValueCellId::new("P", "x"), Type::length());
-        let two = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let gt_x = CompiledExpr::binop(BinOp::Gt, x_ref, two, Type::Bool);
-
-        let y_ref = CompiledExpr::value_ref(ValueCellId::new("P", "y"), Type::length());
-        let one = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let gt_y = CompiledExpr::binop(BinOp::Gt, y_ref, one, Type::Bool);
-
-        let or_expr = CompiledExpr::binop(BinOp::Or, gt_x, gt_y, Type::Bool);
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("P", "x"),
-            Value::Scalar {
-                si_value: 1.999,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-        values.insert(
-            ValueCellId::new("P", "y"),
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let res = constraint_residual(&or_expr, &values, &[], None);
-        assert_eq!(res, 0.0, "Or with one satisfied should return 0.0");
-    }
-
-    #[test]
-    fn max_constraint_residual_picks_worst() {
-        use super::max_constraint_residual;
-        use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // Three constraints: satisfied, violated by 1e-7, violated by 1e-5
-        let x_ref = CompiledExpr::value_ref(ValueCellId::new("P", "x"), Type::length());
-        let one = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        // x > 1.0, x=2.0 → satisfied
-        let c1 = CompiledExpr::binop(BinOp::Gt, x_ref.clone(), one, Type::Bool);
-
-        let two = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.0000001,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        // x > 2.0000001, x=2.0 → violated by 1e-7
-        let c2 = CompiledExpr::binop(BinOp::Gt, x_ref.clone(), two, Type::Bool);
-
-        let three = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 2.00001,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        // x > 2.00001, x=2.0 → violated by 1e-5
-        let c3 = CompiledExpr::binop(BinOp::Gt, x_ref, three, Type::Bool);
-
-        let constraints = vec![
-            (ConstraintNodeId::new("P", 0), c1),
-            (ConstraintNodeId::new("P", 1), c2),
-            (ConstraintNodeId::new("P", 2), c3),
-        ];
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("P", "x"),
-            Value::Scalar {
-                si_value: 2.0,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let res = max_constraint_residual(&constraints, &values, &[], None);
-        assert!(
-            (res - 1e-5).abs() < 1e-10,
-            "should return worst violation ~1e-5, got {:.2e}",
-            res
-        );
-    }
-
-    #[test]
-    fn max_constraint_residual_all_satisfied() {
-        use super::max_constraint_residual;
-        use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        let x_ref = CompiledExpr::value_ref(ValueCellId::new("P", "x"), Type::length());
-        let one = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Type::length(),
-        );
-        let c1 = CompiledExpr::binop(BinOp::Gt, x_ref, one, Type::Bool);
-
-        let constraints = vec![(ConstraintNodeId::new("P", 0), c1)];
-
-        let mut values = ValueMap::new();
-        values.insert(
-            ValueCellId::new("P", "x"),
-            Value::Scalar {
-                si_value: 5.0,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let res = max_constraint_residual(&constraints, &values, &[], None);
-        assert_eq!(res, 0.0, "all satisfied should return 0.0");
-    }
-
-    #[test]
-    fn max_constraint_residual_empty() {
-        use super::max_constraint_residual;
-
-        let constraints = vec![];
-        let values = ValueMap::new();
-        let res = max_constraint_residual(&constraints, &values, &[], None);
-        assert_eq!(res, 0.0, "empty constraints should return 0.0");
-    }
-
-    #[test]
-    fn constraint_residual_bool_literals() {
-        use super::constraint_residual;
-        use reify_core::Type;
-        use reify_ir::{CompiledExpr, Value};
-
-        let values = ValueMap::new();
-
-        let t = CompiledExpr::literal(Value::Bool(true), Type::Bool);
-        assert_eq!(constraint_residual(&t, &values, &[], None,), 0.0);
-
-        let f = CompiledExpr::literal(Value::Bool(false), Type::Bool);
-        assert_eq!(constraint_residual(&f, &values, &[], None,), 1.0);
-
-        let u = CompiledExpr::literal(Value::Undef, Type::Bool);
-        assert_eq!(constraint_residual(&u, &values, &[], None,), 10.0);
-    }
-
-    #[test]
-    fn comparison_residual_non_numeric_fallback() {
-        use super::comparison_residual;
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        // Non-numeric (Undef) inputs should give fixed penalty 1.0
-        let l_expr = CompiledExpr::literal(Value::Undef, Type::Bool);
-        let r_expr = CompiledExpr::literal(Value::Undef, Type::Bool);
-        let values = ValueMap::new();
-        let res = comparison_residual(BinOp::Gt, &l_expr, &r_expr, &values, &[], None);
-        assert_eq!(res, 1.0, "Non-numeric inputs should give residual 1.0");
-    }
-
-    #[test]
     fn cost_function_penalizes_out_of_bounds() {
         use super::ConstraintCostFunction;
         use argmin::core::CostFunction;
@@ -7946,16 +4663,12 @@ mod tests {
         let base_values = ValueMap::new();
 
         let cost_fn = ConstraintCostFunction {
-            auto_params: &auto_params,
+            trial: trial_model(&base_values, &auto_params, &[]),
             constraints: &constraints,
-            base_values: &base_values,
             objective: None,
-            functions: &[],
             // Task #5618: the clamp box is now supplied by the caller
             // (`resolve_bounds`) rather than read from `AutoParam.bounds` inline.
             bounds: &[(0.0, 0.010)],
-            dependent_cells: &[],
-            dispatch: None,
         };
 
         // In bounds: x=0.005
@@ -8020,14 +4733,10 @@ mod tests {
         let base_values = ValueMap::new();
 
         let cost_fn = ConstraintCostFunction {
-            auto_params: &auto_params,
+            trial: trial_model(&base_values, &auto_params, &[]),
             constraints: &constraints,
-            base_values: &base_values,
             objective: Some(&objective),
-            functions: &[],
             bounds: &[(0.0, 0.010)],
-            dependent_cells: &[],
-            dispatch: None,
         };
 
         cost_fn
@@ -9073,8 +5782,8 @@ mod tests {
     /// This completes the trio with `undefined_objective_at_feasible_initial_returns_no_progress`
     /// and `undefined_objective_at_fallback_triggers_no_progress`, covering all three
     /// branches of the objective-validation tail of `solve_core_with_sd_tolerance`:
-    /// the `initially_feasible` drift fallback in the
-    /// `final_max_residual > FEASIBILITY_THRESHOLD` branch (its undefined-objective
+    /// the `seed_accepted` drift fallback in the
+    /// rejected-final-residual branch (its undefined-objective
     /// and Solved arms) plus the post-solve objective check at the solution point.
     #[test]
     fn defined_objective_at_fallback_returns_solved() {
@@ -9307,9 +6016,8 @@ mod tests {
     /// [step-3 GREEN immediately] Scalar auto param with equality-only constraints:
     /// `build_centrality_objective` must return `None` (no inequality slacks → first-feasible).
     ///
-    /// `collect_slack_terms` skips BinOp::Eq entirely, so slacks is empty → None is
-    /// returned already by the step-2 implementation (no inequality slacks guard).
-    /// This test documents and locks in that existing correct behaviour.
+    /// `centrality_gate` declines a scope with no inequality slack, and an `==`
+    /// leaf has none.
     #[test]
     fn centrality_objective_none_without_inequalities() {
         use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
@@ -9923,1136 +6631,7 @@ mod tests {
         );
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Constraint-derived bounds (task #5618) — `derive_param_intervals` /
-    // `resolve_bounds` unit tests.
-    //
-    // `AutoParam.bounds` is always `None` in production (all three construction
-    // sites in reify-eval hardcode it), so `effective_bounds` always degrades to
-    // `default_bounds_for` — `(-1e6, 1e6)` for a dimensionless Real. These two
-    // helpers recover a usable box from the inequality constraints instead.
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// Dimensionless (`Real`) auto param with `bounds: None` — the production
-    /// shape, where `effective_bounds` degrades to `(-1e6, 1e6)`.
-    fn real_auto_param(id: reify_core::ValueCellId) -> reify_ir::AutoParam {
-        use reify_core::Type;
-        reify_ir::AutoParam {
-            id,
-            param_type: Type::dimensionless_scalar(),
-            bounds: None,
-            free: true,
-        }
-    }
-
-    /// Dimensionless literal expression.
-    fn real_lit(v: f64) -> reify_ir::CompiledExpr {
-        use reify_core::{DimensionVector, Type};
-        reify_ir::CompiledExpr::literal(
-            reify_ir::Value::Scalar {
-                si_value: v,
-                dimension: DimensionVector::DIMENSIONLESS,
-            },
-            Type::dimensionless_scalar(),
-        )
-    }
-
-    /// Dimensionless `ValueRef` expression.
-    fn real_ref(id: &reify_core::ValueCellId) -> reify_ir::CompiledExpr {
-        use reify_core::Type;
-        reify_ir::CompiledExpr::value_ref(id.clone(), Type::dimensionless_scalar())
-    }
-
-    /// `<id> OP <v>` as a dimensionless comparison.
-    fn cmp_ref_lit(
-        op: reify_ir::BinOp,
-        id: &reify_core::ValueCellId,
-        v: f64,
-    ) -> reify_ir::CompiledExpr {
-        use reify_core::Type;
-        reify_ir::CompiledExpr::binop(op, real_ref(id), real_lit(v), Type::Bool)
-    }
-
-    /// `<a> - <b> OP <v>` — the slack shape emitted by `synthesise_floor_constraints`.
-    fn cmp_sub_lit(
-        op: reify_ir::BinOp,
-        a: reify_ir::CompiledExpr,
-        b: reify_ir::CompiledExpr,
-        v: f64,
-    ) -> reify_ir::CompiledExpr {
-        use reify_core::Type;
-        let slack =
-            reify_ir::CompiledExpr::binop(reify_ir::BinOp::Sub, a, b, Type::dimensionless_scalar());
-        reify_ir::CompiledExpr::binop(op, slack, real_lit(v), Type::Bool)
-    }
-
-    /// Wraps expressions into the `(ConstraintNodeId, CompiledExpr)` shape.
-    fn as_constraints(
-        exprs: Vec<reify_ir::CompiledExpr>,
-    ) -> Vec<(reify_core::ConstraintNodeId, reify_ir::CompiledExpr)> {
-        exprs
-            .into_iter()
-            .enumerate()
-            .map(|(i, e)| (reify_core::ConstraintNodeId::new("Derive", i as u32), e))
-            .collect()
-    }
-
-    /// Convenience: derive intervals for a single dimensionless auto param with
-    /// an empty `current_values` map and no user functions.
-    fn derive_one(
-        id: &reify_core::ValueCellId,
-        exprs: Vec<reify_ir::CompiledExpr>,
-    ) -> super::DerivedInterval {
-        let params = vec![real_auto_param(id.clone())];
-        let constraints = as_constraints(exprs);
-        let values = ValueMap::new();
-        super::derive_param_intervals(&params, &constraints, &[], &values, &[], None)
-            .into_iter()
-            .next()
-            .expect("one interval per auto param")
-    }
-
-    /// Derive intervals for a problem with SEVERAL autos and DEPENDENT CELLS,
-    /// against the ValueMap the CLAMP box is really derived against.
-    ///
-    /// [`derive_one`] cannot express these cases: it is single-param and
-    /// derives against an EMPTY map, in which no dependent cell resolves at
-    /// all. Here the map comes from `build_trial_values` itself — the
-    /// production fold — so every cell id holds the NUMBER this trial's auto
-    /// assignment materialises it to, which is the precondition that makes a
-    /// varying cell look like a constant to the derivation guard.
-    ///
-    /// `base` is what the model's map already holds before this trial
-    /// (`problem.current_values`' role); `autos` pairs each auto id with its
-    /// value in this trial; `cells` are folded in order over both, so a later
-    /// cell may read an earlier one.
-    fn derive_with_dependent_cells(
-        base: &[(&reify_core::ValueCellId, f64)],
-        autos: &[(&reify_core::ValueCellId, f64)],
-        cells: &[(reify_core::ValueCellId, reify_ir::CompiledExpr)],
-        exprs: Vec<reify_ir::CompiledExpr>,
-    ) -> Vec<super::DerivedInterval> {
-        use reify_core::DimensionVector;
-        let params: Vec<reify_ir::AutoParam> = autos
-            .iter()
-            .map(|(id, _)| real_auto_param((*id).clone()))
-            .collect();
-        let trial: Vec<f64> = autos.iter().map(|&(_, v)| v).collect();
-        let mut prior = ValueMap::new();
-        for &(id, v) in base {
-            prior.insert(
-                id.clone(),
-                reify_ir::Value::Scalar {
-                    si_value: v,
-                    dimension: DimensionVector::DIMENSIONLESS,
-                },
-            );
-        }
-        let values = super::build_trial_values(&prior, &params, &trial, cells, &[], None);
-        super::derive_param_intervals(&params, &as_constraints(exprs), cells, &values, &[], None)
-    }
-
-    /// `<a> OP <b>` between two cell refs — the derived-cell far-operand shape
-    /// `cmp_ref_lit` cannot build.
-    fn cmp_ref_ref(
-        op: reify_ir::BinOp,
-        a: &reify_core::ValueCellId,
-        b: &reify_core::ValueCellId,
-    ) -> reify_ir::CompiledExpr {
-        use reify_core::Type;
-        reify_ir::CompiledExpr::binop(op, real_ref(a), real_ref(b), Type::Bool)
-    }
-
-    /// `<k> * <id>` — a dependent cell body that VARIES with `id`.
-    fn scaled_ref(k: f64, id: &reify_core::ValueCellId) -> reify_ir::CompiledExpr {
-        use reify_core::Type;
-        reify_ir::CompiledExpr::binop(
-            reify_ir::BinOp::Mul,
-            real_lit(k),
-            real_ref(id),
-            Type::dimensionless_scalar(),
-        )
-    }
-
-    // ── The dependent-cell indirection hole (task #6146) ────────────────────
-    //
-    // `constant_operand_value` rejects a far operand that SYNTACTICALLY names
-    // an auto, via `collect_value_refs`. That walk is purely syntactic: it
-    // never expands `dependent_cells`. A derived cell that transitively reads
-    // an auto is therefore invisible to it, while `build_trial_values` has
-    // already folded that cell into the map as a finite number — so a
-    // quantity that MOVES with the solve is mined as a fixed bound.
-
-    /// ONE HOP: `a >= side` where `side = 3*c` and `c` is an auto.
-    #[test]
-    fn derive_intervals_rejects_far_operand_that_is_an_auto_reading_dependent_cell() {
-        use reify_core::ValueCellId;
-        use reify_ir::BinOp;
-        let a = ValueCellId::new("Derive", "a");
-        let c = ValueCellId::new("Derive", "c");
-        let side = ValueCellId::new("Derive", "side");
-        let cells = vec![(side.clone(), scaled_ref(3.0, &c))];
-        let ivs = derive_with_dependent_cells(
-            &[],
-            &[(&a, 0.0), (&c, 2.5)],
-            &cells,
-            vec![cmp_ref_ref(BinOp::Ge, &a, &side)],
-        );
-        assert_eq!(
-            ivs[0].lo, None,
-            "`a >= side` with `side = 3*c` must derive NO lower bound for `a`: \
-             `side` is a VARYING quantity (it moves with auto `c`), and this \
-             trial's materialised 7.5 is a snapshot of it, not a constant. \
-             Deriving from it turns a moving quantity into a fixed clamp on \
-             `a`, held while `c` walks away from the value that produced it"
-        );
-    }
-
-    /// TWO HOPS: `side = 3*mid`, `mid = 2*c`. Pins that the rejection follows
-    /// the chain TRANSITIVELY rather than stopping at the cell's own refs —
-    /// `side`'s body never names an auto at all.
-    #[test]
-    fn derive_intervals_rejects_far_operand_reading_an_auto_two_cells_away() {
-        use reify_core::ValueCellId;
-        use reify_ir::BinOp;
-        let a = ValueCellId::new("Derive", "a");
-        let c = ValueCellId::new("Derive", "c");
-        let mid = ValueCellId::new("Derive", "mid");
-        let side = ValueCellId::new("Derive", "side");
-        let cells = vec![
-            (mid.clone(), scaled_ref(2.0, &c)),
-            (side.clone(), scaled_ref(3.0, &mid)),
-        ];
-        let ivs = derive_with_dependent_cells(
-            &[],
-            &[(&a, 0.0), (&c, 1.25)],
-            &cells,
-            vec![cmp_ref_ref(BinOp::Ge, &a, &side)],
-        );
-        assert_eq!(
-            ivs[0].lo, None,
-            "`a >= side` with `side = 3*mid` and `mid = 2*c` must derive NO \
-             lower bound: `side` names no auto DIRECTLY, so a one-hop check \
-             would pass it and still clamp `a` against a quantity varying with \
-             auto `c`. Auto dependence has to be followed transitively"
-        );
-    }
-
-    /// ANTI-VACUITY CONTROL — green today and must STAY green. A derived cell
-    /// reading NO auto is a named alias for a constant
-    /// (`examples/fea_bracket_minimize_mass.ri`'s `let yield_limit = 310MPa`),
-    /// and mining a bound from it is CORRECT. Without this case the fix above
-    /// could pass by rejecting every dependent cell outright.
-    #[test]
-    fn derive_intervals_still_mines_a_dependent_cell_that_reads_no_auto() {
-        use reify_core::ValueCellId;
-        use reify_ir::BinOp;
-        let a = ValueCellId::new("Derive", "a");
-        let c = ValueCellId::new("Derive", "c");
-        let yield_limit = ValueCellId::new("Derive", "yield_limit");
-        let cells = vec![(yield_limit.clone(), real_lit(310.0))];
-        let ivs = derive_with_dependent_cells(
-            &[],
-            &[(&a, 0.0), (&c, 2.5)],
-            &cells,
-            vec![cmp_ref_ref(BinOp::Ge, &a, &yield_limit)],
-        );
-        assert_eq!(
-            ivs[0].lo,
-            Some((310.0, false)),
-            "`a >= yield_limit` with `yield_limit` a constant-only derived cell \
-             must STILL derive 310.0: nothing about it varies with the solve, \
-             so it is a genuine bound. Rejecting every dependent cell would \
-             silently widen the box of every model that names its limits"
-        );
-    }
-
-    /// CONTROL — green today and must STAY green. An INLINE far operand naming
-    /// an auto (`docs/prds/v0_6/fixtures/discrete_mixed.ri`'s
-    /// `constraint t >= (if up then 3.0 else 5.0)`) is already rejected,
-    /// because `collect_value_refs` recurses into `Conditional`. The hole is
-    /// the dependent-cell INDIRECTION specifically, not inline expressions.
-    #[test]
-    fn derive_intervals_still_rejects_an_inline_far_operand_naming_an_auto() {
-        use reify_core::{Type, ValueCellId, hash::ContentHash};
-        use reify_ir::{BinOp, CompiledExpr, CompiledExprKind};
-        let a = ValueCellId::new("Derive", "a");
-        let up = ValueCellId::new("Derive", "up");
-        let condition = real_ref(&up);
-        let then_branch = real_lit(3.0);
-        let else_branch = real_lit(5.0);
-        let content_hash = ContentHash::of(&[TAG_CONDITIONAL])
-            .combine(condition.content_hash)
-            .combine(then_branch.content_hash)
-            .combine(else_branch.content_hash);
-        let far = CompiledExpr {
-            kind: CompiledExprKind::Conditional {
-                condition: Box::new(condition),
-                then_branch: Box::new(then_branch),
-                else_branch: Box::new(else_branch),
-            },
-            result_type: Type::dimensionless_scalar(),
-            content_hash,
-        };
-        let ivs = derive_with_dependent_cells(
-            &[],
-            &[(&a, 0.0), (&up, 1.0)],
-            &[],
-            vec![CompiledExpr::binop(BinOp::Ge, real_ref(&a), far, Type::Bool)],
-        );
-        assert_eq!(
-            ivs[0].lo, None,
-            "`a >= (if up then 3.0 else 5.0)` must derive NO lower bound: the \
-             branch taken varies with auto `up`, and `collect_value_refs` \
-             already sees `up` through the `Conditional`. A fix for the \
-             dependent-cell hole must not regress this syntactic arm"
-        );
-    }
-
-    /// A CYCLE-TAINTED cell is never mined as a bound. `dependent_cell_auto_reads`
-    /// reports it `Unfoldable`, which the guard reads as "varies"; were it read
-    /// as "not a cell" (an absent entry), the bogus bound would be mined.
-    ///
-    /// `p = q + c` and `q = p` are both cycle-tainted AND transitively read auto
-    /// `c`. Reaching `derive_param_intervals` directly is what makes this
-    /// testable: reify-eval's `build_dependent_cells` pre-drops cycles, which is
-    /// the only reason the shape is unreachable in production. That is a
-    /// property of the CALLER, not of anything enforced here, so a producer
-    /// that stops pre-dropping cycles would get no compile error; this test is
-    /// the failure it gets instead.
-    #[test]
-    fn derive_intervals_rejects_a_cycle_tainted_dependent_cell_far_operand() {
-        use reify_core::{Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr};
-        let a = ValueCellId::new("Derive", "a");
-        let c = ValueCellId::new("Derive", "c");
-        let p = ValueCellId::new("Derive", "p");
-        let q = ValueCellId::new("Derive", "q");
-        let cells = vec![
-            (
-                p.clone(),
-                CompiledExpr::binop(
-                    BinOp::Add,
-                    real_ref(&q),
-                    real_ref(&c),
-                    Type::dimensionless_scalar(),
-                ),
-            ),
-            (q.clone(), real_ref(&p)),
-        ];
-        // `q` carries a value from the model's last evaluation, so the fold
-        // still resolves the cycle to finite numbers (p = q + c = 3.5) — the
-        // guard cannot lean on an `Undef` to save it.
-        let ivs = derive_with_dependent_cells(
-            &[(&q, 1.0)],
-            &[(&a, 0.0), (&c, 2.5)],
-            &cells,
-            vec![cmp_ref_ref(BinOp::Ge, &a, &p)],
-        );
-        assert_eq!(
-            ivs[0].lo, None,
-            "`a >= p` with `p = q + c` and `q = p` must derive NO lower bound: \
-             `p` is cycle-tainted, so `dependent_cell_auto_reads` reports it \
-             Unfoldable, and this guard must read that as varying. Reading it \
-             as not-a-cell mines a bound that moves with `c`"
-        );
-    }
-
-    /// (a) A plain `q >= 1.0` / `q <= 100.0` pair derives the raw constraint box,
-    /// both sides non-strict.
-    #[test]
-    fn derive_intervals_two_sided_non_strict() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let iv = derive_one(
-            &q,
-            vec![
-                cmp_ref_lit(BinOp::Ge, &q, 1.0),
-                cmp_ref_lit(BinOp::Le, &q, 100.0),
-            ],
-        );
-        assert_eq!(
-            iv.lo,
-            Some((1.0, false)),
-            "`q >= 1.0` must derive a non-strict lower bound of 1.0"
-        );
-        assert_eq!(
-            iv.hi,
-            Some((100.0, false)),
-            "`q <= 100.0` must derive a non-strict upper bound of 100.0"
-        );
-    }
-
-    /// (a′) The reversed operand order (`1.0 <= q`, `100.0 >= q`) must derive the
-    /// same box — the near operand can be on either side.
-    #[test]
-    fn derive_intervals_reversed_operand_order() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let le = CompiledExpr::binop(BinOp::Le, real_lit(1.0), real_ref(&q), Type::Bool);
-        let ge = CompiledExpr::binop(BinOp::Ge, real_lit(100.0), real_ref(&q), Type::Bool);
-        let iv = derive_one(&q, vec![le, ge]);
-        assert_eq!(
-            iv.lo,
-            Some((1.0, false)),
-            "`1.0 <= q` must derive a non-strict lower bound of 1.0"
-        );
-        assert_eq!(
-            iv.hi,
-            Some((100.0, false)),
-            "`100.0 >= q` must derive a non-strict upper bound of 100.0"
-        );
-    }
-
-    /// (b) The `Sub` slack shapes emitted by `synthesise_floor_constraints`:
-    /// `q - 1.0 >= 0.02` → lo = 1.02;  `100.0 - q >= 2.0` → hi = 98.0.
-    /// Deriving these is what recovers the FLOORED box (the clamp target).
-    #[test]
-    fn derive_intervals_floor_slack_shapes() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Derive", "q");
-
-        let lower = derive_one(
-            &q,
-            vec![cmp_sub_lit(BinOp::Ge, real_ref(&q), real_lit(1.0), 0.02)],
-        );
-        let lo = lower
-            .lo
-            .expect("`q - 1.0 >= 0.02` must derive a lower bound");
-        assert!(
-            (lo.0 - 1.02).abs() < 1e-12,
-            "`q - 1.0 >= 0.02` must derive lo = 1.02, got {}",
-            lo.0
-        );
-        assert!(!lo.1, "a `Ge`-sourced bound must be non-strict");
-        assert_eq!(lower.hi, None, "no upper bound in this constraint set");
-
-        let upper = derive_one(
-            &q,
-            vec![cmp_sub_lit(BinOp::Ge, real_lit(100.0), real_ref(&q), 2.0)],
-        );
-        let hi = upper
-            .hi
-            .expect("`100.0 - q >= 2.0` must derive an upper bound");
-        assert!(
-            (hi.0 - 98.0).abs() < 1e-12,
-            "`100.0 - q >= 2.0` must derive hi = 98.0, got {}",
-            hi.0
-        );
-        assert!(!hi.1, "a `Ge`-sourced bound must be non-strict");
-        assert_eq!(upper.lo, None, "no lower bound in this constraint set");
-    }
-
-    /// (c) A strict `q > 1.0` derives lo = 1.0 flagged strict, and each
-    /// [`super::StrictBound`] consumer composes it differently: the general clamp
-    /// DROPS it (a clamp target must never be a value at which the strict
-    /// comparison is violated), a seed KEEPS it (a seed has no such obligation),
-    /// and the γ clamp steps one representable value INSIDE it (the closest value
-    /// the exact comparison accepts). The mirrored `q < 5.0` pins the high side.
-    #[test]
-    fn resolve_bounds_strict_side_policy_per_consumer() {
-        use super::StrictBound;
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let values = ValueMap::new();
-        let (default_lo, default_hi) = super::default_bounds_for(&params[0].param_type);
-
-        let lower = as_constraints(vec![cmp_ref_lit(BinOp::Gt, &q, 1.0)]);
-        let intervals = super::derive_param_intervals(&params, &lower, &[], &values, &[], None);
-        assert_eq!(
-            intervals[0].lo,
-            Some((1.0, true)),
-            "`q > 1.0` must derive lo = 1.0 flagged STRICT"
-        );
-        for (policy, expected, why) in [
-            (
-                StrictBound::Dropped,
-                (default_lo, default_hi),
-                "must DROP the Gt-sourced bound",
-            ),
-            (
-                StrictBound::Kept,
-                (1.0, default_hi),
-                "must KEEP the Gt-sourced bound as-is",
-            ),
-            (
-                StrictBound::SteppedInside,
-                (1.0_f64.next_up(), default_hi),
-                "must step the Gt-sourced bound one representable value UP",
-            ),
-        ] {
-            assert_eq!(
-                super::resolve_bounds(&params, &intervals, policy)[0],
-                expected,
-                "{policy:?} {why}"
-            );
-        }
-
-        let upper = as_constraints(vec![cmp_ref_lit(BinOp::Lt, &q, 5.0)]);
-        let intervals = super::derive_param_intervals(&params, &upper, &[], &values, &[], None);
-        assert_eq!(
-            intervals[0].hi,
-            Some((5.0, true)),
-            "`q < 5.0` must derive hi = 5.0 flagged STRICT"
-        );
-        for (policy, expected, why) in [
-            (
-                StrictBound::Dropped,
-                (default_lo, default_hi),
-                "must DROP the Lt-sourced bound",
-            ),
-            (
-                StrictBound::Kept,
-                (default_lo, 5.0),
-                "must KEEP the Lt-sourced bound as-is",
-            ),
-            (
-                StrictBound::SteppedInside,
-                (default_lo, 5.0_f64.next_down()),
-                "must step the Lt-sourced bound one representable value DOWN",
-            ),
-        ] {
-            assert_eq!(
-                super::resolve_bounds(&params, &intervals, policy)[0],
-                expected,
-                "{policy:?} {why}"
-            );
-        }
-    }
-
-    /// (d) Tightest wins when two constraints bound the same side.
-    #[test]
-    fn derive_intervals_tightest_bound_wins() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let iv = derive_one(
-            &q,
-            vec![
-                cmp_ref_lit(BinOp::Ge, &q, 1.0),
-                cmp_ref_lit(BinOp::Ge, &q, 7.5), // tighter low
-                cmp_ref_lit(BinOp::Le, &q, 100.0),
-                cmp_ref_lit(BinOp::Le, &q, 42.0), // tighter high
-            ],
-        );
-        assert_eq!(
-            iv.lo,
-            Some((7.5, false)),
-            "the tightest (largest) lower bound must win"
-        );
-        assert_eq!(
-            iv.hi,
-            Some((42.0, false)),
-            "the tightest (smallest) upper bound must win"
-        );
-    }
-
-    /// (d′) On an exact tie the STRICT bound wins, in either insertion order:
-    /// `{q > c}` is a proper subset of `{q ≥ c}`, so it is the tighter bound. A
-    /// non-strict twin must never hide a strict bound from a clamp box.
-    #[test]
-    fn derive_intervals_strict_bound_wins_an_exact_tie() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        for (strict_op, non_strict_op) in [(BinOp::Gt, BinOp::Ge), (BinOp::Lt, BinOp::Le)] {
-            let strict = || cmp_ref_lit(strict_op, &q, 1.0);
-            let non_strict = || cmp_ref_lit(non_strict_op, &q, 1.0);
-            for (order, exprs) in [
-                ("strict first", vec![strict(), non_strict()]),
-                ("non-strict first", vec![non_strict(), strict()]),
-            ] {
-                let iv = derive_one(&q, exprs);
-                let side = if strict_op == BinOp::Gt { iv.lo } else { iv.hi };
-                assert_eq!(
-                    side,
-                    Some((1.0, true)),
-                    "`q {strict_op:?} 1.0` ∧ `q {non_strict_op:?} 1.0` ({order}): the strict \
-                     bound must win the tie"
-                );
-            }
-        }
-    }
-
-    /// (e) SKIP rules — a far operand that references another auto param, a
-    /// multi-auto shape, an `Eq`/`Ne` op, and a non-finite/Undef far operand all
-    /// yield no bound. A bound that cannot be evaluated must never become a clamp.
-    #[test]
-    fn derive_intervals_skips_unusable_shapes() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr, Value};
-
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let p = reify_core::ValueCellId::new("Derive", "p");
-        let params = vec![real_auto_param(q.clone()), real_auto_param(p.clone())];
-        let values = ValueMap::new();
-
-        // `q >= p` — far operand names another auto param.
-        let q_ge_p = CompiledExpr::binop(BinOp::Ge, real_ref(&q), real_ref(&p), Type::Bool);
-        // `q + p >= 10.0` — multi-auto near operand, not a recognised shape.
-        let sum = CompiledExpr::binop(
-            BinOp::Add,
-            real_ref(&q),
-            real_ref(&p),
-            Type::dimensionless_scalar(),
-        );
-        let sum_ge = CompiledExpr::binop(BinOp::Ge, sum, real_lit(10.0), Type::Bool);
-        // `q == 3.0` — Eq is not an inequality.
-        let q_eq = cmp_ref_lit(BinOp::Eq, &q, 3.0);
-        // `q != 4.0` — Ne is not an inequality.
-        let q_ne = cmp_ref_lit(BinOp::Ne, &q, 4.0);
-        // `q >= undef` — far operand does not evaluate to a finite f64.
-        let undef = CompiledExpr::literal(Value::Undef, Type::dimensionless_scalar());
-        let q_ge_undef = CompiledExpr::binop(BinOp::Ge, real_ref(&q), undef, Type::Bool);
-        // `q <= inf` — far operand is non-finite.
-        let q_le_inf = cmp_ref_lit(BinOp::Le, &q, f64::INFINITY);
-
-        let constraints = as_constraints(vec![q_ge_p, sum_ge, q_eq, q_ne, q_ge_undef, q_le_inf]);
-        let intervals = super::derive_param_intervals(&params, &constraints, &[], &values, &[], None);
-
-        assert_eq!(
-            intervals[0],
-            super::DerivedInterval::default(),
-            "none of the skipped shapes may contribute a bound for q"
-        );
-        assert_eq!(
-            intervals[1],
-            super::DerivedInterval::default(),
-            "none of the skipped shapes may contribute a bound for p"
-        );
-    }
-
-    /// (f) `And` recursion collects from both branches, exactly like
-    /// `collect_slack_terms` / `collect_floor_terms`.
-    #[test]
-    fn derive_intervals_recurses_into_and() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let conj = CompiledExpr::binop(
-            BinOp::And,
-            cmp_ref_lit(BinOp::Ge, &q, 1.0),
-            cmp_ref_lit(BinOp::Le, &q, 100.0),
-            Type::Bool,
-        );
-        let iv = derive_one(&q, vec![conj]);
-        assert_eq!(
-            iv.lo,
-            Some((1.0, false)),
-            "And recursion must collect the lower bound from the left branch"
-        );
-        assert_eq!(
-            iv.hi,
-            Some((100.0, false)),
-            "And recursion must collect the upper bound from the right branch"
-        );
-    }
-
-    /// (g) `resolve_bounds` composition: a derived side replaces the default
-    /// side, an absent side keeps the default.
-    #[test]
-    fn resolve_bounds_composes_per_side_with_defaults() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let (default_lo, default_hi) = super::default_bounds_for(&params[0].param_type);
-        let values = ValueMap::new();
-
-        // Lower only.
-        let lower_only = as_constraints(vec![cmp_ref_lit(BinOp::Ge, &q, 1.0)]);
-        let iv = super::derive_param_intervals(&params, &lower_only, &[], &values, &[], None);
-        assert_eq!(
-            super::resolve_bounds(&params, &iv, super::StrictBound::Dropped)[0],
-            (1.0, default_hi),
-            "a derived low side replaces the default low; the absent high side keeps the default"
-        );
-
-        // Upper only.
-        let upper_only = as_constraints(vec![cmp_ref_lit(BinOp::Le, &q, 100.0)]);
-        let iv = super::derive_param_intervals(&params, &upper_only, &[], &values, &[], None);
-        assert_eq!(
-            super::resolve_bounds(&params, &iv, super::StrictBound::Dropped)[0],
-            (default_lo, 100.0),
-            "a derived high side replaces the default high; the absent low side keeps the default"
-        );
-
-        // Neither.
-        let iv = super::derive_param_intervals(&params, &[], &[], &values, &[], None);
-        assert_eq!(
-            super::resolve_bounds(&params, &iv, super::StrictBound::Dropped)[0],
-            (default_lo, default_hi),
-            "no derived side → the default box verbatim"
-        );
-    }
-
-    /// (g′) An empty / inverted composed box falls back to the default bounds
-    /// WHOLESALE. This is the guard that keeps a genuinely floor-empty problem
-    /// (e.g. `x > 10mm ∧ x < 10.3mm`, whose floored pair inverts to
-    /// lo 0.0102 > hi 0.0101) reporting `Infeasible` exactly as it does today,
-    /// rather than clamping into a degenerate box.
-    #[test]
-    fn resolve_bounds_empty_box_falls_back_wholesale() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Derive", "q");
-        let params = vec![real_auto_param(q.clone())];
-        let (default_lo, default_hi) = super::default_bounds_for(&params[0].param_type);
-        let values = ValueMap::new();
-
-        // Inverted: q >= 50.0 AND q <= 10.0.
-        let inverted = as_constraints(vec![
-            cmp_ref_lit(BinOp::Ge, &q, 50.0),
-            cmp_ref_lit(BinOp::Le, &q, 10.0),
-        ]);
-        let iv = super::derive_param_intervals(&params, &inverted, &[], &values, &[], None);
-        assert_eq!(
-            super::resolve_bounds(&params, &iv, super::StrictBound::Dropped)[0],
-            (default_lo, default_hi),
-            "an inverted composed box must fall back to the default bounds WHOLESALE"
-        );
-
-        // Degenerate (lo == hi): q >= 5.0 AND q <= 5.0.
-        let degenerate = as_constraints(vec![
-            cmp_ref_lit(BinOp::Ge, &q, 5.0),
-            cmp_ref_lit(BinOp::Le, &q, 5.0),
-        ]);
-        let iv = super::derive_param_intervals(&params, &degenerate, &[], &values, &[], None);
-        assert_eq!(
-            super::resolve_bounds(&params, &iv, super::StrictBound::Dropped)[0],
-            (default_lo, default_hi),
-            "a zero-width composed box (!(lo < hi)) must fall back to the default bounds"
-        );
-
-        // Inverted only AFTER stepping: q > 1.0 AND q < next_up(1.0) is a valid
-        // raw box, but no representable value lies strictly inside it.
-        let one_ulp_wide = as_constraints(vec![
-            cmp_ref_lit(BinOp::Gt, &q, 1.0),
-            cmp_ref_lit(BinOp::Lt, &q, 1.0_f64.next_up()),
-        ]);
-        let iv = super::derive_param_intervals(&params, &one_ulp_wide, &[], &values, &[], None);
-        assert_eq!(
-            super::resolve_bounds(&params, &iv, super::StrictBound::Kept)[0],
-            (1.0, 1.0_f64.next_up()),
-            "the raw one-ULP-wide box is non-empty, so Kept must use it as-is"
-        );
-        assert_eq!(
-            super::resolve_bounds(&params, &iv, super::StrictBound::SteppedInside)[0],
-            (default_lo, default_hi),
-            "a box that inverts only after SteppedInside must fall back to the default bounds WHOLESALE"
-        );
-    }
-
-    // ---- extract_initial_point derived seeding (task #5618, step-3/step-4) ----
-
-    /// Length auto param with `bounds: None` — the production shape.
-    fn length_auto(id: reify_core::ValueCellId) -> reify_ir::AutoParam {
-        use reify_core::Type;
-        reify_ir::AutoParam {
-            id,
-            param_type: Type::length(),
-            bounds: None,
-            free: true,
-        }
-    }
-
-    /// `<id> OP <v>` as a Length comparison (`v` in SI metres).
-    fn length_cmp(
-        op: reify_ir::BinOp,
-        id: &reify_core::ValueCellId,
-        v: f64,
-    ) -> reify_ir::CompiledExpr {
-        use reify_core::{DimensionVector, Type};
-        reify_ir::CompiledExpr::binop(
-            op,
-            reify_ir::CompiledExpr::value_ref(id.clone(), Type::length()),
-            reify_ir::CompiledExpr::literal(
-                reify_ir::Value::Scalar {
-                    si_value: v,
-                    dimension: DimensionVector::LENGTH,
-                },
-                Type::length(),
-            ),
-            Type::Bool,
-        )
-    }
-
-    /// Objective-free `ResolutionProblem` for `extract_initial_point` seeding tests.
-    fn seed_problem(
-        auto_params: Vec<reify_ir::AutoParam>,
-        exprs: Vec<reify_ir::CompiledExpr>,
-        current_values: ValueMap,
-    ) -> ResolutionProblem {
-        ResolutionProblem {
-            dependent_cells: Vec::new(),
-            auto_params,
-            constraints: as_constraints(exprs),
-            current_values,
-            objective: None,
-            functions: vec![].into(),
-        }
-    }
-
-    /// [`seed_problem`] with dependent cells, for the #6146 seed-path fixtures.
-    fn seed_problem_with_cells(
-        auto_params: Vec<reify_ir::AutoParam>,
-        exprs: Vec<reify_ir::CompiledExpr>,
-        current_values: ValueMap,
-        dependent_cells: Vec<(reify_core::ValueCellId, reify_ir::CompiledExpr)>,
-    ) -> ResolutionProblem {
-        ResolutionProblem {
-            dependent_cells,
-            ..seed_problem(auto_params, exprs, current_values)
-        }
-    }
-
-    /// (f) SEED-PATH CONSEQUENCE of the #6146 derivation guard — pinned here
-    /// rather than left to be inferred from the interval assertions.
-    ///
-    /// `extract_initial_point` is one of the three SEED consumers of
-    /// `derive_param_intervals`, and unlike the CLAMP box it does not need an
-    /// invariant bound — any plausible start point will do. The guard is
-    /// nevertheless applied UNIFORMLY, so for an auto floored ONLY by a derived
-    /// cell the derivation now yields `(None, None)` and the seed falls all the
-    /// way through to the fixed `0.01`, rather than starting from this trial's
-    /// snapshot of `side`.
-    ///
-    /// That is a deliberate, priced trade — see `constant_operand_value`'s doc
-    /// for why one rule beats a per-consumer split — and this test is what makes
-    /// it visible. If a future change gives the seed paths their own policy,
-    /// THIS is the assertion that should flip, consciously.
-    #[test]
-    fn extract_initial_point_derived_cell_floor_falls_through_to_fixed_default() {
-        use reify_core::{DimensionVector, ValueCellId};
-        use reify_ir::{BinOp, Value};
-
-        let a = ValueCellId::new("Seed", "a");
-        let c = ValueCellId::new("Seed", "c");
-        let side = ValueCellId::new("Seed", "side");
-
-        // The model's evaluated state: `c` and the derived `side = 3*c` both
-        // resolve, `a` does not — so the current-value arm cannot short-circuit
-        // and the derived-box arm is the one under test.
-        let mut values = ValueMap::new();
-        for (id, v) in [(&c, 2.5), (&side, 7.5)] {
-            values.insert(
-                id.clone(),
-                Value::Scalar {
-                    si_value: v,
-                    dimension: DimensionVector::DIMENSIONLESS,
-                },
-            );
-        }
-        let problem = seed_problem_with_cells(
-            vec![real_auto_param(a.clone()), real_auto_param(c.clone())],
-            vec![cmp_ref_ref(BinOp::Ge, &a, &side)],
-            values,
-            vec![(side.clone(), scaled_ref(3.0, &c))],
-        );
-
-        assert_eq!(
-            super::extract_initial_point(&problem, None)[0],
-            0.01,
-            "`a >= side` with `side = 3*c` derives neither side for `a`, so the \
-             seed falls through to the fixed default — the guard is applied to \
-             the SEED paths too, giving up #5618's derived start point for this \
-             shape rather than starting from a snapshot that moves with `c`"
-        );
-    }
-
-    /// (a) Two derived sides → the seed is the derived box's MIDPOINT, not the
-    /// fixed `0.01` fallback. This is the defect's proximate cause: `q >= 1 ∧
-    /// q <= 100` seeded at 0.01, outside the synthesised floor's `[1.02, …]`
-    /// window, so Nelder-Mead approached the region from the wrong side.
-    #[test]
-    fn extract_initial_point_seeds_derived_midpoint() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Seed", "q");
-        let problem = seed_problem(
-            vec![real_auto_param(q.clone())],
-            vec![
-                cmp_ref_lit(BinOp::Ge, &q, 1.0),
-                cmp_ref_lit(BinOp::Le, &q, 100.0),
-            ],
-            ValueMap::new(),
-        );
-        let seed = super::extract_initial_point(&problem, None);
-        assert!(
-            (seed[0] - 50.5).abs() < 1e-12,
-            "expected the midpoint of the derived box [1, 100] = 50.5, got {} \
-             (0.01 means the derived box was ignored)",
-            seed[0]
-        );
-    }
-
-    /// (b) Exactly one derived side → nudge INWARD from that bound by
-    /// `max(SEED_NUDGE_REL·|v|, SEED_NUDGE_ABS)`, never the midpoint of the
-    /// half-open box. For `thickness > 1mm` the derived box is
-    /// `[0.001, default_hi = 10.0]`, whose midpoint would be an absurd 5 m.
-    #[test]
-    fn extract_initial_point_one_sided_seed_nudges_inward() {
-        use reify_ir::BinOp;
-        let t = reify_core::ValueCellId::new("Seed", "thickness");
-        let problem = seed_problem(
-            vec![length_auto(t.clone())],
-            vec![length_cmp(BinOp::Gt, &t, 0.001)],
-            ValueMap::new(),
-        );
-        let seed = super::extract_initial_point(&problem, None);
-        let expected = 0.001 + (super::SEED_NUDGE_REL * 0.001).max(super::SEED_NUDGE_ABS);
-        assert!(
-            (seed[0] - expected).abs() < 1e-15,
-            "expected a one-sided seed nudged just inside the 1mm bound ({expected} m), got {} m",
-            seed[0]
-        );
-        assert!(
-            seed[0] < 0.002,
-            "the one-sided seed must NOT be the midpoint of [0.001, 10.0] (= 5 m); got {} m",
-            seed[0]
-        );
-    }
-
-    /// (c) An existing `current_values` entry still wins over any derived box —
-    /// the precedence head of the chain is unchanged.
-    #[test]
-    fn extract_initial_point_current_value_still_wins() {
-        use reify_core::DimensionVector;
-        use reify_ir::{BinOp, Value};
-        let q = reify_core::ValueCellId::new("Seed", "q");
-        let mut current = ValueMap::new();
-        current.insert(
-            q.clone(),
-            Value::Scalar {
-                si_value: 7.25,
-                dimension: DimensionVector::DIMENSIONLESS,
-            },
-        );
-        let problem = seed_problem(
-            vec![real_auto_param(q.clone())],
-            vec![
-                cmp_ref_lit(BinOp::Ge, &q, 1.0),
-                cmp_ref_lit(BinOp::Le, &q, 100.0),
-            ],
-            current,
-        );
-        let seed = super::extract_initial_point(&problem, None);
-        assert_eq!(
-            seed[0], 7.25,
-            "an existing current value must still win over the derived box"
-        );
-    }
-
-    /// (d) An explicit `AutoParam.bounds` midpoint still wins over the derived
-    /// box — the derived arm is inserted BELOW it in the fall-through chain.
-    #[test]
-    fn extract_initial_point_explicit_bounds_still_win() {
-        use reify_ir::BinOp;
-        let q = reify_core::ValueCellId::new("Seed", "q");
-        let mut param = real_auto_param(q.clone());
-        param.bounds = Some((10.0, 20.0));
-        let problem = seed_problem(
-            vec![param],
-            vec![
-                cmp_ref_lit(BinOp::Ge, &q, 1.0),
-                cmp_ref_lit(BinOp::Le, &q, 100.0),
-            ],
-            ValueMap::new(),
-        );
-        let seed = super::extract_initial_point(&problem, None);
-        assert_eq!(
-            seed[0], 15.0,
-            "an explicit bounds midpoint must still win over the derived box"
-        );
-    }
-
-    /// (e) No usable constraint → the fixed `0.01` fallback, verbatim as today.
-    /// Covers an empty constraint list, an `Eq`-only list, and a multi-auto shape
-    /// that no rule recognises.
-    #[test]
-    fn extract_initial_point_no_usable_constraint_keeps_fixed_default() {
-        use reify_core::Type;
-        use reify_ir::{BinOp, CompiledExpr};
-
-        let q = reify_core::ValueCellId::new("Seed", "q");
-        let p = reify_core::ValueCellId::new("Seed", "p");
-
-        // Empty constraint list.
-        let empty = seed_problem(vec![real_auto_param(q.clone())], vec![], ValueMap::new());
-        assert_eq!(
-            super::extract_initial_point(&empty, None)[0],
-            0.01,
-            "an unconstrained auto must still seed at exactly 0.01"
-        );
-
-        // Eq only — not an inequality, contributes no bound.
-        let eq_only = seed_problem(
-            vec![real_auto_param(q.clone())],
-            vec![cmp_ref_lit(BinOp::Eq, &q, 3.0)],
-            ValueMap::new(),
-        );
-        assert_eq!(
-            super::extract_initial_point(&eq_only, None)[0],
-            0.01,
-            "an Eq-only constraint set must still seed at exactly 0.01"
-        );
-
-        // Multi-auto shape (`q + p >= 10`) — no recognised linear-in-one-auto form.
-        let sum = CompiledExpr::binop(
-            BinOp::Add,
-            real_ref(&q),
-            real_ref(&p),
-            Type::dimensionless_scalar(),
-        );
-        let multi = seed_problem(
-            vec![real_auto_param(q.clone()), real_auto_param(p.clone())],
-            vec![CompiledExpr::binop(
-                BinOp::Ge,
-                sum,
-                real_lit(10.0),
-                Type::Bool,
-            )],
-            ValueMap::new(),
-        );
-        let seed = super::extract_initial_point(&multi, None);
-        assert_eq!(
-            seed,
-            vec![0.01, 0.01],
-            "a multi-auto shape must contribute no bound; both autos seed at 0.01"
-        );
-    }
-
-    /// (f) The one-sided nudge is clamped inside the composed box, so it can never
-    /// cross the opposing default bound.
-    #[test]
-    fn extract_initial_point_one_sided_nudge_clamped_into_box() {
-        use reify_ir::BinOp;
-
-        // High side: `x >= 9.5 m` with default Length hi = 10.0 m.
-        // nudge = 0.1 × 9.5 = 0.95 → 10.45 m, past the box top.
-        let x = reify_core::ValueCellId::new("Seed", "x");
-        let high = seed_problem(
-            vec![length_auto(x.clone())],
-            vec![length_cmp(BinOp::Ge, &x, 9.5)],
-            ValueMap::new(),
-        );
-        let (box_lo, box_hi) = (9.5_f64, 10.0_f64);
-        let seed = super::extract_initial_point(&high, None)[0];
-        assert!(
-            (box_lo..=box_hi).contains(&seed),
-            "the nudged seed must be clamped inside [{box_lo}, {box_hi}], got {seed}"
-        );
-
-        // Low side: `q <= -950000` with default dimensionless lo = -1e6.
-        // nudge = 0.1 × 950000 = 95000 → -1045000, past the box bottom.
-        let q = reify_core::ValueCellId::new("Seed", "q");
-        let low = seed_problem(
-            vec![real_auto_param(q.clone())],
-            vec![cmp_ref_lit(BinOp::Le, &q, -950_000.0)],
-            ValueMap::new(),
-        );
-        let seed = super::extract_initial_point(&low, None)[0];
-        assert!(
-            (-1e6..=-950_000.0).contains(&seed),
-            "the nudged seed must be clamped inside [-1e6, -950000], got {seed}"
-        );
-    }
-
     // ---- per-trial dependent-cell recompute (task #5189 β, PRD §6.2 / §7) ----
-
-    /// The minimal whole-model joint-drive shape, hand-built.
-    ///
-    /// Mirrors `examples/whole_model_joint_drive.ri`: a `Costed` child whose
-    /// derived cell `line_cost = unit_cost * quantity_produced` is a DEPENDENT
-    /// cell — a non-auto value that is a function of the cluster's auto — and a
-    /// parent objective that reads `line_cost`, NEVER the auto directly.
-    ///
-    /// That indirection is the whole point of the seam: a solver that does not
-    /// recompute dependent cells per trial evaluates the objective against
-    /// `line_cost`'s STALE base value, so the objective is CONSTANT in the auto
-    /// and Nelder-Mead has no gradient to follow.
-    ///
-    /// Returns `(auto_params, constraints, base_values, dependent_cells, objective)`.
-    /// `base_values` deliberately seeds `line_cost` with a stale number that
-    /// matches NO trial point, so any test reading the stale value gets an
-    /// unmistakable wrong answer rather than a coincidentally-right one.
-    #[allow(clippy::type_complexity)]
-    fn joint_drive_dependent_cell_fixture() -> (
-        Vec<reify_ir::AutoParam>,
-        Vec<(reify_core::ConstraintNodeId, reify_ir::CompiledExpr)>,
-        ValueMap,
-        Vec<(reify_core::ValueCellId, reify_ir::CompiledExpr)>,
-        reify_ir::ObjectiveSet,
-    ) {
-        use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{AutoParam, BinOp, CompiledExpr, ObjectiveSense, ObjectiveSet, Value};
-
-        let money = Type::Scalar {
-            dimension: DimensionVector::MONEY,
-        };
-        let q_id = ValueCellId::new("Rivet", "quantity_produced");
-        let unit_cost_id = ValueCellId::new("Rivet", "unit_cost");
-        let line_cost_id = ValueCellId::new("Rivet", "line_cost");
-
-        let mut base = ValueMap::new();
-        base.insert(
-            unit_cost_id.clone(),
-            Value::Scalar {
-                si_value: 0.5,
-                dimension: DimensionVector::MONEY,
-            },
-        );
-        // STALE: matches no trial point used by any test below.
-        base.insert(
-            line_cost_id.clone(),
-            Value::Scalar {
-                si_value: 999.0,
-                dimension: DimensionVector::MONEY,
-            },
-        );
-
-        let auto_params = vec![AutoParam {
-            id: q_id.clone(),
-            param_type: Type::dimensionless_scalar(),
-            bounds: Some((1.0, 100.0)),
-            free: true,
-        }];
-
-        // Trivially satisfied at every trial point used below (q >= 1.0), so
-        // the cost function's violation term stays 0 and the objective term is
-        // the only thing that can vary.
-        let one = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::DIMENSIONLESS,
-            },
-            Type::dimensionless_scalar(),
-        );
-        let constraints = vec![(
-            ConstraintNodeId::new("Rivet", 0),
-            CompiledExpr::binop(
-                BinOp::Ge,
-                CompiledExpr::value_ref(q_id.clone(), Type::dimensionless_scalar()),
-                one,
-                Type::Bool,
-            ),
-        )];
-
-        // line_cost = unit_cost * quantity_produced — the stdlib `Costed` Let.
-        let dependent_cells = vec![(
-            line_cost_id.clone(),
-            CompiledExpr::binop(
-                BinOp::Mul,
-                CompiledExpr::value_ref(unit_cost_id, money.clone()),
-                CompiledExpr::value_ref(q_id, Type::dimensionless_scalar()),
-                money.clone(),
-            ),
-        )];
-
-        let objective = ObjectiveSet::single(
-            ObjectiveSense::Minimize,
-            CompiledExpr::value_ref(line_cost_id, money),
-        );
-
-        (auto_params, constraints, base, dependent_cells, objective)
-    }
 
     /// BT-1 (PRD §7) — per-trial recompute makes the objective NON-CONSTANT.
     ///
@@ -11072,8 +6651,8 @@ mod tests {
             joint_drive_dependent_cell_fixture();
 
         // ---- half 1: the helper folds, so the objective moves ----
-        let lo = build_trial_values(&base, &auto_params, &[2.0], &dependent_cells, &[], None);
-        let hi = build_trial_values(&base, &auto_params, &[8.0], &dependent_cells, &[], None);
+        let lo = build_trial_values(&trial_model(&base, &auto_params, &dependent_cells), &[2.0]);
+        let hi = build_trial_values(&trial_model(&base, &auto_params, &dependent_cells), &[8.0]);
 
         let obj_lo = eval_objective_set(&objective, &lo, &[], None)
             .expect("objective must be numeric at q=2 once line_cost is folded");
@@ -11108,19 +6687,15 @@ mod tests {
         // Pinning only the helper would leave `cost()` free to keep calling an
         // unfolded variant, which is precisely the divergence β must prevent.
         let cost_fn = ConstraintCostFunction {
-            auto_params: &auto_params,
+            trial: trial_model(&base, &auto_params, &dependent_cells),
             constraints: &constraints,
-            base_values: &base,
             objective: Some(&objective),
-            functions: &[],
             // Task #5618: the clamp box is supplied by the caller. This is what
             // `resolve_bounds` yields for the fixture's lone `q >= 1.0` composed
             // against the dimensionless default box — so q=2 and q=8 are both
             // strictly inside it and contribute no bound penalty, keeping the
             // objective the only varying term this test is measuring.
             bounds: &[(1.0, 1e6)],
-            dependent_cells: &dependent_cells,
-            dispatch: None,
         };
         let cost_lo = cost_fn.cost(&vec![2.0]).expect("cost at q=2");
         let cost_hi = cost_fn.cost(&vec![8.0]).expect("cost at q=8");
@@ -11145,99 +6720,6 @@ mod tests {
         );
     }
 
-    /// Assert two `ValueMap`s hold exactly the same keys bound to exactly the
-    /// same values — the teeth behind BT-2's "byte-identical" claim (a
-    /// per-key spot check would not catch an EXTRA key the fold inserted).
-    #[track_caller]
-    fn assert_same_value_map(actual: &ValueMap, expected: &ValueMap, ctx: &str) {
-        assert_eq!(
-            actual.len(),
-            expected.len(),
-            "{ctx}: key COUNT differs — actual {:?} vs expected {:?}",
-            actual.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-            expected.iter().map(|(k, _)| k).collect::<Vec<_>>(),
-        );
-        for (id, want) in expected.iter() {
-            let got = actual
-                .get(id)
-                .unwrap_or_else(|| panic!("{ctx}: expected key {id:?} is missing"));
-            assert_eq!(got, want, "{ctx}: value at {id:?} differs");
-        }
-    }
-
-    /// BT-2 (PRD §6.2 second INVARIANT) — an empty `dependent_cells` leaves
-    /// `build_trial_values` byte-identical to its pre-β 3-arg behaviour.
-    ///
-    /// This is the regression fence for every non-clustered solve, which is
-    /// almost all of them: they must take exactly the path they took before.
-    /// The three legacy `build_trial_values_*` tests above already witness the
-    /// empty case per-key; this one adds whole-map equality, so an extra key
-    /// leaking in from a future fold cannot slip through.
-    #[test]
-    fn empty_dependent_cells_leaves_build_trial_values_byte_identical() {
-        use super::build_trial_values;
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{AutoParam, Value};
-
-        let thickness_id = ValueCellId::new("Bracket", "thickness");
-        let angle_id = ValueCellId::new("Bracket", "angle");
-        let width_id = ValueCellId::new("Bracket", "width");
-
-        let mut base = ValueMap::new();
-        base.insert(
-            width_id.clone(),
-            Value::Scalar {
-                si_value: 0.080,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-
-        let params = vec![
-            AutoParam {
-                id: thickness_id.clone(),
-                param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
-                free: false,
-            },
-            AutoParam {
-                id: angle_id.clone(),
-                param_type: Type::angle(),
-                bounds: Some((0.0, std::f64::consts::PI)),
-                free: false,
-            },
-        ];
-
-        // Hand-built expectation: base ++ the trial autos, nothing else.
-        let mut expected = base.clone();
-        expected.insert(
-            thickness_id,
-            Value::Scalar {
-                si_value: 0.005,
-                dimension: DimensionVector::LENGTH,
-            },
-        );
-        expected.insert(
-            angle_id,
-            Value::Scalar {
-                si_value: 1.2,
-                dimension: DimensionVector::ANGLE,
-            },
-        );
-
-        assert_same_value_map(
-            &build_trial_values(&base, &params, &[0.005, 1.2], &[], &[], None),
-            &expected,
-            "multi-param, empty dependent_cells",
-        );
-
-        // Empty params AND empty dependent_cells: the base map, untouched.
-        assert_same_value_map(
-            &build_trial_values(&base, &[], &[], &[], &[], None),
-            &base,
-            "empty params, empty dependent_cells",
-        );
-    }
-
     /// BT-2 (PRD §7) — an empty `dependent_cells` preserves the LEGACY cost
     /// surface through `ConstraintCostFunction::cost`, not just the helper.
     ///
@@ -11255,17 +6737,13 @@ mod tests {
             joint_drive_dependent_cell_fixture();
 
         let cost_fn = ConstraintCostFunction {
-            auto_params: &auto_params,
+            trial: trial_model(&base, &auto_params, &[]),
             constraints: &constraints,
-            base_values: &base,
             objective: Some(&objective),
-            functions: &[],
             // Task #5618: same clamp box as the sibling test above — see there
             // for why (1.0, 1e6) is the production-faithful value for this
             // fixture, and why it must not clamp q=2 or q=8.
             bounds: &[(1.0, 1e6)],
-            dependent_cells: &[],
-            dispatch: None,
         };
 
         let cost_lo = cost_fn.cost(&vec![2.0]).expect("cost at q=2");
@@ -11283,417 +6761,6 @@ mod tests {
               fold exists to remove when dependent cells ARE present); \
              got {cost_lo} vs {cost_hi}"
         );
-    }
-
-    /// The hostile auto-collision fixture shared by the three BT-2 collision
-    /// tests below.
-    ///
-    /// Returns `(auto id, base values, auto params, dependent cells)` for a
-    /// malformed `dependent_cells` list whose SOLE entry is keyed on the AUTO's
-    /// own id — a list reify-eval's `build_dependent_cells` would never emit,
-    /// since stage (a) drops autos by construction.  The entry evaluates to
-    /// `unit_cost * unit_cost` = 0.5 * 0.5 = 0.25, which is neither trial point,
-    /// so a clobber is unmistakable.
-    ///
-    /// One fixture, three tests: the unconditional helper-level test, and the
-    /// two cfg-gated end-to-end siblings that drive `build_trial_values`. They
-    /// must stay on the SAME hostile input or the profile halves stop being
-    /// comparable.
-    fn hostile_auto_collision_fixture() -> (
-        reify_core::ValueCellId,
-        ValueMap,
-        Vec<reify_ir::AutoParam>,
-        Vec<(reify_core::ValueCellId, reify_ir::CompiledExpr)>,
-    ) {
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{AutoParam, BinOp, CompiledExpr, Value};
-
-        let q_id = ValueCellId::new("Rivet", "quantity_produced");
-        let unit_cost_id = ValueCellId::new("Rivet", "unit_cost");
-
-        let mut base = ValueMap::new();
-        base.insert(
-            unit_cost_id.clone(),
-            Value::Scalar {
-                si_value: 0.5,
-                dimension: DimensionVector::MONEY,
-            },
-        );
-
-        let auto_params = vec![AutoParam {
-            id: q_id.clone(),
-            param_type: Type::dimensionless_scalar(),
-            bounds: Some((1.0, 100.0)),
-            free: true,
-        }];
-
-        let money = Type::Scalar {
-            dimension: DimensionVector::MONEY,
-        };
-        let hostile = vec![(
-            q_id.clone(),
-            CompiledExpr::binop(
-                BinOp::Mul,
-                CompiledExpr::value_ref(unit_cost_id.clone(), money.clone()),
-                CompiledExpr::value_ref(unit_cost_id, money),
-                Type::dimensionless_scalar(),
-            ),
-        )];
-
-        (q_id, base, auto_params, hostile)
-    }
-
-    /// BT-2 never-overwrite-auto INVARIANT — the half that is assertable in
-    /// EVERY profile (task #5721 item 3).
-    ///
-    /// The collision contract has two halves: an ALARM (debug trips a
-    /// `debug_assert!` so a reify-eval membership regression cannot reach
-    /// production quietly) and a SKIP (the entry is passed over and the
-    /// solver's own value survives, so a drifted list degrades rather than
-    /// silently corrupting the point Nelder-Mead thinks it is evaluating).
-    ///
-    /// Before #5721 only the alarm was reachable under `cargo test`: the
-    /// per-cell `debug_assert!(false, ...)` panicked at the FIRST collision, so
-    /// every assertion about the skip lived downstream of an unconditional
-    /// panic and was dead code in the debug profile — which is the profile a
-    /// bare `cargo test -p reify-constraints` and every `DF_VERIFY_ROLE=task`
-    /// verify run. The skip half was therefore only exercised at merge, where
-    /// verify.sh's `--profile both` reaches release.
-    ///
-    /// [`super::fold_dependent_cells_skipping_collisions`] hoists the collision
-    /// DECISION out from behind that assert and returns the skipped ids, so
-    /// both halves become assertable here with NO cfg gate and NO
-    /// `should_panic`:
-    ///
-    /// * the returned list is exactly the colliding id — this is where "the
-    ///   alarm NAMES the offending cell" is actually pinned, in every profile.
-    ///   (The `should_panic` substring never contained the cell name; only the
-    ///   formatted message it is a substring of does.)
-    /// * the map still holds the trial scalar, not the folded expression's
-    ///   value — the release-side skip-and-preserve contract.
-    ///
-    /// The end-to-end wiring through the real `build_trial_values` call site
-    /// stays pinned by the two cfg-gated siblings below; this test deliberately
-    /// exercises the extracted helper instead, because that is the only way to
-    /// observe the fold BODY running past a collision in a debug build.
-    #[test]
-    fn fold_skips_a_colliding_cell_and_keeps_the_solver_value_in_either_profile() {
-        use reify_core::DimensionVector;
-        use reify_ir::Value;
-
-        let (q_id, base, _auto_params, hostile) = hostile_auto_collision_fixture();
-
-        for trial in [2.0_f64, 8.0_f64] {
-            // Mirror the state `build_trial_values` hands the fold: the base
-            // cells, plus the trial auto already inserted.
-            let mut values = base.clone();
-            values.insert(
-                q_id.clone(),
-                Value::Scalar {
-                    si_value: trial,
-                    dimension: DimensionVector::DIMENSIONLESS,
-                },
-            );
-
-            let skipped = super::fold_dependent_cells_skipping_collisions(
-                &mut values,
-                &hostile,
-                &[],
-                |id| id == &q_id,
-                None,
-            );
-
-            assert_eq!(
-                skipped,
-                vec![q_id.clone()],
-                "the fold must REPORT the colliding cell by id, so the debug \
-                 alarm has something to name and a release build still has a \
-                 seam a caller could observe; got {skipped:?}"
-            );
-
-            match values.get(&q_id) {
-                Some(&Value::Scalar { si_value, .. }) => assert!(
-                    (si_value - trial).abs() < 1e-12,
-                    "the fold must NEVER overwrite an auto param's trial \
-                     scalar: expected {trial}, got {si_value}. A dependent-cell \
-                     id colliding with an auto id means upstream membership \
-                     drifted; the trial point must still win (0.25 here would \
-                     be the folded expression clobbering it)."
-                ),
-                other => panic!("expected a Scalar at the auto id, got {other:?}"),
-            }
-        }
-    }
-
-    /// BT-2 never-overwrite-auto INVARIANT (PRD §6.2 first INVARIANT) — the
-    /// DEBUG half: the alarm must FIRE on the production path.
-    ///
-    /// Hands the fold a hostile/malformed `dependent_cells` list whose entry id
-    /// COLLIDES with an auto param — a list reify-eval's `build_dependent_cells`
-    /// would never emit, since stage (a) drops autos by construction. This
-    /// guards against upstream membership DRIFT, not against today's contract,
-    /// which is exactly why it must be enforced rather than assumed.
-    ///
-    /// Drives the REAL `build_trial_values` call site rather than the extracted
-    /// helper, so what is pinned here is the end-to-end wiring: a membership
-    /// regression reaching `build_trial_values` must trip the `debug_assert!`
-    /// rather than pass quietly into production.
-    ///
-    /// What this pins, precisely: that the alarm fires, and that its message
-    /// contains "collides with an auto param". It does NOT pin that the alarm
-    /// NAMES the offending cell — `should_panic` matches a substring of the
-    /// formatted message, and this substring never contained the cell name. The
-    /// cell-naming, and the skip-and-preserve behaviour, are pinned in EVERY
-    /// profile by
-    /// `fold_skips_a_colliding_cell_and_keeps_the_solver_value_in_either_profile`
-    /// above.
-    ///
-    /// One trial point suffices: the panic is unconditional on the collision,
-    /// so looping would add nothing, and any assertion placed after the call
-    /// would be unreachable. The surviving-trial-scalar half lives in the
-    /// `#[cfg(not(debug_assertions))]` sibling below.
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "collides with an auto param")]
-    fn fold_collision_alarm_fires_on_the_production_path_in_debug() {
-        use super::build_trial_values;
-
-        let (_q_id, base, auto_params, hostile) = hostile_auto_collision_fixture();
-
-        let _ = build_trial_values(&base, &auto_params, &[2.0_f64], &hostile, &[], None);
-    }
-
-    /// BT-2 never-overwrite-auto INVARIANT (PRD §6.2 first INVARIANT) — the
-    /// RELEASE half: end-to-end, the trial scalar SURVIVES a collision.
-    ///
-    /// Same hostile fixture, same `build_trial_values` call site. In release
-    /// there is no alarm, so the call runs to completion and the fold must have
-    /// skipped the colliding entry rather than clobbering the auto with the
-    /// expression's 0.25. Silently clobbering it would corrupt the point
-    /// Nelder-Mead thinks it is evaluating, and the corruption would be
-    /// invisible — the solver would report a solved auto it never actually
-    /// tested.
-    ///
-    /// This is the profile `DF_VERIFY_ROLE=merge` reaches via verify.sh's
-    /// `--profile both`; keeping this sibling is what stops the split from
-    /// trading away coverage that exists today. The same skip-and-preserve
-    /// contract is pinned at the helper level in EVERY profile by
-    /// `fold_skips_a_colliding_cell_and_keeps_the_solver_value_in_either_profile`
-    /// above — this sibling adds that the wiring THROUGH `build_trial_values`
-    /// still delivers it.
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn fold_keeps_the_trial_scalar_on_the_production_path_in_release() {
-        use super::build_trial_values;
-        use reify_ir::Value;
-
-        let (q_id, base, auto_params, hostile) = hostile_auto_collision_fixture();
-
-        for trial in [2.0_f64, 8.0_f64] {
-            let values = build_trial_values(&base, &auto_params, &[trial], &hostile, &[], None);
-            match values.get(&q_id) {
-                Some(&Value::Scalar { si_value, .. }) => assert!(
-                    (si_value - trial).abs() < 1e-12,
-                    "the fold must NEVER overwrite an auto param's trial \
-                     scalar: expected {trial}, got {si_value}. A dependent-cell \
-                     id colliding with an auto id means upstream membership \
-                     drifted; the trial point must still win."
-                ),
-                other => panic!("expected a Scalar at the auto id, got {other:?}"),
-            }
-        }
-    }
-
-    /// BT-7(b) (PRD §5 decision 5) — the solver-side half of the `@optimized`
-    /// exclusion: a cell that reify-eval's membership rule left OUT of
-    /// `dependent_cells` must keep its base value across every trial point.
-    ///
-    /// An `@optimized` cell's value comes from the compute-dispatch registry, and
-    /// the contract is a MEMBERSHIP rule: reify-eval decides, once, which cells the
-    /// solver may re-fold, and an `@optimized` cell is not one of them — its
-    /// dispatched result is authoritative for the whole solve and must survive every
-    /// trial point untouched. (Task #4880 note: `build_trial_values` no longer
-    /// *inherently* lacks a registry — it now folds through [`ctx_with`], which can
-    /// carry a `reify_ir::ComputeDispatch` hook. That does not weaken this test: the
-    /// invariant asserted here is exclusion from `dependent_cells`, not the absence
-    /// of a dispatcher.) The membership rule
-    /// (asserted end-to-end by reify-eval's
-    /// `dependent_cells_excludes_optimized_userfunctioncall_cell`) keeps it out
-    /// of the list; THIS test pins the consequence at the fold: absent means
-    /// frozen, with no bypass path back in.
-    #[test]
-    fn fold_leaves_cells_absent_from_dependent_cells_untouched() {
-        use super::build_trial_values;
-        use reify_core::{DimensionVector, Type, ValueCellId};
-        use reify_ir::{AutoParam, BinOp, CompiledExpr, Value};
-
-        let q_id = ValueCellId::new("Rivet", "quantity_produced");
-        let unit_cost_id = ValueCellId::new("Rivet", "unit_cost");
-        let line_cost_id = ValueCellId::new("Rivet", "line_cost");
-        // Stands in for an @optimized cell: excluded from `dependent_cells`,
-        // its value having come from the compute-dispatch registry.
-        let dispatched_id = ValueCellId::new("Rivet", "opt_cost");
-
-        let money = Type::Scalar {
-            dimension: DimensionVector::MONEY,
-        };
-
-        let mut base = ValueMap::new();
-        base.insert(
-            unit_cost_id.clone(),
-            Value::Scalar {
-                si_value: 0.5,
-                dimension: DimensionVector::MONEY,
-            },
-        );
-        base.insert(
-            dispatched_id.clone(),
-            Value::Scalar {
-                si_value: 42.0,
-                dimension: DimensionVector::MONEY,
-            },
-        );
-
-        let auto_params = vec![AutoParam {
-            id: q_id.clone(),
-            param_type: Type::dimensionless_scalar(),
-            bounds: Some((1.0, 100.0)),
-            free: true,
-        }];
-
-        // Only the plain coupled cell is present — mirroring what membership
-        // emits once the @optimized cell has been dropped.
-        let dependent_cells = vec![(
-            line_cost_id.clone(),
-            CompiledExpr::binop(
-                BinOp::Mul,
-                CompiledExpr::value_ref(unit_cost_id, money.clone()),
-                CompiledExpr::value_ref(q_id, Type::dimensionless_scalar()),
-                money,
-            ),
-        )];
-
-        for trial in [2.0_f64, 8.0_f64] {
-            let values =
-                build_trial_values(&base, &auto_params, &[trial], &dependent_cells, &[], None);
-
-            match values.get(&dispatched_id) {
-                Some(&Value::Scalar { si_value, .. }) => assert!(
-                    (si_value - 42.0).abs() < 1e-12,
-                    "a cell absent from `dependent_cells` must keep its base \
-                     (compute-dispatched) value at trial q={trial}: expected \
-                     42.0, got {si_value}"
-                ),
-                other => panic!("expected the dispatched Scalar, got {other:?}"),
-            }
-
-            // Sanity: the cell that IS listed did move, so the test is not
-            // passing merely because the fold never ran.
-            match values.get(&line_cost_id) {
-                Some(&Value::Scalar { si_value, .. }) => assert!(
-                    (si_value - 0.5 * trial).abs() < 1e-12,
-                    "the LISTED cell must be recomputed at q={trial}: expected \
-                     {}, got {si_value}",
-                    0.5 * trial
-                ),
-                other => panic!("expected a Scalar at line_cost, got {other:?}"),
-            }
-        }
-    }
-
-    // ---- ComputeDispatch hook tests (step-5 RED / step-6 GREEN, task #4880) ----
-    //
-    // Hand-builds a single-param FEA-shaped problem: `stress(t) < LIMIT` where `stress`
-    // is an `@optimized("test::stress")` stub whose body reduces to `Undef` (mirroring
-    // what `solve_elastic_static` does with no dispatcher attached), plus `minimize t`.
-    // A `CountingDispatch` mock resolves `"test::stress"` to `K / t`
-    // (monotone-decreasing in t), so the constraint binds at a unique interior
-    // t* = K / LIMIT when — and only when — the hook is actually threaded into the
-    // cost loop.
-
-    /// A [`reify_ir::ComputeDispatch`] that resolves exactly `"test::stress"` to
-    /// `K / t` (reading trial `t` from `args[0]`), counting how many times it was
-    /// asked to resolve that target. Defers (`None`) for every other target.
-    struct CountingDispatch {
-        calls: std::sync::atomic::AtomicUsize,
-        k: f64,
-    }
-
-    impl reify_ir::ComputeDispatch for CountingDispatch {
-        fn dispatch(&self, target: &str, args: &[reify_ir::Value]) -> Option<reify_ir::Value> {
-            if target != "test::stress" {
-                return None;
-            }
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let t = args.first()?.as_f64()?;
-            Some(reify_ir::Value::Scalar {
-                si_value: self.k / t,
-                dimension: reify_core::DimensionVector::DIMENSIONLESS,
-            })
-        }
-    }
-
-    /// Builds the shared `stress(t) < LIMIT`, `minimize t` fixture. `K` / `LIMIT` are
-    /// chosen so the binding point `t* = K / LIMIT = 0.25` sits strictly inside the
-    /// declared bounds `(0.001, 1.0)` (and away from their `0.5005` midpoint, so a
-    /// pass that actually reaches the optimum is distinguishable from one that
-    /// merely reports the unmoved initial guess).
-    fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProblem) {
-        use reify_core::{ConstraintNodeId, Type, ValueCellId, hash::ContentHash};
-        use reify_ir::{
-            AutoParam, BinOp, CompiledExpr, CompiledFnBody, CompiledFunction, ObjectiveSense,
-            ObjectiveSet, Value,
-        };
-
-        let params = vec![("t".to_string(), Type::length())];
-        let stress_fn = CompiledFunction {
-            name: "stress".to_string(),
-            doc: None,
-            is_pub: false,
-            param_defaults: CompiledFunction::no_defaults_for(&params),
-            params,
-            return_type: Type::dimensionless_scalar(),
-            body: CompiledFnBody {
-                let_bindings: vec![],
-                result_expr: CompiledExpr::literal(Value::Undef, Type::dimensionless_scalar()),
-            },
-            content_hash: ContentHash::of(b"step5_fea_binding_stress_stub"),
-            annotations: vec![],
-            optimized_target: Some("test::stress".to_string()),
-            type_params: vec![],
-        };
-
-        let t_id = ValueCellId::new("Bracket", "t");
-        let t_ref = CompiledExpr::value_ref(t_id.clone(), Type::length());
-        let stress_call = CompiledExpr::user_function_call(
-            "stress".to_string(),
-            vec![t_ref.clone()],
-            Type::dimensionless_scalar(),
-        );
-        let limit_lit = CompiledExpr::literal(
-            Value::Scalar {
-                si_value: 4.0, // LIMIT; with K = 1.0 below, t* = K / LIMIT = 0.25
-                dimension: reify_core::DimensionVector::DIMENSIONLESS,
-            },
-            Type::dimensionless_scalar(),
-        );
-        let lt_expr = CompiledExpr::binop(BinOp::Lt, stress_call, limit_lit, Type::Bool);
-        let objective = ObjectiveSet::single(ObjectiveSense::Minimize, t_ref);
-
-        let problem = ResolutionProblem {
-            auto_params: vec![AutoParam {
-                id: t_id.clone(),
-                param_type: Type::length(),
-                bounds: Some((0.001, 1.0)),
-                free: false,
-            }],
-            constraints: vec![(ConstraintNodeId::new("Bracket", 0), lt_expr)],
-            current_values: ValueMap::new(),
-            objective: Some(objective),
-            functions: vec![stress_fn].into(),
-            dependent_cells: Vec::new(),
-        };
-        (t_id, problem)
     }
 
     #[test]

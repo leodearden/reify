@@ -113,8 +113,8 @@ fn eval_bare_axis_origin_exits_nonzero_with_a_units_error() {
 /// the end-to-end proof of the two dimension claims the gate makes: the plane's
 /// single LENGTH offset MIRRORS into the whole origin triple (`0 m` in the two
 /// SYNTHESIZED slots, not a bare `0`), while the synthesized unit normal /
-/// direction stays dimensionless (`vec(0, 0, 1)` / `vec(1, 0, 0)`) — decision
-/// D3's scope lock.
+/// direction is a Direction, dimensionless by type (`dir(0, 0, 1)` /
+/// `dir(1, 0, 0)`) — decision D3's scope lock.
 ///
 /// The plane offset is NON-ZERO on purpose. `make_plane` writes the gated offset
 /// into `origin_si[offset_index]` and zeros the rest, so a zero offset yields
@@ -137,13 +137,13 @@ fn eval_dimensioned_datums_exit_0_and_print_length_origins() {
         "dimensioned datum constructors must still build;\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
-        stdout.contains("plane(point(0 m, 0 m, 0.005 m), vec(0, 0, 1))"),
+        stdout.contains("plane(point(0 m, 0 m, 0.005 m), dir(0, 0, 1))"),
         "stdout should print the plane with the 5mm offset in the z slot, an \
-         all-LENGTH origin and a bare normal; got: {stdout}"
+         all-LENGTH origin and a Direction normal; got: {stdout}"
     );
     assert!(
-        stdout.contains("axis(point(0 m, 0 m, 0 m), vec(1, 0, 0))"),
-        "stdout should print the axis with an all-LENGTH origin and a bare direction; \
+        stdout.contains("axis(point(0 m, 0 m, 0 m), dir(1, 0, 0))"),
+        "stdout should print the axis with an all-LENGTH origin and a Direction; \
          got: {stdout}"
     );
 }
@@ -183,10 +183,7 @@ fn eval_bare_datum_constructors_exit_nonzero_with_units_errors() {
         "midplane: a argument expects Length, got Int",
         "axis_through: a argument expects Length, got Int",
         "plane_through: a argument expects Length, got Int",
-        // `frame_at` is DELIBERATELY ABSENT from this list, and the gap is an
-        // evaluator one rather than a gate one — see
-        // `eval_bare_frame_at_gate_fires_but_its_diagnostic_is_not_reachable`
-        // directly below, which pins what IS observable plus the reason.
+        "frame_at: o argument expects Length, got Int",
         // `offset`'s row is the DELTA, not the plane: its plane is a LENGTH
         // `plane_xy(5mm)` and only the bare `2.0` offends. It is the most
         // natural authoring error in the family — a forgotten unit on the
@@ -211,59 +208,6 @@ fn eval_bare_datum_constructors_exit_nonzero_with_units_errors() {
         !stderr.contains("W_MODULE_DECL_MISSING"),
         "datum_units_eta_bare.ri declares its module, so no module-decl warning \
          should appear; got: {stderr}"
-    );
-}
-
-/// `frame_at`'s gate FIRES at the CLI — its cell goes `undef` — but its
-/// diagnostic is NOT reachable from any `.ri` source today, so this row asserts
-/// the former and records the latter rather than asserting a flip that cannot
-/// happen.
-///
-/// MEASURED, not assumed. `self.x` / `self.z` are the ONLY `.ri` route to a
-/// `Value::Direction` (there is no free-function Direction constructor), and an
-/// INLINE `self.<datum>` projection is still `Value::Undef` during the pass that
-/// runs `emit_undef_builtin_diagnostics`. The call therefore hits the strict
-/// undef-ARGUMENT short-circuit and never dispatches its builtin; a later pass
-/// re-evaluates the projection and produces the real value. The missing
-/// `OpContractViolation` note is the discriminator: `push_op_contract_failure`
-/// sits in the SAME eval arm as the diagnostics hook, so its absence shows the
-/// arm was never reached — not that `geometry_diagnose` returned `None`. The
-/// unit rows in reify-stdlib pin that it does not: `frame_at`'s exact message,
-/// severity and code are asserted there.
-///
-/// Let-binding the projections is NOT a workaround and was measured too: it
-/// breaks the SUCCESS path as well (`frame_at(point3(1mm, 2mm, 3mm), sx, sz)`
-/// is `undef` while the inline form builds a Frame), so it would trade a
-/// missing diagnostic for a broken constructor.
-///
-/// The gap is NOT an η artifact — task δ's long-landed gate shows the same
-/// shape, `mirror(box(...), self.xy_plane)` reporting "expected a Plane value,
-/// got undef" inline while the let-bound form resolves. It is filed as
-/// follow-up work as task #7765 (spawned from this one); the fixture already
-/// carries the call, so when that lands only the two assertions below change —
-/// both flipping onto the real stderr anchor
-/// `frame_at: o argument expects Length, got Int`.
-///
-/// Both halves are asserted, so the gap is a RATCHET rather than a doc-comment
-/// record: the absence anchor below fails the day #7765 closes it, which is what
-/// forces this test to be rewritten instead of silently outliving its name.
-#[test]
-fn eval_bare_frame_at_gate_fires_but_its_diagnostic_is_not_reachable() {
-    let path = common::fixture_path("datum_units_eta_bare.ri");
-    let (_, stdout, stderr) = common::run_subcommand("eval", &path);
-
-    assert!(
-        stdout.contains("DatumUnitsEtaBare.f = undef"),
-        "frame_at's LENGTH gate must still FIRE on a bare origin, even though its \
-         diagnostic cannot reach stderr;\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        !stderr.contains("frame_at: o argument expects Length"),
-        "frame_at's diagnostic reached stderr, so task #7765 (the inline \
-         `self.<datum>` argument short-circuit) has closed the gap this test is \
-         named for — assert the anchor positively now, and retire the name, the \
-         doc above and the `frame_at is DELIBERATELY ABSENT` note in the sibling \
-         test;\nstderr: {stderr}"
     );
 }
 
@@ -316,7 +260,7 @@ fn eval_deltas_consumer_gate_stays_reachable_through_frame3() {
 /// input spells.
 ///
 /// The rows also carry decision D3's scope lock end to end: all-LENGTH origins
-/// beside synthesized normals and directions that stay dimensionless, built by a
+/// beside synthesized normals and directions minted as Directions, built by a
 /// `frame_at` whose x/z are still bare `self.x` / `self.z` Directions.
 ///
 /// The printed forms were measured against the real `target/debug/reify` binary
@@ -333,16 +277,16 @@ fn eval_dimensioned_datum_constructors_exit_0_and_print_length_origins() {
          stdout: {stdout}\nstderr: {stderr}"
     );
     for expected in [
-        "axis(point(0.001 m, 0.002 m, 0.003 m), vec(0, 0, 1))",
-        "plane(point(0.001 m, 0.002 m, 0.003 m), vec(0, 0, 1))",
+        "axis(point(0.001 m, 0.002 m, 0.003 m), dir(0, 0, 1))",
+        "plane(point(0.001 m, 0.002 m, 0.003 m), dir(0, 0, 1))",
         "frame(point(0.004 m, 0.005 m, 0.006 m), [1, 0, 0, 0]q)",
-        "plane(point(0 m, 0 m, 0.008 m), vec(0, 0, 1))",
-        "plane(point(0 m, 0 m, 0.005 m), vec(0, 0, 1))",
+        "plane(point(0 m, 0 m, 0.008 m), dir(0, 0, 1))",
+        "plane(point(0 m, 0 m, 0.005 m), dir(0, 0, 1))",
     ] {
         assert!(
             stdout.contains(expected),
             "stdout should print `{expected}` — an all-LENGTH origin beside a \
-             bare normal/direction; got: {stdout}"
+             Direction normal/direction; got: {stdout}"
         );
     }
 }

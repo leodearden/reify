@@ -37,6 +37,11 @@ source "$SCRIPT_DIR/test_helpers.sh"
 
 echo "=== scripts/warm-lane-audit.sh hermetic tests (task 5172) ==="
 
+# A block that wants a status oracle passes --status-cmd with a stub. The
+# orchestrator's environment exports the live oracle (introduced by #5310), and
+# the fixture branches below reuse real task numbers.
+unset REIFY_LANE_LEAK_STATUS_CMD
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Shared temp state + cleanup
 # ──────────────────────────────────────────────────────────────────────────────
@@ -49,6 +54,8 @@ cleanup() {
     for d in "${_TMPDIRS[@]+${_TMPDIRS[@]}}"; do rm -rf "$d"; done
 }
 trap cleanup EXIT
+_PY_HELPER_DIR="$(mktemp -d /tmp/test-warm-lane-audit-py-XXXXXX)"
+_TMPDIRS+=("$_PY_HELPER_DIR")
 
 ERR_FILE="$(mktemp /tmp/test-warm-lane-audit-err-XXXXXX)"
 _TMPDIRS+=("$ERR_FILE")
@@ -701,8 +708,7 @@ make_lane "$H_MOUNT/_lane-h2"
 
 # Small python3 checker scripts (avoids nested-quoting hazards of inlining a
 # multi-line python one-liner inside a single-quoted bash -c inside assert).
-H_PY_KEYS="$(mktemp /tmp/test-warm-lane-audit-h-keys-XXXXXX.py)"
-_TMPDIRS+=("$H_PY_KEYS")
+H_PY_KEYS="$_PY_HELPER_DIR/h-keys.py"
 cat > "$H_PY_KEYS" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -717,8 +723,7 @@ names = {obj["lane"] for obj in lanes}
 assert names == {"_lane-h1", "_lane-h2"}, names
 PYEOF
 
-H_PY_HEADROOM="$(mktemp /tmp/test-warm-lane-audit-h-headroom-XXXXXX.py)"
-_TMPDIRS+=("$H_PY_HEADROOM")
+H_PY_HEADROOM="$_PY_HELPER_DIR/h-headroom.py"
 cat > "$H_PY_HEADROOM" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -1019,8 +1024,7 @@ assert "K4: HEADROOM reports live=1" \
 assert "K5: the retired value 'assigned=FREE' appears nowhere in the output" \
     bash -c '! printf "%s\n" "$1" | grep -q "assigned=FREE"' _ "$OUT"
 
-K_PY_LIVE="$(mktemp /tmp/test-warm-lane-audit-k-live-XXXXXX.py)"
-_TMPDIRS+=("$K_PY_LIVE")
+K_PY_LIVE="$_PY_HELPER_DIR/k-live.py"
 cat > "$K_PY_LIVE" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -1189,8 +1193,7 @@ done
 # column or interpolated the wrong variable would satisfy every table-side
 # assertion above plus H6's key-set check. `assigned` is the column this whole
 # change exists to add; its JSON values must be pinned, not merely present.
-L_PY_ASSIGNED="$(mktemp /tmp/test-warm-lane-audit-l-assigned-XXXXXX.py)"
-_TMPDIRS+=("$L_PY_ASSIGNED")
+L_PY_ASSIGNED="$_PY_HELPER_DIR/l-assigned.py"
 cat > "$L_PY_ASSIGNED" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -1384,8 +1387,7 @@ assert "M5: a LIVE lane is not pinned (pin=-)" \
 assert "M6: a RELEASED lane is not pinned (pin=-)" \
     bash -c 'printf "%s\n" "$1" | grep -qE "lane=_lane-pin-released .*pin=-( |\$)"' _ "$OUT"
 
-M_PY_PIN="$(mktemp /tmp/test-warm-lane-audit-m-pin-XXXXXX.py)"
-_TMPDIRS+=("$M_PY_PIN")
+M_PY_PIN="$_PY_HELPER_DIR/m-pin.py"
 cat > "$M_PY_PIN" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -1593,8 +1595,7 @@ assert "N5c: the fixture covers both the live and idle UNKNOWN cells" \
     bash -c '[ "$1" -gt 0 ] && [ "$2" -gt 0 ]' _ \
     "${#n_exp_live_unknown_lanes[@]}" "${#n_exp_idle_unknown_lanes[@]}"
 
-N_PY_HEADROOM="$(mktemp /tmp/test-warm-lane-audit-n-headroom-XXXXXX.py)"
-_TMPDIRS+=("$N_PY_HEADROOM")
+N_PY_HEADROOM="$_PY_HELPER_DIR/n-headroom.py"
 cat > "$N_PY_HEADROOM" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -1738,8 +1739,7 @@ assert "O7b: PINNED line still emitted, all buckets zero" \
     _ "$OUT"
 
 # ── O8: the JSON counterpart ─────────────────────────────────────────────────
-O_PY_PINNED="$(mktemp /tmp/test-warm-lane-audit-o-pinned-XXXXXX.py)"
-_TMPDIRS+=("$O_PY_PINNED")
+O_PY_PINNED="$_PY_HELPER_DIR/o-pinned.py"
 cat > "$O_PY_PINNED" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
@@ -2667,8 +2667,7 @@ assert "R13c: the new counters come AFTER budget_gib on the HEADROOM line" \
 # Validated by PARSING the document (python3 heredoc + native assert), the
 # established pattern for JSON-mode cases here (Blocks H/I/L/N/O): a grep would
 # pass just as happily against a malformed emission.
-R14_PY="$(mktemp /tmp/test-warm-lane-audit-r14-XXXXXX.py)"
-_TMPDIRS+=("$R14_PY")
+R14_PY="$_PY_HELPER_DIR/r14.py"
 cat > "$R14_PY" << 'PYEOF'
 import json, sys
 
@@ -2962,6 +2961,12 @@ assert "S1: the STASH block is emitted with a zero total" \
     bash -c 'printf "%s\n" "$1" | grep -qE "^STASH total=0( |$)"' _ "$OUT"
 assert "S1: an empty stack emits no per-entry detail lines" \
     bash -c '[ "$(printf "%s\n" "$1" | grep -c "^STASH entry ")" = "0" ]' _ "$OUT"
+# Non-vacuity control for S7/S10: a MEASURED empty stack reports stash_unknown=0,
+# so the flag cannot be hard-wired to 1.
+assert "S1: a measured empty stack reports stash_unknown=0" \
+    bash -c '[ "$1" = "0" ]' _ "$(_headroom_field "$OUT" stash_unknown)"
+assert "S1: the STASH line reads total=0 unknown=0" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "^STASH total=0 unknown=0$"' _ "$OUT"
 
 # -- populate the fixture lane's own stack ------------------------------------
 # Three entries with deliberately awkward messages: an embedded newline (S4) and
@@ -2980,6 +2985,10 @@ assert "S2: HEADROOM carries stash_entries=3" \
     bash -c '[ "$1" = "3" ]' _ "$(_headroom_field "$OUT" stash_entries)"
 assert "S2: the STASH block total agrees" \
     bash -c 'printf "%s\n" "$1" | grep -qE "^STASH total=3( |$)"' _ "$OUT"
+assert "S2: a measured non-empty stack reports stash_unknown=0" \
+    bash -c '[ "$1" = "0" ]' _ "$(_headroom_field "$OUT" stash_unknown)"
+assert "S2: the STASH line reads total=3 unknown=0" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "^STASH total=3 unknown=0$"' _ "$OUT"
 
 # -- S3 (c): per-entry detail — ref, branch, message ---------------------------
 # Asserted on the MESSAGES, so this cannot pass on a count-only implementation.
@@ -3009,18 +3018,19 @@ assert "S8: the audit created no new files in the lane" \
 
 # -- S6 (f): APPEND-NEVER-INTERPOSE -------------------------------------------
 # Every pre-existing HEADROOM field keeps its position and value; stash_entries
-# is appended AFTER plan_mismatch, so a consumer matching the old fixed field
-# order keeps working (the runbook convention).
-assert "S6: HEADROOM keeps its field order with stash_entries appended LAST" \
-    bash -c 'printf "%s\n" "$1" | grep -qE "^HEADROOM resident=[0-9]+ live=[0-9]+ pinned=[0-9]+ quarantined=[0-9]+ free=[0-9]+ assigned=[0-9]+ state_unknown=[0-9]+ reclaimable=[0-9]+ leaked=[0-9]+ leak_unknown=[0-9]+ divergent_gib=[0-9]+ free_gib=[0-9]+ budget_gib=[0-9]+ plan_stranded=[0-9]+ plan_unknown=[0-9]+ plan_rewritten=[0-9]+ plan_mismatch=[0-9]+ stash_entries=[0-9]+$"' _ "$OUT"
+# is appended AFTER plan_mismatch and stash_unknown after stash_entries, so a
+# consumer matching the old fixed field order keeps working (the runbook
+# convention).
+assert "S6: HEADROOM keeps its field order with stash_entries then stash_unknown appended LAST" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "^HEADROOM resident=[0-9]+ live=[0-9]+ pinned=[0-9]+ quarantined=[0-9]+ free=[0-9]+ assigned=[0-9]+ state_unknown=[0-9]+ reclaimable=[0-9]+ leaked=[0-9]+ leak_unknown=[0-9]+ divergent_gib=[0-9]+ free_gib=[0-9]+ budget_gib=[0-9]+ plan_stranded=[0-9]+ plan_unknown=[0-9]+ plan_rewritten=[0-9]+ plan_mismatch=[0-9]+ stash_entries=[0-9]+ stash_unknown=[0-9]+$"' _ "$OUT"
 
 # -- S5 (e): JSON parity -------------------------------------------------------
-S_PY_JSON="$(mktemp /tmp/test-warm-lane-audit-s-json-XXXXXX.py)"
-_TMPDIRS+=("$S_PY_JSON")
+S_PY_JSON="$_PY_HELPER_DIR/s-json.py"
 cat > "$S_PY_JSON" << 'PYEOF'
 import json, sys
 data = json.load(sys.stdin)
 assert data["headroom"]["stash_entries"] == 3, data["headroom"]
+assert data["headroom"]["stash_unknown"] == 0, data["headroom"]
 stack = data["stash_stack"]
 assert isinstance(stack, list) and len(stack) == 3, stack
 for obj in stack:
@@ -3055,10 +3065,12 @@ assert "S9: the knob's repo is what gets queried (1, not the lane's 3)" \
 assert "S9: the knob's entry message is what is reported" \
     bash -c 'printf "%s\n" "$1" | grep -E "^STASH entry " | grep -q "alt-only entry"' _ "$OUT"
 
-# -- S7 (g): FAIL-OPEN, NEVER GATING (inv.12 / A3-style degradation) -----------
-# A stash query that cannot resolve or fails degrades to 0 with a stderr note
-# and exit 0. An advisory reader must never abort — and must never gate — on a
-# figure it could not collect.
+# -- S7 (g): FAIL-OPEN, NEVER GATING, NEVER SILENT (inv.12 / A3-style) ---------
+# A stash query that cannot resolve reports stash_entries=0 WITH stash_unknown=1
+# (and `unknown=1` on the STASH line), plus a stderr note naming the queried
+# repo, and still exits 0. An advisory reader must never abort — and must never
+# gate — on a figure it could not collect, but an unmeasured stack must never
+# read the same as an empty one either. S1/S2 are the measured-0 controls.
 S_NOTGIT="$(mktemp -d /tmp/test-warm-lane-audit-s-notgit-XXXXXX)"
 _TMPDIRS+=("$S_NOTGIT")
 REIFY_WARM_LANE_AUDIT_STASH_REPO="$S_NOTGIT" run_helper --mount "$S_MOUNT"
@@ -3067,8 +3079,25 @@ assert "S7: stash_entries degrades to 0" \
     bash -c '[ "$1" = "0" ]' _ "$(_headroom_field "$OUT" stash_entries)"
 assert "S7: the STASH block is still emitted (stable shape under degradation)" \
     bash -c 'printf "%s\n" "$1" | grep -qE "^STASH total=0( |$)"' _ "$OUT"
-assert "S7: a stderr note explains the degradation" \
-    bash -c 'printf "%s\n" "$1" | grep -qi "stash"' _ "$ERR_OUT"
+assert "S7: a non-git stash repo reports stash_unknown=1" \
+    bash -c '[ "$1" = "1" ]' _ "$(_headroom_field "$OUT" stash_unknown)"
+assert "S7: the STASH line reads total=0 unknown=1 for a non-git stash repo" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "^STASH total=0 unknown=1$"' _ "$OUT"
+assert "S7: a stderr note names stash_unknown and the queried non-git path" \
+    bash -c 'printf "%s\n" "$1" | grep "stash_unknown" | grep -qF -- "$2"' _ "$ERR_OUT" "$S_NOTGIT"
+S_PY_JSON_UNKNOWN="$_PY_HELPER_DIR/s-json-unknown.py"
+cat > "$S_PY_JSON_UNKNOWN" << 'PYEOF'
+import json, sys
+data = json.load(sys.stdin)
+headroom = data["headroom"]
+assert headroom["stash_unknown"] == 1, headroom
+assert headroom["stash_entries"] == 0, headroom
+# Unmeasured: the array stays empty and carries no flag of its own.
+assert data["stash_stack"] == [], data["stash_stack"]
+PYEOF
+REIFY_WARM_LANE_AUDIT_STASH_REPO="$S_NOTGIT" run_helper --mount "$S_MOUNT" --format json
+assert "S7: json reports headroom.stash_unknown=1, stash_entries=0, stash_stack=[] for a non-git stash repo" \
+    bash -c 'printf "%s" "$1" | python3 "$2"' _ "$OUT" "$S_PY_JSON_UNKNOWN"
 # ...and an empty mount (no resident lane to resolve a default from) degrades
 # the same way rather than erroring.
 S_EMPTY="$(mktemp -d /tmp/test-warm-lane-audit-s-empty-XXXXXX)"
@@ -3077,6 +3106,43 @@ run_helper --mount "$S_EMPTY"
 assert "S7: an empty mount (nothing to resolve) still exits 0" test "$RC" -eq 0
 assert "S7: an empty mount reports stash_entries=0" \
     bash -c '[ "$1" = "0" ]' _ "$(_headroom_field "$OUT" stash_entries)"
+assert "S7: an empty mount reports stash_unknown=1" \
+    bash -c '[ "$1" = "1" ]' _ "$(_headroom_field "$OUT" stash_unknown)"
+assert "S7: an empty mount's stderr note names stash_unknown" \
+    bash -c 'printf "%s\n" "$1" | grep -q "stash_unknown"' _ "$ERR_OUT"
+
+# -- S10: a FAILED stash query is reported, not swallowed ---------------------
+# The third degrade path: the repo resolves as a git worktree but `git stash
+# list` itself fails. Reached with a real corrupt fixture — refs/stash pointing
+# at an absent object — rather than a git shim. The two preconditions pin the
+# git behaviour this relies on, so a future git or ref backend that stops
+# failing here reds the block instead of letting it pass vacuously.
+S_BROKEN_ROOT="$(mktemp -d /tmp/test-warm-lane-audit-s-broken-XXXXXX)"
+_TMPDIRS+=("$S_BROKEN_ROOT")
+S_BROKEN="$S_BROKEN_ROOT/repo"
+make_lane "$S_BROKEN" task/9181
+printf 'broken wip\n' > "$S_BROKEN/README.md"
+git -C "$S_BROKEN" stash push -q -m s10
+printf '1111111111111111111111111111111111111111\n' > "$S_BROKEN/.git/refs/stash"
+assert "S10 precondition: the corrupt fixture still resolves as a git worktree" \
+    git -C "$S_BROKEN" rev-parse --git-dir
+assert "S10 precondition: git stash list fails on the corrupt fixture" \
+    bash -c '! git -C "$1" stash list' _ "$S_BROKEN"
+S_BROKEN_REF_BEFORE="$(cat "$S_BROKEN/.git/refs/stash")"
+REIFY_WARM_LANE_AUDIT_STASH_REPO="$S_BROKEN" run_helper --mount "$S_MOUNT"
+assert "S10: a failed stash query still exits 0" test "$RC" -eq 0
+assert "S10: a failed stash query reports stash_entries=0" \
+    bash -c '[ "$1" = "0" ]' _ "$(_headroom_field "$OUT" stash_entries)"
+assert "S10: a failed stash query reports stash_unknown=1" \
+    bash -c '[ "$1" = "1" ]' _ "$(_headroom_field "$OUT" stash_unknown)"
+assert "S10: the STASH line reads total=0 unknown=1 for a failed query" \
+    bash -c 'printf "%s\n" "$1" | grep -qE "^STASH total=0 unknown=1$"' _ "$OUT"
+assert "S10: a failed stash query emits no per-entry detail lines" \
+    bash -c '[ "$(printf "%s\n" "$1" | grep -c "^STASH entry ")" = "0" ]' _ "$OUT"
+assert "S10: a stderr note names stash_unknown and the queried repo" \
+    bash -c 'printf "%s\n" "$1" | grep "stash_unknown" | grep -qF -- "$2"' _ "$ERR_OUT" "$S_BROKEN"
+assert "S10: the audit did not repair or rewrite refs/stash (A1 read-only)" \
+    bash -c '[ "$(cat "$1")" = "$2" ]' _ "$S_BROKEN/.git/refs/stash" "$S_BROKEN_REF_BEFORE"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Block T — the liveness probe's FAIL-CLOSED direction (task 5738)
@@ -3213,5 +3279,72 @@ assert "T9: no lock file was created for the lane that had none" \
     test ! -e "$T_MOUNT/_lane-nolock.lock"
 assert "T9: ...and it reads IDLE, an absent lock being a positive answer (T4/T5 pin the degraded runs)" \
     bash -c 'printf "%s\n" "$1" | grep -q "lane=_lane-nolock .*live=IDLE"' _ "$OUT"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Block U — RESIDUE_GLOB is matched as a pattern, never pathname-expanded
+# against the caller's CWD (task 9661)
+#
+# The audit runs from whatever CWD its caller had. From the main checkout,
+# data/queue/*.db* names real files (write_queue.db-shm, write_queue.db-wal),
+# so a split that also pathname-expands turns the glob into those literals and
+# a residue-only lane misreports as wip. U_CWD reproduces that shape.
+# ──────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block U: RESIDUE_GLOB is CWD-independent ---"
+
+U_MOUNT="$(mktemp -d /tmp/test-warm-lane-audit-u-XXXXXX)"
+_TMPDIRS+=("$U_MOUNT")
+U_MAP="$(mktemp /tmp/test-warm-lane-audit-u-map-XXXXXX)"
+_TMPDIRS+=("$U_MAP")
+printf '9661 pending\n9662 pending\n' > "$U_MAP"
+
+# _lane-residue: Block E(a)'s recipe — the only dirty tracked path is residue.
+make_lane "$U_MOUNT/_lane-residue" "task/9661"
+_add_ahead_commit "$U_MOUNT/_lane-residue"
+mkdir -p "$U_MOUNT/_lane-residue/data/queue"
+printf 'db-v1\n' > "$U_MOUNT/_lane-residue/data/queue/write_queue.db"
+git -C "$U_MOUNT/_lane-residue" add data/queue/write_queue.db
+git -C "$U_MOUNT/_lane-residue" commit -q -m "add residue db"
+printf 'db-v2\n' > "$U_MOUNT/_lane-residue/data/queue/write_queue.db"
+
+# _lane-wip: Block E(b)'s recipe — the over-match guard.
+make_lane "$U_MOUNT/_lane-wip" "task/9662"
+_add_ahead_commit "$U_MOUNT/_lane-wip"
+printf 'uncommitted wip change\n' >> "$U_MOUNT/_lane-wip/README.md"
+
+U_CWD="$(mktemp -d /tmp/test-warm-lane-audit-u-cwd-XXXXXX)"
+_TMPDIRS+=("$U_CWD")
+mkdir -p "$U_CWD/data/queue" "$U_CWD/data/other"
+touch "$U_CWD/data/queue/write_queue.db-shm" "$U_CWD/data/queue/write_queue.db-wal" \
+    "$U_CWD/data/other/x"
+
+assert "U0: fixture precondition — the default residue glob really expands in U_CWD" \
+    bash -c 'cd "$1" && set -- data/queue/*.db* && [ "$1" != "data/queue/*.db*" ]' _ "$U_CWD"
+
+# -- U(a): default residue glob, run from U_CWD --------------------------------
+pushd "$U_CWD" >/dev/null
+ORACLE_MAP="$U_MAP" run_helper --mount "$U_MOUNT" --status-cmd "$ORACLE_STUB_DIR/leak-oracle.sh"
+popd >/dev/null
+assert "U1: exit 0" test "$RC" -eq 0
+assert "U2: _lane-residue dirty=residue-only from a CWD where the glob expands" \
+    bash -c 'printf "%s\n" "$1" | grep -q "lane=_lane-residue .*dirty=residue-only"' _ "$OUT"
+assert "U3: _lane-residue classification RECLAIMABLE" \
+    bash -c 'printf "%s\n" "$1" | grep -q "lane=_lane-residue .*classification=RECLAIMABLE"' _ "$OUT"
+assert "U4: _lane-wip stays dirty=wip (the fix must not over-match)" \
+    bash -c 'printf "%s\n" "$1" | grep -q "lane=_lane-wip .*dirty=wip"' _ "$OUT"
+assert "U5: HEADROOM reclaimable=1" \
+    bash -c '[ "$1" = "1" ]' _ "$(_headroom_field "$OUT" reclaimable)"
+
+# -- U(b): a comma list whose every element expands in U_CWD -------------------
+# A split that stopped honouring `,` would leave one literal pattern that
+# matches nothing, so U6 also pins that the comma split survives the fix.
+pushd "$U_CWD" >/dev/null
+REIFY_WARM_LANE_AUDIT_RESIDUE_GLOB='data/other/*,data/queue/*.db*' ORACLE_MAP="$U_MAP" \
+    run_helper --mount "$U_MOUNT" --status-cmd "$ORACLE_STUB_DIR/leak-oracle.sh"
+popd >/dev/null
+assert "U6: _lane-residue still dirty=residue-only under a comma-separated list" \
+    bash -c 'printf "%s\n" "$1" | grep -q "lane=_lane-residue .*dirty=residue-only"' _ "$OUT"
+assert "U7: _lane-wip still dirty=wip under a comma-separated list" \
+    bash -c 'printf "%s\n" "$1" | grep -q "lane=_lane-wip .*dirty=wip"' _ "$OUT"
 
 test_summary

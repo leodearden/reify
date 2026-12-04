@@ -23,8 +23,14 @@
 //! eval-side consumer of those builtins (`kinematic_stdlib_smoke.rs`): that unit is
 //! within ~700 lines of the 20 kLOC C1 cap (tests/infra/test_harness_kloc_cap.sh), while
 //! this one has ample headroom.
+#[path = "harness_geometry/box_positional_axes_e2e.rs"]
+mod box_positional_axes_e2e;
 #[path = "harness_geometry/dimensionless_sub_pose_diagnostic_e2e.rs"]
 mod dimensionless_sub_pose_diagnostic_e2e;
+#[path = "harness_geometry/direction_pattern_primitive_forms_e2e.rs"]
+mod direction_pattern_primitive_forms_e2e;
+#[path = "harness_geometry/direction_typing_boundary_e2e.rs"]
+mod direction_typing_boundary_e2e;
 #[path = "harness_geometry/empty_boolean_result_diagnostic_e2e.rs"]
 mod empty_boolean_result_diagnostic_e2e;
 #[path = "harness_geometry/euler_convention_surface.rs"]
@@ -49,6 +55,8 @@ mod geometry_let_value_cell_gamma;
 mod geometry_query_kernel_dispatch;
 #[path = "harness_geometry/geometry_sub_ref_e2e.rs"]
 mod geometry_sub_ref_e2e;
+#[path = "harness_geometry/guarded_sub_override_build_e2e.rs"]
+mod guarded_sub_override_build_e2e;
 #[path = "harness_geometry/modify_sweep_length_units_e2e.rs"]
 mod modify_sweep_length_units_e2e;
 #[path = "harness_geometry/nested_selector_ctor_eval.rs"]
@@ -59,6 +67,8 @@ mod offset_surface_e2e;
 mod primitive_profile_length_units_e2e;
 #[path = "harness_geometry/rounded_corner_runtime_constraint.rs"]
 mod rounded_corner_runtime_constraint;
+#[path = "harness_geometry/sweep_direction_forms_e2e.rs"]
+mod sweep_direction_forms_e2e;
 #[path = "harness_geometry/symbolic_geometry_eval.rs"]
 mod symbolic_geometry_eval;
 #[path = "harness_geometry/symbolic_selector_composition_eval.rs"]

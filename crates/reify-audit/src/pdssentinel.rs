@@ -41,7 +41,8 @@
 //!
 //! Reference: `docs/prds/dimensionless-scalar-sentinel-stampout.md` §8/§10.
 
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::Kind;
+use crate::{AuditContext, Finding, Severity, TrackedFiles};
 
 // -----------------------------------------------------------------------
 // Path scope
@@ -175,38 +176,30 @@ pub(crate) fn scan_content(content: &str) -> Vec<(usize, String)> {
 
 /// Check the scoped compiler source files for ds-sentinel reintroduction sites.
 ///
-/// Enumerates `ctx.git.ls_files()`, keeps only paths matching the hardcoded
-/// scope, reads each file from disk, runs [`scan_content`], and maps each hit
-/// to a [`Finding`] at [`Severity::Medium`] (advisory — mirrors PTODO).
+/// Keeps only the `tracked` paths matching the hardcoded scope, reads each
+/// file from disk, runs [`scan_content`], and maps each hit to a [`Finding`]
+/// at [`Severity::Medium`] (advisory — mirrors PTODO).
 ///
 /// Findings are sorted by `(path, line)` for deterministic output.
 /// Unreadable files are skipped fail-safe (no finding, no panic).
-pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
+pub fn check(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut paths: Vec<String> = ctx
-        .git
-        .ls_files()
-        .into_iter()
-        .filter(|p| in_scope(p))
-        .collect();
+    let mut paths: Vec<&String> = tracked.paths().iter().filter(|p| in_scope(p)).collect();
     paths.sort();
 
-    for path in &paths {
+    for path in paths {
         let Some(content) = ctx.read_relative(path) else {
             continue;
         };
         for (line_no, line_text) in scan_content(&content) {
-            findings.push(Finding {
-                pattern: Pattern::PDsSentinel,
-                severity: Severity::Medium,
-                task_id: path.clone(),
-                summary: format!(
-                    "ds-sentinel: line {}: {}",
-                    line_no,
-                    line_text.trim()
-                ),
-                evidence: vec![EvidenceRef::File { path: path.clone() }],
-            });
+            findings.push(Finding::at_line(
+                Kind::PDsSentinel,
+                Severity::Medium,
+                path.clone(),
+                line_no,
+                None,
+                line_text.trim(),
+            ));
         }
     }
 

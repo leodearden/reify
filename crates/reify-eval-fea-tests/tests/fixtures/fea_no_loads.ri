@@ -6,6 +6,10 @@
 // Modelled after examples/fea_cantilever_smoke.ri (same geometry, same
 // material) but `loads: []` so the FEA receives zero applied force.
 
+import std.fea.multi_case
+import std.materials.fea
+import std.solver.elastic
+
 structure FeaNoLoads {
     param length : Length = 1000mm
     param width  : Length = 100mm
@@ -14,7 +18,7 @@ structure FeaNoLoads {
     let material = Steel_AISI_1045()
 
     // No loads applied.
-    let mount = FixedSupport(target: "root")
+    let mount = FixedSupport(target: face(body, "root"))
 
     let result = solve_elastic_static(
         material, length, width, height, [], [mount], ElasticOptions()

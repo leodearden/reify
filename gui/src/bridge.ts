@@ -37,8 +37,20 @@ import type {
   TensegritySurfaceData,
   DisplayDirective,
   AppearanceDirective,
+  RecentEntry,
+  LaunchMode,
+  ModeState,
+  RawSetModeError,
+  InitialFileLoadFailure,
 } from './types';
-import { convertRawMesh, convertRawConstraint, convertRawGuiState, convertRawPublishedState } from './types';
+import {
+  convertRawMesh,
+  convertRawConstraint,
+  convertRawGuiState,
+  convertRawPublishedState,
+  DebugListenerBindFailure,
+  SET_MODE_ERROR_KINDS,
+} from './types';
 import type {
   OutboundMessage,
   TextDelta,
@@ -174,6 +186,30 @@ export async function openFile(path: string): Promise<FileData> {
 export async function openFileEngine(path: string): Promise<PublishedState> {
   const raw = await invoke<RawPublishedState>('open_file_engine', { path });
   return convertRawPublishedState(raw);
+}
+
+/**
+ * Create a new design at `path` (`.ri` appended when missing) holding the
+ * starter template, and read it back as `openFile` does. Rejects for an
+ * existing file rather than overwriting it.
+ */
+export async function createNewFile(path: string): Promise<FileData> {
+  return invoke<FileData>('create_new_file', { path });
+}
+
+/** The persisted Recent list, newest first. */
+export async function listRecent(): Promise<RecentEntry[]> {
+  return invoke<RecentEntry[]>('list_recent');
+}
+
+/** Put `path` at the front of the Recent list; resolves the list as stored. */
+export async function recordRecent(path: string): Promise<RecentEntry[]> {
+  return invoke<RecentEntry[]>('record_recent', { path });
+}
+
+/** Why the argv launch file failed to load: recorded before getInitialState replies, handed out once. */
+export async function takeInitialFileLoadFailure(): Promise<InitialFileLoadFailure | null> {
+  return invoke<InitialFileLoadFailure | null>('take_initial_file_load_failure');
 }
 
 /** Export geometry to a file in the specified format. */
@@ -319,9 +355,10 @@ export function mapContextToWire(ctx: MessageContext): WireMessageContext {
   return wire as WireMessageContext;
 }
 
-/** Send a message to the Claude sidecar. Maps camelCase context to snake_case for Rust. */
-export async function claudeSendMessage(text: string, context?: MessageContext): Promise<void> {
+/** Send a message to the Claude sidecar under the store's turn id, forwarded unchanged. Maps camelCase context to snake_case for Rust. */
+export async function claudeSendMessage(id: string, text: string, context?: MessageContext): Promise<void> {
   return invoke('claude_send_message', {
+    id,
     text,
     context: context && Object.values(context).some(v => v !== undefined)
       ? mapContextToWire(context)
@@ -341,6 +378,9 @@ export async function claudeClearSession(): Promise<void> {
 
 /** Forward a permission decision to the Tauri backend.
  *
+ * The command takes one named argument, `decision` (`PermissionDecisionArgs`); Tauri keys
+ * arguments by parameter name, so the snake_case serde fields travel inside that envelope.
+ *
  * Translates camelCase arguments to snake_case for Rust serde deserialization,
  * following the same omit-undefined discipline as mapContextToWire so that
  * Rust's `skip_serializing_if = "Option::is_none"` round-trips correctly.
@@ -358,21 +398,42 @@ export async function claudePermissionDecision({
   updatedInput?: unknown;
   remember?: boolean;
 }): Promise<void> {
-  const payload: Record<string, unknown> = {
+  const decision: Record<string, unknown> = {
     request_id: requestId,
     behavior,
   };
-  if (message !== undefined) payload.message = message;
-  if (updatedInput !== undefined) payload.updated_input = updatedInput;
-  if (remember !== undefined) payload.remember = remember;
-  return invoke('claude_permission_decision', payload);
+  if (message !== undefined) decision.message = message;
+  if (updatedInput !== undefined) decision.updated_input = updatedInput;
+  if (remember !== undefined) decision.remember = remember;
+  return invoke('claude_permission_decision', { decision });
 }
 
 // ── Debug ───────────────────────────────────────────────────────────
 
-/** Check if REIFY_DEBUG=1 is set (debug server and bridge enabled). */
+/** Whether the reify-debug server is live in this process (REIFY_DEBUG=1 at launch or Debug mode). */
 export async function isDebugEnabled(): Promise<boolean> {
   return invoke<boolean>('is_debug_enabled');
+}
+
+function isRawSetModeError(err: unknown): err is RawSetModeError {
+  return (
+    isPlainObject(err) &&
+    err['kind'] === SET_MODE_ERROR_KINDS.debugListenerBind &&
+    typeof err['message'] === 'string'
+  );
+}
+
+/**
+ * Select a launch mode; `debug` makes the reify-debug server live (idempotent).
+ * Rejects with a DebugListenerBindFailure when the listener could not be bound;
+ * any other rejection is an IPC-level failure, passed through unchanged.
+ */
+export async function setMode(mode: LaunchMode): Promise<ModeState> {
+  try {
+    return await invoke<ModeState>('set_mode', { mode });
+  } catch (err) {
+    throw isRawSetModeError(err) ? new DebugListenerBindFailure(err.message) : err;
+  }
 }
 
 // ── Claude event subscription ───────────────────────────────────────

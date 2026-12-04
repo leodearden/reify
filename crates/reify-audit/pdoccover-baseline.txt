@@ -6,8 +6,8 @@
 #                        stdlib source declares (fabricated-name)
 #
 # GENERATED — do not hand-edit. Regenerate with:
-#   cargo run -p reify-audit --bin pdoccover-baseline-gen -- --project-root . \
-#     > crates/reify-audit/pdoccover-baseline.txt
+#   cargo run -p reify-audit --bin pdoccover-baseline-gen -- --project-root . --write
+# Never redirect its stdout into this file: the shell truncates it first.
 #
 # The default regeneration only DROPS stale rows. `--admit-new` is the only way
 # to add debt, and every row it adds must be justified in review; the real fix
@@ -39,7 +39,6 @@ affine_translate
 axis_through
 axis_x
 axis_y
-axis_z
 bbox
 bbox_center
 bbox_size
@@ -47,7 +46,6 @@ body_mass_props
 envelope_displacement_magnitude
 envelope_max_principal
 envelope_von_mises
-frame_at
 is_bounded
 is_closed
 is_connected

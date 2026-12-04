@@ -52,6 +52,7 @@ pub const GEOMETRY_FUNCTION_NAMES: &[&str] = &[
     "sweep_guided",
     "extrude_symmetric",
     "extrude_infinite",
+    "extrude_infinite_symmetric",
     "translate",
     "rotate",
     "scale",
@@ -181,8 +182,8 @@ pub(crate) fn kinematic_query_result_type(name: &str) -> Option<reify_core::Type
 /// fn faces(solid: Solid) -> List<Geometry>
 /// fn edges_by_length(solid: Solid, range: Range<Length>) -> List<Geometry>
 /// fn faces_by_area(solid: Solid, range: Range<Area>) -> List<Geometry>
-/// fn faces_by_normal(solid: Solid, dir: Vec3, tol: Angle) -> List<Geometry>
-/// fn edges_parallel_to(solid: Solid, dir: Vec3, tol: Angle) -> List<Geometry>
+/// fn faces_by_normal(solid: Solid, dir: Direction, tol: Angle) -> List<Geometry>
+/// fn edges_parallel_to(solid: Solid, axis: Direction, tol: Angle) -> List<Geometry>
 /// fn edges_at_height(solid: Solid, h: Length, tol: Length) -> List<Geometry>
 /// fn adjacent_faces(solid: Solid, face: Geometry) -> List<Geometry>
 /// fn shared_edges(face1: Geometry, face2: Geometry) -> List<Geometry>
@@ -641,7 +642,7 @@ pub(crate) fn affine_map_constructor_result_type(name: &str) -> Option<reify_cor
 /// understands — suppressing the very `UnresolvedFunction` warning this module
 /// exists to emit.
 ///
-/// **`offset` is arity-gated**, not arity-blind like its thirteen siblings:
+/// **`offset` is arity-gated**, not arity-blind like its fourteen siblings:
 /// only the arity-2 `offset(Plane, Length) -> Plane` form is a construction
 /// datum (the arity-3 form is a γ relation in
 /// [`crate::relation_signatures::RELATION_FN_NAMES`]). It is a member of this
@@ -671,6 +672,8 @@ pub(crate) const DATUM_CONSTRUCTOR_NAMES: &[&str] = &[
     "bbox",
     "bbox_size",
     "bbox_center",
+    // Direction constructor (direction-typing β, docs/prds/v0_6/direction-typing.md C4).
+    "dir",
     // Arity-gated: construction datum at arity 2 only (see above).
     "offset",
 ];
@@ -681,7 +684,8 @@ pub(crate) const DATUM_CONSTRUCTOR_NAMES: &[&str] = &[
 /// ([`AFFINE_MAP_CONSTRUCTOR_NAMES`], [`TOLERANCING_MARKER_NAMES`]).
 ///
 /// These are pure kernel-free value-algebra constructors evaluated in
-/// `reify_stdlib::geometry::eval_geometry`:
+/// reify-stdlib's `eval_builtin` chain (`geometry::eval_geometry`;
+/// `direction::eval_direction` for `dir`):
 ///
 /// ```text
 /// fn midplane(a: Plane, b: Plane)                  -> Plane
@@ -694,6 +698,8 @@ pub(crate) const DATUM_CONSTRUCTOR_NAMES: &[&str] = &[
 /// fn bbox(min: Point3<Length>, max: Point3<Length>)-> BoundingBox
 /// fn bbox_size(bb: BoundingBox)                    -> Vector3<Length>
 /// fn bbox_center(bb: BoundingBox)                  -> Point3<Length>
+/// fn dir(x, y, z)                                  -> Direction  (x, y, z: Int | Real | dimensionless Scalar)
+/// fn dir(v: Vector3<Dimensionless>)                -> Direction
 /// ```
 ///
 /// Each name resolves to its datum codomain:
@@ -706,6 +712,7 @@ pub(crate) const DATUM_CONSTRUCTOR_NAMES: &[&str] = &[
 /// - `bbox`                                → `Type::BoundingBox`
 /// - `bbox_size`                           → `Vector3<Length>`
 /// - `bbox_center`                         → `Point3<Length>`
+/// - `dir`                                 → `Type::Direction`
 ///
 /// **BoundingBox is Length-valued (task 6081).** The three `bbox*` names are
 /// the BoundingBox constructor and its two accessors. Their quantity slot is
@@ -762,14 +769,15 @@ pub(crate) const DATUM_CONSTRUCTOR_NAMES: &[&str] = &[
 /// ladder places the relation arm BEFORE this one, so arity-3 `offset` claims
 /// `Relation` first and arity-2 `offset` falls through to here. This arg-aware
 /// shape (mirroring [`affine_map_algebra_result_type`]) exists solely for
-/// `offset`'s arity gate; the other four names are arity-blind.
+/// `offset`'s arity gate; every other name is arity-blind.
 ///
 /// **Arity validation deferred to eval (by design).** Apart from `offset`'s
 /// gate, these constructors do NOT check argument count here: a wrong-arity
 /// `axis_through(p)` or `frame_at(o)` still types as its codomain (`Axis` /
-/// `Frame(3)`), and the arity error surfaces at eval in
-/// `reify_stdlib::geometry::eval_geometry` (which returns `Value::Undef` on bad
-/// args). This mirrors the sibling affine-map constructor family, which is
+/// `Frame(3)`), and the arity error surfaces at eval, where the name's eval
+/// home (`reify_stdlib::geometry::eval_geometry`, or
+/// `reify_stdlib::direction::eval_direction` for `dir`) returns `Value::Undef`
+/// on bad args. This mirrors the sibling affine-map constructor family, which is
 /// likewise arity-blind at the type level. Pinned by
 /// `datum_constructor_tests::wrong_arity_constructor_still_types_as_codomain`.
 /// The six axis-aligned neighbours inherit that contract unchanged: a
@@ -793,6 +801,9 @@ pub(crate) fn datum_constructor_result_type(
         "midplane" | "plane_through" => Some(reify_core::Type::Plane),
         "axis_through" => Some(reify_core::Type::Axis),
         "frame_at" => Some(reify_core::Type::Frame(3)),
+        // Arity-blind: arity and component kinds are judged at eval by
+        // `reify_stdlib::direction`'s classifier.
+        "dir" => Some(reify_core::Type::Direction),
         // Axis-aligned construction datums (task 5344 neighbour audit). Same
         // datum vocabulary, same codomains — `make_plane`/`make_axis` in
         // `reify_stdlib::geometry` are the eval side. Arity-blind by design like
@@ -986,7 +997,7 @@ pub(crate) fn affine_map_algebra_result_type(
 /// fn contains(a: Geometry, b: Geometry) -> Bool
 /// fn intersects(a: Geometry, b: Geometry) -> Bool
 /// fn geo_equiv(a: Geometry, b: Geometry) -> Bool
-/// fn angle(a: Vec3, b: Vec3)            -> Scalar<Angle>
+/// fn angle(a: Direction, b: Direction)  -> Scalar<Angle>
 /// fn curvature(c: Curve, t: Real)       -> Scalar<Curvature>
 /// ```
 ///
@@ -1045,7 +1056,7 @@ pub const GEOMETRY_QUERY_NAMES: &[&str] = &[
     "angle",
     "curvature",
     // KGQ-ζ (task 3615, Phase 6): at-point surface normal.
-    // normal(surface: Surface, point: Point3<Length>) -> Vector3<Dimensionless>
+    // normal(surface: Surface, point: Point3<Length>) -> Direction
     // GHR-α (task 3603) registered the original 12 Phase-1 names above and
     // omitted `normal` (it fell through the gap between the two PRDs). KGQ-ζ
     // absorbs the registration since 3603 is already done.
@@ -1520,11 +1531,7 @@ pub(crate) fn field_op_result_type(
 ///   [`geometry_query_arg_aware_result_type`] — task 4315)
 ///
 /// KGQ-ζ Phase 6 addition (task 3615):
-/// - `normal(surface, point)` → `Vector3<Dimensionless>` (`Type::vec3(Type::dimensionless_scalar())`)
-///   The quantity is `Type::dimensionless_scalar()` (dimensionless), NOT a `Scalar` dimension,
-///   matching the `Value::Vector(vec![Value::Real(_); 3])` shape that
-///   `dispatch_normal_vector3` constructs and that `Value.infer_type()` maps
-///   back to `Type::Vector { n: 3, quantity: Box::new(Type::dimensionless_scalar()) }`.
+/// - `normal(surface, point)` → `Direction`, a unit direction (direction-typing C4).
 ///
 /// Returns `None` for any other name (caller falls through to its default
 /// type-inference path). Mirrors the contract of the sibling
@@ -1556,11 +1563,8 @@ pub fn geometry_query_result_type(name: &str) -> Option<reify_core::Type> {
         "curvature" => Type::Scalar {
             dimension: DimensionVector::CURVATURE,
         },
-        // KGQ-ζ (task 3615, Phase 6): at-point surface normal.
-        // Returns a dimensionless unit vector — Value::Vector([Real,Real,Real]).
-        // Type::dimensionless_scalar() (not a Scalar dimension) is the quantity so that the
-        // dispatched Value::Vector(vec![Value::Real(_);3]).infer_type() == this.
-        "normal" => Type::vec3(Type::dimensionless_scalar()),
+        // KGQ-ζ (task 3615, Phase 6): at-point surface normal, a unit Direction.
+        "normal" => Type::Direction,
         // ζ / C4 (task 4479): max deviation between actual and nominal.
         // max_deviation(actual: Geometry, nominal: Geometry) -> Scalar<Length>
         // Mirrors the `distance` arm: 2-arg geometry query, Length result.
@@ -1767,13 +1771,14 @@ impl UnitRegistry {
         }
     }
 
-    /// Seed a prelude unit entry into the registry (overwrite semantics).
+    /// Seed a prelude unit entry into the registry.
     ///
     /// Used to pre-populate the registry with units from prelude modules
     /// before processing module-local declarations. Duplicate prelude entries
-    /// resolve by load order (last wins).
+    /// resolve first-wins, the `crate::name_env` rule: a later entry of an
+    /// already-seeded name is ignored.
     pub fn seed_prelude_unit(&mut self, entry: UnitEntry) {
-        self.entries.insert(entry.name.clone(), entry);
+        self.entries.entry(entry.name.clone()).or_insert(entry);
     }
 
     /// Look up a unit by name.
@@ -1790,41 +1795,59 @@ impl Default for UnitRegistry {
 
 // --- UnitExpr resolver (task 3803 / PRD §4.2) ---
 
-/// Error returned by [`resolve_unit_expr`] when a `UnitExpr` cannot be folded.
+/// Why a quantity literal's unit failed to resolve.
+///
+/// [`resolve_unit_expr`] returns it when a `UnitExpr` cannot be folded, and
+/// `expr.rs` builds an [`UnitResolveError::UnknownUnit`] directly for a bare
+/// literal such as `5xyz`; both render through the compiler's
+/// `unit_resolve_error_to_diagnostic`.
 ///
 /// All variants carry the *use-site* `span` that was threaded into the call —
 /// the `UnitExpr` AST nodes carry no spans of their own, and the §3.1
 /// contiguity invariant means the entire unit-expression is one source region.
 #[derive(Debug, PartialEq)]
 pub enum UnitResolveError {
-    /// No entry for this unit name in the registry.
+    /// The unit name is in neither the module's unit registry nor the builtin
+    /// unit table.
     UnknownUnit { name: String, span: SourceSpan },
     /// The unit has an additive offset (`UnitEntry.offset.is_some()`) and
     /// therefore cannot be used inside a compound expression.  Route bare
     /// affine literals (e.g. `20degC`) through the existing
     /// `lookup_unit_in_registry` / `unit_to_scalar` standalone path.
     AffineUnitInCompound { name: String, span: SourceSpan },
-    /// The exponent in a `Pow` node is outside the `i8` range accepted by
-    /// [`DimensionVector::pow`].  Realistic unit exponents are ≤ ±10; values
-    /// beyond `i8::MIN..=i8::MAX` (±127) are rejected rather than silently
-    /// wrapping or panicking.
-    ExponentOutOfRange { exponent: i32, span: SourceSpan },
+    /// The exponent in a `Pow` node fails [`reify_core::unit_exponent_in_range`]
+    /// (numerator and denominator each within `i8`), the one bound a unit
+    /// expression's exponent may carry, shared with the `.ri` emitter.
+    ExponentOutOfRange {
+        exponent: reify_core::Rational,
+        span: SourceSpan,
+    },
+    /// Folding the expression overflows a slot of the resulting
+    /// [`DimensionVector`] even though each written exponent is in range
+    /// (`m^127^127^127`, or `m^1/127*m^1/126*m^1/125` whose Length exponent
+    /// needs a denominator of 2000250).
+    DimensionOverflow { span: SourceSpan },
 }
 
 /// Convert a [`UnitResolveError`] into a user-facing [`Diagnostic`].
 ///
 /// Centralises diagnostic messaging for compound unit resolution failures so
 /// that both call sites (`expr.rs` and `type_resolution.rs`) emit consistent
-/// error messages, and a future fourth `UnitResolveError` variant is handled in
-/// exactly one place.
+/// error messages, and each `UnitResolveError` variant is handled in exactly
+/// one place. `expr.rs` also renders a bare quantity literal's unknown unit
+/// through here, so `5xyz` and `5xyz/m` report it identically.
 ///
 /// The span embedded in each error variant is used as the diagnostic label
 /// location — it equals the `expr.span` threaded into `resolve_unit_expr` at
 /// the call site, which covers the entire quantity literal source region.
+///
+/// Each arm carries its own [`DiagnosticCode`], so consumers filter unit
+/// resolution failures by code rather than by message text.
 pub(crate) fn unit_resolve_error_to_diagnostic(err: &UnitResolveError) -> Diagnostic {
     match err {
         UnitResolveError::UnknownUnit { name, span } => {
             Diagnostic::error(format!("unknown unit: {}", name))
+                .with_code(DiagnosticCode::UnknownUnit)
                 .with_label(DiagnosticLabel::new(*span, "unrecognized unit"))
         }
 
@@ -1832,13 +1855,53 @@ pub(crate) fn unit_resolve_error_to_diagnostic(err: &UnitResolveError) -> Diagno
             "affine (offset) unit '{}' cannot be used in a compound unit expression",
             name
         ))
+        .with_code(DiagnosticCode::AffineUnitInCompound)
         .with_label(DiagnosticLabel::new(*span, "affine unit in compound")),
 
         UnitResolveError::ExponentOutOfRange { exponent, span } => {
             Diagnostic::error(format!("unit exponent {} out of range", exponent))
+                .with_code(DiagnosticCode::UnitExponentOutOfRange)
                 .with_label(DiagnosticLabel::new(*span, "exponent out of range"))
         }
+
+        UnitResolveError::DimensionOverflow { span } => Diagnostic::error(
+            "the unit expression's combined dimension has an exponent out of range",
+        )
+        .with_code(DiagnosticCode::UnitDimensionOverflow)
+        .with_label(DiagnosticLabel::new(
+            *span,
+            "dimension exponent out of range",
+        )),
     }
+}
+
+/// One unit atom's SI conversion: `si_value = value * factor + offset.unwrap_or(0.0)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct UnitAtom {
+    pub(crate) factor: f64,
+    pub(crate) dimension: DimensionVector,
+    pub(crate) offset: Option<f64>,
+}
+
+/// Resolve one unit name the way a bare quantity literal does: the module's
+/// unit registry first, then the builtin unit table, which every module sees
+/// with no import (NS-V1). A compound unit's factors resolve by this same rule,
+/// so `7850kg/m^3` needs no unit module just as `2kg` needs none.
+pub(crate) fn lookup_unit_atom(registry: &UnitRegistry, name: &str) -> Option<UnitAtom> {
+    registry
+        .lookup(name)
+        .map(|entry| UnitAtom {
+            factor: entry.factor,
+            dimension: entry.dimension,
+            offset: entry.offset,
+        })
+        .or_else(|| {
+            reify_core::units::unit_symbol_to_si(name).map(|(factor, dimension)| UnitAtom {
+                factor,
+                dimension,
+                offset: None,
+            })
+        })
 }
 
 /// Fold a `UnitExpr` AST node against `registry`, returning the combined
@@ -1846,16 +1909,20 @@ pub(crate) fn unit_resolve_error_to_diagnostic(err: &UnitResolveError) -> Diagno
 ///
 /// # Parameters
 /// - `expr`     — the unit expression to evaluate (no spans stored in AST nodes)
-/// - `registry` — the registry to look up atom names in
+/// - `registry` — the registry to look up atom names in, before the builtin
+///   unit table (see [`lookup_unit_atom`])
 /// - `span`     — the use-site source span (stamped into any error)
 ///
 /// # Returns
 /// `Ok((factor, dimension))` where `si_value = numeric_value * factor`.
 ///
 /// # Errors
-/// - [`UnitResolveError::UnknownUnit`]          — atom name not in registry
+/// - [`UnitResolveError::UnknownUnit`]          — atom name neither in the
+///   registry nor a builtin unit
 /// - [`UnitResolveError::AffineUnitInCompound`] — affine unit in compound context
-/// - [`UnitResolveError::ExponentOutOfRange`]   — `Pow` exponent outside `i8` range
+/// - [`UnitResolveError::ExponentOutOfRange`]   — `Pow` exponent outside
+///   [`reify_core::unit_exponent_in_range`]
+/// - [`UnitResolveError::DimensionOverflow`]    — the folded dimension overflows
 ///
 /// # Standalone affine path
 /// Bare affine literals like `20degC` must be routed through
@@ -1867,41 +1934,56 @@ pub fn resolve_unit_expr(
     span: SourceSpan,
 ) -> Result<(f64, DimensionVector), UnitResolveError> {
     match expr {
-        reify_ast::UnitExpr::Unit(name) => match registry.lookup(name) {
+        reify_ast::UnitExpr::Unit(name) => match lookup_unit_atom(registry, name) {
             None => Err(UnitResolveError::UnknownUnit {
                 name: name.clone(),
                 span,
             }),
-            Some(entry) => {
-                if entry.offset.is_some() {
-                    return Err(UnitResolveError::AffineUnitInCompound {
-                        name: name.clone(),
-                        span,
-                    });
-                }
-                Ok((entry.factor, entry.dimension))
-            }
+            Some(UnitAtom {
+                offset: Some(_), ..
+            }) => Err(UnitResolveError::AffineUnitInCompound {
+                name: name.clone(),
+                span,
+            }),
+            Some(UnitAtom {
+                factor, dimension, ..
+            }) => Ok((factor, dimension)),
         },
         reify_ast::UnitExpr::Mul(a, b) => {
             let (fa, da) = resolve_unit_expr(a, registry, span)?;
             let (fb, db) = resolve_unit_expr(b, registry, span)?;
-            Ok((fa * fb, da.mul(&db)))
+            let dimension = da
+                .checked_mul(&db)
+                .ok_or(UnitResolveError::DimensionOverflow { span })?;
+            Ok((fa * fb, dimension))
         }
         reify_ast::UnitExpr::Div(a, b) => {
             let (fa, da) = resolve_unit_expr(a, registry, span)?;
             let (fb, db) = resolve_unit_expr(b, registry, span)?;
-            Ok((fa / fb, da.div(&db)))
+            let dimension = da
+                .checked_div(&db)
+                .ok_or(UnitResolveError::DimensionOverflow { span })?;
+            Ok((fa / fb, dimension))
         }
-        reify_ast::UnitExpr::Pow(a, n) => {
+        reify_ast::UnitExpr::Pow(a, exponent) => {
             let (fa, da) = resolve_unit_expr(a, registry, span)?;
-            // `f64::powi` takes i32 natively — no narrowing needed for the factor.
-            // `DimensionVector::pow` takes i8, so the exponent must be narrowed.
-            // Guard the conversion so an out-of-range exponent surfaces as a
-            // resolve error rather than a panic or silent wrap.  Realistic unit
-            // exponents are ≤ ±10 (per the UnitExpr::Pow doc-comment).
-            let n_i8 = i8::try_from(*n)
-                .map_err(|_| UnitResolveError::ExponentOutOfRange { exponent: *n, span })?;
-            Ok((fa.powi(*n), da.pow(n_i8)))
+            if !reify_core::unit_exponent_in_range(*exponent) {
+                return Err(UnitResolveError::ExponentOutOfRange {
+                    exponent: *exponent,
+                    span,
+                });
+            }
+            // `powi` keeps the integer path bit-identical to before #9236; a
+            // factor-1.0 atom folds to exactly 1.0 either way (`1.0.powf(y)`).
+            let factor = if exponent.den() == 1 {
+                fa.powi(i32::from(exponent.num()))
+            } else {
+                fa.powf(f64::from(exponent.num()) / f64::from(exponent.den()))
+            };
+            let dimension = da
+                .checked_pow_rational(*exponent)
+                .ok_or(UnitResolveError::DimensionOverflow { span })?;
+            Ok((factor, dimension))
         }
     }
 }
@@ -2244,10 +2326,17 @@ mod tests {
         assert_eq!(topology_selector_result_type("is_watertight"), None);
         assert_eq!(topology_selector_result_type("interferes"), None);
         assert_eq!(topology_selector_result_type(""), None);
-        // Defensive: names that will be added by task 2699 but are not in scope
-        // for any other recognised family.
-        assert_eq!(topology_selector_result_type("single"), None);
-        assert_eq!(topology_selector_result_type("flat_map"), None);
+    }
+
+    #[test]
+    fn topology_selector_result_type_returns_none_for_list_helper_names() {
+        for &name in crate::list_helpers::LIST_HELPER_NAMES {
+            assert_eq!(
+                topology_selector_result_type(name),
+                None,
+                "list helper {name:?} must not be typed as a topology selector"
+            );
+        }
     }
 
     // --- Task 2699 topology-selector registry — table-driven coverage ---
@@ -2559,21 +2648,14 @@ mod tests {
         );
     }
 
-    /// `geometry_query_result_type("normal")` must return
-    /// `Some(Type::vec3(Type::dimensionless_scalar()))` — a dimensionless 3D vector, i.e.
-    /// `Type::Vector { n: 3, quantity: Box::new(Type::dimensionless_scalar()) }`.
-    ///
-    /// This is the exact type that `Value::Vector(vec![Value::Real(_); 3]).infer_type()`
-    /// produces (verified: value.rs `try_infer_type` for Vector sets quantity =
-    /// first component's `try_infer_type()`, and `Value::Real → Type::dimensionless_scalar()`).
+    /// `geometry_query_result_type("normal")` is `Some(Type::Direction)`: the
+    /// at-point surface normal is a unit Direction (direction-typing θ-b, C4).
     #[test]
-    fn geometry_query_result_type_for_normal_is_vec3_real() {
+    fn geometry_query_result_type_for_normal_is_direction() {
         use reify_core::Type;
         assert_eq!(
             geometry_query_result_type("normal"),
-            Some(Type::vec3(Type::dimensionless_scalar())),
-            "geometry_query_result_type(\"normal\") must be Some(Type::vec3(Type::dimensionless_scalar())) \
-             after KGQ-ζ step-4 registration"
+            Some(Type::Direction)
         );
     }
 
@@ -2751,8 +2833,10 @@ mod tests {
         let reg = make_resolver_registry();
         let use_span = SourceSpan::new(60, 64);
         // mm^2 = Pow(Unit("mm"), 2)
-        let expr =
-            reify_ast::UnitExpr::Pow(Box::new(reify_ast::UnitExpr::Unit("mm".to_string())), 2);
+        let expr = reify_ast::UnitExpr::Pow(
+            Box::new(reify_ast::UnitExpr::Unit("mm".to_string())),
+            reify_core::Rational::new(2, 1),
+        );
         let (factor, dim) =
             resolve_unit_expr(&expr, &reg, use_span).expect("mm^2 must resolve successfully");
         // 0.001.powi(2) = 1e-6
@@ -2769,8 +2853,10 @@ mod tests {
         let reg = make_resolver_registry();
         let use_span = SourceSpan::new(70, 74);
         // s^-2 = Pow(Unit("s"), -2)
-        let expr =
-            reify_ast::UnitExpr::Pow(Box::new(reify_ast::UnitExpr::Unit("s".to_string())), -2);
+        let expr = reify_ast::UnitExpr::Pow(
+            Box::new(reify_ast::UnitExpr::Unit("s".to_string())),
+            reify_core::Rational::new(-2, 1),
+        );
         let (factor, dim) =
             resolve_unit_expr(&expr, &reg, use_span).expect("s^-2 must resolve successfully");
         assert!(
@@ -2787,8 +2873,10 @@ mod tests {
         let reg = make_resolver_registry();
         let use_span = SourceSpan::new(80, 83);
         // m^0 = Pow(Unit("m"), 0)
-        let expr =
-            reify_ast::UnitExpr::Pow(Box::new(reify_ast::UnitExpr::Unit("m".to_string())), 0);
+        let expr = reify_ast::UnitExpr::Pow(
+            Box::new(reify_ast::UnitExpr::Unit("m".to_string())),
+            reify_core::Rational::ZERO,
+        );
         let (factor, dim) =
             resolve_unit_expr(&expr, &reg, use_span).expect("m^0 must resolve successfully");
         assert!(
@@ -2812,7 +2900,7 @@ mod tests {
             Box::new(reify_ast::UnitExpr::Unit("kg".to_string())),
             Box::new(reify_ast::UnitExpr::Pow(
                 Box::new(reify_ast::UnitExpr::Unit("m".to_string())),
-                3,
+                reify_core::Rational::new(3, 1),
             )),
         );
         let (factor, dim) =
@@ -2826,6 +2914,134 @@ mod tests {
             dim,
             DimensionVector::MASS_DENSITY,
             "kg/m^3: dimension must be MASS_DENSITY"
+        );
+    }
+
+    // --- Task #9236: rational exponents fold through the Pow arm ---
+
+    /// `Pow(Unit(name), num/den)`.
+    fn rational_pow(name: &str, num: i16, den: i16) -> reify_ast::UnitExpr {
+        reify_ast::UnitExpr::Pow(
+            Box::new(reify_ast::UnitExpr::Unit(name.to_string())),
+            reify_core::Rational::new(num, den),
+        )
+    }
+
+    #[test]
+    fn resolve_unit_expr_pow_half_of_m_is_root_length_at_factor_exactly_one() {
+        use reify_core::{DimensionVector, SourceSpan};
+        let reg = make_resolver_registry();
+        let (factor, dim) =
+            resolve_unit_expr(&rational_pow("m", 1, 2), &reg, SourceSpan::new(0, 6))
+                .expect("m^1/2 must resolve");
+        assert_eq!(
+            factor.to_bits(),
+            1.0f64.to_bits(),
+            "m^1/2: a factor-1.0 atom must fold to exactly 1.0, got {factor}"
+        );
+        assert_eq!(dim, DimensionVector::LENGTH.root(2));
+    }
+
+    #[test]
+    fn resolve_unit_expr_pow_half_of_mm_takes_the_real_square_root_of_the_factor() {
+        use reify_core::SourceSpan;
+        let reg = make_resolver_registry();
+        let (factor, _) = resolve_unit_expr(&rational_pow("mm", 1, 2), &reg, SourceSpan::new(0, 7))
+            .expect("mm^1/2 must resolve");
+        // A value check, not a bit-for-bit one: a libm `pow` and a correctly rounded
+        // `sqrt` may differ by an ULP (~2e-16 relative here), so allow 1e-15.
+        let expected = 0.001f64.sqrt();
+        let rel_err = ((factor - expected) / expected).abs();
+        assert!(
+            rel_err < 1e-15,
+            "mm^1/2: factor must be sqrt(1e-3) = {expected} within 1e-15 relative, \
+             got {factor} (rel err {rel_err:e})"
+        );
+    }
+
+    #[test]
+    fn resolve_unit_expr_mpa_times_root_m_is_fracture_toughness() {
+        use reify_core::{ContentHash, DimensionVector, SourceSpan};
+        let mut reg = make_resolver_registry();
+        reg.register(UnitEntry {
+            name: "MPa".to_string(),
+            dimension: DimensionVector::PRESSURE,
+            factor: 1e6,
+            offset: None,
+            is_pub: true,
+            span: SourceSpan::empty(0),
+            content_hash: ContentHash::of_str("MPa"),
+            source_module: None,
+        })
+        .unwrap();
+        let expr = reify_ast::UnitExpr::Mul(
+            Box::new(reify_ast::UnitExpr::Unit("MPa".to_string())),
+            Box::new(rational_pow("m", 1, 2)),
+        );
+        let (factor, dim) =
+            resolve_unit_expr(&expr, &reg, SourceSpan::new(0, 9)).expect("MPa*m^1/2 must resolve");
+        assert_eq!(factor, 1e6, "MPa*m^1/2: factor must be 1e6");
+        assert_eq!(dim, DimensionVector::FRACTURE_TOUGHNESS);
+    }
+
+    /// Each written exponent is in range, but the folded Length exponent is
+    /// 127^3: an error, never a debug panic or a release wrap.
+    #[test]
+    fn resolve_unit_expr_nested_pow_that_overflows_the_dimension_is_an_error() {
+        use reify_core::{Rational, SourceSpan};
+        let reg = make_resolver_registry();
+        let pow = |base: reify_ast::UnitExpr, num: i16, den: i16| {
+            reify_ast::UnitExpr::Pow(Box::new(base), Rational::new(num, den))
+        };
+        for (num, den) in [(127, 1), (1, 127)] {
+            let expr = pow(pow(rational_pow("m", num, den), num, den), num, den);
+            let err = resolve_unit_expr(&expr, &reg, SourceSpan::new(0, 12))
+                .expect_err("a dimension exponent beyond i16 must be refused");
+            assert!(
+                matches!(err, UnitResolveError::DimensionOverflow { .. }),
+                "m^{num}/{den} cubed: expected DimensionOverflow, got {err:?}"
+            );
+        }
+    }
+
+    /// `m^1/127*m^1/126*m^1/125` (and the `/` spelling) sums to a Length
+    /// exponent whose denominator is 2000250: an error, never a panic or wrap.
+    #[test]
+    fn resolve_unit_expr_product_that_overflows_the_dimension_is_an_error() {
+        use reify_core::SourceSpan;
+        let reg = make_resolver_registry();
+        type Combine =
+            fn(Box<reify_ast::UnitExpr>, Box<reify_ast::UnitExpr>) -> reify_ast::UnitExpr;
+        for combine in [
+            reify_ast::UnitExpr::Mul as Combine,
+            reify_ast::UnitExpr::Div,
+        ] {
+            let expr = combine(
+                Box::new(combine(
+                    Box::new(rational_pow("m", 1, 127)),
+                    Box::new(rational_pow("m", 1, 126)),
+                )),
+                Box::new(rational_pow("m", 1, 125)),
+            );
+            let err = resolve_unit_expr(&expr, &reg, SourceSpan::new(0, 20))
+                .expect_err("a dimension exponent beyond i16 must be refused");
+            assert!(
+                matches!(err, UnitResolveError::DimensionOverflow { .. }),
+                "expected DimensionOverflow, got {err:?}"
+            );
+        }
+    }
+
+    /// The denominator is bounded too: `reify_core::unit_exponent_in_range`.
+    #[test]
+    fn resolve_unit_expr_pow_denominator_outside_i8_is_out_of_range() {
+        use reify_core::SourceSpan;
+        let reg = make_resolver_registry();
+        let err = resolve_unit_expr(&rational_pow("m", 1, 200), &reg, SourceSpan::new(0, 8))
+            .expect_err("m^1/200 must be rejected");
+        assert!(
+            matches!(err, UnitResolveError::ExponentOutOfRange { .. }),
+            "expected ExponentOutOfRange, got {err:?}"
         );
     }
 
@@ -4345,10 +4561,8 @@ mod tests {
     // than `Point3<Length>`, because the fallback CHAINS: `point3` is itself
     // unclaimed and adopts `0mm`'s type first.)
     //
-    // The LSP completion table (`crates/reify-lsp/src/completion.rs`) declares
-    // `plane_xy() -> Frame` and `axis_x() -> Vector` — wrong in BOTH arity and
-    // return type. The evaluator's `make_plane`/`make_axis`, not that table, is
-    // the source of truth for this audit.
+    // The evaluator's `make_plane`/`make_axis` is the source of truth for this
+    // audit.
 
     /// Build a typed placeholder argument for the arg-aware datum resolver.
     /// Only `result_type` is read, so a `Value::Undef` literal suffices —
@@ -4581,5 +4795,26 @@ mod tests {
             datum_constructor_result_type("frame_at", &[]),
             Some(reify_core::Type::Frame(3)),
         );
+    }
+
+    /// `dir` is a datum-family name typed `Direction` at every arity: arity
+    /// and argument kinds are judged at eval by reify-stdlib's classifier.
+    #[test]
+    fn dir_is_claimed_by_the_datum_resolver_as_direction() {
+        assert!(DATUM_CONSTRUCTOR_NAMES.contains(&"dir"));
+        for arity in [0, 1, 3] {
+            let probe_args = vec![
+                reify_ir::CompiledExpr::literal(
+                    reify_ir::Value::Undef,
+                    reify_core::Type::dimensionless_scalar(),
+                );
+                arity
+            ];
+            assert_eq!(
+                datum_constructor_result_type("dir", &probe_args),
+                Some(reify_core::Type::Direction),
+                "dir at arity {arity} must type as Direction"
+            );
+        }
     }
 }

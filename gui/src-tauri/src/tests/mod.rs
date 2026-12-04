@@ -1,38 +1,57 @@
+mod appimage_launch_dir_tests;
+mod bundled_cli_tests;
 mod claude_bridge_tests;
+mod command_line_tests;
 mod commands_tests;
 mod constraint_recheck_tests;
+mod curated_selector_load_paths_tests;
 mod debug_boundary_tests;
-mod debug_listener_tests;
+mod debug_server_admission_tests;
+mod debug_server_slot_fixtures;
+mod debug_server_slot_tests;
 mod debug_write_confinement_tests;
 mod debug_write_tool_routing_fixtures;
 mod debug_write_tool_routing_tests;
 mod dev_url_tests;
 mod diff_tests;
 mod engine_activity_tests;
+mod engine_compile_tests;
 mod engine_lock_tests;
+mod engine_reload_tests;
 mod engine_state_view_tests;
 mod engine_tests;
 mod eval_queue_tests;
 mod event_bus_tests;
+mod export_format_tests;
 mod gui_state_macro_tests;
 mod gui_state_parity_tests;
 mod kernel_status_tests;
 mod large_stack_tests;
+mod launch_mode_tests;
+mod loopback_request_guard_tests;
 mod lsp_bridge_tests;
 mod lsp_lane_routing_tests;
 mod main_helpers_tests;
 mod mcp_context_tests;
 mod mcp_dispatch_tests;
+mod mesh_count_parity_fixture_tests;
+mod new_file_template_tests;
 #[cfg(has_openvdb)]
 mod openvdb_kernel_tests;
 mod path_key_tests;
+mod recent_files_tests;
 mod screenshot_save_tests;
+mod shipped_executables_tests;
 mod sidecar_env_tests;
+mod sidecar_location_tests;
+mod sidecar_runtime_tests;
 mod tcp_port_tests;
 pub(crate) mod test_helpers;
 mod test_helpers_tests;
 mod types_tests;
+mod unmeasured_attribution_tests;
 mod watcher_tests;
+mod webkit_env_tests;
 mod write_confinement_tests;
 
 use std::sync::{Arc, Mutex};
@@ -42,18 +61,27 @@ use reify_test_support::{MockGeometryKernel, bracket_source};
 
 use crate::engine::EngineSession;
 
+/// A real [`EngineSession`] backed by a [`MockGeometryKernel`] with `src`
+/// loaded as `module`. Panics, naming `module`, if the load fails.
+pub(crate) fn test_session_from_source(src: &str, module: &str) -> EngineSession {
+    let mut session = EngineSession::new(
+        reify_eval::SolverPosture::SolverFree,
+        Box::new(SimpleConstraintChecker),
+        Some(Box::new(MockGeometryKernel::new())),
+    );
+    session
+        .load_from_source(src, module)
+        .unwrap_or_else(|e| panic!("{module}: load_from_source must succeed: {e:?}"));
+    session
+}
+
 /// Shared engine fixture for tests across this crate's test modules.
 ///
-/// Builds a real [`EngineSession`] backed by a [`MockGeometryKernel`] with
-/// a known-good source file pre-loaded, wrapped in an `Arc<Mutex<…>>` ready
-/// for use with [`crate::engine_lock::with_engine_lock`] and related helpers.
+/// [`test_session_from_source`] over a known-good source file, wrapped in an
+/// `Arc<Mutex<…>>` ready for use with [`crate::engine_lock::with_engine_lock`]
+/// and related helpers.
 pub(crate) fn make_test_engine() -> Arc<Mutex<EngineSession>> {
-    let checker = SimpleConstraintChecker;
-    let kernel = MockGeometryKernel::new();
-    let mut session = EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
-    session
-        .load_from_source(bracket_source(), "bracket")
-        .expect("initial load should succeed");
+    let session = test_session_from_source(bracket_source(), "bracket");
     Arc::new(Mutex::new(session))
 }
 
@@ -95,16 +123,9 @@ fn public_api_types_are_accessible() {
     let _ = std::any::type_name::<EngineSession>();
 }
 
-/// Resolve this crate's manifest dir, preferring the RUNTIME
-/// `CARGO_MANIFEST_DIR` over the compile-time `env!()` bake.
-///
-/// The bake goes stale when a seeded warm-lane `target/` is reused from a
-/// since-deleted worktree — `CARGO_MANIFEST_DIR` is not part of cargo's
-/// fingerprint, so a content-identical rebuild is never triggered. Same
-/// hazard and same fix as `eval_crate_manifest_dir` in
-/// `crates/reify-eval/src/geometry_ops/tests.rs` (esc-4906-57).
-fn gui_crate_manifest_dir() -> String {
-    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())
+/// Absolute path to the workspace's `examples/<file_name>`, resolved at run time.
+fn examples_path(file_name: &str) -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join(file_name)
 }
 
 /// Guards against a file under `src/tests/` that this module never
@@ -120,8 +141,7 @@ fn gui_crate_manifest_dir() -> String {
 fn every_test_module_file_is_declared() {
     use std::collections::BTreeSet;
 
-    let manifest_dir = gui_crate_manifest_dir();
-    let tests_dir = std::path::Path::new(&manifest_dir).join("src/tests");
+    let tests_dir = reify_test_support::test_package::manifest_dir().join("src/tests");
 
     let mod_rs_path = tests_dir.join("mod.rs");
     let mod_rs_src = std::fs::read_to_string(&mod_rs_path).unwrap_or_else(|e| {

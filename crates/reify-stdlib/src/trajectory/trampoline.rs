@@ -1,4 +1,4 @@
-//! Pure cache-key + `Value`↔core marshalling half of the trajectory
+//! Pure cache-key + `Value`→`Value` composer half of the trajectory
 //! ComputeNode trampolines (`simulate_trajectory` + `input_shape`), task π
 //! (3876; `docs/prds/v0_3/trajectory-input-shaping.md` §6/§11,
 //! `docs/prds/v0_3/compute-node-contract.md` §4 GR-002).
@@ -15,11 +15,6 @@
 //! This module holds only the pure, `reify-eval`-free half:
 //! - the content-hash cache keys (`SimulateTrajectoryCacheKey`,
 //!   `InputShapeCacheKey`) the warm-state cache is keyed on;
-//! - the `Value`↔core marshalling helpers (`value_to_multijoint_spline` /
-//!   `value_to_modal_model` / `value_to_mechanism_model` /
-//!   `track_data_to_value`), which must run inside `reify-stdlib` because the
-//!   θ/κ core types (`MechanismModel` / `ModalModel` / `MultiJointSpline` /
-//!   `EndEffectorTrackData`) are `pub(crate)` here;
 //! - the two `Value`→`Value` composers (`simulate_trajectory_value` /
 //!   `input_shape_value`) reify-eval calls (re-exported at the crate root,
 //!   mirroring `reify_stdlib::build_train_for_shaper`);
@@ -27,23 +22,24 @@
 //!   `deviation_from_nominal_at` / `peak_deviation_at`) routed from
 //!   `eval_trajectory`.
 //!
-//! Populated incrementally across task π's TDD steps (cache keys → marshalling
-//! → composers → accessors).
+//! The `Value`↔core marshalling these composers and accessors call lives in
+//! `super::marshal`.
 
-use reify_core::{ContentHash, DimensionVector};
-use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use std::ops::RangeInclusive;
 
-use crate::dynamics::spatial::{Frame3, SpatialTransform6, SpatialVector6};
+use reify_core::{ContentHash, Diagnostic, DiagnosticCode, DimensionVector};
+use reify_ir::arg_acceptance::FieldRejection;
+use reify_ir::{PersistentMap, StructureInstanceData, Value};
+
 use super::impulse_shaper::convolve_at;
-use super::input_shape::build_train_for_shaper;
-use super::simulate::{
-    simulate_trajectory_core, EffectorLocation, EndEffectorTrackData, LinkDesc, MechanismModel,
-    ModalModel, ModeDesc, Pose3,
+use super::input_shape::{TotsShaperParams, build_train_for_shaper, read_tots_shaper};
+use super::marshal::{
+    read_real_list, read_scalar_si, track_data_to_value, value_to_mechanism_model,
+    value_to_modal_model, value_to_multijoint_spline, waypoint_times,
 };
-use super::spline::{BoundaryCondition, CubicSpline, KnotData, MultiJointSpline, QuinticSpline};
+use super::simulate::{simulate_trajectory_core, EndEffectorTrackData};
 use super::tots::{
-    is_tots_shaper_type_name, solve_tots, JointWaypoints, SqpConfig, TotsModel, TotsOutcome,
-    TotsParams,
+    JointWaypoints, SqpConfig, TotsKind, TotsModel, TotsOutcome, TotsParams, solve_tots, tots_kind,
 };
 
 /// The result-determining inputs of a `simulate_trajectory` forward-pass solve,
@@ -134,479 +130,6 @@ impl InputShapeCacheKey {
     }
 }
 
-// ── Value→core marshalling ──────────────────────────────────────────────────
-
-/// Read a numeric stdlib field as `f64` — a dimensioned `Scalar` (SI magnitude),
-/// a `Real`, or an `Int`. Any other variant yields `None`. Mirrors
-/// `input_shape::read_scalar_si` / `modal_ops::read_scalar_si`.
-fn read_scalar_si(val: &Value) -> Option<f64> {
-    match val {
-        Value::Scalar { si_value, .. } => Some(*si_value),
-        Value::Real(r) => Some(*r),
-        Value::Int(n) => Some(*n as f64),
-        _ => None,
-    }
-}
-
-/// Read a `Value::List<numeric>` into `Vec<f64>` (each element via
-/// [`read_scalar_si`]). `None` if `val` is not a `List` or any element is
-/// non-numeric.
-fn read_real_list(val: &Value) -> Option<Vec<f64>> {
-    let Value::List(items) = val else {
-        return None;
-    };
-    items.iter().map(read_scalar_si).collect()
-}
-
-/// Read an optional per-waypoint `List<JointValue>` field (`vels` / `accels`):
-/// `Value::Option(Some(list))` → `Some(vec)`; `Value::Option(None)`, an absent
-/// field, or a non-numeric list → `None`. The `None` return is the "no
-/// per-knot derivative data" case the cubic path tolerates and the quintic
-/// path rejects.
-fn read_opt_real_list(val: Option<&Value>) -> Option<Vec<f64>> {
-    match val {
-        Some(Value::Option(Some(inner))) => read_real_list(inner),
-        _ => None,
-    }
-}
-
-/// Marshal a `PiecewisePolynomialProfile` `Value` into a [`MultiJointSpline`]
-/// — the deferred β `Value`→spline boundary (PRD §4.1).
-///
-/// Reads the four eval-path fields:
-/// - `waypoints : List<Waypoint>` — each `Waypoint` carries a `t` (`Time`
-///   scalar, SI seconds), a `values : List<JointValue>` (per-joint positions),
-///   and optional `vels` / `accels` (`Option<List<JointValue>>`). At least two
-///   waypoints are required; all must share the same joint count (≥ 1).
-/// - `spline_kind : SplineKind` — the enum tag selects degree:
-///   `CubicSpline` → [`CubicSpline::fit`] per joint; `QuinticSpline` →
-///   [`QuinticSpline::fit`] per joint (which needs every waypoint's `vels` AND
-///   `accels`).
-/// - `boundary : BoundaryCondition` — for the cubic path, the `StructureInstance`
-///   `type_name` dispatches the [`BoundaryCondition`]: `NaturalSpline` →
-///   `Natural`, `PeriodicSpline` → `Periodic`, `ClampedSpline` → `Clamped`
-///   (reading the per-joint `start_velocity` / `end_velocity` lists, which must
-///   match the joint count). The quintic Hermite path is fully determined by
-///   per-knot value/vel/accel and ignores `boundary`.
-///
-/// Returns `None` (never panics) for any malformed / degenerate input: a
-/// non-`StructureInstance`, a missing / non-`List` `waypoints`, `< 2`
-/// waypoints, an inconsistent or empty joint count, a non-numeric `t` / value,
-/// an unrecognised `boundary` tag (cubic path) or `spline_kind` variant, a
-/// degenerate knot set (`CubicSpline::fit` / `QuinticSpline::fit` returning
-/// `None`), or a quintic profile missing per-waypoint `vels` / `accels`.
-// G-allow: same-file caller only; audit counts cross-file refs
-pub(crate) fn value_to_multijoint_spline(profile: &Value) -> Option<MultiJointSpline> {
-    let Value::StructureInstance(data) = profile else {
-        return None;
-    };
-
-    // waypoints : List<Waypoint>, at least two.
-    let Some(Value::List(wps)) = data.fields.get(&"waypoints".to_string()) else {
-        return None;
-    };
-    if wps.len() < 2 {
-        return None;
-    }
-
-    // Parse each waypoint's t / values / (optional) vels / accels.
-    let mut ts: Vec<f64> = Vec::with_capacity(wps.len());
-    let mut vals: Vec<Vec<f64>> = Vec::with_capacity(wps.len()); // [waypoint][joint]
-    let mut vels: Vec<Option<Vec<f64>>> = Vec::with_capacity(wps.len());
-    let mut accels: Vec<Option<Vec<f64>>> = Vec::with_capacity(wps.len());
-    for wp in wps {
-        let Value::StructureInstance(wp_data) = wp else {
-            return None;
-        };
-        let t = read_scalar_si(wp_data.fields.get(&"t".to_string())?)?;
-        let v = read_real_list(wp_data.fields.get(&"values".to_string())?)?;
-        ts.push(t);
-        vals.push(v);
-        vels.push(read_opt_real_list(wp_data.fields.get(&"vels".to_string())));
-        accels.push(read_opt_real_list(wp_data.fields.get(&"accels".to_string())));
-    }
-
-    // Consistent, non-empty joint count across all waypoints.
-    let n_joints = vals[0].len();
-    if n_joints == 0 || vals.iter().any(|v| v.len() != n_joints) {
-        return None;
-    }
-
-    // spline_kind enum tag selects polynomial degree.
-    let Some(Value::Enum { variant, .. }) = data.fields.get(&"spline_kind".to_string()) else {
-        return None;
-    };
-
-    match variant.as_str() {
-        "CubicSpline" => {
-            // boundary dispatch (per-joint velocities for Clamped).
-            let Value::StructureInstance(b) = data.fields.get(&"boundary".to_string())? else {
-                return None;
-            };
-            let clamped_vels: Option<(Vec<f64>, Vec<f64>)> = if b.type_name == "ClampedSpline" {
-                let start = read_real_list(b.fields.get(&"start_velocity".to_string())?)?;
-                let end = read_real_list(b.fields.get(&"end_velocity".to_string())?)?;
-                if start.len() != n_joints || end.len() != n_joints {
-                    return None;
-                }
-                Some((start, end))
-            } else {
-                None
-            };
-
-            let mut joints = Vec::with_capacity(n_joints);
-            for j in 0..n_joints {
-                let values_j: Vec<f64> = vals.iter().map(|v| v[j]).collect();
-                let bc = match b.type_name.as_str() {
-                    "NaturalSpline" => BoundaryCondition::Natural,
-                    "PeriodicSpline" => BoundaryCondition::Periodic,
-                    "ClampedSpline" => {
-                        let (start, end) = clamped_vels.as_ref().unwrap();
-                        BoundaryCondition::Clamped {
-                            start_vel: start[j],
-                            end_vel: end[j],
-                        }
-                    }
-                    _ => return None, // unrecognised boundary tag
-                };
-                joints.push(CubicSpline::fit(&ts, &values_j, &bc)?);
-            }
-            MultiJointSpline::new_cubic(joints)
-        }
-        "QuinticSpline" => {
-            let mut joints = Vec::with_capacity(n_joints);
-            for j in 0..n_joints {
-                let mut knots = Vec::with_capacity(wps.len());
-                for i in 0..wps.len() {
-                    // Quintic Hermite needs every waypoint's vel AND accel.
-                    let vel = vels[i].as_ref()?;
-                    let acc = accels[i].as_ref()?;
-                    if vel.len() != n_joints || acc.len() != n_joints {
-                        return None;
-                    }
-                    knots.push(KnotData {
-                        t: ts[i],
-                        value: vals[i][j],
-                        vel: vel[j],
-                        accel: acc[j],
-                    });
-                }
-                joints.push(QuinticSpline::fit(&knots)?);
-            }
-            MultiJointSpline::new_quintic(joints)
-        }
-        _ => None, // unrecognised spline_kind variant
-    }
-}
-
-// ── evaluate_profile* / profile_duration composers (task 4539) ─────────────
-//
-// Thin `Value`→`Value` adapters that call `value_to_multijoint_spline` + the
-// `MultiJointSpline` evaluators. Routed from `eval_trajectory` for both the
-// public name and the `*_at` undeclared-delegate name (same two-name pattern
-// as `gcode_import`/`gcode_import_lower`). Return `Value::Undef` on any
-// unmarshalable / degenerate input — the loud not-computed signal rather than
-// a numeric placeholder.
-//
-// TODO(perf): each call re-fits the spline from scratch (O(n_knots) via // ptodo:allow permanent perf note, no live owner task
-// value_to_multijoint_spline). Dense sampling loops pay that cost N times.
-// A future fitted-spline cache keyed on the profile Value (mirroring
-// InputShapeCacheKey) would amortize the fit to once per profile.
-
-/// Sample a profile at time `t` (SI seconds), returning a `Value::List` of
-/// `Value::Real` per joint — or `Value::Undef` on unmarshalable input.
-pub(crate) fn evaluate_profile_value(profile: &Value, t: &Value) -> Value {
-    let Some(spline) = value_to_multijoint_spline(profile) else {
-        return Value::Undef;
-    };
-    let Some(t_si) = read_scalar_si(t) else {
-        return Value::Undef;
-    };
-    Value::List(spline.eval(t_si).into_iter().map(Value::Real).collect())
-}
-
-/// First-derivative companion: returns `[q̇(t)]` per joint, or `Value::Undef`.
-pub(crate) fn evaluate_profile_dot_value(profile: &Value, t: &Value) -> Value {
-    let Some(spline) = value_to_multijoint_spline(profile) else {
-        return Value::Undef;
-    };
-    let Some(t_si) = read_scalar_si(t) else {
-        return Value::Undef;
-    };
-    Value::List(spline.eval_dot(t_si).into_iter().map(Value::Real).collect())
-}
-
-/// Second-derivative companion: returns `[q̈(t)]` per joint, or `Value::Undef`.
-pub(crate) fn evaluate_profile_ddot_value(profile: &Value, t: &Value) -> Value {
-    let Some(spline) = value_to_multijoint_spline(profile) else {
-        return Value::Undef;
-    };
-    let Some(t_si) = read_scalar_si(t) else {
-        return Value::Undef;
-    };
-    Value::List(
-        spline.eval_ddot(t_si).into_iter().map(Value::Real).collect(),
-    )
-}
-
-/// Duration accessor: returns `Value::Scalar{TIME, si_value: spline.duration()}`
-/// — the `[t_first, t_last]` knot span — or `Value::Undef` on unmarshalable input.
-pub(crate) fn profile_duration_value(profile: &Value) -> Value {
-    let Some(spline) = value_to_multijoint_spline(profile) else {
-        return Value::Undef;
-    };
-    Value::Scalar {
-        si_value: spline.duration(),
-        dimension: DimensionVector::TIME,
-    }
-}
-
-/// Flatten a `Mode.shape` (`List<Vector3<Dimensionless>>`) into a flat
-/// `Vec<f64>` of length `3·n_nodes` — each per-node `Value::Vector` / `List`'s
-/// three components read via [`read_scalar_si`]. A non-`List` / malformed shape
-/// yields an empty vector; non-numeric components are skipped.
-#[allow(dead_code)]
-fn flatten_shape(shape: &Value) -> Vec<f64> {
-    let Value::List(nodes) = shape else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(nodes.len() * 3);
-    for node in nodes {
-        let comps = match node {
-            Value::Vector(c) | Value::List(c) => c,
-            _ => continue,
-        };
-        out.extend(comps.iter().filter_map(read_scalar_si));
-    }
-    out
-}
-
-/// Marshal a `ModalResult` `Value` into a [`ModalModel`] (PRD §6.2): map each
-/// `Mode` (`frequency` → `freq_hz` (Hz), `damping_ratio` → `zeta`, flattened
-/// `shape` → `force_projection`) to a [`ModeDesc`].
-///
-/// Degenerate inputs yield an EMPTY [`ModalModel`] (never panics): a
-/// non-`StructureInstance`, a missing / non-`List` `modes` field, or an empty
-/// `modes` list. Individual non-`StructureInstance` mode entries are skipped.
-/// The θ core handles an empty modal model gracefully (zero vibration), so an
-/// empty result is the right "no modal data" signal rather than a hard error.
-// G-allow: same-file caller only; audit counts cross-file refs
-pub(crate) fn value_to_modal_model(modal: &Value) -> ModalModel {
-    let Value::StructureInstance(data) = modal else {
-        return ModalModel { modes: Vec::new() };
-    };
-    let Some(Value::List(modes)) = data.fields.get(&"modes".to_string()) else {
-        return ModalModel { modes: Vec::new() };
-    };
-    let mut out = Vec::with_capacity(modes.len());
-    for m in modes {
-        let Value::StructureInstance(mode) = m else {
-            continue;
-        };
-        let freq_hz = mode
-            .fields
-            .get(&"frequency".to_string())
-            .and_then(read_scalar_si)
-            .unwrap_or(0.0);
-        let zeta = mode
-            .fields
-            .get(&"damping_ratio".to_string())
-            .and_then(read_scalar_si)
-            .unwrap_or(0.0);
-        let force_projection = mode
-            .fields
-            .get(&"shape".to_string())
-            .map(flatten_shape)
-            .unwrap_or_default();
-        out.push(ModeDesc {
-            freq_hz,
-            zeta,
-            force_projection,
-        });
-    }
-    ModalModel { modes: out }
-}
-
-/// Read a body's `mass` field (a `StructureInstance` field or a `Map` entry) as
-/// `f64`. `None` if the body is neither shape, the field is absent, or the value
-/// is non-numeric — the caller then defaults to unit mass.
-#[allow(dead_code)]
-fn body_mass(body: &Value) -> Option<f64> {
-    match body {
-        Value::StructureInstance(d) => d.fields.get(&"mass".to_string()).and_then(read_scalar_si),
-        Value::Map(m) => m
-            .get(&Value::String("mass".to_string()))
-            .and_then(read_scalar_si),
-        _ => None,
-    }
-}
-
-/// Build one placeholder [`LinkDesc`]: an identity parent-to-child transform, a
-/// single prismatic-X motion DOF, the given mass, and a point-mass inertia (COM
-/// at the body origin, zero rotational inertia).
-///
-/// This is the uniform-`Real`-placeholder link shape used until the
-/// kinematic-completion PRD lands a real per-link inertia tensor (an OCCT
-/// geometry-kernel property not exposed at the `Value` layer). The θ core
-/// handles point-mass / minimal links gracefully (its mandated tests use exactly
-/// this single-link unit-mass fixture).
-#[allow(dead_code)]
-fn placeholder_link(mass: f64) -> LinkDesc {
-    LinkDesc {
-        parent_to_child: SpatialTransform6::from_frame3(&Frame3::identity()),
-        subspace: vec![SpatialVector6::from_array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])],
-        mass,
-        com: [0.0; 3],
-        inertia_about_com: [[0.0; 3]; 3],
-    }
-}
-
-/// Marshal a mechanism `Value` into a [`MechanismModel`] plus the per-location
-/// modal-participation descriptors ([`EffectorLocation`]) the forward simulator
-/// needs (PRD §6.1; design-decision: placeholder / point-mass inertia).
-///
-/// `n_modes` is the modal model's mode count — the single end-effector
-/// [`EffectorLocation`]'s `mode_coeffs` default to unit participation
-/// (`vec![1.0; n_modes]`), so they must be sized to the modal model and cannot
-/// be derived from `mech` alone; the [`simulate_trajectory_value`] composer
-/// (which holds the marshalled [`ModalModel`]) passes its mode count.
-///
-/// Two arms:
-/// - A structured `Value::Map(kind = "mechanism")` carrying a non-empty
-///   `bodies : List` builds one [`placeholder_link`] per body, reading each
-///   body's `mass` (unit when absent). Per-body transforms remain identity (a
-///   documented placeholder — real `pose`/`world_transform` marshalling tightens
-///   when the kinematic-completion PRD lands).
-/// - Anything else — the `mechanism : Real` placeholder that flows across
-///   `trajectory.ri` today, an unrecognised variant, or an empty `bodies` list —
-///   falls back to a single identity-transform, unit-mass, prismatic-X link.
-///
-/// Never panics; always returns at least one link and exactly one effector
-/// location.
-// G-allow: same-file caller only; audit counts cross-file refs
-pub(crate) fn value_to_mechanism_model(
-    mech: &Value,
-    n_modes: usize,
-) -> (MechanismModel, Vec<EffectorLocation>) {
-    // The single end-effector location: unit per-mode participation, sized to
-    // the modal model.
-    let effector = vec![EffectorLocation {
-        mode_coeffs: vec![1.0; n_modes],
-    }];
-
-    // Structured arm: Value::Map(kind="mechanism") with a non-empty bodies list.
-    if let Value::Map(map) = mech {
-        let is_mechanism = matches!(
-            map.get(&Value::String("kind".to_string())),
-            Some(Value::String(k)) if k == "mechanism"
-        );
-        let bodies: &[Value] = match map.get(&Value::String("bodies".to_string())) {
-            Some(Value::List(bodies)) => bodies,
-            _ => &[],
-        };
-        if is_mechanism && !bodies.is_empty() {
-            let links = bodies
-                .iter()
-                .map(|b| placeholder_link(body_mass(b).unwrap_or(1.0)))
-                .collect();
-            return (MechanismModel { links }, effector);
-        }
-    }
-
-    // Fallback: the Real placeholder / unrecognised / empty-bodies case → one
-    // identity-transform, unit-mass, prismatic-X link.
-    (
-        MechanismModel {
-            links: vec![placeholder_link(1.0)],
-        },
-        effector,
-    )
-}
-
-// ── core→Value marshalling ───────────────────────────────────────────────────
-
-/// Marshal an [`EndEffectorTrackData`] (the pure-Rust forward-pass output) into
-/// an `EndEffectorTrack` `Value::StructureInstance` — the η output boundary
-/// (PRD §6.2). Mirrors `modal_ops`'s `DisplacementTimeHistory` construction (a
-/// registry-free sentinel instance, `StructureTypeId(u32::MAX)`, version 1).
-///
-/// Field mapping (the core's `[location][time]` indexing is preserved — outer =
-/// location, inner = time):
-/// - `t_samples : List<Time>` — each instant a `Value::Scalar` carrying the
-///   `TIME` dimension;
-/// - `nominal_pose` / `combined_pose : List<List<Real>>` — each [`Pose3`]
-///   flattened to its Z position (`position[2]`). The core maps scalar modal
-///   vibration onto the Z axis (`[0, 0, s]`), so Z is the only deviation-bearing
-///   component and the flatten is lossless for the residual-vibration metric;
-/// - `vibration_offset : List<List<Real>>` — each `[dx, dy, dz]` flattened to
-///   `dz`, consistent with the same scalar→Z mapping. This makes
-///   `deviation_from_nominal = |combined − nominal| = |vibration|`.
-///
-/// `mechanism` / `modal_result` are `Real` placeholders (the kinematic-/modal-
-/// completion PRDs are not landed and nothing in η reads them). An empty track
-/// yields well-formed empty `List`s — never panics.
-#[allow(dead_code)]
-pub(crate) fn track_data_to_value(track: &EndEffectorTrackData) -> Value {
-    // t_samples : List<Scalar TIME>.
-    let t_samples = Value::List(
-        track
-            .t_samples
-            .iter()
-            .map(|&t| Value::Scalar {
-                si_value: t,
-                dimension: DimensionVector::TIME,
-            })
-            .collect(),
-    );
-
-    // Flatten a [location][time] Pose3 matrix to List<List<Real>> on the Z
-    // position component (the core's scalar→Z vibration mapping).
-    let poses_to_value = |matrix: &[Vec<Pose3>]| -> Value {
-        Value::List(
-            matrix
-                .iter()
-                .map(|row| Value::List(row.iter().map(|p| Value::Real(p.position[2])).collect()))
-                .collect(),
-        )
-    };
-    // Flatten a [location][time] vibration matrix to List<List<Real>> on dz.
-    let offsets_to_value = |matrix: &[Vec<[f64; 3]>]| -> Value {
-        Value::List(
-            matrix
-                .iter()
-                .map(|row| Value::List(row.iter().map(|o| Value::Real(o[2])).collect()))
-                .collect(),
-        )
-    };
-
-    let fields: PersistentMap<String, Value> = [
-        ("mechanism".to_string(), Value::Real(0.0)),
-        ("modal_result".to_string(), Value::Real(0.0)),
-        ("t_samples".to_string(), t_samples),
-        (
-            "nominal_pose".to_string(),
-            poses_to_value(&track.nominal_pose),
-        ),
-        (
-            "vibration_offset".to_string(),
-            offsets_to_value(&track.vibration_offset),
-        ),
-        (
-            "combined_pose".to_string(),
-            poses_to_value(&track.combined_pose),
-        ),
-    ]
-    .into_iter()
-    .collect();
-
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "EndEffectorTrack".to_string(),
-        version: 1,
-        fields,
-    }))
-}
-
 // ── Value→Value composers ────────────────────────────────────────────────────
 
 /// Compose `simulate_trajectory(profile, mech, modal)` at the `Value` layer —
@@ -615,13 +138,16 @@ pub(crate) fn track_data_to_value(track: &EndEffectorTrackData) -> Value {
 /// mirroring the `build_train_for_shaper` boundary (the θ/κ core types are
 /// `pub(crate)`, so the pipeline must run inside `reify-stdlib`).
 ///
-/// Pipeline: marshal `modal`→[`ModalModel`] (`value_to_modal_model`),
-/// `mech`→([`MechanismModel`], effector locations) sized to the mode count
-/// (`value_to_mechanism_model`), `profile`→[`MultiJointSpline`]
+/// Pipeline: marshal `modal`→[`ModalModel`](super::simulate::ModalModel)
+/// (`value_to_modal_model`),
+/// `mech`→([`MechanismModel`](super::simulate::MechanismModel), effector
+/// locations) sized to the mode count (`value_to_mechanism_model`),
+/// `profile`→[`MultiJointSpline`](super::spline::MultiJointSpline)
 /// (`value_to_multijoint_spline`); run [`simulate_trajectory_core`]; marshal the
 /// [`EndEffectorTrackData`] back with [`track_data_to_value`].
 ///
-/// Two graceful non-results (never a panic):
+/// `Err` names a waypoint `t` that is present but not a TIME. Two graceful
+/// non-results (never a panic):
 /// - **bad args** — a `profile` that is not even a `StructureInstance` (a bare
 ///   `Real`, `Undef`, …) cannot be a profile → [`Value::Undef`];
 /// - **degenerate profile** — a recognizable `PiecewisePolynomialProfile`
@@ -630,18 +156,22 @@ pub(crate) fn track_data_to_value(track: &EndEffectorTrackData) -> Value {
 ///   EMPTY `EndEffectorTrack` (the simulator has nothing to integrate).
 ///
 /// The instance check disambiguates the two reasons `value_to_multijoint_spline`
-/// returns `None`: "malformed input" (Undef) stays distinct from
+/// returns `Ok(None)`: "malformed input" (Undef) stays distinct from
 /// "valid-but-trivial input" (empty track).
-pub fn simulate_trajectory_value(profile: &Value, mech: &Value, modal: &Value) -> Value {
+pub fn simulate_trajectory_value(
+    profile: &Value,
+    mech: &Value,
+    modal: &Value,
+) -> Result<Value, FieldRejection> {
     // Bad args: a profile must be a (PiecewisePolynomialProfile) StructureInstance.
     if !matches!(profile, Value::StructureInstance(_)) {
-        return Value::Undef;
+        return Ok(Value::Undef);
     }
 
     let modal_model = value_to_modal_model(modal);
     let (mech_model, effector_locs) = value_to_mechanism_model(mech, modal_model.modes.len());
 
-    let track = match value_to_multijoint_spline(profile) {
+    let track = match value_to_multijoint_spline(profile)? {
         Some(spline) => {
             simulate_trajectory_core(&spline, &mech_model, &modal_model, &effector_locs)
         }
@@ -655,7 +185,7 @@ pub fn simulate_trajectory_value(profile: &Value, mech: &Value, modal: &Value) -
             combined_pose: vec![Vec::new(); effector_locs.len()],
         },
     };
-    track_data_to_value(&track)
+    Ok(track_data_to_value(&track))
 }
 
 /// Per-original-knot-interval oversample factor for the impulse arm's shaped
@@ -668,62 +198,108 @@ const SAMPLES_PER_KNOT_INTERVAL: usize = 16;
 /// the round-trip through the downstream simulator's spline re-marshal).
 const SAMPLES_PER_SHAPER_DELAY: usize = 8;
 /// Upper bound on the shaped grid size — a backstop against a pathological
-/// `t_domain` / Δ ratio producing an unbounded waypoint count.
+/// duration / Δ ratio producing an unbounded waypoint count.
 const MAX_SHAPED_SAMPLES: usize = 1024;
+
+/// Why [`input_shape_value`] refused its input rather than shaping it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShapeInputFault {
+    /// A present field (on the shaper, an actuator limit, or a waypoint's `t`)
+    /// its declared dimension refuses.
+    Rejected(FieldRejection),
+    /// A TOTS-arm profile joint, by index, that no `actuator_limits` entry
+    /// bounds: the joint is never solved against a substituted bound. Reported
+    /// as the coded `TotsJointUncovered` Error.
+    UncoveredJoint(usize),
+}
+
+impl ShapeInputFault {
+    /// The one Error `builtin`'s caller reports for this fault: the coded
+    /// `DimensionedArgRejected` for a refused field, and the coded
+    /// `TotsJointUncovered` naming `actuator_limits` and the joint index for an
+    /// uncovered joint.
+    pub fn to_error(&self, builtin: &str) -> Diagnostic {
+        match self {
+            ShapeInputFault::Rejected(rejection) => rejection.to_error(builtin),
+            ShapeInputFault::UncoveredJoint(joint) => Diagnostic::error(format!(
+                "{builtin}: actuator_limits has no entry for profile joint {joint}; a TOTS \
+                 shaper solves only the joints an actuator limit bounds"
+            ))
+            .with_code(DiagnosticCode::TotsJointUncovered),
+        }
+    }
+}
+
+impl From<FieldRejection> for ShapeInputFault {
+    fn from(rejection: FieldRejection) -> Self {
+        ShapeInputFault::Rejected(rejection)
+    }
+}
 
 /// Compose `input_shape(profile, shaper)` at the `Value` layer — the deferred ζ
 /// REAL command-waveform shaping (impulse arm; PRD §5.3). `reify-eval`'s
 /// `input_shape_trampoline` calls this through the crate-root re-export (mirroring
 /// the `build_train_for_shaper` boundary).
 ///
+/// Both arms keep the input's time origin: the shaped profile's first waypoint
+/// sits at the input's first waypoint time.
+///
 /// **Impulse arm** (ZV / ZVD / EI / Cascaded): resolve the shaper to an
 /// [`ImpulseTrain`](super::impulse_shaper::ImpulseTrain)
 /// ([`build_train_for_shaper`]), marshal the profile command to a
-/// [`MultiJointSpline`] ([`value_to_multijoint_spline`]), then resample the
+/// [`MultiJointSpline`](super::spline::MultiJointSpline)
+/// ([`value_to_multijoint_spline`]), then resample the
 /// convolved command `f_shaped(t) = Σ Aᵢ·command(t − tᵢ)` ([`convolve_at`]) on a
-/// uniform grid over the Δ-extended domain `[0, duration + trailing_time]`. The
-/// result is a fresh `PiecewisePolynomialProfile` whose `waypoints` carry the
+/// uniform grid over the Δ-extended domain `[start, end + trailing_time]` of the
+/// input's own time axis.
+/// The result is a fresh `PiecewisePolynomialProfile` whose `waypoints` carry the
 /// shaped command while **every other field** (`mechanism` / `boundary` /
 /// `spline_kind`) is preserved verbatim — real shaping changes ONLY the
 /// waypoints, so the landed echo-era assertions (which check those three fields
 /// are preserved) still hold.
 ///
 /// **TOTS FAMILY arm** (`TOTSShaper` / `RevoluteTOTSShaper`, one per joint
-/// kind — membership is decided by `tots::is_tots_shaper_type_name`,
-/// the single source of truth): dispatched FIRST (the impulse path cannot
-/// resolve a TOTS-family shaper). Marshal the profile's waypoints into a per-joint
-/// point-to-point spec ([`JointWaypoints`] — `start` / `interior…` / `end`), the
-/// shaper's scalar `velocity_limit` / `acceleration_limit` into the per-joint
-/// constraints, its `vibration_tolerance` into `vib_tol`, its `modes` into a
-/// [`ModalModel`] ([`value_to_modal_model`]), and its `max_iters` / `tol` into the
+/// kind — decided by `tots::tots_kind`, the single source of truth):
+/// dispatched FIRST (the impulse path cannot resolve a TOTS-family shaper).
+/// Marshal the profile's waypoints into a per-joint point-to-point spec
+/// ([`JointWaypoints`] — `start` / `interior…` / `end`), the shaper's
+/// `velocity_limit` / `acceleration_limit` and each joint's `actuator_limits`
+/// force bound into the per-joint constraints (all read by
+/// `input_shape::read_tots_shaper` in the joint kind's dimensions), its
+/// `vibration_tolerance` into `vib_tol`, its `modes` into a
+/// [`ModalModel`](super::simulate::ModalModel) ([`value_to_modal_model`]), and its `max_iters` / `tol` into the
 /// [`SqpConfig`]; seed `t_initial` from the input profile's own duration (the
 /// un-optimised baseline). Run the time-optimal SQP loop ([`solve_tots`]) and
-/// re-emit the optimised `[start, interior…, end]` per joint at uniform fractions
-/// of the solved `T` (mirroring `tots::build_spline`'s knot layout), again
+/// re-emit the optimised `[start, interior…, end]` per joint at the input's
+/// first waypoint time plus uniform fractions of the solved `T` (mirroring
+/// `tots::build_spline`'s knot layout), again
 /// preserving every non-`waypoints` field — so the move is genuinely *re-timed*,
 /// never an echo. `ConstraintInfeasible` ⇒ no feasible shaped profile exists ⇒
 /// `Undef`; `Converged` / `NonConvergence` (best-feasible iterate) ⇒ the re-timed
 /// `Profile`.
 ///
-/// Returns [`Value::Undef`] for: a non-`StructureInstance` profile or shaper; an
-/// unrecognised shaper with no resolvable train (not in {ZV, ZVD, EI, Cascaded}
-/// and not a TOTS-family shaper, per `tots::is_tots_shaper_type_name`);
-/// an impulse-arm profile that does not marshal to a spline, or a TOTS-arm
-/// profile with `< 2` / inconsistent waypoints; or a TOTS-family shaper whose
-/// problem is `ConstraintInfeasible`.
+/// `Err` is a [`ShapeInputFault`]: the first present field (on the shaper, an
+/// actuator limit, or a waypoint's `t`) its declared dimension refuses, or a
+/// TOTS-arm profile joint no actuator limit covers. Returns [`Value::Undef`]
+/// for: a non-`StructureInstance` profile or shaper; an unrecognised shaper
+/// with no resolvable train (not in {ZV, ZVD, EI, Cascaded} and not a
+/// TOTS-family shaper, per `tots::tots_kind`); an impulse-arm profile that
+/// does not marshal to a spline, or a TOTS-arm profile with `< 2` /
+/// inconsistent waypoints; or a TOTS-family shaper whose problem is
+/// `ConstraintInfeasible`.
 ///
 /// New waypoints reuse the input waypoints' registered `type_id` / `type_name` /
 /// `version` so the shaped profile binds like the original; per-waypoint
 /// `vels` / `accels` are emitted as `Option(None)` (the cubic re-fit ignores
 /// them — a quintic round-trip would additionally need the convolved derivative
 /// commands, out of scope for the impulse arm's cubic acceptance path).
-pub fn input_shape_value(profile: &Value, shaper: &Value) -> Value {
+pub fn input_shape_value(profile: &Value, shaper: &Value) -> Result<Value, ShapeInputFault> {
     // Both args must be StructureInstances (the bad-args convention).
     let Value::StructureInstance(profile_data) = profile else {
-        return Value::Undef;
+        return Ok(Value::Undef);
     };
     let Value::StructureInstance(shaper_data) = shaper else {
-        return Value::Undef;
+        return Ok(Value::Undef);
     };
 
     // ── TOTS FAMILY arm — dispatch BEFORE the impulse-train path ────────────
@@ -732,32 +308,32 @@ pub fn input_shape_value(profile: &Value, shaper: &Value) -> Value {
     // be reached here first. Real command re-timing (κ → π), not an echo:
     // infeasible ⇒ Undef, Converged / NonConvergence ⇒ the re-timed Profile.
     //
-    // Recognition goes through the shared `is_tots_shaper_type_name` predicate
-    // (task 6096) so this arm and `input_shape::eval_input_shape`'s cannot
-    // drift: the family has two members, one per joint kind (`TOTSShaper` /
-    // `RevoluteTOTSShaper`), and a member either site fails to recognise falls
-    // through to a SILENT `Value::Undef`. Both marshal identically — the
-    // readers discard the dimension — so the revolute member's rad·s⁻¹ /
-    // rad·s⁻² SI magnitudes re-time exactly as the linear one's do.
-    if is_tots_shaper_type_name(&shaper_data.type_name) {
-        return input_shape_tots(profile_data, shaper);
+    // Recognition goes through the shared `tots_kind` (task 6096) so this arm
+    // and `input_shape::eval_input_shape`'s cannot drift: the family has two
+    // members, one per joint kind (`TOTSShaper` / `RevoluteTOTSShaper`), and a
+    // member either site fails to recognise falls through to a SILENT
+    // `Value::Undef`. The kind selects the dimension each limit is read in.
+    if let Some(kind) = tots_kind(&shaper_data.type_name) {
+        return input_shape_tots(profile_data, shaper, kind);
     }
 
     // Resolve the shaper to its impulse train. `build_train_for_shaper` returns
-    // None for an unrecognised shaper AND for every TOTS-family shaper (whose
-    // arm is above) — either ⇒ Undef here.
-    let Some(train) = build_train_for_shaper(shaper) else {
-        return Value::Undef;
+    // Ok(None) for an unrecognised shaper AND for every TOTS-family shaper
+    // (whose arm is above) — either ⇒ Undef here.
+    let Some(train) = build_train_for_shaper(shaper)? else {
+        return Ok(Value::Undef);
     };
     // Marshal the profile command; an unmarshallable profile cannot be shaped.
-    let Some(spline) = value_to_multijoint_spline(profile) else {
-        return Value::Undef;
+    let Some(spline) = value_to_multijoint_spline(profile)? else {
+        return Ok(Value::Undef);
     };
 
-    let t_domain = spline.duration();
+    let domain = spline.domain();
+    let t_start = *domain.start();
+    let duration = spline.duration();
     let delta = train.trailing_time();
-    let span = t_domain + delta;
-    let n_joints = spline.eval(0.0).len();
+    let span = duration + delta;
+    let n_joints = spline.eval(t_start).len();
 
     // Uniform resample spacing fine enough to resolve BOTH the command curvature
     // (oversample the input knot intervals) and the shaper steps (oversample Δ).
@@ -765,7 +341,7 @@ pub fn input_shape_value(profile: &Value, shaper: &Value) -> Value {
         Some(Value::List(wps)) => wps.len().max(2),
         _ => 2,
     };
-    let dt_curv = t_domain / ((n_in - 1) * SAMPLES_PER_KNOT_INTERVAL) as f64;
+    let dt_curv = duration / ((n_in - 1) * SAMPLES_PER_KNOT_INTERVAL) as f64;
     let dt = if delta > 0.0 {
         dt_curv.min(delta / SAMPLES_PER_SHAPER_DELAY as f64)
     } else {
@@ -779,27 +355,17 @@ pub fn input_shape_value(profile: &Value, shaper: &Value) -> Value {
     let n_out = n_intervals + 1;
     let step = span / n_intervals as f64;
 
-    // Waypoint template: reuse the input waypoints' registered identity so the
-    // shaped profile's waypoints bind like the originals; sentinel fallback when
-    // the input shape is unavailable.
-    let (wp_type_id, wp_type_name, wp_version) =
-        match profile_data.fields.get(&"waypoints".to_string()) {
-            Some(Value::List(wps)) => match wps.first() {
-                Some(Value::StructureInstance(d)) => (d.type_id, d.type_name.clone(), d.version),
-                _ => (StructureTypeId(u32::MAX), "Waypoint".to_string(), 1),
-            },
-            _ => (StructureTypeId(u32::MAX), "Waypoint".to_string(), 1),
-        };
+    let waypoint = waypoint_template(profile_data);
 
     let mut new_waypoints = Vec::with_capacity(n_out);
     for i in 0..n_out {
-        let t = (i as f64) * step;
+        let t = t_start + (i as f64) * step;
         let values: Vec<Value> = (0..n_joints)
             .map(|j| {
                 Value::Real(convolve_at(
                     &train,
                     &|tau: f64| spline.eval(tau)[j],
-                    t_domain,
+                    &domain,
                     t,
                 ))
             })
@@ -819,10 +385,8 @@ pub fn input_shape_value(profile: &Value, shaper: &Value) -> Value {
         .into_iter()
         .collect();
         new_waypoints.push(Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: wp_type_id,
-            type_name: wp_type_name.clone(),
-            version: wp_version,
             fields,
+            ..waypoint.clone()
         })));
     }
 
@@ -830,114 +394,133 @@ pub fn input_shape_value(profile: &Value, shaper: &Value) -> Value {
     let new_fields = profile_data
         .fields
         .insert_functional("waypoints".to_string(), Value::List(new_waypoints));
-    Value::StructureInstance(Box::new(StructureInstanceData {
+    Ok(Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: profile_data.type_id,
         type_name: profile_data.type_name.clone(),
         version: profile_data.version,
         fields: new_fields,
-    }))
+    })))
 }
 
-/// Read numeric field `name` from a `StructureInstance`'s fields as `f64`,
-/// falling back to `default` when absent / non-numeric. Mirrors
-/// `input_shape::field_f64` — the single coercion path for the `TOTSShaper`'s
-/// scalar limit / solver fields.
-fn field_f64(data: &StructureInstanceData, name: &str, default: f64) -> f64 {
-    data.fields
-        .get(&name.to_string())
-        .and_then(read_scalar_si)
-        .unwrap_or(default)
+/// The identity a shaped profile's waypoints carry, with empty fields: the
+/// input waypoints' own, so the shaped waypoints bind like the originals, or a
+/// registry-free `Waypoint` when the input shape is unavailable.
+fn waypoint_template(profile_data: &StructureInstanceData) -> StructureInstanceData {
+    match profile_data.fields.get(&"waypoints".to_string()) {
+        Some(Value::List(wps)) => match wps.first() {
+            Some(Value::StructureInstance(d)) => StructureInstanceData {
+                type_id: d.type_id,
+                type_name: d.type_name.clone(),
+                version: d.version,
+                fields: PersistentMap::new(),
+            },
+            _ => StructureInstanceData::registry_free("Waypoint", PersistentMap::new()),
+        },
+        _ => StructureInstanceData::registry_free("Waypoint", PersistentMap::new()),
+    }
 }
+
+/// A profile's per-joint TOTS spec and its time domain `[first.t, last.t]`.
+type ProfileJointWaypoints = (Vec<JointWaypoints>, RangeInclusive<f64>);
 
 /// Marshal a `PiecewisePolynomialProfile`'s waypoints into the per-joint TOTS
-/// point-to-point spec ([`JointWaypoints`]) plus the profile's baseline duration
-/// (`last.t − first.t`, the un-optimised `t_initial` seed).
+/// point-to-point spec ([`JointWaypoints`]) plus the profile's time domain
+/// `[first.t, last.t]`. Its span is the un-optimised `t_initial` seed; its
+/// start is the time origin the re-timed profile keeps.
 ///
 /// Per joint `j`: `start = wp[0].values[j]`, `end = wp[last].values[j]`,
-/// `interior = [wp[1..last].values[j]]` (the optimisable waypoints). The scalar
-/// `vel_limit` / `acc_limit` / `max_force` are applied uniformly to every joint —
-/// the same uniform-placeholder convention `value_to_mechanism_model` uses for
-/// inertia (structured per-joint `actuator_limits` marshalling tightens when the
-/// kinematic-completion PRD lands).
+/// `interior = [wp[1..last].values[j]]` (the optimisable waypoints). The
+/// shaper's `vel_limit` / `acc_limit` apply uniformly to every joint; the force
+/// bound is joint `j`'s own actuator limit ([`TotsShaperParams::max_force`]).
 ///
-/// Returns `None` (never panics) for `< 2` waypoints, a non-`List` `waypoints`
-/// field, a non-`StructureInstance` waypoint, a non-numeric `t` / `values`, an
-/// empty or inconsistent joint count, or a non-positive duration.
+/// `Err` names a waypoint `t` that is present but not a TIME
+/// ([`waypoint_times`]), or the first joint no actuator limit covers.
+/// `Ok(None)` (never a panic) for `< 2` waypoints, a non-`List` `waypoints`
+/// field, a non-`StructureInstance` waypoint, an unresolved `t` or non-numeric
+/// `values`, an empty or inconsistent joint count, or a non-positive duration.
 fn profile_to_joint_waypoints(
     profile_data: &StructureInstanceData,
-    vel_limit: f64,
-    acc_limit: f64,
-    max_force: f64,
-) -> Option<(Vec<JointWaypoints>, f64)> {
-    let Some(Value::List(wps)) = profile_data.fields.get(&"waypoints".to_string()) else {
-        return None;
+    shaper: &TotsShaperParams,
+) -> Result<Option<ProfileJointWaypoints>, ShapeInputFault> {
+    let Some(Value::List(wps)) = profile_data.fields.get("waypoints") else {
+        return Ok(None);
     };
+    let Some(ts) = waypoint_times(wps)? else {
+        return Ok(None);
+    };
+    let Some((vals, domain)) = waypoint_values(wps, &ts) else {
+        return Ok(None);
+    };
+    let n_wp = vals.len();
+    let joints = (0..vals[0].len())
+        .map(|j| {
+            Ok(JointWaypoints {
+                start: vals[0][j],
+                interior: (1..n_wp - 1).map(|i| vals[i][j]).collect(),
+                end: vals[n_wp - 1][j],
+                vel_limit: shaper.vel_limit,
+                acc_limit: shaper.acc_limit,
+                max_force: shaper.max_force(j).ok_or(ShapeInputFault::UncoveredJoint(j))?,
+            })
+        })
+        .collect::<Result<Vec<_>, ShapeInputFault>>()?;
+    Ok(Some((joints, domain)))
+}
+
+/// Every waypoint's `values` as `[waypoint][joint]`, with the time domain
+/// `[ts[0], ts[last]]`, once the waypoint times `ts` are read. `None` for
+/// `< 2` waypoints, a non-`StructureInstance` waypoint, non-numeric
+/// `values`, an empty or inconsistent joint count, or a non-positive /
+/// non-finite duration.
+fn waypoint_values(wps: &[Value], ts: &[f64]) -> Option<(Vec<Vec<f64>>, RangeInclusive<f64>)> {
     if wps.len() < 2 {
         return None;
     }
 
-    let mut ts: Vec<f64> = Vec::with_capacity(wps.len());
     let mut vals: Vec<Vec<f64>> = Vec::with_capacity(wps.len()); // [waypoint][joint]
     for wp in wps {
         let Value::StructureInstance(d) = wp else {
             return None;
         };
-        let t = read_scalar_si(d.fields.get(&"t".to_string())?)?;
-        let v = read_real_list(d.fields.get(&"values".to_string())?)?;
-        ts.push(t);
-        vals.push(v);
+        vals.push(read_real_list(d.fields.get(&"values".to_string())?)?);
     }
 
     let n_joints = vals[0].len();
     if n_joints == 0 || vals.iter().any(|v| v.len() != n_joints) {
         return None;
     }
-    let duration = ts[ts.len() - 1] - ts[0];
+    let domain = ts[0]..=ts[ts.len() - 1];
+    let duration = domain.end() - domain.start();
     // Reject a non-positive, NaN, or infinite baseline duration (`!is_finite()`
     // catches NaN/±inf; `<= 0.0` catches a zero/reversed knot span).
     if duration <= 0.0 || !duration.is_finite() {
         return None;
     }
-
-    let n_wp = vals.len();
-    let joints = (0..n_joints)
-        .map(|j| JointWaypoints {
-            start: vals[0][j],
-            interior: (1..n_wp - 1).map(|i| vals[i][j]).collect(),
-            end: vals[n_wp - 1][j],
-            vel_limit,
-            acc_limit,
-            max_force,
-        })
-        .collect();
-    Some((joints, duration))
+    Some((vals, domain))
 }
 
 /// The TOTS-family arm (`TOTSShaper` / `RevoluteTOTSShaper`, per
-/// [`super::tots::is_tots_shaper_type_name`]) of [`input_shape_value`]: marshal the profile + shaper
-/// into the [`solve_tots`] inputs, run the time-optimal SQP loop, and re-emit the
-/// optimised command as a re-timed `Profile` (or [`Value::Undef`] when the
-/// problem is infeasible / the profile cannot be marshalled). See
-/// [`input_shape_value`]'s docs for the full contract.
-fn input_shape_tots(profile_data: &StructureInstanceData, shaper: &Value) -> Value {
+/// [`super::tots::tots_kind`]) of [`input_shape_value`] for a shaper of joint
+/// kind `kind`: marshal the profile + shaper into the [`solve_tots`] inputs, run
+/// the time-optimal SQP loop, and re-emit the optimised command as a re-timed
+/// `Profile` (or [`Value::Undef`] when the problem is infeasible / the profile
+/// cannot be marshalled). See [`input_shape_value`]'s docs for the full
+/// contract.
+fn input_shape_tots(
+    profile_data: &StructureInstanceData,
+    shaper: &Value,
+    kind: TotsKind,
+) -> Result<Value, ShapeInputFault> {
     let Value::StructureInstance(shaper_data) = shaper else {
         // Unreachable: the caller dispatches here only for a StructureInstance.
-        return Value::Undef;
+        return Ok(Value::Undef);
     };
+    let shaper_params = read_tots_shaper(shaper_data, kind)?;
 
-    // Solver-parameterising scalar fields (defaults mirror `input_shape::run_tots`).
-    let vel_limit = field_f64(shaper_data, "velocity_limit", 100.0);
-    let acc_limit = field_f64(shaper_data, "acceleration_limit", 1000.0);
-    let max_force = field_f64(shaper_data, "force_limit", 1000.0);
-    let vib_tol = field_f64(shaper_data, "vibration_tolerance", 0.02);
-    let max_iters = field_f64(shaper_data, "max_iters", 100.0) as usize;
-    let tol = field_f64(shaper_data, "tol", 1e-6);
-
-    // Profile waypoints → per-joint P2P spec + baseline (un-optimised) duration.
-    let Some((joints, duration)) =
-        profile_to_joint_waypoints(profile_data, vel_limit, acc_limit, max_force)
-    else {
-        return Value::Undef;
+    // Profile waypoints → per-joint P2P spec + time domain (its span is the
+    // un-optimised baseline duration).
+    let Some((joints, domain)) = profile_to_joint_waypoints(profile_data, &shaper_params)? else {
+        return Ok(Value::Undef);
     };
 
     // Modal model from the shaper's `modes` (value_to_modal_model reads the
@@ -953,8 +536,8 @@ fn input_shape_tots(profile_data: &StructureInstanceData, shaper: &Value) -> Val
 
     let params = TotsParams {
         joints,
-        t_initial: duration,
-        vib_tol,
+        t_initial: domain.end() - domain.start(),
+        vib_tol: shaper_params.vib_tol,
         n_grid: 30,
     };
     let model = TotsModel {
@@ -963,31 +546,35 @@ fn input_shape_tots(profile_data: &StructureInstanceData, shaper: &Value) -> Val
         effector_locations,
     };
     let config = SqpConfig {
-        max_iters,
-        tol,
+        max_iters: shaper_params.max_iters,
+        tol: shaper_params.tol,
         ..Default::default()
     };
 
     let result = solve_tots(params, &model, &config);
-    match result.outcome {
+    Ok(match result.outcome {
         // No feasible shaped profile exists (E_TrajectoryConstraintInfeasible).
         TotsOutcome::ConstraintInfeasible => Value::Undef,
         // Converged, or the solver's best-feasible iterate
         // (W_TrajectorySolverNonConvergence) — both are valid shaped profiles.
         TotsOutcome::Converged | TotsOutcome::NonConvergence => {
-            tots_result_to_profile(profile_data, &result.params)
+            tots_result_to_profile(profile_data, *domain.start(), &result.params)
         }
-    }
+    })
 }
 
 /// Build the re-timed `PiecewisePolynomialProfile` `Value` from a solved
-/// [`TotsParams`]: one waypoint per TOTS knot (uniform fractions of the optimised
-/// `T`, mirroring `tots::build_spline`'s knot layout) carrying the optimised
-/// `[start, interior…, end]` per joint. Every non-`waypoints` field of the input
-/// profile is preserved verbatim — only the command is re-timed — and the new
-/// waypoints reuse the input waypoints' registered identity (sentinel fallback),
-/// exactly like the impulse arm.
-fn tots_result_to_profile(profile_data: &StructureInstanceData, params: &TotsParams) -> Value {
+/// [`TotsParams`]: one waypoint per TOTS knot (`t_start` plus uniform fractions
+/// of the optimised `T`, mirroring `tots::build_spline`'s knot layout) carrying
+/// the optimised `[start, interior…, end]` per joint. Every non-`waypoints`
+/// field of the input profile is preserved verbatim — only the command is
+/// re-timed — and the new waypoints reuse the input waypoints' registered
+/// identity (sentinel fallback), exactly like the impulse arm.
+fn tots_result_to_profile(
+    profile_data: &StructureInstanceData,
+    t_start: f64,
+    params: &TotsParams,
+) -> Value {
     let t = params.t_initial;
     let n_int = params.joints.first().map(|j| j.interior.len()).unwrap_or(0);
     let n_knots = n_int + 2;
@@ -1005,24 +592,11 @@ fn tots_result_to_profile(profile_data: &StructureInstanceData, params: &TotsPar
         })
         .collect();
 
-    // Waypoint identity reused from the input (sentinel fallback) — mirrors the
-    // impulse arm so the shaped profile binds like the original.
-    let (wp_type_id, wp_type_name, wp_version) =
-        match profile_data.fields.get(&"waypoints".to_string()) {
-            Some(Value::List(wps)) => match wps.first() {
-                Some(Value::StructureInstance(d)) => (d.type_id, d.type_name.clone(), d.version),
-                _ => (StructureTypeId(u32::MAX), "Waypoint".to_string(), 1),
-            },
-            _ => (StructureTypeId(u32::MAX), "Waypoint".to_string(), 1),
-        };
+    let waypoint = waypoint_template(profile_data);
 
     let mut new_waypoints = Vec::with_capacity(n_knots);
     for i in 0..n_knots {
-        let ti = if n_knots > 1 {
-            i as f64 / (n_knots - 1) as f64 * t
-        } else {
-            0.0
-        };
+        let ti = t_start + i as f64 / (n_knots - 1) as f64 * t;
         let values: Vec<Value> = knot_values.iter().map(|kv| Value::Real(kv[i])).collect();
         let fields: PersistentMap<String, Value> = [
             (
@@ -1039,10 +613,8 @@ fn tots_result_to_profile(profile_data: &StructureInstanceData, params: &TotsPar
         .into_iter()
         .collect();
         new_waypoints.push(Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: wp_type_id,
-            type_name: wp_type_name.clone(),
-            version: wp_version,
             fields,
+            ..waypoint.clone()
         })));
     }
 
@@ -1210,23 +782,15 @@ pub(crate) fn peak_deviation_at(track: &Value, location: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId, Value};
+    use reify_core::DimensionVector;
+    use reify_ir::Value;
 
+    use super::super::test_support::{
+        as_real, instance, modal_result, mode, populated_track, pp_profile, reals, spline_kind,
+        waypoint, SPLINE_TOL,
+    };
     use super::{InputShapeCacheKey, SimulateTrajectoryCacheKey};
-
-    /// A registry-free `Value::StructureInstance` with `type_name` + fields,
-    /// mirroring the eval-side `mint_instance` shape (same fixture pattern as
-    /// `dynamics/trampoline.rs` tests). Used to build distinguishable `Value`
-    /// inputs whose `content_hash` folds in every field.
-    fn instance(type_name: &str, fields: Vec<(String, Value)>) -> Value {
-        let fields: PersistentMap<String, Value> = fields.into_iter().collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: type_name.to_string(),
-            version: 1,
-            fields,
-        }))
-    }
+    use super::super::marshal::{track_data_to_value, value_to_multijoint_spline};
 
     /// Minimal `PiecewisePolynomialProfile`-shaped fixture distinguished by a
     /// single control value `p` (folded into the content hash). The cache-key
@@ -1240,7 +804,7 @@ mod tests {
     }
 
     /// Minimal `mech` fixture — the simulate path takes `mech : Real`
-    /// (trajectory_fns.ri), so the bare `Value::Real` is the canonical input.
+    /// (trajectory.ri :: simulate_trajectory), so a bare `Value::Real` is canonical.
     fn mech(m: f64) -> Value {
         Value::Real(m)
     }
@@ -1298,12 +862,19 @@ mod tests {
     }
 
     /// Minimal `ZVShaper`-shaped fixture distinguished by a single target
-    /// frequency `f`. Any `Shaper` variant works for the key tests — the cache
+    /// frequency `f` Hz (a FREQUENCY scalar, the dimension the impulse arm
+    /// reads it in). Any `Shaper` variant works for the key tests — the cache
     /// key folds the whole shaper `Value` regardless of concrete type.
     fn shaper(f: f64) -> Value {
         instance(
             "ZVShaper",
-            vec![("target_frequency".to_string(), Value::Real(f))],
+            vec![(
+                "target_frequency".to_string(),
+                Value::Scalar {
+                    si_value: f,
+                    dimension: reify_core::DimensionVector::FREQUENCY,
+                },
+            )],
         )
     }
 
@@ -1337,631 +908,6 @@ mod tests {
         let b = InputShapeCacheKey::from_inputs(&p, &shaper(20.0));
         assert!(!a.matches(&b), "a different shaper must MISS");
         assert!(!b.matches(&a), "matches() must be symmetric");
-    }
-
-    // ── steps 5/6: value_to_multijoint_spline ───────────────────────────────────
-
-    use reify_core::DimensionVector;
-
-    use super::super::spline::MultiJointSpline;
-    use super::value_to_multijoint_spline;
-
-    /// Loose tolerance for marshalled-spline knot-interpolation assertions
-    /// (the spline math itself is tested to 1e-12 in `spline.rs`; here we only
-    /// confirm the `Value`→core marshalling wired the right knots/values).
-    const SPLINE_TOL: f64 = 1e-9;
-
-    /// A `Time` scalar `Value` (SI seconds), the shape a `Waypoint.t` field
-    /// carries on the eval path.
-    fn time(s: f64) -> Value {
-        Value::Scalar {
-            si_value: s,
-            dimension: DimensionVector::TIME,
-        }
-    }
-
-    /// A per-joint `List<Real>` `Value` (a `Waypoint.values` or velocity list).
-    fn reals(vs: &[f64]) -> Value {
-        Value::List(vs.iter().map(|&v| Value::Real(v)).collect())
-    }
-
-    /// An `Option<List<JointValue>>` field — `Value::Option(Some(List))` when
-    /// supplied, `Value::Option(None)` otherwise (the eval-layer encoding of a
-    /// Reify `Option`, per `reify_ir::Value::Option`).
-    fn opt_reals(o: Option<&[f64]>) -> Value {
-        match o {
-            Some(vs) => Value::Option(Some(Box::new(reals(vs)))),
-            None => Value::Option(None),
-        }
-    }
-
-    /// A `Waypoint` `Value::StructureInstance` (t scalar SI; values List<Real>;
-    /// vels/accels Option<List<Real>>) as `value_to_multijoint_spline` reads it.
-    fn waypoint(t: f64, values: &[f64], vels: Option<&[f64]>, accels: Option<&[f64]>) -> Value {
-        instance(
-            "Waypoint",
-            vec![
-                ("t".to_string(), time(t)),
-                ("values".to_string(), reals(values)),
-                ("vels".to_string(), opt_reals(vels)),
-                ("accels".to_string(), opt_reals(accels)),
-            ],
-        )
-    }
-
-    /// A `SplineKind` enum `Value` (`variant` ∈ {`CubicSpline`, `QuinticSpline`}).
-    fn spline_kind(variant: &str) -> Value {
-        Value::Enum {
-            type_name: "SplineKind".to_string(),
-            variant: variant.to_string(),
-            payload: vec![],
-        }
-    }
-
-    /// A `PiecewisePolynomialProfile` `Value::StructureInstance` with the four
-    /// eval-path fields (mechanism / waypoints / boundary / spline_kind).
-    fn pp_profile(waypoints: Vec<Value>, boundary: Value, kind: Value) -> Value {
-        instance(
-            "PiecewisePolynomialProfile",
-            vec![
-                ("mechanism".to_string(), Value::Real(0.0)),
-                ("waypoints".to_string(), Value::List(waypoints)),
-                ("boundary".to_string(), boundary),
-                ("spline_kind".to_string(), kind),
-            ],
-        )
-    }
-
-    /// (a) A well-formed 2-joint, 2-waypoint natural-cubic profile marshals to a
-    /// `MultiJointSpline::Cubic` whose duration is the knot span and whose
-    /// sampled `q` at each knot equals that waypoint's `values`.
-    #[test]
-    fn value_to_spline_natural_cubic_interpolates_at_knots() {
-        let profile = pp_profile(
-            vec![
-                waypoint(0.0, &[1.0, 5.0], None, None),
-                waypoint(2.0, &[3.0, 9.0], None, None),
-            ],
-            instance("NaturalSpline", vec![]),
-            spline_kind("CubicSpline"),
-        );
-        let spline = value_to_multijoint_spline(&profile)
-            .expect("a well-formed natural-cubic profile must marshal to Some");
-        assert!(
-            matches!(spline, MultiJointSpline::Cubic(_)),
-            "SplineKind::CubicSpline must select a cubic spline"
-        );
-        assert!(
-            (spline.duration() - 2.0).abs() < SPLINE_TOL,
-            "duration must equal last-first knot t (2.0), got {}",
-            spline.duration()
-        );
-        let q0 = spline.eval(0.0);
-        assert_eq!(q0.len(), 2, "two joints");
-        assert!(
-            (q0[0] - 1.0).abs() < SPLINE_TOL && (q0[1] - 5.0).abs() < SPLINE_TOL,
-            "q at the first knot must equal waypoint[0].values, got {q0:?}"
-        );
-        let q1 = spline.eval(2.0);
-        assert!(
-            (q1[0] - 3.0).abs() < SPLINE_TOL && (q1[1] - 9.0).abs() < SPLINE_TOL,
-            "q at the last knot must equal waypoint[1].values, got {q1:?}"
-        );
-    }
-
-    /// Boundary dispatch: a `ClampedSpline` (per-joint start/end velocity lists)
-    /// is read into `BoundaryCondition::Clamped`, so the marshalled spline
-    /// reproduces the prescribed zero endpoint tangents (which a `NaturalSpline`
-    /// over the same data — a slope-1 line — would NOT).
-    #[test]
-    fn value_to_spline_clamped_cubic_dispatches_boundary() {
-        let profile = pp_profile(
-            vec![
-                waypoint(0.0, &[0.0], None, None),
-                waypoint(1.0, &[1.0], None, None),
-            ],
-            instance(
-                "ClampedSpline",
-                vec![
-                    ("start_velocity".to_string(), reals(&[0.0])),
-                    ("end_velocity".to_string(), reals(&[0.0])),
-                ],
-            ),
-            spline_kind("CubicSpline"),
-        );
-        let spline = value_to_multijoint_spline(&profile)
-            .expect("a well-formed clamped-cubic profile must marshal to Some");
-        assert!(matches!(spline, MultiJointSpline::Cubic(_)));
-        assert!(
-            spline.eval_dot(0.0)[0].abs() < SPLINE_TOL,
-            "clamped start tangent must be the prescribed 0"
-        );
-        assert!(
-            spline.eval_dot(1.0)[0].abs() < SPLINE_TOL,
-            "clamped end tangent must be the prescribed 0"
-        );
-    }
-
-    /// Boundary dispatch: a `PeriodicSpline` is read into
-    /// `BoundaryCondition::Periodic` and marshals. The cyclic periodic solver
-    /// needs ≥3 unknowns (`n-1 ≥ 3`, i.e. ≥4 waypoints) and matching endpoint
-    /// values to close the loop — mirror `spline.rs`'s own periodic fixture (a
-    /// sine sampled over one full period, endpoints equal).
-    #[test]
-    fn value_to_spline_periodic_cubic_dispatches_boundary() {
-        let profile = pp_profile(
-            vec![
-                waypoint(0.0, &[0.0], None, None),
-                waypoint(1.0, &[1.0], None, None),
-                waypoint(2.0, &[0.0], None, None),
-                waypoint(3.0, &[-1.0], None, None),
-                waypoint(4.0, &[0.0], None, None),
-            ],
-            instance("PeriodicSpline", vec![]),
-            spline_kind("CubicSpline"),
-        );
-        let spline = value_to_multijoint_spline(&profile)
-            .expect("a well-formed periodic-cubic profile must marshal to Some");
-        assert!(matches!(spline, MultiJointSpline::Cubic(_)));
-        assert!((spline.duration() - 4.0).abs() < SPLINE_TOL);
-    }
-
-    /// cubic-vs-quintic selection: `SplineKind::QuinticSpline` + per-waypoint
-    /// `vels` AND `accels` marshals to a `MultiJointSpline::Quintic` that
-    /// reproduces the prescribed endpoint value/velocity exactly.
-    #[test]
-    fn value_to_spline_quintic_selects_quintic_and_reproduces_knots() {
-        let profile = pp_profile(
-            vec![
-                waypoint(0.0, &[0.0], Some(&[0.0]), Some(&[0.0])),
-                waypoint(1.0, &[1.0], Some(&[0.0]), Some(&[0.0])),
-            ],
-            instance("NaturalSpline", vec![]),
-            spline_kind("QuinticSpline"),
-        );
-        let spline = value_to_multijoint_spline(&profile)
-            .expect("a well-formed quintic profile with vels+accels must marshal to Some");
-        assert!(
-            matches!(spline, MultiJointSpline::Quintic(_)),
-            "SplineKind::QuinticSpline must select a quintic spline"
-        );
-        assert!((spline.eval(0.0)[0] - 0.0).abs() < SPLINE_TOL);
-        assert!((spline.eval(1.0)[0] - 1.0).abs() < SPLINE_TOL);
-        assert!(
-            spline.eval_dot(0.0)[0].abs() < SPLINE_TOL,
-            "quintic start vel must equal the prescribed 0"
-        );
-        assert!(
-            spline.eval_dot(1.0)[0].abs() < SPLINE_TOL,
-            "quintic end vel must equal the prescribed 0"
-        );
-    }
-
-    /// (b) Degenerate / malformed inputs all return `None` (no panic): empty or
-    /// `<2` waypoints, a non-`StructureInstance`, an unrecognised boundary tag,
-    /// an unrecognised `spline_kind`, and a quintic profile missing vels/accels.
-    #[test]
-    fn value_to_spline_rejects_degenerate_inputs() {
-        let nat = || instance("NaturalSpline", vec![]);
-        let cubic = || spline_kind("CubicSpline");
-        let two_wp = || {
-            vec![
-                waypoint(0.0, &[0.0], None, None),
-                waypoint(1.0, &[1.0], None, None),
-            ]
-        };
-
-        // Empty waypoint list.
-        assert!(
-            value_to_multijoint_spline(&pp_profile(vec![], nat(), cubic())).is_none(),
-            "empty waypoints → None"
-        );
-        // Fewer than 2 waypoints.
-        assert!(
-            value_to_multijoint_spline(&pp_profile(
-                vec![waypoint(0.0, &[0.0], None, None)],
-                nat(),
-                cubic()
-            ))
-            .is_none(),
-            "<2 waypoints → None"
-        );
-        // Non-StructureInstance profile.
-        assert!(
-            value_to_multijoint_spline(&Value::Real(1.0)).is_none(),
-            "a bare scalar is not a profile → None"
-        );
-        // Unrecognised boundary type-tag (the cubic path validates the boundary).
-        assert!(
-            value_to_multijoint_spline(&pp_profile(
-                two_wp(),
-                instance("FooSpline", vec![]),
-                cubic()
-            ))
-            .is_none(),
-            "unrecognised boundary → None"
-        );
-        // Unrecognised spline_kind variant.
-        assert!(
-            value_to_multijoint_spline(&pp_profile(
-                two_wp(),
-                nat(),
-                spline_kind("SepticSpline")
-            ))
-            .is_none(),
-            "unrecognised spline_kind → None"
-        );
-        // Quintic without per-waypoint vels/accels (cannot build KnotData).
-        assert!(
-            value_to_multijoint_spline(&pp_profile(
-                two_wp(),
-                nat(),
-                spline_kind("QuinticSpline")
-            ))
-            .is_none(),
-            "quintic without vels/accels → None"
-        );
-    }
-
-    // ── steps 7/8: value_to_modal_model ─────────────────────────────────────────
-
-    use super::super::simulate::{ModalModel, ModeDesc};
-    use super::value_to_modal_model;
-
-    /// A per-node `Vector3` `Value::Vector([Real, Real, Real])` — the modal
-    /// `Mode.shape` element shape, per `modal_ops::mode_shape_value`.
-    fn vec3(c: [f64; 3]) -> Value {
-        Value::Vector(c.iter().map(|&x| Value::Real(x)).collect())
-    }
-
-    /// A `Mode` `Value::StructureInstance` (frequency Hz; damping_ratio ζ;
-    /// shape List<Vector3>) as the modal eval path emits it.
-    fn mode(freq_hz: f64, zeta: f64, shape: &[[f64; 3]]) -> Value {
-        instance(
-            "Mode",
-            vec![
-                ("frequency".to_string(), Value::Real(freq_hz)),
-                ("damping_ratio".to_string(), Value::Real(zeta)),
-                (
-                    "shape".to_string(),
-                    Value::List(shape.iter().map(|&c| vec3(c)).collect()),
-                ),
-            ],
-        )
-    }
-
-    /// A `ModalResult` `Value::StructureInstance` wrapping a `modes` list.
-    fn modal_result(modes: Vec<Value>) -> Value {
-        instance("ModalResult", vec![("modes".to_string(), Value::List(modes))])
-    }
-
-    /// (a) A one-mode `ModalResult` marshals to a one-mode `ModalModel` whose
-    /// `freq_hz` / `zeta` come straight from the `Mode` and whose
-    /// `force_projection` is the flattened mode shape.
-    #[test]
-    fn value_to_modal_one_mode_maps_fields_and_flattens_shape() {
-        let modal = modal_result(vec![mode(10.0, 0.05, &[[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]])]);
-        let mm: ModalModel = value_to_modal_model(&modal);
-        assert_eq!(mm.modes.len(), 1, "one input Mode → one ModeDesc");
-        let md: &ModeDesc = &mm.modes[0];
-        assert!(
-            (md.freq_hz - 10.0).abs() < SPLINE_TOL,
-            "frequency → freq_hz (Hz), got {}",
-            md.freq_hz
-        );
-        assert!(
-            (md.zeta - 0.05).abs() < SPLINE_TOL,
-            "damping_ratio → zeta, got {}",
-            md.zeta
-        );
-        assert_eq!(
-            md.force_projection,
-            vec![1.0, 0.0, 0.0, 0.0, 2.0, 0.0],
-            "shape List<Vector3> flattens to force_projection"
-        );
-    }
-
-    /// (b) An empty `modes` list → an empty `ModalModel` (no panic).
-    #[test]
-    fn value_to_modal_empty_modes_is_empty_model() {
-        let mm = value_to_modal_model(&modal_result(vec![]));
-        assert!(mm.modes.is_empty(), "empty modes → empty ModalModel");
-    }
-
-    /// (c) A non-`StructureInstance` modal `Value` → an empty `ModalModel`.
-    #[test]
-    fn value_to_modal_non_instance_is_empty_model() {
-        let mm = value_to_modal_model(&Value::Real(3.0));
-        assert!(
-            mm.modes.is_empty(),
-            "non-StructureInstance modal → empty ModalModel"
-        );
-    }
-
-    // ── steps 9/10: value_to_mechanism_model ────────────────────────────────────
-
-    use std::collections::BTreeMap;
-
-    use super::super::simulate::{EffectorLocation, MechanismModel};
-    use super::value_to_mechanism_model;
-
-    /// A structured mechanism `Value::Map(kind="mechanism")` carrying a `bodies`
-    /// list — one `Body` `StructureInstance` per supplied mass. The schema is the
-    /// forward-looking shape the kinematic-completion PRD will emit; until it
-    /// lands `mechanism` stays a `Real` placeholder, so this exercises the
-    /// structured arm in isolation.
-    fn mechanism_map(masses: &[f64]) -> Value {
-        let bodies: Vec<Value> = masses
-            .iter()
-            .map(|&m| instance("Body", vec![("mass".to_string(), Value::Real(m))]))
-            .collect();
-        let mut map = BTreeMap::new();
-        map.insert(
-            Value::String("kind".to_string()),
-            Value::String("mechanism".to_string()),
-        );
-        map.insert(Value::String("bodies".to_string()), Value::List(bodies));
-        Value::Map(map)
-    }
-
-    /// (a) The `mechanism : Real` placeholder (the only mechanism `Value` that
-    /// flows today) marshals to a single-link, unit-mass, prismatic-X mechanism
-    /// plus one `EffectorLocation` whose per-mode coefficients default to unit
-    /// participation, sized to the modal model (`n_modes`).
-    #[test]
-    fn value_to_mechanism_real_placeholder_single_link_unit_mass() {
-        let (mech, locs): (MechanismModel, Vec<EffectorLocation>) =
-            value_to_mechanism_model(&Value::Real(1.0), 3);
-
-        assert_eq!(
-            mech.links.len(),
-            1,
-            "the Real placeholder → single-link fallback"
-        );
-        let link = &mech.links[0];
-        assert_eq!(link.mass, 1.0, "unit-mass placeholder link");
-        assert_eq!(link.subspace.len(), 1, "one DOF (prismatic)");
-        assert_eq!(
-            link.subspace[0].as_array(),
-            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            "prismatic-X motion subspace"
-        );
-
-        assert_eq!(locs.len(), 1, "one end-effector location");
-        assert_eq!(
-            locs[0].mode_coeffs,
-            vec![1.0; 3],
-            "unit per-mode coeffs sized to the modal model (n_modes = 3)"
-        );
-    }
-
-    /// (b) A structured `Value::Map(kind="mechanism")` with a `bodies` list
-    /// marshals to one `LinkDesc` per body, reading each body's `mass` field
-    /// (point-mass placeholder inertia, unit mass when absent). The effector
-    /// location is still single, sized to `n_modes`.
-    #[test]
-    fn value_to_mechanism_structured_one_link_per_body() {
-        let (mech, locs) = value_to_mechanism_model(&mechanism_map(&[2.0, 3.0]), 2);
-
-        assert_eq!(mech.links.len(), 2, "one LinkDesc per body");
-        assert_eq!(mech.links[0].mass, 2.0, "body 0 mass read from the Value");
-        assert_eq!(mech.links[1].mass, 3.0, "body 1 mass read from the Value");
-
-        assert_eq!(locs.len(), 1, "one end-effector location");
-        assert_eq!(locs[0].mode_coeffs, vec![1.0; 2], "coeffs sized to n_modes");
-    }
-
-    /// (c) Degenerate inputs fall back to the single-link unit-mass mechanism
-    /// (never panics): an unrecognised `Value` variant, and a structured
-    /// mechanism whose `bodies` list is empty.
-    #[test]
-    fn value_to_mechanism_degenerate_single_link_fallback() {
-        // An unrecognised Value variant → single-link fallback.
-        let (mech, locs) = value_to_mechanism_model(&Value::Undef, 1);
-        assert_eq!(mech.links.len(), 1, "Undef → single-link fallback");
-        assert_eq!(mech.links[0].mass, 1.0);
-        assert_eq!(locs.len(), 1);
-        assert_eq!(locs[0].mode_coeffs, vec![1.0; 1]);
-
-        // A structured mechanism with no bodies → single-link fallback.
-        let (mech2, locs2) = value_to_mechanism_model(&mechanism_map(&[]), 1);
-        assert_eq!(
-            mech2.links.len(),
-            1,
-            "empty bodies → single-link fallback (no panic)"
-        );
-        assert_eq!(locs2.len(), 1);
-    }
-
-    // ── steps 11/12: track_data_to_value ────────────────────────────────────────
-
-    use super::super::simulate::{EndEffectorTrackData, Pose3};
-    use super::track_data_to_value;
-
-    /// A `Pose3` whose Z position carries the per-`(location, time)` marker `z`
-    /// (orientation identity). `track_data_to_value` flattens `position` to its
-    /// Z component — the core maps scalar modal vibration onto the Z axis
-    /// (`[0, 0, s]`, `simulate.rs`), so Z is the only pose component the
-    /// `EndEffectorTrack` `Value` preserves.
-    fn pose_z(z: f64) -> Pose3 {
-        Pose3 {
-            position: [0.0, 0.0, z],
-            quaternion: [1.0, 0.0, 0.0, 0.0],
-        }
-    }
-
-    /// A populated `EndEffectorTrackData` with `n_loc` locations × `n_times`
-    /// times in the core's `[location][time]` convention: nominal Z = 0;
-    /// vibration Z = the scalar marker `10·loc + t`; combined = nominal +
-    /// vibration (so the flattened combined Z equals the marker and
-    /// `combined − nominal` equals the vibration scalar).
-    fn populated_track(n_loc: usize, n_times: usize) -> EndEffectorTrackData {
-        let t_samples: Vec<f64> = (0..n_times).map(|t| t as f64 * 0.5).collect();
-        let nominal_pose: Vec<Vec<Pose3>> = (0..n_loc)
-            .map(|_| (0..n_times).map(|_| pose_z(0.0)).collect())
-            .collect();
-        let vibration_offset: Vec<Vec<[f64; 3]>> = (0..n_loc)
-            .map(|loc| {
-                (0..n_times)
-                    .map(|t| [0.0, 0.0, (10 * loc + t) as f64])
-                    .collect()
-            })
-            .collect();
-        let combined_pose: Vec<Vec<Pose3>> = (0..n_loc)
-            .map(|loc| {
-                (0..n_times)
-                    .map(|t| pose_z((10 * loc + t) as f64))
-                    .collect()
-            })
-            .collect();
-        EndEffectorTrackData {
-            t_samples,
-            nominal_pose,
-            vibration_offset,
-            combined_pose,
-        }
-    }
-
-    /// Read a `Value::Real`, panicking otherwise (the three marshalled matrices
-    /// must be `List<List<Real>>`).
-    fn as_real(v: &Value) -> f64 {
-        match v {
-            Value::Real(r) => *r,
-            other => panic!("expected a Real, got {other:?}"),
-        }
-    }
-
-    /// (a) A populated track marshals to an `EndEffectorTrack`
-    /// `StructureInstance`: `t_samples` is a `List<Scalar TIME>` of length
-    /// `n_times` (SI values round-trip); each of nominal_pose / vibration_offset
-    /// / combined_pose is a `List<List<Real>>` with outer len == `n_locations`
-    /// and inner len == `n_times`.
-    #[test]
-    fn track_data_to_value_shapes_endeffectortrack_instance() {
-        let (n_loc, n_times) = (2, 3);
-        let track = populated_track(n_loc, n_times);
-        let v = track_data_to_value(&track);
-
-        let Value::StructureInstance(data) = &v else {
-            panic!("track_data_to_value must yield a StructureInstance, got {v:?}");
-        };
-        assert_eq!(
-            data.type_name, "EndEffectorTrack",
-            "type_name must be EndEffectorTrack"
-        );
-
-        // t_samples : List<Scalar TIME>, length n_times, SI values round-trip.
-        let Some(Value::List(ts)) = data.fields.get(&"t_samples".to_string()) else {
-            panic!("t_samples must be a List");
-        };
-        assert_eq!(ts.len(), n_times, "t_samples length == n_times");
-        for (i, item) in ts.iter().enumerate() {
-            match item {
-                Value::Scalar {
-                    si_value,
-                    dimension,
-                } => {
-                    assert_eq!(
-                        *dimension,
-                        DimensionVector::TIME,
-                        "t_samples elements carry the TIME dimension"
-                    );
-                    assert!(
-                        (si_value - i as f64 * 0.5).abs() < SPLINE_TOL,
-                        "t_samples[{i}] SI value must round-trip, got {si_value}"
-                    );
-                }
-                other => panic!("t_samples[{i}] must be a Scalar, got {other:?}"),
-            }
-        }
-
-        // The three pose/offset matrices : List<List<Real>>, [location][time].
-        for field in ["nominal_pose", "vibration_offset", "combined_pose"] {
-            let Some(Value::List(outer)) = data.fields.get(&field.to_string()) else {
-                panic!("{field} must be a List");
-            };
-            assert_eq!(outer.len(), n_loc, "{field} outer len == n_locations");
-            for (loc, inner_v) in outer.iter().enumerate() {
-                let Value::List(inner) = inner_v else {
-                    panic!("{field}[{loc}] must be a List");
-                };
-                assert_eq!(inner.len(), n_times, "{field}[{loc}] inner len == n_times");
-                for (t, cell) in inner.iter().enumerate() {
-                    assert!(
-                        matches!(cell, Value::Real(_)),
-                        "{field}[{loc}][{t}] must be a Real, got {cell:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The Z-flatten is faithful: vibration_offset[loc][t] == the scalar marker;
-    /// combined[loc][t] == nominal[loc][t] + vibration[loc][t]; nominal Z == 0.
-    /// This pins `deviation_from_nominal = |combined − nominal| = |vibration|`
-    /// (the Z-axis vibration mapping the ≥40 dB acceptance relies on).
-    #[test]
-    fn track_data_to_value_flattens_pose_position_to_z() {
-        let (n_loc, n_times) = (2, 3);
-        let v = track_data_to_value(&populated_track(n_loc, n_times));
-        let Value::StructureInstance(data) = &v else {
-            panic!("expected a StructureInstance");
-        };
-        let read = |name: &str| -> Vec<Vec<f64>> {
-            let Some(Value::List(outer)) = data.fields.get(&name.to_string()) else {
-                panic!("{name} must be a List");
-            };
-            outer
-                .iter()
-                .map(|row| match row {
-                    Value::List(inner) => inner.iter().map(as_real).collect(),
-                    other => panic!("{name} row must be a List, got {other:?}"),
-                })
-                .collect()
-        };
-        let nominal = read("nominal_pose");
-        let vibration = read("vibration_offset");
-        let combined = read("combined_pose");
-        for loc in 0..n_loc {
-            for t in 0..n_times {
-                let marker = (10 * loc + t) as f64;
-                assert!(nominal[loc][t].abs() < SPLINE_TOL, "nominal Z is 0");
-                assert!(
-                    (vibration[loc][t] - marker).abs() < SPLINE_TOL,
-                    "vibration_offset Z == the scalar marker"
-                );
-                assert!(
-                    (combined[loc][t] - (nominal[loc][t] + vibration[loc][t])).abs() < SPLINE_TOL,
-                    "combined Z == nominal Z + vibration Z"
-                );
-            }
-        }
-    }
-
-    /// (b) An empty track (no locations, no times) marshals to a well-formed
-    /// `EndEffectorTrack` whose t_samples and three pose matrices are all empty
-    /// `List`s (no panic).
-    #[test]
-    fn track_data_to_value_empty_track_is_well_formed_empty_lists() {
-        let track = EndEffectorTrackData {
-            t_samples: Vec::new(),
-            nominal_pose: Vec::new(),
-            vibration_offset: Vec::new(),
-            combined_pose: Vec::new(),
-        };
-        let v = track_data_to_value(&track);
-        let Value::StructureInstance(data) = &v else {
-            panic!("an empty track must still yield a StructureInstance, got {v:?}");
-        };
-        assert_eq!(data.type_name, "EndEffectorTrack");
-        for field in ["t_samples", "nominal_pose", "vibration_offset", "combined_pose"] {
-            match data.fields.get(&field.to_string()) {
-                Some(Value::List(items)) => {
-                    assert!(items.is_empty(), "{field} must be an empty List")
-                }
-                other => panic!("{field} must be an empty List, got {other:?}"),
-            }
-        }
     }
 
     // ── steps 13/14: simulate_trajectory_value ──────────────────────────────────
@@ -2030,7 +976,8 @@ mod tests {
             &constant_accel_profile(duration, accel),
             &Value::Real(1.0),
             &single_mode_modal(),
-        );
+        )
+        .expect("every waypoint t is a Time");
         let Value::StructureInstance(data) = &v else {
             panic!("composer must yield an EndEffectorTrack StructureInstance, got {v:?}");
         };
@@ -2081,7 +1028,8 @@ mod tests {
             instance("NaturalSpline", vec![]),
             spline_kind("CubicSpline"),
         );
-        let v = simulate_trajectory_value(&degenerate, &Value::Real(1.0), &single_mode_modal());
+        let v = simulate_trajectory_value(&degenerate, &Value::Real(1.0), &single_mode_modal())
+            .expect("every waypoint t is a Time");
         let Value::StructureInstance(data) = &v else {
             panic!("a degenerate profile must still yield an EndEffectorTrack, got {v:?}");
         };
@@ -2111,17 +1059,105 @@ mod tests {
         assert!(
             matches!(
                 simulate_trajectory_value(&Value::Real(0.0), &Value::Real(1.0), &single_mode_modal()),
-                Value::Undef
+                Ok(Value::Undef)
             ),
             "a bare Real profile → Undef"
         );
         assert!(
             matches!(
                 simulate_trajectory_value(&Value::Undef, &Value::Real(1.0), &single_mode_modal()),
-                Value::Undef
+                Ok(Value::Undef)
             ),
             "an Undef profile → Undef"
         );
+    }
+
+    /// A 1-joint natural-cubic profile through `values` at `t0 + [0, 0.5, 1]`.
+    /// Dyadic knots keep the knot differences exact for any dyadic `t0`.
+    fn natural_cubic_profile_from(t0: f64, values: [f64; 3]) -> Value {
+        pp_profile(
+            vec![
+                waypoint(t0, &[values[0]], None, None),
+                waypoint(t0 + 0.5, &[values[1]], None, None),
+                waypoint(t0 + 1.0, &[values[2]], None, None),
+            ],
+            instance("NaturalSpline", vec![]),
+            spline_kind("CubicSpline"),
+        )
+    }
+
+    /// Read an `EndEffectorTrack`'s `t_samples` and its first location's
+    /// `vibration_offset` series.
+    fn read_track_vibration(v: &Value) -> (Vec<f64>, Vec<f64>) {
+        let Value::StructureInstance(data) = v else {
+            panic!("expected an EndEffectorTrack StructureInstance, got {v:?}");
+        };
+        assert_eq!(data.type_name, "EndEffectorTrack");
+        let Some(Value::List(ts)) = data.fields.get(&"t_samples".to_string()) else {
+            panic!("t_samples must be a List");
+        };
+        let times = ts
+            .iter()
+            .map(|t| match t {
+                Value::Scalar { si_value, .. } => *si_value,
+                other => panic!("t_samples element must be a Scalar, got {other:?}"),
+            })
+            .collect();
+        let Some(Value::List(outer)) = data.fields.get(&"vibration_offset".to_string()) else {
+            panic!("vibration_offset must be a List");
+        };
+        let Value::List(series) = &outer[0] else {
+            panic!("vibration_offset[0] must be a List");
+        };
+        (times, series.iter().map(as_real).collect())
+    }
+
+    /// A profile whose waypoints start at t = 2 s simulates as the exact time
+    /// translation of the same profile starting at t = 0: its samples sit on
+    /// its own `[2, 3]` axis and its vibration series is the origin's.
+    ///
+    /// The natural cubic's q̈ is piecewise (0 → 3.6 → 0), so sampling `[0, 1]`
+    /// of the twin's extrapolated first segment would see q̈ ∈ [−14.4, −7.2]
+    /// and a different response.
+    #[test]
+    fn simulate_trajectory_value_non_zero_origin_profile_is_time_translated_twin() {
+        let values = [0.0, 0.2, 1.0];
+        let origin = natural_cubic_profile_from(0.0, values);
+        let twin = natural_cubic_profile_from(2.0, values);
+
+        let (origin_t, origin_vib) = read_track_vibration(
+            &simulate_trajectory_value(&origin, &Value::Real(1.0), &single_mode_modal())
+                .expect("every waypoint t is a Time"),
+        );
+        let (twin_t, twin_vib) = read_track_vibration(
+            &simulate_trajectory_value(&twin, &Value::Real(1.0), &single_mode_modal())
+                .expect("every waypoint t is a Time"),
+        );
+
+        assert!(!origin_t.is_empty(), "the origin profile produces samples");
+        assert_eq!(twin_t.len(), origin_t.len(), "same sample count");
+        assert!((twin_t[0] - 2.0).abs() < 1e-9, "twin starts at 2 s, got {}", twin_t[0]);
+        assert!(
+            (twin_t.last().unwrap() - 3.0).abs() < 1e-9,
+            "twin ends at 3 s, got {}",
+            twin_t.last().unwrap()
+        );
+        for (i, (tw, or)) in twin_t.iter().zip(&origin_t).enumerate() {
+            assert!(
+                (tw - or - 2.0).abs() < 1e-9,
+                "twin t[{i}] = {tw} must be origin t[{i}] = {or} shifted by 2 s"
+            );
+        }
+
+        assert_eq!(twin_vib.len(), origin_vib.len(), "one vibration sample per time");
+        for (i, (tw, or)) in twin_vib.iter().zip(&origin_vib).enumerate() {
+            assert!(
+                (tw - or).abs() < 1e-9,
+                "vibration[{i}]: twin {tw:.6e} must equal origin {or:.6e}"
+            );
+        }
+        let peak = origin_vib.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        assert!(peak > 1e-4, "the response must be a genuine vibration, peak={peak:.3e}");
     }
 
     // ── steps 15/16: input_shape_value (impulse arm) ─────────────────────────────
@@ -2184,7 +1220,7 @@ mod tests {
     ///   change);
     /// - the total duration is extended by the shaper delay Δ = `trailing_time`;
     /// - every output waypoint's command equals the convolved reconstruction
-    ///   `convolve_at(train, ramp_command, t_domain, t)` at that waypoint's time;
+    ///   `convolve_at(train, ramp_command, domain, t)` at that waypoint's time;
     /// - start (`ramp(0)=0`) and final (`ramp(1)=1`) values are preserved
     ///   (`Σ Aᵢ = 1`);
     /// - at least one interior command departs from the unshaped ramp.
@@ -2195,13 +1231,18 @@ mod tests {
 
         // The impl marshals the profile to this same spline; reconstruct it here
         // to certify the convolution identity (and the grid mapping) independently.
-        let spline = value_to_multijoint_spline(&ramp).expect("ramp marshals to a spline");
-        let t_domain = spline.duration();
-        let train = build_train_for_shaper(&zv).expect("ZVShaper → train");
+        let spline = value_to_multijoint_spline(&ramp)
+            .expect("every waypoint t is a Time")
+            .expect("ramp marshals to a spline");
+        let domain = spline.domain();
+        let duration = spline.duration();
+        let train = build_train_for_shaper(&zv)
+            .expect("a Frequency target is accepted")
+            .expect("ZVShaper → train");
         let delta = train.trailing_time();
         assert!(delta > 0.0, "ZV has a nonzero shaper delay Δ");
 
-        let shaped = input_shape_value(&ramp, &zv);
+        let shaped = input_shape_value(&ramp, &zv).expect("a well-dimensioned ZV shaping");
 
         // Type + field preservation: only waypoints change.
         let Value::StructureInstance(data) = &shaped else {
@@ -2236,8 +1277,8 @@ mod tests {
         let last_t = out.last().unwrap().0;
         assert!((first_t - 0.0).abs() < 1e-9, "shaped grid starts at 0");
         assert!(
-            ((last_t - first_t) - (t_domain + delta)).abs() < 1e-9,
-            "total shaped duration == original ({t_domain}) + trailing_time ({delta}), got {}",
+            ((last_t - first_t) - (duration + delta)).abs() < 1e-9,
+            "total shaped duration == original ({duration}) + trailing_time ({delta}), got {}",
             last_t - first_t
         );
 
@@ -2245,14 +1286,14 @@ mod tests {
         let mut max_dev_from_ramp = 0.0_f64;
         for (t, vals) in &out {
             assert_eq!(vals.len(), 1, "one joint");
-            let want = convolve_at(&train, &|tau: f64| spline.eval(tau)[0], t_domain, *t);
+            let want = convolve_at(&train, &|tau: f64| spline.eval(tau)[0], &domain, *t);
             assert!(
                 (vals[0] - want).abs() < 1e-9,
                 "shaped command at t={t:.5} must equal the convolve_at reconstruction: \
                  got {}, want {want}",
                 vals[0]
             );
-            if *t <= t_domain {
+            if domain.contains(t) {
                 max_dev_from_ramp = max_dev_from_ramp.max((vals[0] - spline.eval(*t)[0]).abs());
             }
         }
@@ -2274,6 +1315,69 @@ mod tests {
         );
     }
 
+    /// (impulse arm) A ramp whose waypoints start at t = 2 s shapes into the
+    /// exact time translation of the shaped origin ramp: the shaped profile
+    /// keeps the input's time origin, and it shapes the real command
+    /// `f(τ) = τ − 2` on `[2, 3]`, not its first segment extrapolated over
+    /// `[0, 1]`.
+    #[test]
+    fn input_shape_value_impulse_arm_non_zero_origin_profile_is_time_translated_twin() {
+        let origin = ramp_profile();
+        let twin = natural_cubic_profile_from(2.0, [0.0, 0.5, 1.0]);
+        let zv = shaper(10.0); // ZVShaper(10 Hz, ζ=0)
+        let delta = build_train_for_shaper(&zv)
+            .expect("a Frequency target is accepted")
+            .expect("ZVShaper → train")
+            .trailing_time();
+
+        let shaped_twin = input_shape_value(&twin, &zv).expect("a well-dimensioned ZV shaping");
+        let origin_out = read_waypoints(
+            &input_shape_value(&origin, &zv).expect("a well-dimensioned ZV shaping"),
+        );
+        let twin_out = read_waypoints(&shaped_twin);
+
+        assert_eq!(twin_out.len(), origin_out.len(), "same shaped waypoint count");
+        let (first_t, first_vals) = twin_out.first().unwrap();
+        let (last_t, last_vals) = twin_out.last().unwrap();
+        assert!((first_t - 2.0).abs() < 1e-9, "shaped twin starts at 2 s, got {first_t}");
+        assert!(
+            (last_t - (3.0 + delta)).abs() < 1e-9,
+            "shaped twin ends at 3 s + Δ ({delta}), got {last_t}"
+        );
+        for (i, ((tw_t, tw_v), (or_t, or_v))) in twin_out.iter().zip(&origin_out).enumerate() {
+            assert!(
+                (tw_t - or_t - 2.0).abs() < 1e-9,
+                "twin t[{i}] = {tw_t} must be origin t[{i}] = {or_t} shifted by 2 s"
+            );
+            assert!(
+                (tw_v[0] - or_v[0]).abs() < 1e-9,
+                "shaped command[{i}]: twin {} must equal origin {}",
+                tw_v[0],
+                or_v[0]
+            );
+        }
+
+        assert!(
+            first_vals[0].abs() < 1e-9,
+            "shaped twin start value is the first waypoint's (0), got {}",
+            first_vals[0]
+        );
+        assert!(
+            (last_vals[0] - 1.0).abs() < 1e-9,
+            "shaped twin final value preserved (Σ Aᵢ = 1), got {}",
+            last_vals[0]
+        );
+
+        let reparsed = value_to_multijoint_spline(&shaped_twin)
+            .expect("every waypoint t is a Time")
+            .expect("the shaped twin re-marshals");
+        assert!(
+            (reparsed.domain().start() - 2.0).abs() < 1e-9,
+            "the re-marshalled shaped twin's domain starts at 2 s, got {}",
+            reparsed.domain().start()
+        );
+    }
+
     /// An unrecognised shaper — and non-`StructureInstance` args — yield
     /// `Value::Undef` (the bad-args convention; the impulse arm requires a
     /// resolvable train).
@@ -2282,36 +1386,43 @@ mod tests {
         let ramp = ramp_profile();
         let unknown = instance("FooShaper", vec![]);
         assert!(
-            matches!(input_shape_value(&ramp, &unknown), Value::Undef),
+            matches!(input_shape_value(&ramp, &unknown), Ok(Value::Undef)),
             "an unrecognised shaper → Undef"
         );
         assert!(
-            matches!(input_shape_value(&Value::Real(0.0), &shaper(10.0)), Value::Undef),
+            matches!(
+                input_shape_value(&Value::Real(0.0), &shaper(10.0)),
+                Ok(Value::Undef)
+            ),
             "a non-instance profile → Undef"
         );
         assert!(
-            matches!(input_shape_value(&ramp, &Value::Real(0.0)), Value::Undef),
+            matches!(
+                input_shape_value(&ramp, &Value::Real(0.0)),
+                Ok(Value::Undef)
+            ),
             "a non-instance shaper → Undef"
         );
     }
 
     // ── steps 17/18: input_shape_value (TOTS arm) ────────────────────────────────
 
-    /// A TOTS-family shaper `Value::StructureInstance` carrying the readable
-    /// scalar limit/solver fields plus a `modes : List<Mode>` modal model. The
-    /// TOTS arm of `input_shape_value` marshals the input profile's waypoints
-    /// into the per-joint P2P spec, these limits into the per-joint vel/acc
-    /// constraints + `vib_tol`, and `max_iters`/`tol` into the `SqpConfig`.
-    /// `actuator_limits` is deliberately omitted here — this exercises the
-    /// scalar `velocity_limit`/`acceleration_limit` fallback path.
+    use super::super::tots::{TotsKind, tots_kind};
+
+    /// A TOTS-family shaper `Value::StructureInstance` carrying the limit and
+    /// solver fields plus a `modes : List<Mode>` modal model. The TOTS arm of
+    /// `input_shape_value` marshals the input profile's waypoints into the
+    /// per-joint P2P spec, these limits into the per-joint vel/acc constraints +
+    /// `vib_tol`, the joint-0 actuator limit (a non-binding 1000 N or N·m) into
+    /// the force bound, and `max_iters`/`tol` into the `SqpConfig`.
     ///
     /// `type_name` is a parameter (task 6096) because the family has TWO
     /// members — `TOTSShaper` (prismatic/linear) and `RevoluteTOTSShaper`
     /// (revolute/rotational) — and this dispatch site keys on exactly this
-    /// string. The numeric fields are shared between the kinds because the
-    /// marshalling readers are dimension-blind (`field_f64` → `read_scalar_si`
-    /// discards the dimension), so rad·s⁻¹/rad·s⁻² SI magnitudes flow through
-    /// identically to m·s⁻¹/m·s⁻² ones.
+    /// string. Each limit is spelled in the dimension that member declares
+    /// (m·s⁻¹ / m·s⁻² / N or rad·s⁻¹ / rad·s⁻² / N·m, task 6941); the SI
+    /// magnitudes are shared, so both kinds re-time the canonical stand-in
+    /// identically.
     fn tots_shaper(
         type_name: &str,
         velocity_limit: f64,
@@ -2319,13 +1430,42 @@ mod tests {
         vibration_tolerance: f64,
         modes: Vec<Value>,
     ) -> Value {
+        let kind = tots_kind(type_name).expect("a TOTS-family shaper type_name");
+        let (velocity, acceleration, limit_type, force) = match kind {
+            TotsKind::Linear => (
+                DimensionVector::VELOCITY,
+                DimensionVector::ACCELERATION,
+                "JointLimit",
+                DimensionVector::FORCE,
+            ),
+            TotsKind::Revolute => (
+                DimensionVector::ANGULAR_VELOCITY,
+                DimensionVector::ANGULAR_VELOCITY.div(&DimensionVector::TIME),
+                "RevoluteJointLimit",
+                DimensionVector::TORQUE,
+            ),
+        };
+        let scalar = |si_value, dimension| Value::Scalar {
+            si_value,
+            dimension,
+        };
+        let limit = instance(
+            limit_type,
+            vec![
+                ("joint".to_string(), Value::Real(0.0)),
+                ("max_force".to_string(), scalar(1000.0, force)),
+            ],
+        );
         instance(
             type_name,
             vec![
-                ("velocity_limit".to_string(), Value::Real(velocity_limit)),
+                (
+                    "velocity_limit".to_string(),
+                    scalar(velocity_limit, velocity),
+                ),
                 (
                     "acceleration_limit".to_string(),
-                    Value::Real(acceleration_limit),
+                    scalar(acceleration_limit, acceleration),
                 ),
                 (
                     "vibration_tolerance".to_string(),
@@ -2334,6 +1474,7 @@ mod tests {
                 ("max_iters".to_string(), Value::Int(100)),
                 ("tol".to_string(), Value::Real(1e-6)),
                 ("modes".to_string(), Value::List(modes)),
+                ("actuator_limits".to_string(), Value::List(vec![limit])),
             ],
         )
     }
@@ -2344,12 +1485,18 @@ mod tests {
     /// interior). `duration` is the un-optimised baseline the time-optimal solve
     /// improves on.
     fn p2p_profile(duration: f64, start: f64, end: f64) -> Value {
+        p2p_profile_from(0.0, duration, start, end)
+    }
+
+    /// [`p2p_profile`] with its waypoints at `[t0, t0 + duration]` instead of
+    /// `[0, duration]`.
+    fn p2p_profile_from(t0: f64, duration: f64, start: f64, end: f64) -> Value {
         let mid = 0.5 * (start + end);
         pp_profile(
             vec![
-                waypoint(0.0, &[start], None, None),
-                waypoint(duration / 2.0, &[mid], None, None),
-                waypoint(duration, &[end], None, None),
+                waypoint(t0, &[start], None, None),
+                waypoint(t0 + duration / 2.0, &[mid], None, None),
+                waypoint(t0 + duration, &[end], None, None),
             ],
             instance("NaturalSpline", vec![]),
             spline_kind("CubicSpline"),
@@ -2378,7 +1525,8 @@ mod tests {
             vec![mode(10.0, 0.05, &[[1.0, 0.0, 0.0]])],
         );
 
-        let shaped = input_shape_value(&base_profile, &tots);
+        let shaped =
+            input_shape_value(&base_profile, &tots).expect("a well-dimensioned TOTS shaping");
 
         // Real shaping → a Profile StructureInstance (NOT Undef), type preserved.
         let Value::StructureInstance(data) = &shaped else {
@@ -2433,6 +1581,53 @@ mod tests {
         );
     }
 
+    /// (TOTS arm) A P2P profile whose waypoints start at t = 2 s re-times into
+    /// the exact time translation of the origin profile's re-timed output. The
+    /// solve reads only the waypoint values and the span, so the knot values
+    /// match, and the shaped profile keeps the input's time origin, as the
+    /// impulse arm's twin above does.
+    #[test]
+    fn input_shape_value_tots_arm_non_zero_origin_profile_is_time_translated_twin() {
+        let tots = tots_shaper(
+            "TOTSShaper",
+            5.0,
+            50.0,
+            1.0,
+            vec![mode(10.0, 0.05, &[[1.0, 0.0, 0.0]])],
+        );
+        let origin_out = read_waypoints(
+            &input_shape_value(&p2p_profile(5.0, 0.0, 1.0), &tots)
+                .expect("a well-dimensioned TOTS shaping"),
+        );
+        let twin_out = read_waypoints(
+            &input_shape_value(&p2p_profile_from(2.0, 5.0, 0.0, 1.0), &tots)
+                .expect("a well-dimensioned TOTS shaping"),
+        );
+
+        assert_eq!(
+            twin_out.len(),
+            origin_out.len(),
+            "same re-timed waypoint count"
+        );
+        assert!(
+            (twin_out[0].0 - 2.0).abs() < 1e-9,
+            "re-timed twin starts at 2 s, got {}",
+            twin_out[0].0
+        );
+        for (i, ((tw_t, tw_v), (or_t, or_v))) in twin_out.iter().zip(&origin_out).enumerate() {
+            assert!(
+                (tw_t - or_t - 2.0).abs() < 1e-9,
+                "twin t[{i}] = {tw_t} must be origin t[{i}] = {or_t} shifted by 2 s"
+            );
+            assert!(
+                (tw_v[0] - or_v[0]).abs() < 1e-12,
+                "re-timed knot value[{i}]: twin {} must equal origin {}",
+                tw_v[0],
+                or_v[0]
+            );
+        }
+    }
+
     /// (TOTS arm) An infeasible `TOTSShaper` — `velocity_limit = 0` on a nonzero
     /// move — makes `solve_tots` early-exit `ConstraintInfeasible`; the TOTS arm
     /// maps that to `Value::Undef` (no feasible shaped profile exists), never a
@@ -2449,7 +1644,10 @@ mod tests {
             vec![mode(10.0, 0.05, &[[1.0, 0.0, 0.0]])],
         );
         assert!(
-            matches!(input_shape_value(&base_profile, &infeasible), Value::Undef),
+            matches!(
+                input_shape_value(&base_profile, &infeasible),
+                Ok(Value::Undef)
+            ),
             "an infeasible TOTSShaper (velocity_limit=0) → Undef (ConstraintInfeasible)"
         );
     }
@@ -2465,11 +1663,12 @@ mod tests {
     /// falls through to `build_train_for_shaper` (ZV/ZVD/EI/Cascaded only) ⇒
     /// `None` ⇒ `Value::Undef`, silently, with exit 0 and zero diagnostics.
     ///
-    /// The limits are the same numbers as the linear test's on purpose: the
-    /// readers are dimension-blind, so the revolute shaper's angular SI
-    /// magnitudes marshal into the canonical single-DOF stand-in model exactly
-    /// as the linear ones do. Identical inputs ⇒ identical assertions is the
-    /// evidence that the widened dispatch changed nothing numeric.
+    /// The limits are the same SI magnitudes as the linear test's on purpose:
+    /// each is read in the revolute member's own dimension (rad·s⁻¹ / rad·s⁻²
+    /// / N·m), and its magnitude marshals into the canonical single-DOF
+    /// stand-in model exactly as the linear ones do. Identical magnitudes ⇒
+    /// identical assertions is the evidence that the widened dispatch changed
+    /// nothing numeric.
     #[test]
     fn input_shape_value_revolute_tots_arm_shapes_profile() {
         let t_base = 5.0_f64;
@@ -2482,7 +1681,8 @@ mod tests {
             vec![mode(10.0, 0.05, &[[1.0, 0.0, 0.0]])],
         );
 
-        let shaped = input_shape_value(&base_profile, &tots);
+        let shaped =
+            input_shape_value(&base_profile, &tots).expect("a well-dimensioned TOTS shaping");
 
         let Value::StructureInstance(data) = &shaped else {
             panic!(
@@ -2537,7 +1737,10 @@ mod tests {
             vec![mode(10.0, 0.05, &[[1.0, 0.0, 0.0]])],
         );
         assert!(
-            matches!(input_shape_value(&base_profile, &infeasible), Value::Undef),
+            matches!(
+                input_shape_value(&base_profile, &infeasible),
+                Ok(Value::Undef)
+            ),
             "an infeasible RevoluteTOTSShaper (velocity_limit=0) → Undef \
              (ConstraintInfeasible), same as the linear half"
         );
@@ -2824,230 +2027,6 @@ mod tests {
             eval_builtin("end_effector_track_at", &[track, undef_loc]),
             Value::Undef,
             "end_effector_track_at with Value::Undef location must return Undef"
-        );
-    }
-
-    // ── step-1 (task 4539): evaluate_profile position eval-boundary ─────────────
-
-    use super::super::test_polynomials::{cubic_p, cubic_dp, cubic_ddp};
-
-    /// Build a clamped-cubic `PiecewisePolynomialProfile` `Value` at 4 knots
-    /// ts = [0.0, 1.0, 2.5, 4.0] with values = cubic_p(t) and endpoint slopes
-    /// equal to the exact cubic derivative (cubic_dp(0) / cubic_dp(4)). A
-    /// clamped cubic whose boundary slopes equal the exact cubic derivatives
-    /// reproduces p, p', p'' exactly (spline.rs:1187 tolerance 1e-12).
-    fn clamped_cubic_profile() -> Value {
-        let ts = [0.0_f64, 1.0, 2.5, 4.0];
-        let wps: Vec<Value> = ts
-            .iter()
-            .map(|&t| waypoint(t, &[cubic_p(t)], None, None))
-            .collect();
-        let boundary = instance(
-            "ClampedSpline",
-            vec![
-                ("start_velocity".to_string(), reals(&[cubic_dp(0.0)])),
-                ("end_velocity".to_string(), reals(&[cubic_dp(4.0)])),
-            ],
-        );
-        pp_profile(wps, boundary, spline_kind("CubicSpline"))
-    }
-
-    /// `evaluate_profile(profile, t)` returns `Value::List([Value::Real(q)])` with
-    /// `q` within `SPLINE_TOL` of `cubic_p(t)` for all sampled `t` in `[0, 4]`.
-    /// The result must NOT be `[0.0]` (the stub value that the unwired
-    /// `.ri` body returned before task 4539).
-    #[test]
-    fn evaluate_profile_position_eval_boundary() {
-        let profile = clamped_cubic_profile();
-        let sample_ts = [0.0_f64, 0.5, 1.0, 2.5, 3.7, 4.0];
-
-        for t in sample_ts {
-            let result = eval_builtin("evaluate_profile", &[profile.clone(), time(t)]);
-            let Value::List(items) = &result else {
-                panic!(
-                    "evaluate_profile(t={t}) should return Value::List, got {result:?}"
-                );
-            };
-            assert_eq!(
-                items.len(),
-                1,
-                "evaluate_profile(t={t}): expected 1-element list (one joint), got {}",
-                items.len()
-            );
-            let Value::Real(q) = items[0] else {
-                panic!(
-                    "evaluate_profile(t={t}): list element should be Value::Real, got {:?}",
-                    items[0]
-                );
-            };
-            let expected = cubic_p(t);
-            assert!(
-                (q - expected).abs() < SPLINE_TOL,
-                "evaluate_profile(t={t}): got {q}, want {expected} (diff {})",
-                (q - expected).abs()
-            );
-            assert!(
-                q.abs() > SPLINE_TOL || expected.abs() < SPLINE_TOL,
-                "evaluate_profile(t={t}): result is [0.0] — the stub body is still live"
-            );
-        }
-    }
-
-    // ── step-3 (task 4539): evaluate_profile_dot / _ddot eval-boundary ──────────
-
-    /// Helper: extract the single real from a `Value::List([Value::Real(r)])`.
-    fn single_real(v: &Value, ctx: &str) -> f64 {
-        let Value::List(items) = v else {
-            panic!("{ctx}: expected Value::List, got {v:?}");
-        };
-        assert_eq!(items.len(), 1, "{ctx}: expected 1-element list, got {}", items.len());
-        let Value::Real(r) = items[0] else {
-            panic!("{ctx}: list element should be Value::Real, got {:?}", items[0]);
-        };
-        r
-    }
-
-    /// `evaluate_profile_dot(profile, t)` returns `[cubic_dp(t)]` within
-    /// `SPLINE_TOL`. A clamped cubic whose endpoint slopes equal the exact
-    /// cubic first-derivative reproduces p' exactly (spline.rs:1187).
-    /// RED because `eval_trajectory` still returns `Some(Value::Undef)` for
-    /// `"evaluate_profile_dot"`.
-    #[test]
-    fn evaluate_profile_dot_eval_boundary() {
-        let profile = clamped_cubic_profile();
-        let sample_ts = [0.0_f64, 0.5, 1.0, 2.5, 3.7, 4.0];
-
-        for t in sample_ts {
-            let result = eval_builtin("evaluate_profile_dot", &[profile.clone(), time(t)]);
-            let got = single_real(&result, &format!("evaluate_profile_dot(t={t})"));
-            let expected = cubic_dp(t);
-            assert!(
-                (got - expected).abs() < SPLINE_TOL,
-                "evaluate_profile_dot(t={t}): got {got}, want {expected} (diff {})",
-                (got - expected).abs()
-            );
-        }
-    }
-
-    /// `evaluate_profile_ddot(profile, t)` returns `[cubic_ddp(t)]` within
-    /// `SPLINE_TOL`. A clamped cubic reproduces p'' exactly.
-    #[test]
-    fn evaluate_profile_ddot_eval_boundary() {
-        let profile = clamped_cubic_profile();
-        let sample_ts = [0.0_f64, 0.5, 1.0, 2.5, 3.7, 4.0];
-
-        for t in sample_ts {
-            let result = eval_builtin("evaluate_profile_ddot", &[profile.clone(), time(t)]);
-            let got = single_real(&result, &format!("evaluate_profile_ddot(t={t})"));
-            let expected = cubic_ddp(t);
-            assert!(
-                (got - expected).abs() < SPLINE_TOL,
-                "evaluate_profile_ddot(t={t}): got {got}, want {expected} (diff {})",
-                (got - expected).abs()
-            );
-        }
-    }
-
-    // ── step-5 (task 4539): profile_duration + loud-failure on bad input ─────────
-
-    /// `profile_duration(profile)` returns a `Value::Scalar{TIME}` whose
-    /// `si_value` equals the knot span of `clamped_cubic_profile()` (0..4 = 4s).
-    /// RED because `eval_trajectory` still returns `Some(Value::Undef)` for
-    /// `"profile_duration"`.
-    #[test]
-    fn profile_duration_eval_boundary() {
-        let profile = clamped_cubic_profile();
-        let result = eval_builtin("profile_duration", &[profile]);
-        let Value::Scalar { si_value, dimension } = result else {
-            panic!("profile_duration should return Value::Scalar, got {result:?}");
-        };
-        assert_eq!(
-            dimension,
-            reify_core::DimensionVector::TIME,
-            "profile_duration should carry TIME dimension"
-        );
-        assert!(
-            (si_value - 4.0).abs() < SPLINE_TOL,
-            "profile_duration: got {si_value}s, want 4.0s"
-        );
-    }
-
-    /// Bad inputs yield `Value::Undef` for all four public names — the loud
-    /// not-computed signal, not a numeric placeholder. Tested vectors:
-    /// - wrong arity (0 args for duration; 1 / 3 args for the position family)
-    /// - a non-`StructureInstance` first arg (`Value::Real(1.0)`)
-    /// - a degenerate `<2`-waypoint profile
-    #[test]
-    fn evaluate_profile_family_bad_args_return_undef() {
-        let good_t = time(0.5);
-        let bad_profile = Value::Real(1.0);
-        let degenerate_profile = pp_profile(
-            vec![waypoint(0.0, &[0.0], None, None)],
-            instance("NaturalSpline", vec![]),
-            spline_kind("CubicSpline"),
-        );
-
-        // profile_duration — wrong arity
-        assert!(eval_builtin("profile_duration", &[]).is_undef(), "duration: 0 args");
-        assert!(
-            eval_builtin("profile_duration", &[bad_profile.clone(), good_t.clone()]).is_undef(),
-            "duration: 2 args (wrong arity)"
-        );
-        // profile_duration — bad / degenerate profile
-        assert!(
-            eval_builtin("profile_duration", std::slice::from_ref(&bad_profile)).is_undef(),
-            "duration: non-StructureInstance profile"
-        );
-        assert!(
-            eval_builtin("profile_duration", std::slice::from_ref(&degenerate_profile))
-                .is_undef(),
-            "duration: <2-waypoint profile"
-        );
-
-        // evaluate_profile — wrong arity
-        assert!(eval_builtin("evaluate_profile", &[]).is_undef(), "eval_profile: 0 args");
-        assert!(
-            eval_builtin("evaluate_profile", std::slice::from_ref(&bad_profile)).is_undef(),
-            "eval_profile: 1 arg"
-        );
-        // evaluate_profile — bad profile
-        assert!(
-            eval_builtin("evaluate_profile", &[bad_profile.clone(), good_t.clone()]).is_undef(),
-            "eval_profile: non-StructureInstance"
-        );
-        assert!(
-            eval_builtin("evaluate_profile", &[degenerate_profile.clone(), good_t.clone()])
-                .is_undef(),
-            "eval_profile: <2-waypoint"
-        );
-
-        // evaluate_profile_dot — bad profile
-        assert!(
-            eval_builtin("evaluate_profile_dot", &[bad_profile.clone(), good_t.clone()]).is_undef(),
-            "eval_dot: non-StructureInstance"
-        );
-        assert!(
-            eval_builtin(
-                "evaluate_profile_dot",
-                &[degenerate_profile.clone(), good_t.clone()]
-            )
-            .is_undef(),
-            "eval_dot: <2-waypoint"
-        );
-
-        // evaluate_profile_ddot — bad profile
-        assert!(
-            eval_builtin("evaluate_profile_ddot", &[bad_profile.clone(), good_t.clone()])
-                .is_undef(),
-            "eval_ddot: non-StructureInstance"
-        );
-        assert!(
-            eval_builtin(
-                "evaluate_profile_ddot",
-                &[degenerate_profile.clone(), good_t.clone()]
-            )
-            .is_undef(),
-            "eval_ddot: <2-waypoint"
         );
     }
 }

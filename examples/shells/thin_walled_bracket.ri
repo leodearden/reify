@@ -32,6 +32,11 @@
 //   scripts/run-gui-dev.sh examples/shells/thin_walled_bracket.ri
 //   (renders mid-surface mesh with vonMises_top colormap)
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 structure ThinWalledBracket {
     // Geometry: 100 mm long bracket with a 20 mm × 2 mm cross-section.
     // thickness/extent = 2/100 = 0.02 < shell_threshold 0.2 → shell-classified.
@@ -43,10 +48,10 @@ structure ThinWalledBracket {
     let material = Steel_AISI_1045()
 
     // Loads: 20 N point load applied at the bracket tip.
-    let tip_load = PointLoad(point: "tip", force: 20.0)
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 20.0N)
 
     // Supports: fully clamped (fixed) at the bracket root.
-    let mount = FixedSupport(target: "root")
+    let mount = FixedSupport(target: face(body, "root"))
 
     // FEA solve: the @optimized dispatcher routes this call to the
     // `solver::elastic_static` trampoline.

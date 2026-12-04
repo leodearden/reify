@@ -1,0 +1,17 @@
+// A dimensionless vector at a dimensioned quantity slot, at a constructor arg and
+// at a param default. `reify check` rejects both (task 9568).
+
+module quantity_slot_dimensionless_ctor_and_default
+
+structure def Joint {
+    param ctor_axis : Vector3<Length>
+}
+
+structure def Defaulted {
+    param default_axis : Vector3<Length> = vec3(0, 1, 0)
+}
+
+structure def Root {
+    let j = Joint(ctor_axis: vec3(0, 1, 0))
+    let d = Defaulted()
+}

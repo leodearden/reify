@@ -59,26 +59,36 @@
 //! A test that only asserted "thickness is a finite Scalar" would pass in the
 //! first two cases. Interiority is what makes it falsifiable.
 //!
+//! # The post-solve verdict (task 10033)
+//!
+//! Assertion (f) pins that the yield constraint reaches a definite `Satisfied`
+//! verdict. The checker evaluates the inlined `solve_elastic_static` once more,
+//! at the resolved thickness, through the same compute registry the cost loop
+//! used; before task 10033 it body-evaluated the call to `Undef` and reported
+//! `Indeterminate`. `Satisfied` rather than merely definite, because the solver
+//! accepts a point only at zero L1 residual and the FEA solve is deterministic,
+//! so the check reproduces the accepted stress. A `Violated` here is a finding
+//! to escalate, never an assertion to weaken.
+//!
 //! # Runtime
 //!
-//! MEASURED 66s / 93s / 105s across three runs on a contended 32-core host — a
-//! real Nelder-Mead-over-FEA loop. Cheaper than the producer's ~490s but still
-//! ~30x this harness's 2.25s per-test mean, so it is evicted from the merge gate
-//! by its own test-scoped atom in `scripts/heavy-test-filter-lib.sh`.
+//! A real Nelder-Mead-over-FEA loop, so it is evicted from the merge gate by its
+//! own test-scoped atom in `scripts/heavy-test-filter-lib.sh`; that atom's
+//! comment carries its measured cost.
 
 use crate::fea_design_loop_support::{
-    INTERIOR_LOWER_THRESHOLD_SI, INTERIOR_UPPER_THRESHOLD_SI, fea_loop_engine,
+    INTERIOR_LOWER_THRESHOLD_SI, INTERIOR_UPPER_THRESHOLD_SI, fea_loop_engine_with_checker,
 };
-use reify_core::ValueCellId;
-use reify_ir::Value;
-use reify_test_support::{collect_errors, compile_source_with_stdlib};
+use reify_constraints::SimpleConstraintChecker;
+use reify_core::{ConstraintNodeId, ValueCellId};
+use reify_ir::Satisfaction;
+use reify_test_support::{collect_errors, compile_source_with_stdlib, scalar_si};
 
-/// The shipped example under test, resolved from `CARGO_MANIFEST_DIR` so it works
-/// in any worktree.
-const EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/fea_bracket_minimize_mass.ri"
-);
+/// The shipped example under test, resolved at run time so it works in any
+/// worktree.
+fn example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("fea_bracket_minimize_mass.ri")
+}
 
 const TEMPLATE_NAME: &str = "FeaBracketMinimizeMass";
 
@@ -90,7 +100,7 @@ const TEMPLATE_NAME: &str = "FeaBracketMinimizeMass";
 /// The OTHER inputs — the example's `length` and `width` — are deliberately NOT
 /// hardcoded here: they are read back from the eval result. Pinning them would
 /// silently re-encode the example's mounting envelope, so a benign resizing of
-/// the bracket would fail this ~88s test with a message about the objective
+/// the bracket would fail this slow test with a message about the objective
 /// expression while the thing that actually drifted was a constant in this file.
 /// Density is different: it is sourced from the stdlib material, not from the
 /// example, so it cannot drift with the example's geometry.
@@ -98,14 +108,14 @@ const STEEL_DENSITY_SI: f64 = 7850.0;
 
 #[test]
 fn fea_bracket_minimize_mass_example_converges_to_an_interior_thickness() {
-    let src = std::fs::read_to_string(EXAMPLE_PATH)
+    let src = std::fs::read_to_string(example_path())
         .expect("failed to read examples/fea_bracket_minimize_mass.ri");
 
     // ── (a) Cheap precondition: the example compiles clean ───────────────────
     //
     // Checked here as well as in the compile-surface test so that a compile
-    // regression fails FAST and legibly, rather than surfacing ~400s later as a
-    // confusing unresolved-thickness panic.
+    // regression fails FAST and legibly, rather than surfacing at the end of the
+    // slow design loop as a confusing unresolved-thickness panic.
     let compiled = compile_source_with_stdlib(&src);
     let errors = collect_errors(&compiled.diagnostics);
     assert!(
@@ -115,29 +125,31 @@ fn fea_bracket_minimize_mass_example_converges_to_an_interior_thickness() {
         errors
     );
 
-    // ── Engine: real solver + real FEA trampolines ───────────────────────────
+    // ── Engine: real solver + real FEA trampolines + the real checker ────────
     //
     // Shared with the other FEA-in-the-loop tests rather than hand-wired here —
     // see `fea_design_loop_support::fea_loop_engine` for the INV-FEA-1
     // single-bundler rule it encodes and why nothing mechanical guards it under
     // `tests/`.
-    let mut engine = fea_loop_engine();
+    //
+    // ONE `check`, never an `eval` beside it: check opens with its own eval, so
+    // a second call would re-run the whole Nelder-Mead-over-FEA loop.
+    let mut engine = fea_loop_engine_with_checker(Box::new(SimpleConstraintChecker));
 
-    let result = engine.eval(&compiled);
+    let result = engine.check(&compiled);
 
     // Read a resolved `Scalar`'s SI magnitude out of the eval result, or panic
     // naming the cell. Used below for the example's own fixed dimensions, so the
     // mass-coherence check reads them from the design rather than restating them.
     let resolved_si = |member: &str| -> f64 {
-        match result.values.get(&ValueCellId::new(TEMPLATE_NAME, member)) {
-            Some(Value::Scalar { si_value, .. }) => *si_value,
-            other => {
-                panic!("expected a resolved Scalar for {TEMPLATE_NAME}.{member}, got {other:?}")
-            }
-        }
+        let value = result
+            .values
+            .get(&ValueCellId::new(TEMPLATE_NAME, member))
+            .unwrap_or_else(|| panic!("{TEMPLATE_NAME}.{member} missing from result.values"));
+        scalar_si(value, &format!("{TEMPLATE_NAME}.{member}"))
     };
 
-    // Reported so a future failure of this ~100s test can be diagnosed from the
+    // Reported so a future failure of this slow test can be diagnosed from the
     // captured output alone, without a re-run under --no-capture.
     eprintln!(
         "fea_bracket_minimize_mass: thickness = {:?}, mass = {:?}",
@@ -153,15 +165,14 @@ fn fea_bracket_minimize_mass_example_converges_to_an_interior_thickness() {
         .get(&thickness_id)
         .expect("thickness should be in values after resolution");
 
-    let thickness_si = match thickness_val {
-        Value::Scalar { si_value, .. } => *si_value,
-        other => panic!(
-            "expected a resolved Scalar for {TEMPLATE_NAME}.thickness, got {other:?}. \
-             An Undef here means the auto-resolution reported Infeasible and never \
-             wrote a value: the stress constraint never decomposed into a satisfiable \
-             numeric residual. See the module doc for the failure modes."
+    let thickness_si = scalar_si(
+        thickness_val,
+        &format!(
+            "{TEMPLATE_NAME}.thickness (Undef => auto-resolution reported Infeasible: the \
+             stress constraint never decomposed into a satisfiable numeric residual; see \
+             module doc)"
         ),
-    };
+    );
 
     // ── (c) Finite ───────────────────────────────────────────────────────────
 
@@ -201,14 +212,13 @@ fn fea_bracket_minimize_mass_example_converges_to_an_interior_thickness() {
         .get(&mass_id)
         .expect("mass should be in values after eval — it is the compiled objective");
 
-    let mass_si = match mass_val {
-        Value::Scalar { si_value, .. } => *si_value,
-        other => panic!(
-            "expected a resolved Scalar for {TEMPLATE_NAME}.mass (the minimize \
-             objective), got {other:?}. An Undef objective would leave the optimiser \
-             with no gradient to descend."
+    let mass_si = scalar_si(
+        mass_val,
+        &format!(
+            "{TEMPLATE_NAME}.mass (the minimize objective; Undef => the optimiser has no \
+             gradient to descend)"
         ),
-    };
+    );
     assert!(
         mass_si.is_finite() && mass_si > 0.0,
         "mass must be finite and positive, got {mass_si:?}"
@@ -233,5 +243,24 @@ fn fea_bracket_minimize_mass_example_converges_to_an_interior_thickness() {
          {rel_err:.3e}. Every factor but the stdlib density is read back from the \
          design, so a mismatch means the objective is not the closed-form mass the \
          example documents — not that the bracket was resized."
+    );
+
+    // ── (f) The yield constraint is decided at the resolved design ───────────
+    //
+    // See the module doc's "post-solve verdict" section for why Satisfied, not
+    // merely definite.
+    let yield_id = ConstraintNodeId::new(TEMPLATE_NAME, 0);
+    let yield_entry = result
+        .constraint_results
+        .iter()
+        .find(|entry| entry.id == yield_id)
+        .unwrap_or_else(|| panic!("no verdict for {yield_id}: {:?}", result.constraint_results));
+    assert_eq!(
+        (yield_entry.satisfaction, &yield_entry.indeterminate_reason),
+        (Satisfaction::Satisfied, &None),
+        "{yield_id} (the von-Mises yield constraint) must be Satisfied at the resolved \
+         thickness {thickness_si:.6e} m. Indeterminate with \"operator undefined … \
+         StructureInstance\" means the checker body-evaluated solve_elastic_static \
+         instead of dispatching it (the pre-task-10033 state)."
     );
 }

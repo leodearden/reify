@@ -26,6 +26,8 @@
 // Deferred: geometry-metrology DFM engine (docs/prds/v0_6/process-dfm-geometry-metrology.md).
 
 import std.process
+import std.si_units
+import std.units
 
 // ── 1. Process conformers — one per category ──────────────────────────────────
 //
@@ -33,7 +35,7 @@ import std.process
 //   - Process base params: duration (Time) and cost (Money).
 //   - Category capability params (the DFM evaluation surface from task β).
 // Pattern mirrors examples/stdlib/process.ri (MilledPart : Subtracting).
-
+//
 // Material-removal: CNC aluminium milling.
 structure def MilledAluminium : Subtracting {
     param duration          : Time   = 45min

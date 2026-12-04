@@ -5,7 +5,7 @@
 use reify_compiler::*;
 use reify_core::*;
 use reify_ir::*;
-use reify_test_support::parse_and_compile;
+use reify_test_support::{assert_error_code_present, parse_and_compile};
 
 // ── Step 9: basic purpose compilation ───────────────────────────
 
@@ -399,7 +399,7 @@ purpose machining_tolerance(subject : Structure) {
 fn purpose_constraint_with_unknown_unit_emits_error() {
     // A unit name that is neither in the hardcoded unit_to_scalar table nor
     // declared in the module should emit a Severity::Error diagnostic
-    // containing "unknown unit".
+    // coded `DiagnosticCode::UnknownUnit`.
     let source = r#"
 structure Part {
     param x : Length = 1mm
@@ -420,11 +420,10 @@ purpose check(subject : Structure) {
         !errors.is_empty(),
         "expected an error for unknown unit 'parsec', but got none"
     );
-    let has_unknown_unit = errors.iter().any(|d| d.message.contains("unknown unit"));
-    assert!(
-        has_unknown_unit,
-        "expected 'unknown unit' in error message, got: {:?}",
-        errors
+    assert_error_code_present(
+        &module.diagnostics,
+        DiagnosticCode::UnknownUnit,
+        "1parsec in a purpose constraint",
     );
 }
 
@@ -787,8 +786,8 @@ purpose lightweight(subject : Structure) {
 /// m5_purpose.ri still hit the catch-all "member access not yet supported".
 #[test]
 fn m5_purpose_example_compiles_under_stdlib_with_zero_errors() {
-    const M5_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/m5_purpose.ri");
-    let src = std::fs::read_to_string(M5_PATH)
+    let m5_path = reify_test_support::examples_corpus::examples_dir().join("m5_purpose.ri");
+    let src = std::fs::read_to_string(&m5_path)
         .expect("failed to read examples/m5_purpose.ri — check CARGO_MANIFEST_DIR resolution");
 
     let parsed = reify_syntax::parse(&src, ModulePath::single("m5_purpose"));

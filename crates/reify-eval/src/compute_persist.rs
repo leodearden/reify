@@ -82,7 +82,7 @@ pub(crate) fn persistent_lookup(
     match target {
         "solver::elastic_static" => {
             match crate::persistent_cache::read_entry::<
-                crate::persistent_cache::WithDiagnostics<crate::persistent_cache::ElasticResult>,
+                crate::persistent_cache::WithDiagnostics<reify_compute_contract::ElasticResult>,
             >(
                 cache_dir,
                 crate::persistent_cache::ENGINE_VERSION_HASH,
@@ -217,7 +217,7 @@ pub(crate) fn persistent_write(
                 return;
             };
             if let Err(e) = crate::persistent_cache::write_entry::<
-                crate::persistent_cache::WithDiagnostics<crate::persistent_cache::ElasticResult>,
+                crate::persistent_cache::WithDiagnostics<reify_compute_contract::ElasticResult>,
             >(
                 cache_dir,
                 crate::persistent_cache::ENGINE_VERSION_HASH,
@@ -315,8 +315,9 @@ mod tests {
     use crate::engine_compute::{ComputeOutcome, RealizationReadHandle};
     use crate::graph::CancellationHandle;
     use crate::persistent_cache::{
-        ENGINE_VERSION_HASH, ElasticResult, WithDiagnostics, entry_bin_path, read_entry,
+        ENGINE_VERSION_HASH, WithDiagnostics, entry_bin_path, read_entry,
     };
+    use reify_compute_contract::ElasticResult;
 
     // ── FEA input helpers (cantilever-style, tet path) ────────────────────────
 
@@ -359,49 +360,25 @@ mod tests {
     ///
     /// The trampoline sums all point loads as a tip force applied at x=length.
     fn make_point_loads(force_n: f64) -> Value {
-        let fields: PersistentMap<String, Value> =
-            [("force".to_string(), Value::Real(force_n))].into_iter().collect();
-        Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "PointLoad".to_string(),
-            version: 1,
-            fields,
-        }))])
+        use crate::compute_targets::stdlib_inputs::test_support::{down, point_load};
+        Value::List(vec![point_load(Value::Real(force_n), down())])
     }
 
-    /// `Value::List` containing one `FixedSupport` (fields not inspected;
-    /// presence clamps all DOF at x=0).
+    /// `Value::List` containing one `FixedSupport(target: face(body, "root"))`,
+    /// which clamps all DOF at x=0.
     fn make_supports() -> Value {
-        Value::List(vec![Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "FixedSupport".to_string(),
-            version: 1,
-            fields: [].into_iter().collect(),
-        }))])
+        use crate::compute_targets::stdlib_inputs::test_support::{fixed_support, named_target};
+        Value::List(vec![fixed_support(named_target("root"))])
     }
 
-    /// `ElasticOptions` with `shell_force=Off` (forces the tet path regardless
-    /// of geometry aspect ratio) and `shell_threshold=0.2`.
+    /// The ctor-built `ElasticOptions(shell_force: Off)`: forces the tet path
+    /// regardless of geometry aspect ratio.
     fn make_options_tet() -> Value {
-        let fields: PersistentMap<String, Value> = [
-            (
-                "shell_force".to_string(),
-                Value::Enum {
-                    type_name: "ShellForce".to_string(),
-                    variant: "Off".to_string(),
-                    payload: vec![],
-                },
-            ),
-            ("shell_threshold".to_string(), Value::Real(0.2)),
-        ]
-        .into_iter()
-        .collect();
-        Value::StructureInstance(Box::new(StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "ElasticOptions".to_string(),
-            version: 1,
-            fields,
-        }))
+        use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
+        with_fields(
+            stdlib_default_instance("ElasticOptions"),
+            &[("shell_force", Value::enum_unit("ShellForce", "Off"))],
+        )
     }
 
     /// Build a minimal cantilever FEA `value_inputs` slice (tet path).
@@ -504,9 +481,9 @@ mod tests {
     /// Layout: 2×2×2 grid (counts=[1,1,1] → 2 nodes per axis → 8 total nodes).
     /// All channel slabs are filled with a distinguishable constant so
     /// serialisation round-trips can be spot-checked if needed.
-    fn minimal_elastic_result(max_vm: f64) -> crate::persistent_cache::ElasticResult {
+    fn minimal_elastic_result(max_vm: f64) -> ElasticResult {
         let total_nodes: usize = 2 * 2 * 2; // (counts[i]+1) per axis product
-        crate::persistent_cache::ElasticResult {
+        ElasticResult {
             displacement: vec![1.0; total_nodes * 3],
             stress: vec![2.0; total_nodes * 9],
             max_von_mises: max_vm,
@@ -545,7 +522,7 @@ mod tests {
     #[test]
     fn persistent_write_elastic_static_after_completed_dispatch() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
 
         // RED: `set_persistent_cache_dir` does not exist on Engine yet.
         // Step-6 adds it via engine_admin.rs.
@@ -641,7 +618,7 @@ mod tests {
     #[test]
     fn non_persistable_target_writes_nothing() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
 
         // RED: `set_persistent_cache_dir` not yet added.
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
@@ -694,7 +671,7 @@ mod tests {
     #[test]
     fn cache_dir_none_writes_nothing() {
         // Engine with NO cache dir (default — the gate fires and skips the write).
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         // Intentionally do NOT call set_persistent_cache_dir.
         crate::compute_targets::register_compute_fns(&mut engine);
 
@@ -784,7 +761,7 @@ mod tests {
         .expect("test seed write_entry must succeed");
 
         // Fresh engine — same cache dir, counting trampoline registered.
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::elastic_static",
@@ -910,7 +887,7 @@ mod tests {
         // Dispatch with KEY_B (no entry → miss → trampoline called).
         let key_b = ContentHash(0x5555_6666_7777_8888_5555_6666_7777_8888_u128);
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::elastic_static",
@@ -1098,7 +1075,7 @@ mod tests {
         .expect("test seed write_entry must succeed");
 
         // Fresh engine — same cache dir, counting trampoline for "solver::buckling".
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::buckling",
@@ -1227,7 +1204,7 @@ mod tests {
         // Dispatch with KEY_B — no persistent entry → miss.
         let key_b = ContentHash(0xbbbb_dcef_8765_4321_bbbb_dcef_8765_4321_u128);
 
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(tmp.path().to_path_buf()));
         engine.register_compute_fn(
             "solver::buckling",
@@ -1595,7 +1572,7 @@ mod tests {
         c_id: &ComputeNodeId,
         cache_key: ContentHash,
     ) -> (Engine, Vec<reify_core::Diagnostic>) {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.set_persistent_cache_dir(Some(cache_dir.to_path_buf()));
         engine.register_compute_fn(target, trampoline);
         engine.cache_store_mut().put(

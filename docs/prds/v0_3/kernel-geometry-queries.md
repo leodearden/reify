@@ -27,7 +27,7 @@ After this PRD ships, every helper name in scope (§2) is callable from `.ri` so
 - `contains(box(10mm,10mm,10mm), point3(0,0,0))` evaluates to `Bool(true)`; `contains(box(10mm,10mm,10mm), point3(20mm,0,0))` evaluates to `Bool(false)`.
 - `edges(box(10mm,20mm,30mm))` evaluates to a `List<Geometry>` of 12 sub-handles (one per box edge); `len(edges(box(...)))` returns `Int(12)`.
 - `moment_of_inertia(box(50mm,30mm,10mm), 7850.0)` evaluates to a `Tensor<2,3,MomentOfInertia>` matching the analytic `(1/12) m (W² + H²)` etc. tensor. (Density arg is a bare numeric Real in v0.3 — `resolve_density_arg` (geometry_ops.rs) rejects a dimensioned Scalar with a Warning; compound-unit literals such as `7850kg/m^3` now parse per spec §2.7 (docs/prds/unit-expressions.md), but the moment_of_inertia density argument accepts only a bare Real — this is a v0.3 dispatch contract, not a grammar limitation.)
-- `curvature(sphere(5mm), point3(5mm,0,0))` evaluates to `Scalar<Curvature>(1/5mm)`.
+- `curvature(sphere(5mm), point3(5mm,0,0))` evaluates to a `Scalar<Curvature>` of 200 rad·m⁻¹ (`1rad / 5mm`; η = 1, numerically 1/r). [amended by #6179: CURVATURE is rad·m⁻¹]
 
 Each of these is exercised by an `.ri` example file in `examples/kernel_queries/` plus an integration test pinning the analytic expected value against the kernel's reply.
 
@@ -108,6 +108,7 @@ pub(crate) fn try_eval_topology_selector(
 **Contract invariants (preserved from task-2324 dispatch; load-bearing for additive expansion):**
 
 1. **Arg-shape contract.** Both args must be `ValueRef`s — literal / inline-call shapes fall through to `None`. Pinned by the `try_eval_topology_selector_*_literal_args_falls_through_to_none` unit tests.
+   - *Superseded per kind (2026-11-17, Leo's ruling R5 in `docs/prds/v0_6/realized-world-evaluation.md`).* The adopted guarantee is that inline equals let-bound for every realization-dependent member whose geometry receiver is a cell. Each leaf of that PRD inverts this contract and its `*_literal_args_falls_through_to_none` pins for its own member kind, on purpose: selector coercion in α #10154, geometry queries in γ #10156, topology helpers in δ #10157. Until a kind's leaf lands, the contract above still describes it.
 2. **Fall-through is preservation.** `None` means "the cell stays at its compiled default (`Value::Undef`)" — never panic, never partial-construct. The arg-resolution helpers (`resolve_point3_length_arg`, `resolve_geometry_handle_arg`) return `Option`; any resolution failure exits via `?` to `None`.
 3. **Kernel-error downgrade.** A kernel `Err(_)` reply OR a malformed payload produces `Some(Value::Undef)` with a `Warning` diagnostic — never panics, never returns success-shaped Undef without a diagnostic.
 4. **No double-dispatch within one call.** Each helper name routes to exactly one kernel-query variant; no fan-out at the helper layer (fan-out is the multi-kernel dispatcher's job, §6 below).

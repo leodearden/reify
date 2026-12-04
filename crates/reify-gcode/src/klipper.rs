@@ -5,12 +5,13 @@
 //! `SET_VELOCITY_LIMIT`) at the top of [`parse_klipper_line`] and falls
 //! through to [`crate::marlin::parse_line`] for every other line — so
 //! the core G0/G1/G2/G3/G92 + standalone `F` + ignored-M-code dispatch
-//! is shared (not duplicated). See plan design decision #7.
+//! is shared (not duplicated).
 //!
 //! Klipper directive names are matched **uppercase-only**; mixed/lowercase
-//! variants fall through to marlin and produce `UnknownCommand`. See
-//! plan design decision #6 for why a per-arm case-insensitivity layer is
-//! avoided.
+//! variants fall through to marlin and produce `UnknownCommand`. This
+//! mirrors `marlin::parse_line`, whose command arms (`G0`…`G92`, the
+//! M-code allowlist) are matched case-sensitively too, so both dialects
+//! share one case rule rather than folding case per arm.
 
 use crate::ast::{GcodeCommand, InputShaper, SetVelocityLimit};
 use crate::error::{ParseError, ParseErrorKind};
@@ -23,9 +24,7 @@ use crate::marlin;
 /// Matches [`crate::parse_marlin`]: 1-indexed physical-line numbers
 /// (blank/comment lines counted), short-circuit on first failure.
 /// Malformed KEY=VALUE tokens are surfaced as
-/// [`ParseErrorKind::InvalidParameter`] with `letter: '='` — a semantic
-/// approximation (see design decision #4); the offending raw token is
-/// preserved in `value`.
+/// [`ParseErrorKind::MalformedKeyValue`] carrying the raw token.
 pub fn parse_klipper(src: &str) -> Result<Vec<GcodeCommand>, ParseError> {
     let mut out = Vec::new();
     for (idx, raw) in src.split('\n').enumerate() {
@@ -45,8 +44,7 @@ pub fn parse_klipper(src: &str) -> Result<Vec<GcodeCommand>, ParseError> {
 /// uppercase keyword. Everything else — every shared G/M code, every
 /// standalone `F`, and unrecognised tokens — is delegated to
 /// [`marlin::parse_line`]. That delegation is the authoritative dispatch
-/// for shared codes; do not duplicate arms here. See plan design
-/// decision #7.
+/// for shared codes; do not duplicate arms here.
 fn parse_klipper_line(line_no: usize, line: &str) -> Result<GcodeCommand, ParseError> {
     let mut tokens = line.split_whitespace();
     // `line` is guaranteed non-empty / non-whitespace by `parse_klipper`'s
@@ -78,72 +76,45 @@ fn parse_klipper_line(line_no: usize, line: &str) -> Result<GcodeCommand, ParseE
 /// Walk `tokens` and parse each as `KEY=VALUE`, returning the ordered
 /// vec.
 ///
-/// # Split contract (design decision #5)
+/// # Split contract
 ///
-/// Tokens are split at the **first** `=` only — `str::find('=')` returns
-/// the earliest match, so the value substring carries any subsequent
-/// `=` chars verbatim. This means `K=A=B` parses to `("K", "A=B")`,
-/// which is what makes round-trip viable for Klipper macro arguments
-/// that legitimately carry `=` inside values (e.g. nested expressions,
-/// comma-lists, default-value sentinels).
+/// Tokens are split at the **first** `=` only — `str::split_once('=')`
+/// splits at the earliest match, so the value substring carries any
+/// subsequent `=` chars verbatim. This means `K=A=B` parses to
+/// `("K", "A=B")`, which is what makes round-trip viable for Klipper
+/// macro arguments that legitimately carry `=` inside values (e.g.
+/// nested expressions, comma-lists, default-value sentinels).
 ///
 /// The KV asymmetry is intentional:
 ///
 /// - **Empty value (`KEY=`) is ACCEPTED** — semantically meaningful
 ///   (e.g. "clear this parameter") and harmless to preserve through
 ///   the round-trip.
-/// - **Empty key (`=200`) is REJECTED** — meaningless because there is
-///   no symbol the consumer can dispatch on; surfacing it as a parse
+/// - **Empty key (`=200`) is REJECTED** as
+///   [`ParseErrorKind::MalformedKeyValue`] — meaningless because there
+///   is no symbol the consumer can dispatch on; surfacing it as a parse
 ///   error catches a real malformed-input bug.
-/// - **No `=` at all** — same `InvalidParameter` treatment as empty
-///   key; the token is structurally not a KV pair.
-///
-/// # Error reporting
-///
-/// Malformed-token errors are reported via
-/// [`ParseErrorKind::InvalidParameter`] with `letter: '='` and the raw
-/// token preserved in `value`. This is a **semantic approximation** —
-/// the leading `letter` doesn't make perfect sense for a `KEY=VALUE`
-/// token, but it preserves the raw text in `value` so diagnostics still
-/// carry the offending input.
-///
-/// There is no dedicated `MalformedDirectiveParam` variant in
-/// `error.rs` because that module is shared with the Marlin dialect
-/// (touched by every dialect's scope-lock) and is out of scope for
-/// task ν. See plan design decision #4 — when error-rendering needs
-/// to distinguish KV-malformation from axis-letter malformation, the
-/// fix is to add a dedicated variant in `error.rs` rather than to
-/// reinterpret the `letter: '='` sentinel here.
+/// - **No `=` at all is REJECTED** the same way — the token is
+///   structurally not a KV pair.
 fn parse_kv_params<'a>(
     line_no: usize,
     tokens: impl Iterator<Item = &'a str>,
 ) -> Result<Vec<(String, String)>, ParseError> {
     let mut out = Vec::new();
     for tok in tokens {
-        // `split_once('=')` splits at the FIRST `=` — see split contract
-        // above. The value substring is allowed to be empty (KEY= is
-        // accepted) or contain further `=` chars (K=A=B parses to the
-        // pair `("K", "A=B")`).
-        let Some((key, value)) = tok.split_once('=') else {
-            return Err(ParseError {
-                line: line_no,
-                kind: ParseErrorKind::InvalidParameter {
-                    letter: '=',
-                    value: tok.to_string(),
-                },
-            });
-        };
-        // Empty key (`=value`) is rejected — see split contract above.
-        if key.is_empty() {
-            return Err(ParseError {
-                line: line_no,
-                kind: ParseErrorKind::InvalidParameter {
-                    letter: '=',
-                    value: tok.to_string(),
-                },
-            });
+        match tok.split_once('=') {
+            Some((key, value)) if !key.is_empty() => {
+                out.push((key.to_string(), value.to_string()));
+            }
+            _ => {
+                return Err(ParseError {
+                    line: line_no,
+                    kind: ParseErrorKind::MalformedKeyValue {
+                        token: tok.to_string(),
+                    },
+                });
+            }
         }
-        out.push((key.to_string(), value.to_string()));
     }
     Ok(out)
 }

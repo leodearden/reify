@@ -1,0 +1,5 @@
+import std.si_units
+
+structure def Plate {
+    param modulus: Pressure = 200GPa
+}

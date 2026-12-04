@@ -40,6 +40,13 @@
 #                  rejected once (task #6087) at a 48% false-positive rate, so
 #                  its guards are proven at the binary level, not only in unit
 #                  tests.
+#   (h) LANE δ-C HARD GATE (task #7098) — an ordinary comment naming a task as
+#                  the OWNER of future work, in any `//`-comment language, with
+#                  that task terminal is classified orphaned→High → reify-audit
+#                  exits non-zero.  Hermetic, mirrors (g) including its BENIGN
+#                  control repo; it sweeps the COMMITTED scenario21/22 fixtures
+#                  so the binary reds on a committed fixture, plus one
+#                  runtime-assembled .ri file for the non-Rust path.
 #
 # Design invariant (PRD 6.6): fingerprint derivation lives ONLY in the
 # ptodo-baseline-gen binary (the same ptodo::fingerprint path the ratchet uses).
@@ -74,10 +81,13 @@
 #     ratchet, closing the residual the bullet above leaves open: a PRESENT
 #     binary keeps (c)-(g) running, but that gate is High-severity only while
 #     phantom-tracking is MEDIUM, so a degraded run still exits green with the
-#     ratchet unrun.  Opt-in and default-off, because that degradation is the
-#     COMMON warm-lane state and must not red every task branch; the one caller
-#     that arms it is scripts/verify.sh's selective-infra leaf for this file
-#     under --scope staged — a hook-gated `git commit` on main, which is NOT
+#     ratchet unrun.  Opt-in and default-off, because a degraded skip stays
+#     routine wherever REIFY_AUDIT_NO_COLD_BUILD=1 meets a stamped warm-lane
+#     target/ (guard rc 75) and reachable after any failed rebuild (guard rc
+#     125; since #7691 a successful no-op rebuild returns 0), and those runs
+#     must not red; the one caller that arms it is scripts/verify.sh's
+#     selective-infra leaf for this file under --scope staged — a hook-gated
+#     `git commit` on main, which is NOT
 #     the same as "every main landing": the DF_VERIFY_ROLE=merge tier
 #     suppresses that leaf entirely and runs this file from the run_all.sh
 #     pool under REIFY_AUDIT_NO_COLD_BUILD=1, where the same skip stays
@@ -610,16 +620,17 @@ if [ "$_guard_rc" -eq 75 ]; then
     RATCHET_SKIP=1
 elif [ "$_guard_rc" -ne 0 ]; then
     # Any other nonzero rc — 125 from reify_audit_guard means the binary is
-    # STILL judged stale after the rebuild path ran.  That covers two very
-    # different worlds: a failed `cargo build -p reify-audit` (no usable
-    # detector at all), and a build that was a legitimate no-op — cargo's
-    # fingerprint says up-to-date — while the on-disk mtime still predates the
-    # last crates/reify-audit commit, e.g. a warm-lane seeded target/ with
-    # stamped mtimes, where the binary is fully usable.
+    # STILL judged stale after the rebuild path ran.  Since #7691 that means
+    # the `cargo build -p reify-audit` FAILED — with nothing on disk to run, or
+    # with an older binary still executable — or that $REIFY_AUDIT_BIN is not
+    # cargo's own artifact (a copy or stub elsewhere, or a build redirected by
+    # CARGO_BUILD_TARGET_DIR/CARGO_BUILD_TARGET), which runs fine but is old by
+    # mtime.  A successful no-op rebuild of cargo's own artifact returns 0, not
+    # 125, even against a stamped target/.
     #
     # So split on detector USABILITY, exactly as the rc-75 partition above
-    # does (#5962 review).  Collapsing both worlds into one unconditional
-    # `exit 1` would turn every stamped-mtime warm-lane run into a hard RED
+    # does (#5962 review).  Collapsing every world into one unconditional
+    # `exit 1` would hard-RED every run against an executable-but-stale binary
     # while emitting a diagnostic ("could not be made usable") that is
     # factually wrong about an executable binary.
     if [ -x "$REIFY_AUDIT_BIN" ]; then
@@ -671,9 +682,10 @@ fi
 # that still exits 0 on the strength of the staleness-tolerant (c)-(g) hard
 # gate.  That gate is High-severity only, while phantom-tracking is MEDIUM,
 # so on the hook-gated `--scope staged` main-landing path — where
-# REIFY_AUDIT_NO_COLD_BUILD is deliberately unset and a no-op rebuild against
-# a stamped target/ mtime yields guard rc 125 with the binary still
-# executable — the gate can report green having never run the ratchet.  A
+# REIFY_AUDIT_NO_COLD_BUILD is deliberately unset, and a FAILED rebuild (or a
+# $REIFY_AUDIT_BIN that is not cargo's own artifact) yields guard rc 125 with
+# the binary still executable; since #7691 a successful no-op rebuild returns
+# 0 — the gate can report green having never run the ratchet.  A
 # caller that cannot tolerate that sets this knob; scripts/verify.sh sets it
 # on exactly the one selective-infra leaf it emits for this file under
 # --scope staged.
@@ -701,14 +713,17 @@ if [ "${REIFY_PTODO_RATCHET_REQUIRED:-0}" = "1" ] && [ "$RATCHET_SKIP" != "0" ];
     # for.  That rc comes OUT of the rebuild path: reify_audit_guard has ALREADY
     # run `cargo build --release -q -p reify-audit` and the binary is still
     # judged stale, so the generic "build a fresh detector" advice is the very
-    # command that just ran, and an operator who follows it gets a no-op plus a
-    # second identical refusal while every `git commit` on main stays blocked.
-    # What is actually stale there is the MTIME, not the build product: cargo's
-    # fingerprint says up-to-date while the on-disk mtime predates the last
-    # crates/reify-audit commit (a warm-lane seeded target/ with stamped
-    # mtimes).  Every other skip cause (guard rc 75, ptodo-baseline-gen absent
-    # or unavailable) IS a missing/unbuilt artifact, and the generic remedy is
-    # correct for those.
+    # command that just ran, and an operator who follows it re-runs that same
+    # build and gets a second identical refusal while every `git commit` on
+    # main stays blocked.  Since #7691 rc 125 here means that build FAILED, or
+    # $REIFY_AUDIT_BIN is not cargo's own artifact.  The rc-125 remedy below
+    # fits only the second case, and only for a binary with no build record,
+    # which the guard judges by mtime alone; a binary with a build record is
+    # judged by that record instead.  It does not fit a failed build: there
+    # the binary's content really is older than HEAD, and the cause is the
+    # cargo error the guard already printed above this refusal.  Every other
+    # skip cause (guard rc 75, ptodo-baseline-gen absent or unavailable) IS a
+    # missing/unbuilt artifact, and the generic remedy is correct for those.
     if [ "$_guard_rc" -eq 125 ]; then
         _ratchet_remedy="the freshness guard already ran 'cargo build --release -p reify-audit' and the binary is STILL judged stale, so its mtime — not its content — is what fails the check: force a real relink with 'cargo clean -p reify-audit && cargo build --release -p reify-audit', or, once you have confirmed target/release/{reify-audit,ptodo-baseline-gen} were built from this HEAD, 'touch' them forward"
     else
@@ -736,6 +751,8 @@ FIX_F=""       # scenario (f) δ-A hard-gate fixture temp dir
 FIX_F2=""      # scenario (f) δ-A benign control repo temp dir
 FIX_G=""       # scenario (g) δ-B hard-gate fixture temp dir
 FIX_G2=""      # scenario (g) δ-B benign control repo temp dir
+FIX_H=""       # scenario (h) δ-C hard-gate fixture temp dir
+FIX_H2=""      # scenario (h) δ-C benign control repo temp dir
 cleanup_all() {
     # Use "|| true" to ensure each line exits 0 even when the variable is empty
     # ([ -n "" ] && rm exits 1 from the short-circuit, which would propagate as
@@ -754,6 +771,8 @@ cleanup_all() {
     [ -n "$FIX_F2"      ] && rm -rf "$FIX_F2"       || true
     [ -n "$FIX_G"       ] && rm -rf "$FIX_G"        || true
     [ -n "$FIX_G2"      ] && rm -rf "$FIX_G2"       || true
+    [ -n "$FIX_H"       ] && rm -rf "$FIX_H"        || true
+    [ -n "$FIX_H2"      ] && rm -rf "$FIX_H2"       || true
 }
 trap cleanup_all EXIT
 
@@ -1560,9 +1579,156 @@ INSERT INTO tasks (tag, id, status) VALUES ('master', 8888, 'done');
     # Emit passing-branch sentinel for scenario (g).  Gated on FAIL counter
     # unchanged — suppressed if any (g) assert failed (fixes silent_pass_on_failure).
     [ "$FAIL" -eq "$_fail_before_g" ] && echo "@@HARDGATE_G_PASSED@@"
+
+    # -----------------------------------------------------------------------
+    # (h) LANE δ-C HARD GATE (task #7098): an ordinary `//` comment that names
+    #     a TERMINAL task as the OWNER of future work (`owned by #N`,
+    #     `deferred to task N`, `#N will …`, `until #N lands`) is classified
+    #     orphaned→High → reify-audit exits NON-ZERO.  Grammar: PRD §8.1, §21.
+    #
+    #     A direct transposition of scenario (g), inheriting its fixes and its
+    #     orphan/control/benign triple, with two differences:
+    #       * it sweeps the COMMITTED fixtures
+    #         crates/reify-audit/tests/fixtures/ptodo/scenario21_prose_promise.rs
+    #         (four owner lines) and scenario22_prose_promise_negatives.rs
+    #         (all-negative), so reify-audit reds on a committed fixture and
+    #         the binary-level guard and the check()-level tests in
+    #         tests/ptodo.rs pin the same text;
+    #       * it adds one runtime-assembled .ri file, because δ-C — unlike
+    #         δ-A/δ-B — is not .rs-gated, and the committed fixtures are .rs
+    #         only (a committed .ri would join repo-wide .ri sweeps).
+    #
+    #       (h-orphan)  scenario21 + .ri, owners done → one High per owner line
+    #       (h-control) UPDATE the owners to pending    → exit 0
+    #       (h-benign)  scenario22, every cite terminal → exit 0
+    #
+    #     SELF-MATCH SAFETY: this .sh is swept but δ-C never reads a
+    #     `#`-comment language; the .ri owner phrase and cite are still
+    #     assembled from shell variables, as in (d)-(g).
+    # -----------------------------------------------------------------------
+    echo ""
+    echo "--- (h) Lane δ-C hard gate: owner-position task cite in an ordinary comment + terminal owner → High → non-zero exit ---"
+
+    FIXTURES_H="$REPO_ROOT/crates/reify-audit/tests/fixtures/ptodo"
+    FIX_H="$(mktemp -d)"
+    git -C "$FIX_H" init -q
+    mkdir -p "$FIX_H/src" "$FIX_H/stdlib"
+    cp "$FIXTURES_H/scenario21_prose_promise.rs" "$FIX_H/src/"
+
+    OWNER_H="owned by"
+    CITE_ID_H_RI="8899"
+    printf '// Growth of `Part` is %s #%s (hermetic fixture)\nstructure def Part { }\n' \
+        "$OWNER_H" "$CITE_ID_H_RI" > "$FIX_H/stdlib/promise.ri"
+    git -C "$FIX_H" add -A
+
+    # Owner lines: scenario21's four (pinned by tests/ptodo.rs
+    # committed_prose_promise_fixture_orphans_each_owner_line) + the .ri one.
+    H_FIXTURE_OWNER_LINES=4
+    H_RI_OWNER_LINES=1
+    H_EXPECTED_HIGH=$(( H_FIXTURE_OWNER_LINES + H_RI_OWNER_LINES ))
+
+    mkdir -p "$FIX_H/.taskmaster/tasks"
+    LD_LIBRARY_PATH="" sqlite3 "$FIX_H/.taskmaster/tasks/tasks.db" "
+CREATE TABLE tasks (
+    tag TEXT NOT NULL DEFAULT 'master',
+    id INTEGER NOT NULL,
+    title TEXT,
+    status TEXT NOT NULL,
+    metadata TEXT,
+    PRIMARY KEY (tag, id)
+);
+INSERT INTO tasks (tag, id, status) VALUES ('master', 4578, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', ${CITE_ID_H_RI}, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 7097, 'pending');
+"
+
+    FIX_H_TASKS_FILE="$FIX_H/tasks.json"
+    printf '[]' > "$FIX_H_TASKS_FILE"
+
+    # Snapshot FAIL before scenario (h) begins.  @@HARDGATE_H_PASSED@@ is emitted
+    # ONLY when the counter is unchanged after all (h) asserts.
+    _fail_before_h=$FAIL
+
+    # (h-orphan) terminal owners → one orphaned High per owner line.
+    set +e
+    run_audit \
+        --pattern PTODO \
+        --project-root "$FIX_H" \
+        --runs-db "$FIX2_RUNS" \
+        --tasks-file "$FIX_H_TASKS_FILE" \
+        --no-jcodemunch
+    _exit_h_orphan=$?
+    set -e
+
+    assert "(h-orphan) scenario21 + .ri owner lines, owners done → ${H_EXPECTED_HIGH} orphaned High → reify-audit exits ${H_EXPECTED_HIGH}" \
+        bash -c '[ "$1" -eq "$2" ]' -- "$_exit_h_orphan" "$H_EXPECTED_HIGH"
+
+    # (h-control) owners pending → every promise honest → exit 0.
+    LD_LIBRARY_PATH="" sqlite3 "$FIX_H/.taskmaster/tasks/tasks.db" \
+        "UPDATE tasks SET status='pending' WHERE id IN (4578, ${CITE_ID_H_RI});"
+
+    set +e
+    run_audit \
+        --pattern PTODO \
+        --project-root "$FIX_H" \
+        --runs-db "$FIX2_RUNS" \
+        --tasks-file "$FIX_H_TASKS_FILE" \
+        --no-jcodemunch
+    _exit_h_live=$?
+    set -e
+
+    assert "(h-control) owners pending → live owners → reify-audit exits 0" \
+        bash -c '[ "$1" -eq 0 ]' -- "$_exit_h_live"
+
+    # (h-benign) the committed all-negative fixture, every cite seeded TERMINAL,
+    # so an over-firing lane flips the exit code: the control can fail.
+    FIX_H2="$(mktemp -d)"
+    git -C "$FIX_H2" init -q
+    mkdir -p "$FIX_H2/src"
+    cp "$FIXTURES_H/scenario22_prose_promise_negatives.rs" "$FIX_H2/src/"
+    git -C "$FIX_H2" add -A
+
+    mkdir -p "$FIX_H2/.taskmaster/tasks"
+    LD_LIBRARY_PATH="" sqlite3 "$FIX_H2/.taskmaster/tasks/tasks.db" "
+CREATE TABLE tasks (
+    tag TEXT NOT NULL DEFAULT 'master',
+    id INTEGER NOT NULL,
+    title TEXT,
+    status TEXT NOT NULL,
+    metadata TEXT,
+    PRIMARY KEY (tag, id)
+);
+INSERT INTO tasks (tag, id, status) VALUES ('master', 10, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 3441, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 4168, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 4578, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 5907, 'cancelled');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 5951, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 6082, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 6890, 'done');
+INSERT INTO tasks (tag, id, status) VALUES ('master', 7778, 'done');
+"
+
+    FIX_H2_TASKS_FILE="$FIX_H2/tasks.json"
+    printf '[]' > "$FIX_H2_TASKS_FILE"
+
+    set +e
+    run_audit \
+        --pattern PTODO \
+        --project-root "$FIX_H2" \
+        --runs-db "$FIX2_RUNS" \
+        --tasks-file "$FIX_H2_TASKS_FILE" \
+        --no-jcodemunch
+    _exit_h_benign=$?
+    set -e
+
+    assert "(h-benign) scenario22 provenance / guard lines, all cites seeded terminal → reify-audit exits 0" \
+        bash -c '[ "$1" -eq 0 ]' -- "$_exit_h_benign"
+
+    [ "$FAIL" -eq "$_fail_before_h" ] && echo "@@HARDGATE_H_PASSED@@"
 else
     echo ""
-    echo "test_reify_audit_ptodo.sh: reify-audit binary absent at '$REIFY_AUDIT_BIN' — (c)+(d)+(e)+(f)+(g) hard gate could not run" >&2
+    echo "test_reify_audit_ptodo.sh: reify-audit binary absent at '$REIFY_AUDIT_BIN' — (c)+(d)+(e)+(f)+(g)+(h) hard gate could not run" >&2
 fi
 
 # -----------------------------------------------------------------------

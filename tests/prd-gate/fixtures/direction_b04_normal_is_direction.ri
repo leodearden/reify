@@ -1,0 +1,9 @@
+// direction-typing §6 B4 (task 9651): `normal(s, at)` is statically a
+// Direction, so adding two is a check error ending "write vector(d)".
+module direction_b04_normal_is_direction
+
+structure def B04N {
+    let s = box(10mm, 10mm, 10mm)
+    let at = point3(0mm, 0mm, 5mm)
+    let n2 = normal(s, at) + normal(s, at)
+}

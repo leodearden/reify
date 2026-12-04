@@ -4,10 +4,10 @@
 //!   `cargo test -p reify-audit ptodo::tests`
 //!
 //! These tests drive `check()` against a real on-disk working tree (a
-//! `tempfile` tempdir as `project_root`) plus a `MockGitOps` whose
-//! `set_ls_files` supplies the tracked-path enumeration. The structural lane
+//! `tempfile` tempdir as `project_root`) plus the [`TrackedFiles`] it is
+//! handed, which supplies the tracked-path enumeration. The structural lane
 //! reads working-tree content via `std::fs::read_to_string(project_root.join(
-//! path))`, so the files must exist on disk; only the file *list* is mocked.
+//! path))`, so the files must exist on disk; only the file *list* is fixed.
 //! In-memory rusqlite + MockJCodemunchOps satisfy `AuditContext` (the
 //! structural lane issues no SQL and no jcodemunch queries).
 
@@ -15,13 +15,18 @@ mod common;
 
 mod ptodo {
 
+use reify_audit::kind::{Kind, PtodoKind};
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity,
+    AuditContext, EvidenceRef, Finding, GitMethod, MockGitOps, MockJCodemunchOps, Pattern,
+    Severity, Subject, TrackedFiles,
 };
 use rusqlite::Connection;
-use std::collections::HashMap;
 use std::path::Path;
+
+/// The tracked-file listing a test hands the detector.
+fn listing(paths: Vec<String>) -> TrackedFiles {
+    TrackedFiles::new(paths).expect("a fixture tracks at least one file")
+}
 
 /// Write `content` to relative `path` inside `root`, creating parent dirs.
 fn write_file(root: &Path, path: &str, content: &str) {
@@ -34,6 +39,40 @@ fn write_file(root: &Path, path: &str, content: &str) {
 
 mod tests {
     use super::*;
+
+    /// The detector scans the listing it is handed and never enumerates the
+    /// tree itself: with the context's `git ls-files` failing, the handed
+    /// listing's untracked marker is still reported.
+    #[test]
+    fn ptodo_reads_the_enumeration_it_is_handed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        write_file(root, "untracked.rs", "// TODO: wire this\n");
+
+        let mut git = MockGitOps::new();
+        git.fail(GitMethod::LsFiles);
+        let tracked = listing(vec!["untracked.rs".to_string()]);
+
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let jc = MockJCodemunchOps::new();
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
+
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
+
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| (f.subject_key(), f.kind()))
+                .collect::<Vec<_>>(),
+            vec![("untracked.rs", Kind::PTodo(PtodoKind::Untracked))],
+            "the handed listing's untracked marker must be reported; got {findings:?}"
+        );
+        assert_eq!(
+            git.ls_files_calls(),
+            0,
+            "the detector must not enumerate the tree itself"
+        );
+    }
 
     /// The structural lane emits exactly the three content-marker kinds
     /// (untracked / malformed-cite / phantom-tracking), one per offending
@@ -69,24 +108,14 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(all_paths);
+        let git = MockGitOps::new();
+        let tracked = listing(all_paths);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         // Exactly three findings, all PTodo.
         assert_eq!(
@@ -95,36 +124,43 @@ mod tests {
             "expected exactly 3 PTODO findings; got {findings:?}"
         );
         for f in &findings {
-            assert_eq!(f.pattern, Pattern::PTodo, "wrong pattern: {f:?}");
+            assert_eq!(f.pattern(), Pattern::PTodo, "wrong pattern: {f:?}");
         }
 
-        // Locate the finding whose evidence references `path`.
+        // Locate the finding about `path`.
         let finding_for = |path: &str| -> &Finding {
             findings
                 .iter()
-                .find(|f| {
-                    f.evidence
-                        .iter()
-                        .any(|e| matches!(e, EvidenceRef::File { path: p } if p == path))
-                })
+                .find(|f| f.subject_key() == path)
                 .unwrap_or_else(|| panic!("no finding referencing {path}; findings={findings:?}"))
         };
 
+        // The marker's line is the primary evidence.
+        assert_eq!(
+            finding_for("untracked.rs").evidence()[0],
+            EvidenceRef::FileLine { path: "untracked.rs".to_string(), line: 1, symbol: None },
+        );
+        assert_eq!(finding_for("untracked.rs").kind(), Kind::PTodo(PtodoKind::Untracked));
+        assert_eq!(
+            finding_for("untracked.rs").subject(),
+            &Subject::Path("untracked.rs".to_string()),
+        );
+
         // Per-kind severity: untracked→High; malformed-cite→Medium; phantom-tracking→Medium.
         assert_eq!(
-            finding_for("untracked.rs").severity,
+            finding_for("untracked.rs").severity(),
             Severity::High,
             "untracked must be High: {:?}",
             finding_for("untracked.rs")
         );
         assert_eq!(
-            finding_for("malformed.rs").severity,
+            finding_for("malformed.rs").severity(),
             Severity::Medium,
             "malformed-cite must stay Medium: {:?}",
             finding_for("malformed.rs")
         );
         assert_eq!(
-            finding_for("phantom.rs").severity,
+            finding_for("phantom.rs").severity(),
             Severity::Medium,
             "phantom-tracking must stay Medium: {:?}",
             finding_for("phantom.rs")
@@ -132,23 +168,23 @@ mod tests {
 
         // §8.3 kind carried as a stable summary prefix `"<kind>: …"`.
         assert!(
-            finding_for("untracked.rs").summary.starts_with("untracked:"),
+            finding_for("untracked.rs").summary().starts_with("untracked:"),
             "untracked.rs summary must start with the kind token: {:?}",
-            finding_for("untracked.rs").summary
+            finding_for("untracked.rs").summary()
         );
         assert!(
             finding_for("malformed.rs")
-                .summary
+                .summary()
                 .starts_with("malformed-cite:"),
             "malformed.rs summary must start with the kind token: {:?}",
-            finding_for("malformed.rs").summary
+            finding_for("malformed.rs").summary()
         );
         assert!(
             finding_for("phantom.rs")
-                .summary
+                .summary()
                 .starts_with("phantom-tracking:"),
             "phantom.rs summary must start with the kind token: {:?}",
-            finding_for("phantom.rs").summary
+            finding_for("phantom.rs").summary()
         );
 
         // The four suppressed files must yield NO finding.
@@ -158,11 +194,7 @@ mod tests {
             "notes.md",
             "cited.rs",
         ] {
-            let any = findings.iter().any(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: p } if p == suppressed))
-            });
+            let any = findings.iter().any(|f| f.subject_key() == suppressed);
             assert!(
                 !any,
                 "{suppressed} must not produce a finding; findings={findings:?}"
@@ -189,54 +221,40 @@ mod tests {
             &[("master", 4444, "done")],
         );
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec!["cited.rs".to_string(), "untracked.rs".to_string()]);
+        let git = MockGitOps::new();
+        let tracked = listing(vec!["cited.rs".to_string(), "untracked.rs".to_string()]);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         let find_for = |path: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: p } if p == path))
-            })
+            findings.iter().find(|f| f.subject_key() == path)
         };
 
         // The structural lane still flags the untracked marker.
         let untracked = find_for("untracked.rs")
             .unwrap_or_else(|| panic!("expected untracked finding; findings={findings:?}"));
         assert!(
-            untracked.summary.starts_with("untracked:"),
+            untracked.summary().starts_with("untracked:"),
             "summary: {}",
-            untracked.summary
+            untracked.summary()
         );
 
         // The liveness lane flags the orphaned cite (terminal `done` status).
         let orphaned = find_for("cited.rs")
             .unwrap_or_else(|| panic!("expected orphaned finding; findings={findings:?}"));
-        assert_eq!(orphaned.pattern, Pattern::PTodo);
-        assert_eq!(orphaned.severity, Severity::High); // task η: orphaned → High
+        assert_eq!(orphaned.pattern(), Pattern::PTodo);
+        assert_eq!(orphaned.severity(), Severity::High); // task η: orphaned → High
         assert!(
-            orphaned.summary.starts_with("orphaned:"),
+            orphaned.summary().starts_with("orphaned:"),
             "summary: {}",
-            orphaned.summary
+            orphaned.summary()
         );
-        assert!(orphaned.summary.contains("#4444"), "summary: {}", orphaned.summary);
-        assert!(orphaned.summary.contains("done"), "summary: {}", orphaned.summary);
+        assert!(orphaned.summary().contains("#4444"), "summary: {}", orphaned.summary());
+        assert!(orphaned.summary().contains("done"), "summary: {}", orphaned.summary());
     }
 
     /// End-to-end `check()` with a parked anchor in the DB: a file citing #42
@@ -257,54 +275,40 @@ mod tests {
             &[("master", 42, "deferred", r#"{"do_not_complete":true}"#)],
         );
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec!["parked.rs".to_string(), "untracked.rs".to_string()]);
+        let git = MockGitOps::new();
+        let tracked = listing(vec!["parked.rs".to_string(), "untracked.rs".to_string()]);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         let find_for = |path: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: p } if p == path))
-            })
+            findings.iter().find(|f| f.subject_key() == path)
         };
 
         // The liveness lane emits a parked-on-anchor finding for the anchor cite.
         let parked = find_for("parked.rs")
             .unwrap_or_else(|| panic!("expected parked-on-anchor finding; findings={findings:?}"));
-        assert_eq!(parked.pattern, Pattern::PTodo);
-        assert_eq!(parked.severity, Severity::Medium, "parked-on-anchor must be Medium: {:?}", parked);
+        assert_eq!(parked.pattern(), Pattern::PTodo);
+        assert_eq!(parked.severity(), Severity::Medium, "parked-on-anchor must be Medium: {:?}", parked);
         assert!(
-            parked.summary.starts_with("parked-on-anchor:"),
+            parked.summary().starts_with("parked-on-anchor:"),
             "summary: {}",
-            parked.summary
+            parked.summary()
         );
-        assert!(parked.summary.contains("#42"), "summary must carry id: {}", parked.summary);
+        assert!(parked.summary().contains("#42"), "summary must carry id: {}", parked.summary());
 
         // The structural lane still flags the untracked marker.
         let untracked = find_for("untracked.rs")
             .unwrap_or_else(|| panic!("expected untracked finding; findings={findings:?}"));
         assert!(
-            untracked.summary.starts_with("untracked:"),
+            untracked.summary().starts_with("untracked:"),
             "summary: {}",
-            untracked.summary
+            untracked.summary()
         );
-        assert_eq!(untracked.severity, Severity::High);
+        assert_eq!(untracked.severity(), Severity::High);
     }
 
     /// §8.3 γ structural lane: a `#[ignore = "pending X"]` (blocker-prose, no
@@ -318,47 +322,33 @@ mod tests {
         write_file(root, "ignore_blocker.rs", "#[ignore = \"pending X\"]\nfn f() {}\n");
         write_file(root, "ignore_op.rs", "#[ignore = \"requires OCCT\"]\nfn g() {}\n");
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec![
+        let git = MockGitOps::new();
+        let tracked = listing(vec![
             "ignore_blocker.rs".to_string(),
             "ignore_op.rs".to_string(),
         ]);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         // Blocker-prose → exactly one untracked finding at ignore_blocker.rs.
-        let blocker_finding = findings.iter().find(|f| {
-            f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { path: p } if p == "ignore_blocker.rs"))
-        });
+        let blocker_finding = findings.iter().find(|f| f.subject_key() == "ignore_blocker.rs");
         let bf = blocker_finding.unwrap_or_else(|| {
             panic!("expected untracked finding for ignore_blocker.rs; findings={findings:?}")
         });
-        assert_eq!(bf.pattern, Pattern::PTodo, "pattern: {bf:?}");
-        assert_eq!(bf.severity, Severity::High, "severity: {bf:?}");
+        assert_eq!(bf.pattern(), Pattern::PTodo, "pattern: {bf:?}");
+        assert_eq!(bf.severity(), Severity::High, "severity: {bf:?}");
         assert!(
-            bf.summary.starts_with("untracked:"),
+            bf.summary().starts_with("untracked:"),
             "summary must start with 'untracked:': {}",
-            bf.summary
+            bf.summary()
         );
 
         // Operational → no finding for ignore_op.rs.
-        let op_finding = findings.iter().any(|f| {
-            f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { path: p } if p == "ignore_op.rs"))
-        });
+        let op_finding = findings.iter().any(|f| f.subject_key() == "ignore_op.rs");
         assert!(
             !op_finding,
             "operational reason must yield no finding; findings={findings:?}"
@@ -381,24 +371,14 @@ mod tests {
             &[("master", 4444, "done")],
         );
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec!["ignore_cite.rs".to_string()]);
+        let git = MockGitOps::new();
+        let tracked = listing(vec!["ignore_cite.rs".to_string()]);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         // Terminal cite → orphaned finding.
         assert_eq!(
@@ -407,11 +387,11 @@ mod tests {
             "expected exactly one orphaned finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PTodo);
-        assert_eq!(f.severity, Severity::High); // task η: orphaned → High
-        assert!(f.summary.starts_with("orphaned:"), "summary: {}", f.summary);
-        assert!(f.summary.contains("#4444"), "summary must carry id: {}", f.summary);
-        assert!(f.summary.contains("done"), "summary must carry status: {}", f.summary);
+        assert_eq!(f.pattern(), Pattern::PTodo);
+        assert_eq!(f.severity(), Severity::High); // task η: orphaned → High
+        assert!(f.summary().starts_with("orphaned:"), "summary: {}", f.summary());
+        assert!(f.summary().contains("#4444"), "summary must carry id: {}", f.summary());
+        assert!(f.summary().contains("done"), "summary must carry status: {}", f.summary());
 
         // Now seed #4444 as 'pending' (live) and re-run → no finding.
         let dir2 = tempfile::tempdir().expect("tempdir");
@@ -421,20 +401,10 @@ mod tests {
             &root2.join(".taskmaster/tasks/tasks.db"),
             &[("master", 4444, "pending")],
         );
-        let mut git2 = MockGitOps::new();
-        git2.set_ls_files(vec!["ignore_cite.rs".to_string()]);
-        let ctx2 = AuditContext {
-            project_root: root2.to_path_buf(),
-            conn: &conn,
-            git: &git2,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
-        let findings2 = reify_audit::ptodo::check(&ctx2);
+        let git2 = MockGitOps::new();
+        let tracked2 = listing(vec!["ignore_cite.rs".to_string()]);
+        let ctx2 = AuditContext::new(root2.to_path_buf(), &conn, &git2, &jc);
+        let findings2 = reify_audit::ptodo::check(&ctx2, &tracked2);
         assert!(
             findings2.is_empty(),
             "live cite (#4444 pending) must yield no finding; got {findings2:?}"
@@ -477,8 +447,8 @@ mod tests {
             &[("master", 4744, "done")],
         );
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec![
+        let git = MockGitOps::new();
+        let tracked = listing(vec![
             "cited.rs".to_string(),
             "uncited.rs".to_string(),
             "benign.rs".to_string(),
@@ -486,51 +456,37 @@ mod tests {
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         let for_path = |p: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: q } if q == p))
-            })
+            findings.iter().find(|f| f.subject_key() == p)
         };
 
         let cited = for_path("cited.rs")
             .unwrap_or_else(|| panic!("expected orphaned finding for cited.rs; got {findings:?}"));
-        assert_eq!(cited.pattern, Pattern::PTodo);
-        assert_eq!(cited.severity, Severity::High);
+        assert_eq!(cited.pattern(), Pattern::PTodo);
+        assert_eq!(cited.severity(), Severity::High);
         assert!(
-            cited.summary.starts_with("orphaned:"),
+            cited.summary().starts_with("orphaned:"),
             "summary must start with 'orphaned:': {}",
-            cited.summary
+            cited.summary()
         );
         assert!(
-            cited.summary.contains("#4744"),
+            cited.summary().contains("#4744"),
             "summary must carry the cite id: {}",
-            cited.summary
+            cited.summary()
         );
 
         let uncited = for_path("uncited.rs")
             .unwrap_or_else(|| panic!("expected untracked finding for uncited.rs; got {findings:?}"));
-        assert_eq!(uncited.pattern, Pattern::PTodo);
-        assert_eq!(uncited.severity, Severity::High);
+        assert_eq!(uncited.pattern(), Pattern::PTodo);
+        assert_eq!(uncited.severity(), Severity::High);
         assert!(
-            uncited.summary.starts_with("untracked:"),
+            uncited.summary().starts_with("untracked:"),
             "summary must start with 'untracked:': {}",
-            uncited.summary
+            uncited.summary()
         );
 
         assert!(
@@ -549,7 +505,7 @@ mod tests {
     /// genuinely swept. `seed` rows populate the default-path task DB; `None`
     /// leaves it absent, so the liveness lane degrades.
     fn check_committed_fixture(name: &str, seed: Option<&[(&str, i64, &str)]>) -> Vec<Finding> {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture = reify_test_support::test_package::manifest_dir()
             .join("tests/fixtures/ptodo")
             .join(name);
         let content = std::fs::read_to_string(&fixture)
@@ -562,20 +518,10 @@ mod tests {
             crate::common::schema::seed_tasks_db_at(&root.join(".taskmaster/tasks/tasks.db"), rows);
         }
 
-        let (git, conn, jc) = mock_ops(&[name]);
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let (git, conn, jc, tracked) = mock_ops(&[name]);
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        reify_audit::ptodo::check(&ctx)
+        reify_audit::ptodo::check(&ctx, &tracked)
     }
 
     /// FP guard at the fixture level, per the esc-6087-1 ruling: the committed
@@ -642,8 +588,8 @@ mod tests {
             &[("master", 2947, "cancelled"), ("master", 5235, "pending")],
         );
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec![
+        let git = MockGitOps::new();
+        let tracked = listing(vec![
             "cited.rs".to_string(),
             "live.rs".to_string(),
             "benign.rs".to_string(),
@@ -651,46 +597,32 @@ mod tests {
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         let for_path = |p: &str| -> Option<&Finding> {
-            findings.iter().find(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path: q } if q == p))
-            })
+            findings.iter().find(|f| f.subject_key() == p)
         };
 
         let cited = for_path("cited.rs")
             .unwrap_or_else(|| panic!("expected orphaned finding for cited.rs; got {findings:?}"));
-        assert_eq!(cited.pattern, Pattern::PTodo);
-        assert_eq!(cited.severity, Severity::High); // task η: orphaned → High
+        assert_eq!(cited.pattern(), Pattern::PTodo);
+        assert_eq!(cited.severity(), Severity::High); // task η: orphaned → High
         assert!(
-            cited.summary.starts_with("orphaned:"),
+            cited.summary().starts_with("orphaned:"),
             "summary must start with 'orphaned:': {}",
-            cited.summary
+            cited.summary()
         );
         assert!(
-            cited.summary.contains("#2947"),
+            cited.summary().contains("#2947"),
             "summary must carry the cite id: {}",
-            cited.summary
+            cited.summary()
         );
         assert!(
-            cited.summary.contains("cancelled"),
+            cited.summary().contains("cancelled"),
             "summary must carry the terminal status: {}",
-            cited.summary
+            cited.summary()
         );
 
         assert!(
@@ -774,6 +706,125 @@ mod tests {
         );
     }
 
+    /// The committed δ-C positive fixture, and the four owner-position lines
+    /// in it that name the promised owner #4578 — one per rule (L, legacy L,
+    /// R, S), each identified by a fragment of its text.
+    const PROMISE_FIXTURE: &str = "scenario21_prose_promise.rs";
+    const PROMISE_OWNER_LINES: [&str; 4] = [
+        "is owned by #4578.",
+        "deferred to task 4578 and",
+        "Task 4578 will grow",
+        "until #4578 lands the",
+    ];
+
+    /// §8.1 lane δ-C end-to-end through `check()`: with the promised owner
+    /// terminal, each owner-position line is one High `orphaned` finding. The
+    /// three provenance mentions of the SAME id and the live-owner line are
+    /// silent, so the lane reads a cite's role, not the bare id.
+    #[test]
+    fn committed_prose_promise_fixture_orphans_each_owner_line() {
+        let findings = check_committed_fixture(
+            PROMISE_FIXTURE,
+            Some(&[("master", 4578, "done"), ("master", 7097, "pending")]),
+        );
+
+        for f in &findings {
+            assert_eq!(f.pattern(), Pattern::PTodo);
+            assert_eq!(f.severity(), Severity::High, "orphaned → High: {}", f.summary());
+            for needle in ["orphaned:", "#4578", "status=done"] {
+                assert!(f.summary().contains(needle), "summary must carry {needle:?}: {}", f.summary());
+            }
+        }
+        for line in PROMISE_OWNER_LINES {
+            let hits = findings.iter().filter(|f| f.summary().contains(line)).count();
+            assert_eq!(hits, 1, "exactly one finding for the owner line {line:?}; got {findings:?}");
+        }
+        assert_eq!(
+            findings.len(),
+            PROMISE_OWNER_LINES.len(),
+            "one finding per owner line, none for provenance or the live owner; got {findings:?}"
+        );
+    }
+
+    /// A promise whose owner is still open is honest: no finding.
+    #[test]
+    fn committed_prose_promise_fixture_is_silent_when_owner_live() {
+        let findings = check_committed_fixture(
+            PROMISE_FIXTURE,
+            Some(&[("master", 4578, "pending"), ("master", 7097, "pending")]),
+        );
+        assert!(findings.is_empty(), "a live owner keeps every promise silent; got {findings:?}");
+    }
+
+    /// PRD §19: with no task DB, δ-C contributes nothing — it adds no entry to
+    /// the DB-absent structural ratchet.
+    #[test]
+    fn committed_prose_promise_fixture_is_silent_when_db_absent() {
+        let findings = check_committed_fixture(PROMISE_FIXTURE, None);
+        assert!(findings.is_empty(), "δ-C is invisible DB-absent; got {findings:?}");
+    }
+
+    /// FP guard at the fixture level for δ-C: the committed
+    /// `scenario22_prose_promise_negatives.rs` is entirely NEGATIVE, one block
+    /// per measured false-positive class. Every cited id is seeded TERMINAL,
+    /// the worst case, so silence proves the grammar held. #7778 is the
+    /// discriminating G-allow cite: that lane exempts it as provenance, so
+    /// δ-C's `g_allow_marker_body` guard is the only thing keeping it silent.
+    #[test]
+    fn committed_prose_promise_negatives_fixture_contributes_zero_findings() {
+        let findings = check_committed_fixture(
+            "scenario22_prose_promise_negatives.rs",
+            Some(&[
+                ("master", 10, "done"),
+                ("master", 3441, "done"),
+                ("master", 4168, "done"),
+                ("master", 4578, "done"),
+                ("master", 5907, "cancelled"),
+                ("master", 5951, "done"),
+                ("master", 6082, "done"),
+                ("master", 6890, "done"),
+                ("master", 7778, "done"),
+            ]),
+        );
+        assert!(
+            findings.is_empty(),
+            "the δ-C negative fixture must contribute ZERO findings; got {findings:?}"
+        );
+    }
+
+    /// The `SweptLang` axis end to end: δ-C reads `//` comments in every
+    /// `//`-comment language and in no `#`-comment one.
+    #[test]
+    fn check_delta_c_applies_to_slash_comment_languages_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let slash = ["a.ri", "a.ts", "a.tsx", "a.js", "a.rs"];
+        let hash = ["a.sh", "a.py"];
+        for path in slash.iter().chain(&hash) {
+            write_file(root, path, "// growth is owned by #4578\n");
+        }
+        crate::common::schema::seed_tasks_db_at(
+            &root.join(".taskmaster/tasks/tasks.db"),
+            &[("master", 4578, "cancelled")],
+        );
+
+        let paths: Vec<&str> = slash.iter().chain(&hash).copied().collect();
+        let (git, conn, jc, tracked) = mock_ops(&paths);
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
+
+        let mut flagged: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.summary().starts_with("orphaned:") && f.summary().contains("#4578"))
+            .map(|f| f.subject_key())
+            .collect();
+        flagged.sort_unstable();
+        let mut expected = slash.to_vec();
+        expected.sort_unstable();
+        assert_eq!(flagged, expected, "one orphaned finding per `//`-comment file; got {findings:?}");
+        assert_eq!(findings.len(), slash.len(), "nothing for `#`-comment files; got {findings:?}");
+    }
+
     /// The committed fixture carrying two tracking claims: one names no task,
     /// the other is discharged by a canonical cite.
     const PHANTOM_FIXTURE: &str = "scenario05_phantom_tracking.rs";
@@ -785,7 +836,7 @@ mod tests {
     fn assert_single_uncited_phantom_finding(findings: &[Finding]) {
         let phantoms: Vec<&Finding> = findings
             .iter()
-            .filter(|f| f.summary.starts_with("phantom-tracking:"))
+            .filter(|f| f.summary().starts_with("phantom-tracking:"))
             .collect();
         assert_eq!(
             phantoms.len(),
@@ -794,12 +845,12 @@ mod tests {
         );
         let phantom = phantoms[0];
         assert!(
-            phantom.summary.contains(UNCITED_PHANTOM_CLAIM),
+            phantom.summary().contains(UNCITED_PHANTOM_CLAIM),
             "the phantom-tracking finding must be the uncited claim: {}",
-            phantom.summary
+            phantom.summary()
         );
-        assert_eq!(phantom.pattern, Pattern::PTodo);
-        assert_eq!(phantom.severity, Severity::Medium);
+        assert_eq!(phantom.pattern(), Pattern::PTodo);
+        assert_eq!(phantom.severity(), Severity::Medium);
     }
 
     /// PRD §19(d): a phantom-tracking phrase discharged by a canonical cite is
@@ -813,17 +864,17 @@ mod tests {
         assert_single_uncited_phantom_finding(&findings);
         let orphaned = findings
             .iter()
-            .find(|f| f.summary.starts_with("orphaned:"))
+            .find(|f| f.summary().starts_with("orphaned:"))
             .unwrap_or_else(|| {
                 panic!("expected an orphaned finding for the discharged claim; got {findings:?}")
             });
-        assert_eq!(orphaned.pattern, Pattern::PTodo);
-        assert_eq!(orphaned.severity, Severity::High);
+        assert_eq!(orphaned.pattern(), Pattern::PTodo);
+        assert_eq!(orphaned.severity(), Severity::High);
         for needle in ["#5555", "status=done", DISCHARGED_PHANTOM_CLAIM] {
             assert!(
-                orphaned.summary.contains(needle),
+                orphaned.summary().contains(needle),
                 "orphaned summary must carry {needle:?}: {}",
-                orphaned.summary
+                orphaned.summary()
             );
         }
         assert_eq!(
@@ -853,11 +904,11 @@ mod tests {
         assert_single_uncited_phantom_finding(&findings);
         for f in &findings {
             assert!(
-                !f.summary.starts_with("orphaned:")
-                    && !f.summary.starts_with("unknown-id:")
-                    && !f.summary.starts_with("parked-on-anchor:"),
+                !f.summary().starts_with("orphaned:")
+                    && !f.summary().starts_with("unknown-id:")
+                    && !f.summary().starts_with("parked-on-anchor:"),
                 "no liveness finding may be emitted when the DB is absent; got {:?}",
-                f.summary
+                f.summary()
             );
         }
         assert_eq!(findings.len(), 1, "phantom-tracking only; got {findings:?}");
@@ -895,7 +946,7 @@ mod tests {
         // tracked set: contains a file under "crates/existing" (dir prefix FP
         // guard), but NOT "crates/deleted/mod.rs" (deleted) or "crates/new_module.rs".
         let mut git = MockGitOps::new();
-        git.set_ls_files(vec![
+        let tracked = listing(vec![
             "untracked.rs".to_string(),
             "crates/existing/src/lib.rs".to_string(),
         ]);
@@ -912,25 +963,15 @@ mod tests {
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         // Structural finding must still be present.
         assert!(
             findings.iter().any(|f| {
-                f.evidence.iter().any(|e| matches!(e, EvidenceRef::File { path } if path == "untracked.rs"))
-                    && f.summary.starts_with("untracked:")
+                f.subject_key() == "untracked.rs"
+                    && f.summary().starts_with("untracked:")
             }),
             "structural untracked finding must be present; findings={findings:?}"
         );
@@ -938,7 +979,7 @@ mod tests {
         // Inverse: exactly one task-cites-deleted-path finding for the deleted path.
         let inverse_findings: Vec<&Finding> = findings
             .iter()
-            .filter(|f| f.summary.starts_with("task-cites-deleted-path:"))
+            .filter(|f| f.summary().starts_with("task-cites-deleted-path:"))
             .collect();
         assert_eq!(
             inverse_findings.len(),
@@ -946,29 +987,29 @@ mod tests {
             "expected exactly one task-cites-deleted-path finding; got {findings:?}"
         );
         let inv = inverse_findings[0];
-        assert_eq!(inv.pattern, Pattern::PTodo, "pattern: {inv:?}");
-        assert_eq!(inv.severity, Severity::Medium, "severity: {inv:?}");
-        assert_eq!(inv.task_id, "99", "task_id must be the task id: {inv:?}");
+        assert_eq!(inv.pattern(), Pattern::PTodo, "pattern: {inv:?}");
+        assert_eq!(inv.severity(), Severity::Medium, "severity: {inv:?}");
+        assert_eq!(inv.subject_key(), "99", "task_id must be the task id: {inv:?}");
         assert!(
-            inv.summary.contains("crates/deleted/mod.rs"),
+            inv.summary().contains("crates/deleted/mod.rs"),
             "summary must contain the path: {}",
-            inv.summary
+            inv.summary()
         );
         assert!(
-            inv.summary.contains("deadbeef"),
+            inv.summary().contains("deadbeef"),
             "summary must contain the commit sha: {}",
-            inv.summary
+            inv.summary()
         );
 
         // FP guard: no finding for the directory "crates/existing".
         assert!(
-            !findings.iter().any(|f| f.summary.contains("crates/existing")),
+            !findings.iter().any(|f| f.summary().contains("crates/existing")),
             "no finding must reference the existing directory; findings={findings:?}"
         );
 
         // To-be-created: no finding for "crates/new_module.rs".
         assert!(
-            !findings.iter().any(|f| f.summary.contains("crates/new_module.rs")),
+            !findings.iter().any(|f| f.summary().contains("crates/new_module.rs")),
             "no finding for a never-existed path; findings={findings:?}"
         );
     }
@@ -985,7 +1026,7 @@ mod tests {
         // NB: no tasks.db seeded → DB absent → both liveness + inverse degrade.
 
         let mut git = MockGitOps::new();
-        git.set_ls_files(vec!["untracked.rs".to_string()]);
+        let tracked = listing(vec!["untracked.rs".to_string()]);
         // Even if git knows about a deleted path, the inverse lane must not fire
         // when the DB is absent (the task row can't be read, so no finding).
         git.set_last_commit_for_path(
@@ -998,22 +1039,12 @@ mod tests {
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         assert!(
-            !findings.iter().any(|f| f.summary.starts_with("task-cites-deleted-path:")),
+            !findings.iter().any(|f| f.summary().starts_with("task-cites-deleted-path:")),
             "no inverse finding may be emitted when tasks.db is absent; findings={findings:?}"
         );
     }
@@ -1032,32 +1063,20 @@ mod tests {
         // NB: no `.taskmaster/tasks/tasks.db` is seeded → the default path is
         // absent, so the read-only open fails and the liveness lane degrades.
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec!["cited.rs".to_string(), "untracked.rs".to_string()]);
+        let git = MockGitOps::new();
+        let tracked = listing(vec!["cited.rs".to_string(), "untracked.rs".to_string()]);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         // The structural lane still flags the untracked marker.
         assert!(
             findings.iter().any(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path } if path == "untracked.rs"))
-                    && f.summary.starts_with("untracked:")
+                f.subject_key() == "untracked.rs"
+                    && f.summary().starts_with("untracked:")
             }),
             "untracked structural finding must survive DB-absent degradation; findings={findings:?}"
         );
@@ -1066,19 +1085,15 @@ mod tests {
         // finding, and in particular none referencing the cited file.
         for f in &findings {
             assert!(
-                !f.summary.starts_with("orphaned:")
-                    && !f.summary.starts_with("unknown-id:")
-                    && !f.summary.starts_with("parked-on-anchor:"),
+                !f.summary().starts_with("orphaned:")
+                    && !f.summary().starts_with("unknown-id:")
+                    && !f.summary().starts_with("parked-on-anchor:"),
                 "no liveness finding may be emitted when the DB is absent; got {:?}",
-                f.summary
+                f.summary()
             );
         }
         assert!(
-            !findings.iter().any(|f| {
-                f.evidence
-                    .iter()
-                    .any(|e| matches!(e, EvidenceRef::File { path } if path == "cited.rs"))
-            }),
+            !findings.iter().any(|f| f.subject_key() == "cited.rs"),
             "cited file must yield no finding when the DB is absent; findings={findings:?}"
         );
     }
@@ -1095,12 +1110,7 @@ mod tests {
     ///   finding for the real files; control is still orphaned.
     #[test]
     fn perf_anchor_v3_perf_cites_resolve_live() {
-        // Workspace root: CARGO_MANIFEST_DIR = <ws>/crates/reify-audit
-        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap() // <ws>/crates
-            .parent()
-            .unwrap(); // <ws>
+        let ws_root = reify_test_support::workspace_root::workspace_root();
 
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
@@ -1159,24 +1169,14 @@ mod tests {
             &[("master", 4590, "done"), ("master", 4592, "in-progress")],
         );
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(tracked_paths);
+        let git = MockGitOps::new();
+        let tracked = listing(tracked_paths);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         // (a) No real swept perf file may produce an orphaned #4590 finding.
         //     RED: real files cite #4590 (done) → orphaned fires → assertion fails.
@@ -1185,11 +1185,9 @@ mod tests {
         //     positives from longer ids such as #45900 (summary format: "… #NNN status=…").
         for path in &swept_paths {
             let has_orphaned_4590 = findings.iter().any(|f| {
-                f.summary.starts_with("orphaned:")
-                    && f.summary.contains("#4590 ")
-                    && f.evidence
-                        .iter()
-                        .any(|e| matches!(e, EvidenceRef::File { path: p } if p == *path))
+                f.summary().starts_with("orphaned:")
+                    && f.summary().contains("#4590 ")
+                    && f.subject_key() == *path
             });
             assert!(
                 !has_orphaned_4590,
@@ -1202,12 +1200,10 @@ mod tests {
         //     (proves fixture DB is live and orphaned classification fires).
         //     Match "#4590 " (trailing space) to pin the exact id token, not a prefix.
         let control_orphaned = findings.iter().any(|f| {
-            f.summary.starts_with("orphaned:")
-                && f.summary.contains("#4590 ")
-                && f.summary.contains("done")
-                && f.evidence.iter().any(|e| {
-                    matches!(e, EvidenceRef::File { path: p } if p == "zzz_ptodo_control.rs")
-                })
+            f.summary().starts_with("orphaned:")
+                && f.summary().contains("#4590 ")
+                && f.summary().contains("done")
+                && f.subject_key() == "zzz_ptodo_control.rs"
         });
         assert!(
             control_orphaned,
@@ -1225,24 +1221,14 @@ mod tests {
 
         write_file(root, "bare.rs", "#[ignore]\nfn t() {}\n");
 
-        let mut git = MockGitOps::new();
-        git.set_ls_files(vec!["bare.rs".to_string()]);
+        let git = MockGitOps::new();
+        let tracked = listing(vec!["bare.rs".to_string()]);
 
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let findings = reify_audit::ptodo::check(&ctx);
+        let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
         assert_eq!(
             findings.len(),
@@ -1250,12 +1236,17 @@ mod tests {
             "expected exactly one bare-ignore finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PTodo, "pattern: {f:?}");
-        assert_eq!(f.severity, Severity::High, "bare-ignore must be High: {f:?}");
+        assert_eq!(f.pattern(), Pattern::PTodo, "pattern: {f:?}");
+        assert_eq!(f.severity(), Severity::High, "bare-ignore must be High: {f:?}");
+        assert_eq!(
+            f.evidence()[0],
+            EvidenceRef::FileLine { path: "bare.rs".to_string(), line: 1, symbol: None },
+        );
+        assert_eq!(f.line(), Some(1));
         assert!(
-            f.summary.starts_with("bare-ignore:"),
+            f.summary().starts_with("bare-ignore:"),
             "summary must start with bare-ignore: {}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -1268,13 +1259,13 @@ mod tests {
     // ---------------------------------------------------------------
 
     /// Build the standard tempdir-backed `AuditContext` fixture pieces, with
-    /// `paths` as the mocked tracked-file list. Returns owned `(git, conn, jc)`;
-    /// the caller assembles the `AuditContext` so the borrows stay local to it.
-    fn mock_ops(paths: &[&str]) -> (MockGitOps, Connection, MockJCodemunchOps) {
-        let mut git = MockGitOps::new();
-        git.set_ls_files(paths.iter().map(|s| s.to_string()).collect());
+    /// `paths` as the tracked-file listing handed to the detector. Returns
+    /// owned `(git, conn, jc, tracked)`; the caller assembles the
+    /// `AuditContext` so the borrows stay local to it.
+    fn mock_ops(paths: &[&str]) -> (MockGitOps, Connection, MockJCodemunchOps, TrackedFiles) {
+        let tracked = listing(paths.iter().map(|s| s.to_string()).collect());
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
-        (git, conn, MockJCodemunchOps::new())
+        (MockGitOps::new(), conn, MockJCodemunchOps::new(), tracked)
     }
 
     /// Stage the mixed fixture shared by the counting-contract and delegation
@@ -1319,20 +1310,10 @@ mod tests {
         let root = dir.path();
         let paths = write_mixed_fixture(root);
 
-        let (git, conn, jc) = mock_ops(&paths);
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let (git, conn, jc, tracked) = mock_ops(&paths);
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let (_findings, stats) = reify_audit::ptodo::check_with_stats(&ctx);
+        let (_findings, stats) = reify_audit::ptodo::check_with_stats(&ctx, &tracked);
 
         assert_eq!(
             stats.files_scanned, 3,
@@ -1360,20 +1341,10 @@ mod tests {
         write_file(root, "clean_a.rs", "fn a() -> u32 { 1 }\n");
         write_file(root, "clean_b.rs", "pub fn b() {}\n");
 
-        let (git, conn, jc) = mock_ops(&["clean_a.rs", "clean_b.rs"]);
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let (git, conn, jc, tracked) = mock_ops(&["clean_a.rs", "clean_b.rs"]);
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx);
+        let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx, &tracked);
 
         assert!(
             findings.is_empty(),
@@ -1409,21 +1380,11 @@ mod tests {
         let root = dir.path();
         let paths = write_mixed_fixture(root);
 
-        let (git, conn, jc) = mock_ops(&paths);
-        let ctx = AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let (git, conn, jc, tracked) = mock_ops(&paths);
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-        let (with_stats, _stats) = reify_audit::ptodo::check_with_stats(&ctx);
-        let plain = reify_audit::ptodo::check(&ctx);
+        let (with_stats, _stats) = reify_audit::ptodo::check_with_stats(&ctx, &tracked);
+        let plain = reify_audit::ptodo::check(&ctx, &tracked);
 
         // Whole-value equality: same order, same count, and every field of
         // every Finding — not just the summaries.
@@ -1436,6 +1397,145 @@ mod tests {
             !plain.is_empty(),
             "fixture must yield at least one finding or this assertion is vacuous"
         );
+    }
+}
+
+/// `check`'s ordering and fingerprints, read from the findings' fields.
+mod field_reads {
+    use super::*;
+    use reify_audit::GitCommit;
+    use std::collections::BTreeSet;
+
+    /// Runs `check` over `files` (all tracked) with the task DB seeded from
+    /// `rows`, plus any extra tracked paths and git answers `configure` adds.
+    fn check_tree(
+        files: &[(&str, &str)],
+        rows: &[(&str, i64, &str, &str)],
+        configure: impl FnOnce(&mut MockGitOps),
+    ) -> Vec<Finding> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for (path, content) in files {
+            write_file(root, path, content);
+        }
+        crate::common::schema::seed_tasks_db_at_with_metadata(
+            &root.join(".taskmaster/tasks/tasks.db"),
+            rows,
+        );
+        let mut git = MockGitOps::new();
+        let tracked = listing(files.iter().map(|(path, _)| path.to_string()).collect());
+        configure(&mut git);
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        let jc = MockJCodemunchOps::new();
+        let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
+        reify_audit::ptodo::check(&ctx, &tracked)
+    }
+
+    /// One tree whose sweep yields every PTODO kind.
+    fn every_kind_findings() -> Vec<Finding> {
+        check_tree(
+            &[
+                ("untracked.rs", "// TODO: wire   this\n"),
+                ("malformed.rs", "// TODO(task δ): migrate\n"),
+                ("phantom.rs", "// tracked as a follow-up task\n"),
+                ("bare_ignore.rs", "#[ignore]\nfn f() {}\n"),
+                ("orphaned.rs", "// TODO(#4444): x\n"),
+                ("parked.rs", "// TODO(#42): perf, see anchor\n"),
+                ("unknown.rs", "// TODO(#9999): placeholder\n"),
+                ("g_allow_orphaned.rs", "// G-allow: task #1234 const-slice registry\n"),
+                ("g_allow_unknown.rs", "// G-allow: task #9998 unknown owner\n"),
+                ("crates/new/old.rs", "fn moved() {}\n"),
+            ],
+            &[
+                ("master", 4444, "done", "{}"),
+                ("master", 42, "deferred", r#"{"do_not_complete":true}"#),
+                ("master", 1234, "done", "{}"),
+                ("master", 50, "pending", r#"{"files":["crates/deleted.rs"]}"#),
+                ("master", 51, "pending", r#"{"files":["crates/old.rs"]}"#),
+            ],
+            |git| {
+                git.set_last_commit_for_path(
+                    "crates/deleted.rs",
+                    GitCommit { sha: "beef01".to_string(), subject: "rm crates/deleted.rs".to_string() },
+                );
+                git.set_last_commit_for_path(
+                    "crates/old.rs",
+                    GitCommit { sha: "abc123".to_string(), subject: "absorb old.rs".to_string() },
+                );
+                git.set_rename_target_for_path("crates/old.rs", "abc123", "crates/new/old.rs");
+            },
+        )
+    }
+
+    /// What the summary-parsing `ptodo::fingerprint` returned for
+    /// [`every_kind_findings`], recorded before task 8808 deleted it.
+    const RECORDED_FINGERPRINTS: [&str; 11] = [
+        "bare_ignore.rs :: bare-ignore :: #[ignore]",
+        "g_allow_orphaned.rs :: g-allow-orphaned :: #1234 status=done: // G-allow: task #1234 const-slice registry",
+        "g_allow_unknown.rs :: g-allow-unknown-id :: #9998: // G-allow: task #9998 unknown owner",
+        "malformed.rs :: malformed-cite :: // TODO(task δ): migrate",
+        "orphaned.rs :: orphaned :: #4444 status=done: // TODO(#4444): x",
+        "parked.rs :: parked-on-anchor :: #42 status=deferred (do_not_complete): // TODO(#42): perf, see anchor",
+        "phantom.rs :: phantom-tracking :: // tracked as a follow-up task",
+        "unknown.rs :: unknown-id :: #9999: // TODO(#9999): placeholder",
+        "untracked.rs :: untracked :: // TODO: wire this",
+        "50 :: task-cites-deleted-path :: task #50 cites deleted path 'crates/deleted.rs' (last touched beef01)",
+        "51 :: task-cites-renamed-path :: task #51 cites renamed path 'crates/old.rs' (renamed to 'crates/new/old.rs' in abc123)",
+    ];
+
+    #[test]
+    fn every_ptodo_kind_keeps_its_recorded_fingerprint() {
+        let findings = every_kind_findings();
+        for kind in PtodoKind::ALL {
+            assert!(
+                findings.iter().any(|f| f.kind() == Kind::PTodo(*kind)),
+                "the tree must yield a {kind:?} finding; got {findings:?}"
+            );
+        }
+
+        let fingerprints: BTreeSet<String> = findings.iter().map(Finding::fingerprint).collect();
+        let recorded: BTreeSet<String> =
+            RECORDED_FINGERPRINTS.iter().map(|fp| fp.to_string()).collect();
+        assert_eq!(fingerprints, recorded);
+    }
+
+    /// G-allow findings take their place in the path-keyed order by the line
+    /// they carry, among the structural findings of the same file.
+    #[test]
+    fn g_allow_findings_sort_by_their_line_among_the_structural_ones() {
+        let source = [
+            "fn a() {}",
+            "// TODO: early",
+            "fn b() {}",
+            "fn c() {}",
+            "fn d() {}",
+            "fn e() {}",
+            "fn f() {}",
+            "fn g() {}",
+            "// G-allow: task #1234 first owner",
+            "// G-allow: task #5678 second owner",
+            "// TODO: late",
+        ]
+        .join("\n");
+        let findings = check_tree(
+            &[("ordered.rs", &source)],
+            &[("master", 1234, "done", "{}"), ("master", 5678, "done", "{}")],
+            |_| {},
+        );
+
+        let order: Vec<(Kind, Option<usize>)> = findings.iter().map(|f| (f.kind(), f.line())).collect();
+        assert_eq!(
+            order,
+            [
+                (Kind::PTodo(PtodoKind::Untracked), Some(2)),
+                (Kind::PTodo(PtodoKind::GAllowOrphaned), Some(9)),
+                (Kind::PTodo(PtodoKind::GAllowOrphaned), Some(10)),
+                (Kind::PTodo(PtodoKind::Untracked), Some(11)),
+            ],
+        );
+        for f in findings.iter().filter(|f| f.kind() == Kind::PTodo(PtodoKind::GAllowOrphaned)) {
+            assert!(!f.detail().contains("line "), "detail carries no line: {:?}", f.detail());
+        }
     }
 }
 
@@ -1462,7 +1562,8 @@ mod tests {
 
 mod inverse {
     use crate::common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
-    use reify_audit::{EvidenceRef, GitCommit, MockGitOps, Pattern, Severity};
+    use reify_audit::kind::{Kind, PtodoKind};
+    use reify_audit::{EvidenceRef, GitCommit, MockGitOps, Pattern, Severity, Subject};
     use std::collections::HashSet;
 
     fn tracked(paths: &[&str]) -> HashSet<String> {
@@ -1503,33 +1604,40 @@ mod inverse {
             "expected exactly one task-cites-deleted-path finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PTodo, "pattern: {f:?}");
-        assert_eq!(f.severity, Severity::Medium, "severity: {f:?}");
-        assert_eq!(f.task_id, "42", "task_id must equal the task id: {f:?}");
+        assert_eq!(f.pattern(), Pattern::PTodo, "pattern: {f:?}");
+        assert_eq!(f.severity(), Severity::Medium, "severity: {f:?}");
+        assert_eq!(f.subject_key(), "42", "task_id must equal the task id: {f:?}");
+        assert_eq!(f.kind(), Kind::PTodo(PtodoKind::TaskCitesDeletedPath));
+        assert_eq!(f.subject(), &Subject::Task("42".to_string()));
         assert!(
-            f.summary.starts_with("task-cites-deleted-path:"),
+            f.summary().starts_with("task-cites-deleted-path:"),
             "summary must start with kind prefix: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("crates/deleted.rs"),
+            f.summary().contains("crates/deleted.rs"),
             "summary must contain the path: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("abc123"),
+            f.summary().contains("abc123"),
             "summary must contain the commit sha: {}",
-            f.summary
+            f.summary()
         );
-        // Evidence: MetadataFiles + Commit
-        let has_metadata_files = f.evidence.iter().any(|e| {
+        // Evidence: MetadataFiles first, then Commit
+        assert!(
+            matches!(&f.evidence()[0], EvidenceRef::MetadataFiles { entries } if entries == &["crates/deleted.rs".to_string()]),
+            "MetadataFiles must stay the first evidence: {:?}",
+            f.evidence(),
+        );
+        let has_metadata_files = f.evidence().iter().any(|e| {
             matches!(e, EvidenceRef::MetadataFiles { entries } if entries.contains(&"crates/deleted.rs".to_string()))
         });
-        assert!(has_metadata_files, "evidence must contain MetadataFiles ref: {:?}", f.evidence);
-        let has_commit = f.evidence.iter().any(|e| {
+        assert!(has_metadata_files, "evidence must contain MetadataFiles ref: {:?}", f.evidence());
+        let has_commit = f.evidence().iter().any(|e| {
             matches!(e, EvidenceRef::Commit { sha, .. } if sha == "abc123")
         });
-        assert!(has_commit, "evidence must contain Commit ref with sha: {:?}", f.evidence);
+        assert!(has_commit, "evidence must contain Commit ref with sha: {:?}", f.evidence());
     }
 
     // Scenario 20 (PRD §9): non-terminal task whose metadata.files names a path
@@ -1569,69 +1677,74 @@ mod inverse {
             "expected exactly one task-cites-renamed-path finding; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PTodo, "pattern: {f:?}");
+        assert_eq!(f.pattern(), Pattern::PTodo, "pattern: {f:?}");
         // Medium keeps the inverse lane exit-neutral (PRD §8.4).
-        assert_eq!(f.severity, Severity::Medium, "severity: {f:?}");
-        assert_eq!(f.task_id, "50", "task_id must equal the task id: {f:?}");
+        assert_eq!(f.severity(), Severity::Medium, "severity: {f:?}");
+        assert_eq!(f.subject_key(), "50", "task_id must equal the task id: {f:?}");
         assert!(
-            f.summary.starts_with("task-cites-renamed-path:"),
+            f.summary().starts_with("task-cites-renamed-path:"),
             "summary must start with the renamed kind prefix: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("crates/old.rs"),
+            f.summary().contains("crates/old.rs"),
             "summary must name the cited (old) path: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("crates/new/old.rs"),
+            f.summary().contains("crates/new/old.rs"),
             "summary must name the rename target: {}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("abc123"),
+            f.summary().contains("abc123"),
             "summary must carry the commit sha: {}",
-            f.summary
+            f.summary()
         );
         assert!(
             !findings
                 .iter()
-                .any(|f| f.summary.starts_with("task-cites-deleted-path:")),
+                .any(|f| f.summary().starts_with("task-cites-deleted-path:")),
             "a renamed path must not also be reported as deleted; got {findings:?}"
         );
 
         // Evidence: MetadataFiles carries ONLY the cited path (it is the sort
         // key, and the rename target is by definition not a metadata.files
         // entry); the target rides in a File ref; the commit in a Commit ref.
+        assert!(
+            matches!(&f.evidence()[0], EvidenceRef::MetadataFiles { .. }),
+            "MetadataFiles must stay the first evidence: {:?}",
+            f.evidence(),
+        );
         let metadata_entries = f
-            .evidence
+            .evidence()
             .iter()
             .find_map(|e| match e {
                 EvidenceRef::MetadataFiles { entries } => Some(entries.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("evidence must contain MetadataFiles ref: {:?}", f.evidence));
+            .unwrap_or_else(|| panic!("evidence must contain MetadataFiles ref: {:?}", f.evidence()));
         assert_eq!(
             metadata_entries,
             vec!["crates/old.rs".to_string()],
             "MetadataFiles must carry exactly the CITED path: {:?}",
-            f.evidence
+            f.evidence()
         );
-        let has_file = f.evidence.iter().any(|e| {
+        let has_file = f.evidence().iter().any(|e| {
             matches!(e, EvidenceRef::File { path } if path == "crates/new/old.rs")
         });
         assert!(
             has_file,
             "evidence must contain a File ref at the rename target: {:?}",
-            f.evidence
+            f.evidence()
         );
-        let has_commit = f.evidence.iter().any(|e| {
+        let has_commit = f.evidence().iter().any(|e| {
             matches!(e, EvidenceRef::Commit { sha, .. } if sha == "abc123")
         });
         assert!(
             has_commit,
             "evidence must contain a Commit ref with the rename sha: {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -1672,14 +1785,14 @@ mod inverse {
             "expected exactly one finding; got {findings:?}"
         );
         assert!(
-            findings[0].summary.starts_with("task-cites-deleted-path:"),
+            findings[0].summary().starts_with("task-cites-deleted-path:"),
             "a rename target that is itself untracked must stay the deleted kind: {}",
-            findings[0].summary
+            findings[0].summary()
         );
         assert!(
             !findings
                 .iter()
-                .any(|f| f.summary.starts_with("task-cites-renamed-path:")),
+                .any(|f| f.summary().starts_with("task-cites-renamed-path:")),
             "must not advertise a rename target that is itself gone; got {findings:?}"
         );
     }
@@ -1716,27 +1829,27 @@ mod inverse {
         );
         let f = &findings[0];
         assert!(
-            f.summary.starts_with("task-cites-deleted-path:"),
+            f.summary().starts_with("task-cites-deleted-path:"),
             "a genuine delete must stay the deleted kind: {}",
-            f.summary
+            f.summary()
         );
-        assert_eq!(f.severity, Severity::Medium, "severity: {f:?}");
-        assert_eq!(f.task_id, "52", "task_id must equal the task id: {f:?}");
-        let has_metadata_files = f.evidence.iter().any(|e| {
+        assert_eq!(f.severity(), Severity::Medium, "severity: {f:?}");
+        assert_eq!(f.subject_key(), "52", "task_id must equal the task id: {f:?}");
+        let has_metadata_files = f.evidence().iter().any(|e| {
             matches!(e, EvidenceRef::MetadataFiles { entries } if entries == &vec!["crates/gone.rs".to_string()])
         });
-        assert!(has_metadata_files, "evidence must contain MetadataFiles ref: {:?}", f.evidence);
+        assert!(has_metadata_files, "evidence must contain MetadataFiles ref: {:?}", f.evidence());
         let has_commit = f
-            .evidence
+            .evidence()
             .iter()
             .any(|e| matches!(e, EvidenceRef::Commit { sha, .. } if sha == "beef01"));
-        assert!(has_commit, "evidence must contain Commit ref: {:?}", f.evidence);
+        assert!(has_commit, "evidence must contain Commit ref: {:?}", f.evidence());
         assert!(
-            !f.evidence
+            !f.evidence()
                 .iter()
                 .any(|e| matches!(e, EvidenceRef::File { .. })),
             "a deleted-path finding must carry NO File ref (there is no target): {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -1777,20 +1890,20 @@ mod inverse {
             "both citing tasks must report; got {findings:?}"
         );
         assert_eq!(
-            findings.iter().map(|f| f.task_id.as_str()).collect::<Vec<_>>(),
+            findings.iter().map(|f| f.subject_key()).collect::<Vec<_>>(),
             vec!["53", "54"],
             "findings must stay ordered by task id; got {findings:?}"
         );
         for f in &findings {
             assert!(
-                f.summary.starts_with("task-cites-renamed-path:"),
+                f.summary().starts_with("task-cites-renamed-path:"),
                 "both findings must be the renamed kind: {}",
-                f.summary
+                f.summary()
             );
             assert!(
-                f.summary.contains("crates/new/old.rs"),
+                f.summary().contains("crates/new/old.rs"),
                 "both findings must name the rename target: {}",
-                f.summary
+                f.summary()
             );
         }
     }
@@ -1944,7 +2057,8 @@ mod inverse {
 
 mod liveness {
     use crate::common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
-    use reify_audit::{EvidenceRef, Pattern, Severity};
+    use reify_audit::kind::{Kind, PtodoKind};
+    use reify_audit::{EvidenceRef, Pattern, Severity, Subject};
 
     /// Build a single cited-marker tuple `(path, line, ids, text)` — the shape
     /// `check` collects from `scan_file`'s `Cited` entries.
@@ -1962,16 +2076,18 @@ mod liveness {
 
         assert_eq!(findings.len(), 1, "one orphaned finding; got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PTodo);
-        assert_eq!(f.severity, Severity::High); // task η: orphaned → High
-        assert!(f.summary.starts_with("orphaned:"), "summary: {}", f.summary);
-        assert!(f.summary.contains("#4444"), "summary must carry id: {}", f.summary);
-        assert!(f.summary.contains("done"), "summary must carry status: {}", f.summary);
-        assert_eq!(f.task_id, "a.rs");
-        assert!(
-            matches!(&f.evidence[..], [EvidenceRef::File { path }] if path == "a.rs"),
-            "evidence must be a single File ref at the path: {:?}",
-            f.evidence
+        assert_eq!(f.pattern(), Pattern::PTodo);
+        assert_eq!(f.severity(), Severity::High); // task η: orphaned → High
+        assert!(f.summary().starts_with("orphaned:"), "summary: {}", f.summary());
+        assert!(f.summary().contains("#4444"), "summary must carry id: {}", f.summary());
+        assert!(f.summary().contains("done"), "summary must carry status: {}", f.summary());
+        assert_eq!(f.subject_key(), "a.rs");
+        assert_eq!(f.kind(), Kind::PTodo(PtodoKind::Orphaned));
+        assert_eq!(f.subject(), &Subject::Path("a.rs".to_string()));
+        assert_eq!(
+            f.evidence(),
+            [EvidenceRef::FileLine { path: "a.rs".to_string(), line: 2, symbol: None }],
+            "evidence must be a single FileLine ref at the marker's line",
         );
     }
 
@@ -1984,10 +2100,10 @@ mod liveness {
         let findings = reify_audit::ptodo::resolve_liveness(&conn, &cited).expect("resolve");
 
         assert_eq!(findings.len(), 1, "got {findings:?}");
-        assert_eq!(findings[0].severity, Severity::High); // task η: orphaned → High
-        assert!(findings[0].summary.starts_with("orphaned:"), "{}", findings[0].summary);
-        assert!(findings[0].summary.contains("cancelled"), "{}", findings[0].summary);
-        assert!(findings[0].summary.contains("#10"), "{}", findings[0].summary);
+        assert_eq!(findings[0].severity(), Severity::High); // task η: orphaned → High
+        assert!(findings[0].summary().starts_with("orphaned:"), "{}", findings[0].summary());
+        assert!(findings[0].summary().contains("cancelled"), "{}", findings[0].summary());
+        assert!(findings[0].summary().contains("#10"), "{}", findings[0].summary());
     }
 
     #[test]
@@ -2013,9 +2129,13 @@ mod liveness {
         let findings = reify_audit::ptodo::resolve_liveness(&conn, &cited).expect("resolve");
 
         assert_eq!(findings.len(), 1, "got {findings:?}");
-        assert_eq!(findings[0].severity, Severity::Medium); // task η: unknown-id stays Medium (DB-sync race must not hard-fail)
-        assert!(findings[0].summary.starts_with("unknown-id:"), "{}", findings[0].summary);
-        assert!(findings[0].summary.contains("#999"), "{}", findings[0].summary);
+        assert_eq!(findings[0].severity(), Severity::Medium); // task η: unknown-id stays Medium (DB-sync race must not hard-fail)
+        assert!(findings[0].summary().starts_with("unknown-id:"), "{}", findings[0].summary());
+        assert!(findings[0].summary().contains("#999"), "{}", findings[0].summary());
+        assert_eq!(
+            findings[0].evidence()[0],
+            EvidenceRef::FileLine { path: "c.rs".to_string(), line: 5, symbol: None },
+        );
     }
 
     #[test]
@@ -2050,11 +2170,11 @@ mod liveness {
 
         assert_eq!(findings.len(), 1, "got {findings:?}");
         assert!(
-            findings[0].summary.starts_with("unknown-id:"),
+            findings[0].summary().starts_with("unknown-id:"),
             "non-master-tag id must classify as unknown-id: {}",
-            findings[0].summary
+            findings[0].summary()
         );
-        assert!(findings[0].summary.contains("#7"), "{}", findings[0].summary);
+        assert!(findings[0].summary().contains("#7"), "{}", findings[0].summary());
     }
 
     // -------------------------------------------------------------------
@@ -2073,21 +2193,21 @@ mod liveness {
 
         assert_eq!(findings.len(), 1, "expected one parked-on-anchor finding; got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PTodo);
-        assert_eq!(f.severity, Severity::Medium, "parked-on-anchor must be Medium: {:?}", f);
+        assert_eq!(f.pattern(), Pattern::PTodo);
+        assert_eq!(f.severity(), Severity::Medium, "parked-on-anchor must be Medium: {:?}", f);
         assert!(
-            f.summary.starts_with("parked-on-anchor:"),
+            f.summary().starts_with("parked-on-anchor:"),
             "summary must start with 'parked-on-anchor:': {}",
-            f.summary
+            f.summary()
         );
-        assert!(f.summary.contains("#42"), "summary must carry id: {}", f.summary);
-        assert!(f.summary.contains("deferred"), "summary must carry status: {}", f.summary);
-        assert!(f.summary.contains("do_not_complete"), "summary must cite the flag: {}", f.summary);
-        assert_eq!(f.task_id, "perf.rs");
-        assert!(
-            matches!(&f.evidence[..], [EvidenceRef::File { path }] if path == "perf.rs"),
-            "evidence must be a single File ref: {:?}",
-            f.evidence
+        assert!(f.summary().contains("#42"), "summary must carry id: {}", f.summary());
+        assert!(f.summary().contains("deferred"), "summary must carry status: {}", f.summary());
+        assert!(f.summary().contains("do_not_complete"), "summary must cite the flag: {}", f.summary());
+        assert_eq!(f.subject_key(), "perf.rs");
+        assert_eq!(
+            f.evidence(),
+            [EvidenceRef::FileLine { path: "perf.rs".to_string(), line: 5, symbol: None }],
+            "evidence must be a single FileLine ref at the marker's line",
         );
     }
 
@@ -2174,7 +2294,8 @@ mod liveness {
 
 mod g_allow_liveness {
     use crate::common::schema::{insert_task, seed_tasks_db};
-    use reify_audit::{Pattern, Severity};
+    use reify_audit::kind::{Kind, PtodoKind};
+    use reify_audit::{EvidenceRef, Pattern, Severity, Subject};
 
     fn marker(path: &str, line: usize, ids: &[u32], text: &str) -> (String, usize, Vec<u32>, String) {
         (path.to_string(), line, ids.to_vec(), text.to_string())
@@ -2192,12 +2313,18 @@ mod g_allow_liveness {
 
         assert_eq!(findings.len(), 1, "one g-allow-orphaned; got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PTodo);
-        assert_eq!(f.severity, Severity::High);
-        assert!(f.summary.starts_with("g-allow-orphaned:"), "summary: {}", f.summary);
-        assert!(f.summary.contains("#3429"), "must carry id: {}", f.summary);
-        assert!(f.summary.contains("cancelled"), "must carry status: {}", f.summary);
-        assert_eq!(f.task_id, "src/x.rs");
+        assert_eq!(f.pattern(), Pattern::PTodo);
+        assert_eq!(f.severity(), Severity::High);
+        assert!(f.summary().starts_with("g-allow-orphaned:"), "summary: {}", f.summary());
+        assert!(f.summary().contains("#3429"), "must carry id: {}", f.summary());
+        assert!(f.summary().contains("cancelled"), "must carry status: {}", f.summary());
+        assert_eq!(f.subject_key(), "src/x.rs");
+        assert_eq!(f.kind(), Kind::PTodo(PtodoKind::GAllowOrphaned));
+        assert_eq!(f.subject(), &Subject::Path("src/x.rs".to_string()));
+        assert_eq!(
+            f.evidence()[0],
+            EvidenceRef::FileLine { path: "src/x.rs".to_string(), line: 10, symbol: None },
+        );
     }
 
     /// A second terminal variant (done status) → High g-allow-orphaned.
@@ -2211,10 +2338,10 @@ mod g_allow_liveness {
             .expect("resolve");
 
         assert_eq!(findings.len(), 1, "got {findings:?}");
-        assert_eq!(findings[0].severity, Severity::High);
-        assert!(findings[0].summary.starts_with("g-allow-orphaned:"), "{}", findings[0].summary);
-        assert!(findings[0].summary.contains("#4444"), "{}", findings[0].summary);
-        assert!(findings[0].summary.contains("done"), "{}", findings[0].summary);
+        assert_eq!(findings[0].severity(), Severity::High);
+        assert!(findings[0].summary().starts_with("g-allow-orphaned:"), "{}", findings[0].summary());
+        assert!(findings[0].summary().contains("#4444"), "{}", findings[0].summary());
+        assert!(findings[0].summary().contains("done"), "{}", findings[0].summary());
     }
 
     /// A non-terminal (pending) owner cite → zero findings.
@@ -2241,9 +2368,13 @@ mod g_allow_liveness {
             .expect("resolve");
 
         assert_eq!(findings.len(), 1, "got {findings:?}");
-        assert_eq!(findings[0].severity, Severity::Medium);
-        assert!(findings[0].summary.starts_with("g-allow-unknown-id:"), "{}", findings[0].summary);
-        assert!(findings[0].summary.contains("#99999"), "{}", findings[0].summary);
+        assert_eq!(findings[0].severity(), Severity::Medium);
+        assert!(findings[0].summary().starts_with("g-allow-unknown-id:"), "{}", findings[0].summary());
+        assert!(findings[0].summary().contains("#99999"), "{}", findings[0].summary());
+        assert_eq!(
+            findings[0].evidence()[0],
+            EvidenceRef::FileLine { path: "src/c.rs".to_string(), line: 5, symbol: None },
+        );
     }
 
     /// Two-owner marker [pending, done] → exactly one g-allow-orphaned for the
@@ -2261,8 +2392,8 @@ mod g_allow_liveness {
 
         // Exactly one finding: for the done owner #4444. The pending #4743 is live.
         assert_eq!(findings.len(), 1, "expected exactly one g-allow-orphaned for #4444; got {findings:?}");
-        assert_eq!(findings[0].severity, Severity::High);
-        assert!(findings[0].summary.starts_with("g-allow-orphaned:"), "{}", findings[0].summary);
-        assert!(findings[0].summary.contains("#4444"), "{}", findings[0].summary);
+        assert_eq!(findings[0].severity(), Severity::High);
+        assert!(findings[0].summary().starts_with("g-allow-orphaned:"), "{}", findings[0].summary());
+        assert!(findings[0].summary().contains("#4444"), "{}", findings[0].summary());
     }
 }

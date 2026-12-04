@@ -1,9 +1,12 @@
 //! Minimal sync MCP HTTP client for loading [`TaskMetadata`] from
 //! fused-memory.
 //!
-//! Used by the `reify-audit` binary's production loader path (T-4). The
-//! JSON-file loader (`--tasks-file <path>`) remains for tests and one-off
-//! offline runs; see `bin/reify-audit.rs`.
+//! This is the `reify-audit` binary's production loader (T-4), and
+//! [`task_metadata_from_wire`] is the only fused-memory-wire → [`TaskMetadata`]
+//! adapter. Its production callers are `scripts/reify-audit-predone-wrapper.sh`
+//! (pre-done: one `get_task`) and the `/audit` skill (sweep: one `get_tasks`).
+//! `--tasks-file <path>` reads already-`TaskMetadata`-shaped test fixtures
+//! only; see `bin/reify-audit.rs`.
 //!
 //! ## Wire protocol
 //!
@@ -30,7 +33,7 @@
 
 use std::cell::Cell;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -39,6 +42,7 @@ use crate::{DoneProvenance, TaskMetadata};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const CLIENT_NAME: &str = "reify-audit";
+/// Ceiling on any one POST, with or without a session budget.
 const HTTP_TIMEOUT_SECS: u64 = 30;
 
 /// Errors returned by [`FusedMemoryClient`]. All variants map to exit code
@@ -72,36 +76,59 @@ impl std::error::Error for LoadError {}
 
 /// Sync MCP streamable-HTTP client. One instance == one MCP session.
 ///
-/// Note: [`TaskMetadata::done_at`] populated by this loader is an
-/// approximation derived from the wire `updatedAt` field, because
-/// fused-memory does not currently expose a dedicated done-flip timestamp.
-/// The JSON-file loader (`--tasks-file`) reads an explicit `done_at` field
-/// stored at done-flip time, so for the same task the two loaders can
-/// disagree by minutes-to-days depending on post-done edits. Time-window
-/// audits (`--since`) may therefore include/exclude the same task
-/// differently across loader paths.
+/// [`TaskMetadata::done_at`] is the done-flip stamp when fused-memory supplies
+/// `metadata.done_at`, otherwise it is approximated from `updatedAt` (last-edit
+/// time). See `docs/architecture-audit/f-infra-design.md` §11.2.
 pub struct FusedMemoryClient {
     url: String,
     session_id: String,
     agent: ureq::Agent,
     next_id: Cell<u64>,
+    /// When the whole session must be done by; see [`Self::with_budget`].
+    deadline: Option<Instant>,
 }
 
 impl FusedMemoryClient {
     /// Connect to `url` (e.g. `http://localhost:8002/mcp/`) and complete
     /// the MCP handshake (initialize + notifications/initialized).
     pub fn new(url: impl Into<String>) -> Result<Self, LoadError> {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .build();
+        Self::connect(url.into(), None)
+    }
+
+    /// As [`Self::new`], but the handshake and every later call share one
+    /// `budget`, counted from now. A request still unanswered when it runs
+    /// out fails as [`LoadError::Http`], naming the timeout.
+    pub fn with_budget(url: impl Into<String>, budget: Duration) -> Result<Self, LoadError> {
+        Self::connect(url.into(), Some(Instant::now() + budget))
+    }
+
+    fn connect(url: String, deadline: Option<Instant>) -> Result<Self, LoadError> {
         let client = Self {
-            url: url.into(),
+            url,
             session_id: random_hex_32(),
-            agent,
+            agent: ureq::AgentBuilder::new().build(),
             next_id: Cell::new(1),
+            deadline,
         };
         client.initialize()?;
         Ok(client)
+    }
+
+    /// How long the next POST may take: the per-request ceiling, cut to
+    /// whatever is left of the session budget.
+    fn request_timeout(&self) -> Result<Duration, LoadError> {
+        let ceiling = Duration::from_secs(HTTP_TIMEOUT_SECS);
+        let Some(deadline) = self.deadline else {
+            return Ok(ceiling);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LoadError::Http(format!(
+                "POST {}: timed out: the session budget ran out before the request was sent",
+                self.url
+            )));
+        }
+        Ok(remaining.min(ceiling))
     }
 
     fn initialize(&self) -> Result<(), LoadError> {
@@ -148,6 +175,7 @@ impl FusedMemoryClient {
         let response = self
             .agent
             .post(&self.url)
+            .timeout(self.request_timeout()?)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream")
             .set("mcp-session-id", &self.session_id)
@@ -249,31 +277,29 @@ impl FusedMemoryClient {
         &self,
         project_root: &str,
     ) -> Result<Vec<TaskMetadata>, LoadError> {
-        let v = self.call_tool(
-            "get_tasks",
-            json!({"project_root": project_root, "with_subtasks": true}),
-        )?;
-        // Refuse to treat a missing/non-array `tasks` field as an
-        // (empty) success — a server response like `{}` or an
-        // unexpectedly-shaped success payload would otherwise let the
-        // sweep silently return zero tasks and exit 0 (looking
-        // healthy). Raising Protocol routes through the binary's
-        // load-error arm and exits 125, matching the get_task
-        // refuse-on-malformed contract.
-        let tasks = v
-            .get("tasks")
-            .and_then(|t| t.as_array())
-            .ok_or_else(|| {
-                LoadError::Protocol(format!(
-                    "get_tasks: missing or non-array `tasks` field in response: {v}"
-                ))
-            })?;
-        let mut out = Vec::new();
-        for t in tasks {
-            collect_tasks_recursive(t, &mut out);
-        }
-        Ok(out)
+        let v = self.call_tool("get_tasks", json!({"project_root": project_root}))?;
+        tasks_from_get_tasks_reply(&v)
     }
+}
+
+/// `get_tasks`' `{"tasks": [...]}` reply → every task and subtask, flattened.
+///
+/// Total per row: a row [`task_metadata_from_wire`] cannot decode is skipped
+/// and the rest of the corpus is kept. A missing or non-array `tasks` field is
+/// refused as `Protocol` rather than read as an empty corpus, which would
+/// otherwise let a sweep exit 0 looking healthy; the binary maps it to 125,
+/// matching `get_task`'s refuse-on-malformed contract.
+fn tasks_from_get_tasks_reply(v: &Value) -> Result<Vec<TaskMetadata>, LoadError> {
+    let tasks = v.get("tasks").and_then(|t| t.as_array()).ok_or_else(|| {
+        LoadError::Protocol(format!(
+            "get_tasks: missing or non-array `tasks` field in response: {v}"
+        ))
+    })?;
+    let mut out = Vec::new();
+    for t in tasks {
+        collect_tasks_recursive(t, &mut out);
+    }
+    Ok(out)
 }
 
 fn collect_tasks_recursive(node: &Value, out: &mut Vec<TaskMetadata>) {
@@ -326,30 +352,15 @@ fn task_metadata_from_wire(v: &Value) -> Option<TaskMetadata> {
         .filter(|v| !v.is_null())
         .and_then(|v| serde_json::from_value::<DoneProvenance>(v.clone()).ok());
 
-    let prd = metadata
-        .get("prd")
-        .and_then(|p| p.as_str())
-        .map(String::from);
+    let prd = source_prd(&metadata);
     let consumer_ref = metadata
         .get("consumer_ref")
         .and_then(|p| p.as_str())
         .map(String::from);
     let audit_foundation = metadata.get("audit_foundation").and_then(|p| p.as_bool());
 
-    // `done_at` approximation: fused-memory does not currently expose a
-    // dedicated done-flip timestamp on the `get_task`/`get_tasks` payload,
-    // so we fall back to `updatedAt` (last-edit time) for done tasks. This
-    // means any post-done metadata edit (re-label, status round-trip, etc.)
-    // will shift the recorded `done_at` and can subtly affect the P5
-    // detector's time window. The JSON-file loader (`--tasks-file`) gets a
-    // `done_at` field stored explicitly at done-flip time, so the two loader
-    // paths can disagree for the same task. If fused-memory grows a real
-    // `doneAt` field, prefer it here and fall back to `updatedAt` only when
-    // it's absent.
     let done_at = if status == "done" {
-        v.get("updatedAt")
-            .and_then(|s| s.as_str())
-            .and_then(parse_iso8601_to_epoch)
+        done_flip_epoch(v, &metadata)
     } else {
         None
     };
@@ -364,7 +375,64 @@ fn task_metadata_from_wire(v: &Value) -> Option<TaskMetadata> {
         consumer_ref,
         audit_foundation,
         done_at,
+        dependencies: dependency_ids(v),
+        has_old_core_release: is_truthy(metadata.get("old_core_release")),
+        has_deferred_watch: is_truthy(metadata.get("deferred_watch")),
+        trigger_met: is_truthy(metadata.get("trigger_met")),
     })
+}
+
+/// The record's top-level `dependencies` as id strings. A number or string
+/// entry is kept; any other entry is skipped. Absent or non-array → empty.
+fn dependency_ids(task: &Value) -> Vec<String> {
+    task.get("dependencies")
+        .and_then(Value::as_array)
+        .map(|deps| {
+            deps.iter()
+                .filter_map(|d| match d {
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Python `bool()` over a JSON value, absent read as `None`: the reading
+/// dark-factory's `orchestrator/src/orchestrator/pure_gate_resolution.py::_deferred_watch_holds` applies.
+fn is_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// `done_at` of a `done` task. An integer epoch-seconds `metadata.done_at`
+/// wins. Any other stamp (string, float, null, false, absent) falls back to
+/// the `updatedAt` proxy for THAT row, and an unparseable `updatedAt` yields
+/// `None` for that row only, so one malformed row never fails the corpus.
+/// Why: `docs/architecture-audit/f-infra-design.md` §11.2.
+fn done_flip_epoch(task: &Value, metadata: &Value) -> Option<i64> {
+    metadata.get("done_at").and_then(Value::as_i64).or_else(|| {
+        task.get("updatedAt")
+            .and_then(Value::as_str)
+            .and_then(parse_iso8601_to_epoch)
+    })
+}
+
+/// The PRD a task was decomposed from: `metadata.prd` (the legacy key), else
+/// `metadata.prd_path` (the key the current `/prd` decompose writes). The
+/// first STRING value wins; a non-string value is skipped, never fatal.
+fn source_prd(metadata: &Value) -> Option<String> {
+    ["prd", "prd_path"]
+        .into_iter()
+        .find_map(|key| metadata.get(key).and_then(Value::as_str))
+        .map(String::from)
 }
 
 // -----------------------------------------------------------------------
@@ -579,6 +647,158 @@ mod tests {
         assert!(tm.done_provenance.is_none());
     }
 
+    /// A `done` wire task carrying only the two inputs `done_at` is derived from.
+    fn done_task_wire(updated_at: Value, metadata: Value) -> Value {
+        json!({
+            "id": "7233",
+            "title": "t",
+            "status": "done",
+            "updatedAt": updated_at,
+            "metadata": metadata,
+        })
+    }
+
+    #[test]
+    fn wire_adapter_metadata_done_at_wins_over_updated_at() {
+        let v = done_task_wire(
+            json!("2026-05-16T07:39:04Z"),
+            json!({"done_at": 1700000000}),
+        );
+        let tm = task_metadata_from_wire(&v).expect("done decode");
+        assert_eq!(tm.done_at, Some(1700000000));
+    }
+
+    #[test]
+    fn wire_adapter_metadata_done_at_wins_over_garbage_updated_at() {
+        let v = done_task_wire(json!("garbage"), json!({"done_at": 1700000000}));
+        let tm = task_metadata_from_wire(&v).expect("done decode");
+        assert_eq!(tm.done_at, Some(1700000000));
+    }
+
+    #[test]
+    fn wire_adapter_null_or_false_metadata_done_at_falls_back_to_updated_at() {
+        for stamp in [json!(null), json!(false)] {
+            let v = done_task_wire(
+                json!("2026-05-16T07:39:04Z"),
+                json!({"done_at": stamp.clone()}),
+            );
+            let tm = task_metadata_from_wire(&v).expect("done decode");
+            assert_eq!(tm.done_at, Some(1778917144), "metadata.done_at = {stamp}");
+        }
+    }
+
+    #[test]
+    fn wire_adapter_non_integer_metadata_done_at_falls_back_to_updated_at() {
+        for stamp in [json!("2026-01-01T00:00:00Z"), json!(1700000000.5)] {
+            let v = done_task_wire(
+                json!("2026-05-16T07:39:04Z"),
+                json!({"done_at": stamp.clone()}),
+            );
+            let tm = task_metadata_from_wire(&v).expect("done decode");
+            assert_eq!(tm.done_at, Some(1778917144), "metadata.done_at = {stamp}");
+        }
+    }
+
+    #[test]
+    fn wire_adapter_unusable_done_at_and_garbage_updated_at_keeps_row_without_done_at() {
+        let stamps = [
+            ("string", Some(json!("2026-01-01T00:00:00Z"))),
+            ("float", Some(json!(1700000000.5))),
+            ("absent", None),
+        ];
+        let updated_ats = [json!("garbage"), json!(12345)];
+        for (stamp_label, stamp) in &stamps {
+            for updated_at in &updated_ats {
+                let mut metadata = json!({"files": ["a.rs"]});
+                if let Some(stamp) = stamp {
+                    metadata["done_at"] = stamp.clone();
+                }
+                let case = format!("stamp = {stamp_label}, updatedAt = {updated_at}");
+                let tm = task_metadata_from_wire(&done_task_wire(updated_at.clone(), metadata))
+                    .unwrap_or_else(|| panic!("row dropped ({case})"));
+                assert_eq!(tm.task_id, "7233", "{case}");
+                assert_eq!(tm.status, "done", "{case}");
+                assert_eq!(tm.files, vec!["a.rs".to_string()], "{case}");
+                assert_eq!(tm.done_at, None, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_one_malformed_row_does_not_cost_its_neighbour() {
+        let mut malformed =
+            done_task_wire(json!("garbage"), json!({"done_at": "2026-01-01T00:00:00Z"}));
+        malformed["id"] = json!("8076");
+        let undecodable = json!({"title": "no id", "status": "done"});
+        let neighbour = done_task_wire(json!("2026-05-16T07:39:04Z"), json!({}));
+        let out =
+            tasks_from_get_tasks_reply(&json!({"tasks": [malformed, undecodable, neighbour]}))
+                .expect("a well-formed get_tasks envelope decodes");
+        let done_at_by_id: Vec<(&str, Option<i64>)> = out
+            .iter()
+            .map(|tm| (tm.task_id.as_str(), tm.done_at))
+            .collect();
+        assert_eq!(
+            done_at_by_id,
+            vec![("8076", None), ("7233", Some(1778917144))]
+        );
+    }
+
+    #[test]
+    fn wire_adapter_pending_task_ignores_metadata_done_at() {
+        let v = json!({
+            "id": "7233",
+            "title": "t",
+            "status": "pending",
+            "updatedAt": "2026-05-16T07:39:04Z",
+            "metadata": {"done_at": 1700000000}
+        });
+        let tm = task_metadata_from_wire(&v).expect("pending decode");
+        assert!(tm.done_at.is_none());
+    }
+
+    #[test]
+    fn wire_adapter_resolves_prd_from_prd_then_prd_path() {
+        let rows = [
+            (
+                "p1",
+                json!({"prd": "docs/prds/a.md"}),
+                Some("docs/prds/a.md"),
+            ),
+            (
+                "p2",
+                json!({"prd_path": "docs/prds/b.md"}),
+                Some("docs/prds/b.md"),
+            ),
+            (
+                "p3",
+                json!({"prd": "docs/prds/a.md", "prd_path": "docs/prds/b.md"}),
+                Some("docs/prds/a.md"),
+            ),
+            (
+                "p4",
+                json!({"prd": null, "prd_path": "docs/prds/b.md"}),
+                Some("docs/prds/b.md"),
+            ),
+            (
+                "p5",
+                json!({"prd": 42, "prd_path": "docs/prds/b.md"}),
+                Some("docs/prds/b.md"),
+            ),
+            ("p6", json!({"prd_path": ["docs/prds/b.md"]}), None),
+            ("p7", json!({}), None),
+        ];
+        for (label, metadata, expected) in rows {
+            let v = json!({"id": label, "status": "pending", "metadata": metadata});
+            let tm = task_metadata_from_wire(&v).unwrap_or_else(|| panic!("row {label} dropped"));
+            assert_eq!(
+                tm.prd.as_deref(),
+                expected,
+                "row {label}: metadata = {metadata}"
+            );
+        }
+    }
+
     #[test]
     fn wire_adapter_missing_id_returns_none() {
         let v = json!({"title": "no id", "status": "pending"});
@@ -590,5 +810,151 @@ mod tests {
         let v = json!({"id": "3676.1", "status": "pending"});
         let tm = task_metadata_from_wire(&v).expect("string id decode");
         assert_eq!(tm.task_id, "3676.1");
+    }
+
+    /// A pending wire task with `extra` merged in at the top level.
+    fn pending_task_wire(extra: Value) -> Value {
+        let mut v = json!({"id": "9001", "title": "t", "status": "pending"});
+        for (key, value) in extra.as_object().expect("extra is an object") {
+            v[key] = value.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn wire_adapter_reads_top_level_dependencies_as_id_strings() {
+        let rows = [
+            ("ints", Some(json!([10376, 10510])), vec!["10376", "10510"]),
+            ("mixed", Some(json!(["7", 8])), vec!["7", "8"]),
+            ("absent", None, vec![]),
+            ("null", Some(json!(null)), vec![]),
+            ("non-array", Some(json!("10510")), vec![]),
+        ];
+        for (label, deps, expected) in rows {
+            let extra = match deps {
+                Some(d) => json!({ "dependencies": d }),
+                None => json!({}),
+            };
+            let tm = task_metadata_from_wire(&pending_task_wire(extra))
+                .unwrap_or_else(|| panic!("row {label} dropped"));
+            assert_eq!(tm.dependencies, expected, "dependencies = {label}");
+        }
+    }
+
+    /// The `is_truthy` reading of one metadata key over `values`: each value is
+    /// written to `metadata.<key>` in turn and the decoded flag compared with
+    /// `expected`. `None` leaves the key absent.
+    fn assert_flag(
+        key: &str,
+        flag: fn(&TaskMetadata) -> bool,
+        values: &[Option<Value>],
+        expected: bool,
+    ) {
+        for value in values {
+            let mut metadata = json!({});
+            if let Some(value) = value {
+                metadata[key] = value.clone();
+            }
+            let tm = task_metadata_from_wire(&pending_task_wire(json!({ "metadata": metadata })))
+                .expect("pending decode");
+            assert_eq!(flag(&tm), expected, "metadata.{key} = {value:?}");
+        }
+    }
+
+    #[test]
+    fn wire_adapter_old_core_release_is_truthy_when_non_empty() {
+        let release = |tm: &TaskMetadata| tm.has_old_core_release;
+        assert_flag(
+            "old_core_release",
+            release,
+            &[Some(json!({
+                "reason": "kept-code work the new engine needs",
+                "approved_by": "Leo",
+                "approved_at": "2026-11-25"
+            }))],
+            true,
+        );
+        assert_flag(
+            "old_core_release",
+            release,
+            &[
+                None,
+                Some(json!(null)),
+                Some(json!({})),
+                Some(json!(false)),
+                Some(json!("")),
+            ],
+            false,
+        );
+    }
+
+    #[test]
+    fn wire_adapter_deferred_watch_is_truthy_when_a_non_empty_string() {
+        let watch = |tm: &TaskMetadata| tm.has_deferred_watch;
+        assert_flag(
+            "deferred_watch",
+            watch,
+            &[Some(json!(
+                "Never dispatches while the new evaluation core is being built."
+            ))],
+            true,
+        );
+        assert_flag(
+            "deferred_watch",
+            watch,
+            &[None, Some(json!(null)), Some(json!(""))],
+            false,
+        );
+    }
+
+    /// Python `bool()` truthiness, the reading dark-factory's scheduler
+    /// applies to `metadata.trigger_met`.
+    #[test]
+    fn wire_adapter_trigger_met_reads_python_truthiness() {
+        let met = |tm: &TaskMetadata| tm.trigger_met;
+        assert_flag(
+            "trigger_met",
+            met,
+            &[Some(json!(true)), Some(json!("yes")), Some(json!(1))],
+            true,
+        );
+        assert_flag(
+            "trigger_met",
+            met,
+            &[
+                None,
+                Some(json!(null)),
+                Some(json!(false)),
+                Some(json!("")),
+                Some(json!(0)),
+            ],
+            false,
+        );
+    }
+
+    /// Task #10532 as the store served it before it was held: two of its
+    /// three files are held old-core files, and it had no edge on the holder.
+    #[test]
+    fn wire_adapter_decodes_the_10532_shape() {
+        let v = json!({
+            "id": 10532,
+            "title": "t",
+            "status": "pending",
+            "dependencies": [10376],
+            "metadata": {
+                "files": [
+                    "crates/reify-eval/src/def_env.rs",
+                    "crates/reify-eval/src/engine_admin.rs",
+                    "crates/reify-eval/src/lib.rs"
+                ]
+            }
+        });
+        let tm = task_metadata_from_wire(&v).expect("10532 decode");
+        assert_eq!(tm.task_id, "10532");
+        assert_eq!(tm.dependencies, vec!["10376"]);
+        assert_eq!(tm.files.len(), 3);
+        assert!(!tm.has_old_core_release);
+        assert!(!tm.has_deferred_watch);
+        assert!(!tm.trigger_met);
     }
 }

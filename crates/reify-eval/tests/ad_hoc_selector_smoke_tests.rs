@@ -459,7 +459,7 @@ fn engine_build_post_processes_ad_hoc_face_selector_to_frame() {
 
     let checker = SimpleConstraintChecker;
     let kernel = configured_engine_kernel();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let top_frame_id = ValueCellId::new("AdHocCylinder", "top_frame");
@@ -540,7 +540,7 @@ fn engine_build_emits_warning_on_unresolved_face_name() {
     // for the post-process Frame construction are never reached because the
     // label resolves to Unresolved.
     let kernel = configured_engine_kernel();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let mystery_id = ValueCellId::new("AdHocCylinderUnresolved", "mystery_frame");
@@ -573,10 +573,9 @@ fn engine_build_emits_warning_on_unresolved_face_name() {
 /// Path to the user-observable `.ri` witness for task 3463.
 ///
 /// RED until step-10 creates `examples/ad_hoc_face_selector.ri`.
-const AD_HOC_FACE_SELECTOR_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/ad_hoc_face_selector.ri"
-);
+fn ad_hoc_face_selector_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("ad_hoc_face_selector.ri")
+}
 
 /// `examples/ad_hoc_face_selector.ri` must compile with no error-severity
 /// diagnostics AND the `top_frame` cell in `TopCapBracket` must evaluate
@@ -584,7 +583,7 @@ const AD_HOC_FACE_SELECTOR_PATH: &str = concat!(
 ///
 /// Pipeline under test (mirrors `engine_build_post_processes_ad_hoc_face_selector_to_frame`
 /// but reads a real `.ri` file compiled with stdlib, not an inline source string):
-///   1. `std::fs::read_to_string(AD_HOC_FACE_SELECTOR_PATH)` — reads the file.
+///   1. `std::fs::read_to_string(ad_hoc_face_selector_path)` — reads the file.
 ///   2. `parse_and_compile_with_stdlib(&source)` — compiles with stdlib so that
 ///      `cylinder`, `transform3`, `orient_identity`, `vec3` etc. are resolved.
 ///   3. `errors_only(&compiled).is_empty()` — no compile-time Error diagnostics.
@@ -602,7 +601,7 @@ const AD_HOC_FACE_SELECTOR_PATH: &str = concat!(
 /// RED until step-10 creates `examples/ad_hoc_face_selector.ri`.
 #[test]
 fn face_selector_ri_example_compiles_and_evaluates_to_frame() {
-    let source = std::fs::read_to_string(AD_HOC_FACE_SELECTOR_PATH)
+    let source = std::fs::read_to_string(ad_hoc_face_selector_path())
         .expect("examples/ad_hoc_face_selector.ri should exist (created by step-10)");
 
     // Compile with stdlib so cylinder, transform3, orient_identity, vec3 resolve.
@@ -624,7 +623,7 @@ fn face_selector_ri_example_compiles_and_evaluates_to_frame() {
     // classification (seeder), and Centroid + FaceNormal for TOP_FACE post-process.
     let checker = SimpleConstraintChecker;
     let kernel = configured_engine_kernel();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // Assert the primary user-observable witness: @face("top") → Value::Frame.
@@ -1118,7 +1117,7 @@ fn engine_build_topology_stale_warning_carries_nonzero_source_span() {
 
     let checker = SimpleConstraintChecker;
     let kernel = configured_engine_kernel();
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // Locate the TopologyAttributeStale warning — should be exactly one.

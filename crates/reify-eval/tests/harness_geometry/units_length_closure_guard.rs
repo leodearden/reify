@@ -75,8 +75,11 @@
 //! slot wrongly gated with `length_spec()` therefore fires, and so does a new
 //! angle gate no row registers.
 //!
-//! A SECOND universe (PRD 5's `plane_*` / `axis_*` / `point3`, `prb_*`, joints
-//! and solver readers) joins by adding a second `probe_universe`-shaped source.
+//! A SECOND universe joins as a second `probe_universe`-shaped source, DERIVED
+//! from every reify-stdlib `eval_builtin` match arm (PRD 5,
+//! `docs/prds/v0_6/dimension-checked-readers.md` decision 10): `plane_*` /
+//! `axis_*`, the construction-datum constructors and `prb_*` are examples of
+//! its members, not its bound.
 //!
 //! # C7 drift-guard registrations — answered here, not deferred
 //!
@@ -167,13 +170,13 @@ fn probe_universe() -> &'static [&'static str] {
 /// `mod tests` and so is test-private and not importable across the crate
 /// boundary; this const is therefore a deliberate restatement, not an oversight.
 /// Both leave headroom above the largest arity any builtin arm guards on today
-/// (11, `linear_pattern_2d`). Raise them together.
+/// (4, `draft`, `revolve` and `orient_euler`). Raise them together.
 const MAX_PROBED_ARITY: usize = 14;
 
 /// The headroom claim above, enforced rather than asserted in prose: an
 /// arity-guarded builtin arm cannot hide from the sweep by sitting just above
 /// the bound.
-const _: () = assert!(MAX_PROBED_ARITY > 11);
+const _: () = assert!(MAX_PROBED_ARITY > 4);
 
 /// (e) The probe universe is READ from the compiler-side registry, never
 /// restated here, and is asserted against a FLOOR rather than an equality.
@@ -214,14 +217,12 @@ fn probe_universe_is_the_compiler_registry_and_clears_the_floor() {
 ///
 /// This tuple is the ONLY suppression key in this file. Nothing is waved
 /// through by builtin name alone, because a builtin's gated and un-gated slots
-/// routinely sit next to each other — `half_space` gates its `px`/`py`/`pz`
-/// POINT while its `nx`/`ny`/`nz` NORMAL stays bare, and `mirror` draws the same
-/// origin-vs-direction split.
+/// routinely sit next to each other: a gated length beside a dimensionless
+/// count, ratio or datum.
 ///
 /// `arity` is part of the key because Contract C's gated spans are
 /// arity-dependent: `nurbs` gates `2 .. 2 + 3·n_points`, a range computed from
-/// an argument, and `circular_pattern`'s short form has no origin triple to gate
-/// at all.
+/// an argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Position {
     builtin: &'static str,
@@ -259,9 +260,10 @@ enum Justification {
     /// names an entity.
     ///
     /// The ONE reading this guard's sweep added to D14's original seven, and it
-    /// was added because two measured positions fit none of them —
-    /// `isosurface`'s boolean `adaptive` and `extrude_infinite`'s `direction`
-    /// side selector. Recorded here rather than bent into `Index` so the
+    /// was added because a measured position fit none of them — `isosurface`'s
+    /// boolean `adaptive`. (`extrude_infinite`'s retired `direction` side
+    /// selector was its second case until direction-typing ι-b made the sense
+    /// the builtin's name.) Recorded here rather than bent into `Index` so the
     /// extension is visible: a variant is the unit in which a new reading gets
     /// argued.
     ModeFlag,
@@ -584,7 +586,7 @@ mod seeded_classifier {
     use super::*;
 
     const SEED: Position = Position {
-        builtin: "mirror",
+        builtin: "half_space",
         arity: 6,
         index: 3,
     };
@@ -616,7 +618,7 @@ mod seeded_classifier {
         assert_eq!(violations.len(), 1, "expected exactly one violation");
         let rendered = violations[0].to_string();
         assert!(
-            rendered.contains("mirror") && rendered.contains('6') && rendered.contains('3'),
+            rendered.contains("half_space/6[3]"),
             "violation must name builtin, arity and index; got {rendered:?}"
         );
     }
@@ -648,8 +650,8 @@ mod seeded_classifier {
     /// suppress.
     ///
     /// Pins that suppression is keyed by the whole `(builtin, arity, index)`
-    /// tuple. A name-keyed allowlist would wave through `mirror`'s gated
-    /// `ox`/`oy`/`oz` origin along with its bare `nx`/`ny`/`nz` normal.
+    /// tuple. A name-keyed allowlist would wave through a builtin's gated
+    /// positions along with its bare neighbour.
     #[test]
     fn an_entry_for_a_neighbouring_index_does_not_suppress() {
         let neighbour = Position {
@@ -675,7 +677,7 @@ mod seeded_classifier {
     /// a position listed in both would otherwise keep only the later row and hide
     /// the earlier one.
     #[test]
-    #[should_panic(expected = "mirror/6[3]")]
+    #[should_panic(expected = "half_space/6[3]")]
     fn duplicate_allow_positions_are_refused() {
         let _ = Registry::from_allow([
             AllowEntry {
@@ -707,8 +709,8 @@ mod seeded_gate_dimension {
     /// `rotate`'s angle — measured gated at ANGLE on this tree.
     const SEED: Position = Position {
         builtin: "rotate",
-        arity: 4,
-        index: 3,
+        arity: 2,
+        index: 1,
     };
 
     fn observed(
@@ -768,7 +770,7 @@ mod seeded_gate_dimension {
         );
         let rendered = violation.to_string();
         assert!(
-            rendered.contains("rotate/4[3]"),
+            rendered.contains("rotate/2[1]"),
             "violation must name builtin, arity and index; got {rendered:?}"
         );
     }
@@ -969,10 +971,10 @@ impl std::fmt::Display for Residual {
 /// against the owner-cite marker comments that make them visible to the PTODO
 /// detector.
 ///
-/// Located from `CARGO_MANIFEST_DIR` rather than from the process's working
-/// directory, mirroring `version_id_discipline_gate.rs`.
+/// Located from the run-time package dir rather than from the process's
+/// working directory, mirroring `version_id_discipline_gate.rs`.
 fn this_file() -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = reify_test_support::test_package::manifest_dir()
         .join("tests/harness_geometry/units_length_closure_guard.rs");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
@@ -1013,15 +1015,6 @@ const UNSWEPT_BUILTINS: &[(&str, TaskCite)] = &[
 // recorded, then delete the rows they own here.
 const RESIDUAL_SPANS: &[(&str, usize, std::ops::Range<usize>, TaskCite, &str)] = &[
     (
-        "linear_pattern_2d",
-        10,
-        0..10,
-        TaskCite(7714),
-        "count1/count2 need Int values no scalar filler produces, so the op \
-         errors before spacing1/spacing2 reach the Contract C chokepoint; both \
-         spacing slots ARE gated (task 5214) but the probe cannot show it",
-    ),
-    (
         "nurbs",
         10,
         0..10,
@@ -1039,20 +1032,59 @@ const RESIDUAL_SPANS: &[(&str, usize, std::ops::Range<usize>, TaskCite, &str)] =
          5745); a scalar literal cannot occupy it",
     ),
     (
-        "circular_pattern",
+        "revolve",
         3,
-        2..3,
+        0..1,
         TaskCite(7714),
-        "the short form's `angle` IS gated (PRD 3 leaf ε), but `decode_axis` \
-         rejects every scalar filler at `axis` before the angle is read, so the \
-         probe cannot show it",
+        "`origin` is a Point3 gated through `accept_length_point3` under the \
+         ox/oy/oz names; a scalar literal cannot occupy a decoded Point",
+    ),
+    (
+        "revolve_full",
+        2,
+        0..1,
+        TaskCite(7714),
+        "`origin` is a Point3 gated through `accept_length_point3` under the \
+         ox/oy/oz names; a scalar literal cannot occupy a decoded Point",
+    ),
+    (
+        "mirror",
+        2,
+        0..1,
+        TaskCite(7714),
+        "origin — a Point3 origin no scalar filler produces; still gated at build \
+         by accept_length_point3",
+    ),
+    (
+        "arc",
+        5,
+        0..1,
+        TaskCite(7714),
+        "center — a Point3 centre no scalar filler produces; still gated at build \
+         by accept_length_point3",
+    ),
+    (
+        "half_space",
+        2,
+        0..1,
+        TaskCite(7714),
+        "origin — a Point3 origin no scalar filler produces; still gated at build \
+         by accept_length_point3",
+    ),
+    (
+        "rotate_around",
+        3,
+        0..1,
+        TaskCite(7714),
+        "pivot — a Point3 pivot no scalar filler produces; still gated at build by \
+         accept_length_point3",
     ),
 ];
 
 /// Length-semantic sites OUTSIDE this guard's universe, recorded so a green
 /// sweep is never read as covering them.
-// TODO(#5810): PRD 5's second universe of reify-stdlib `eval_builtin` names.
-// TODO(#7484): the five construction-datum constructors, in neither universe.
+// TODO(#5810): PRD 5's second universe of reify-stdlib `eval_builtin` names,
+// the construction-datum constructors among them.
 // TODO(#8001): the topology selectors' dimensioned arguments, read by the
 // kernel-free selector builder rather than the op compiler.
 const OUT_OF_UNIVERSE: &[(&str, TaskCite, &str)] = &[
@@ -1064,10 +1096,13 @@ const OUT_OF_UNIVERSE: &[(&str, TaskCite, &str)] = &[
          GEOMETRY_FUNCTION_NAMES; PRD 5 adds them as a SECOND universe",
     ),
     (
-        "midplane / axis_through / plane_through / offset(arity 2) / frame_at",
-        TaskCite(7484),
-        "the five construction-datum constructors are in NEITHER this universe \
-         nor C5's named second universe",
+        "the rest of reify_compiler's DATUM_CONSTRUCTOR_NAMES (its plane_*/axis_* \
+         are the row above): midplane / axis_through / plane_through / \
+         offset(arity 2) / frame_at / bbox / bbox_size / bbox_center",
+        TaskCite(5810),
+        "absent from GEOMETRY_FUNCTION_NAMES; why, and how PRD 5's second \
+         universe covers them instead: dimension-checked-readers.md, Leg E's \
+         2026-10-11 amendment and row B11",
     ),
     (
         "the directional topology selectors' ANGLE `tol` (faces_by_normal, \
@@ -1094,81 +1129,43 @@ const ALLOWLIST: &[(&str, usize, std::ops::Range<usize>, Justification, &str)] =
     // would reject correct `.ri`. This is the D3 adversary finding (BINDING).
     (
         "arc",
-        9,
-        6..9,
-        Justification::UnitVectorComponent,
-        "ax/ay/az — the arc's axis direction, beside the gated centre and radius",
-    ),
-    (
-        "circular_pattern",
-        8,
-        3..6,
-        Justification::UnitVectorComponent,
-        "ax/ay/az — the axis direction, beside the gated ox/oy/oz origin",
-    ),
-    (
-        "extrude_infinite",
-        4,
-        0..3,
-        Justification::UnitVectorComponent,
-        "dx/dy/dz — the extrusion direction; infinite extent has no length",
+        5,
+        4..5,
+        Justification::Index,
+        "normal — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
     ),
     (
         "half_space",
-        6,
-        3..6,
-        Justification::UnitVectorComponent,
-        "nx/ny/nz — the outward normal, beside the gated px/py/pz point",
+        2,
+        1..2,
+        Justification::Index,
+        "normal — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
     ),
     (
         "linear_pattern",
-        5,
-        0..3,
-        Justification::UnitVectorComponent,
-        "dx/dy/dz — the step direction; the magnitude is the gated `spacing`",
+        3,
+        0..1,
+        Justification::Index,
+        "direction — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
     ),
     (
-        "mirror",
+        "linear_pattern_2d",
         6,
-        3..6,
-        Justification::UnitVectorComponent,
-        "nx/ny/nz — the plane normal, beside the gated ox/oy/oz origin",
+        0..1,
+        Justification::Index,
+        "direction1 — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
     ),
     (
-        "offset_curve",
-        2,
-        1..2,
-        Justification::UnitVectorComponent,
-        "the third argument when it is not a reference Surface — its own \
-         production diagnostic calls it \"a direction vec3\"",
-    ),
-    (
-        "revolve",
-        7,
-        3..6,
-        Justification::UnitVectorComponent,
-        "ax/ay/az — the axis direction, beside the gated ox/oy/oz origin",
-    ),
-    (
-        "revolve_full",
+        "linear_pattern_2d",
         6,
-        3..6,
-        Justification::UnitVectorComponent,
-        "ax/ay/az — the axis direction, beside the gated ox/oy/oz origin",
-    ),
-    (
-        "rotate",
-        4,
-        0..3,
-        Justification::UnitVectorComponent,
-        "ax/ay/az — the rotation axis direction",
-    ),
-    (
-        "rotate_around",
-        7,
-        3..6,
-        Justification::UnitVectorComponent,
-        "ax/ay/az — the axis direction, beside the gated px/py/pz pivot",
+        3..4,
+        Justification::Index,
+        "direction2 — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
     ),
     // COUNTS.
     (
@@ -1179,18 +1176,25 @@ const ALLOWLIST: &[(&str, usize, std::ops::Range<usize>, Justification, &str)] =
         "count — how many instances",
     ),
     (
-        "circular_pattern",
-        8,
-        6..7,
+        "linear_pattern",
+        3,
+        1..2,
         Justification::Count,
         "count — how many instances",
     ),
     (
-        "linear_pattern",
-        5,
-        3..4,
+        "linear_pattern_2d",
+        6,
+        1..2,
         Justification::Count,
-        "count — how many instances",
+        "count1 — how many instances along direction1",
+    ),
+    (
+        "linear_pattern_2d",
+        6,
+        4..5,
+        Justification::Count,
+        "count2 — how many instances along direction2",
     ),
     // ENTITY SELECTORS. These slots carry a handle, a selector list or a datum
     // VALUE; they name something rather than measure it.
@@ -1283,15 +1287,87 @@ const ALLOWLIST: &[(&str, usize, std::ops::Range<usize>, Justification, &str)] =
         1,
         0..1,
         Justification::Index,
-        "plane — a Plane datum, the short form of the six-argument call",
+        "plane — a Plane datum, the value form beside the point-direction one",
+    ),
+    (
+        "mirror",
+        2,
+        1..2,
+        Justification::Index,
+        "normal — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
+    ),
+    (
+        "offset_curve",
+        2,
+        1..2,
+        Justification::Index,
+        "the third argument — a reference Surface handle or a Direction \
+         (dir(x, y, z)), never a bare number; decode_direction rejects a \
+         scalar filler",
+    ),
+    (
+        "extrude_infinite",
+        1,
+        0..1,
+        Justification::Index,
+        "direction — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
+    ),
+    (
+        "extrude_infinite_symmetric",
+        1,
+        0..1,
+        Justification::Index,
+        "direction — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
+    ),
+    (
+        "revolve",
+        2,
+        0..1,
+        Justification::Index,
+        "axis — an Axis datum, the short form of the origin-and-direction call",
+    ),
+    (
+        "revolve",
+        3,
+        1..2,
+        Justification::Index,
+        "direction — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
+    ),
+    (
+        "revolve_full",
+        2,
+        1..2,
+        Justification::Index,
+        "direction — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
     ),
     (
         "rotate",
         1,
         0..1,
         Justification::Index,
-        "orientation — an Orientation value, the short form of the four-\
-         argument call",
+        "orientation — an Orientation value, the form beside the axis-angle \
+         one",
+    ),
+    (
+        "rotate",
+        2,
+        0..1,
+        Justification::Index,
+        "axis — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
+    ),
+    (
+        "rotate_around",
+        3,
+        1..2,
+        Justification::Index,
+        "axis — a Direction (dir(x, y, z)), never a bare number; \
+         decode_direction rejects a scalar filler",
     ),
     (
         "shell",
@@ -1337,13 +1413,6 @@ const ALLOWLIST: &[(&str, usize, std::ops::Range<usize>, Justification, &str)] =
         "u_degree/v_degree — polynomial degrees",
     ),
     (
-        "extrude_infinite",
-        4,
-        3..4,
-        Justification::ModeFlag,
-        "direction — which side(s) of the profile the infinite extent covers",
-    ),
-    (
         "isosurface",
         3,
         2..3,
@@ -1358,16 +1427,18 @@ const ALLOWLIST: &[(&str, usize, std::ops::Range<usize>, Justification, &str)] =
 /// `(builtin, arity, index range, the slots the range covers)`. Unlike an
 /// [`ALLOWLIST`] row this is a gate, not a licence: each position must be
 /// observed REJECTING a bare number with an ANGLE baseline, which is what tells
-/// an angle gate from a length one. The one producer angle the probe cannot
-/// reach, `circular_pattern`'s short form, is a residual instead.
+/// an angle gate from a length one. `circular_pattern`'s angle is reachable
+/// beside a rejected `axis` filler because its reader reads every argument
+/// before combining them (direction-typing ι-c).
 const ANGLE_ALLOWLIST: &[(&str, usize, std::ops::Range<usize>, &str)] = &[
-    ("arc", 9, 4..6, "start_angle/end_angle"),
-    ("circular_pattern", 8, 7..8, "angle, the long form"),
+    ("arc", 5, 2..4, "start_angle/end_angle"),
+    ("circular_pattern", 3, 2..3, "angle"),
     ("draft", 2, 0..1, "angle, the 3-arg form"),
     ("draft", 3, 1..2, "angle, the 4-arg form"),
-    ("revolve", 7, 6..7, "angle"),
-    ("rotate", 4, 3..4, "angle"),
-    ("rotate_around", 7, 6..7, "angle"),
+    ("revolve", 2, 1..2, "angle, the Axis form"),
+    ("revolve", 3, 2..3, "angle, the origin-and-direction form"),
+    ("rotate", 2, 1..2, "angle"),
+    ("rotate_around", 3, 2..3, "angle"),
 ];
 
 /// One entry per index of `indices`, all expecting `expected`.
@@ -1701,8 +1772,15 @@ fn op_args(op: &reify_compiler::CompiledGeometryOp) -> &[(String, reify_ir::Comp
 }
 
 /// Whether `value` survived into one of the op's top-level literal arguments.
+/// A curated edge or face selection slot holds its argument inside the
+/// compiler's `ResolveSelector` coercion node, which evaluates a non-selector
+/// to itself, so the literal there counts as top-level too.
 fn op_carries_literal(op: &reify_compiler::CompiledGeometryOp, value: f64) -> bool {
     op_args(op).iter().any(|(_, expr)| {
+        let expr = match &expr.kind {
+            reify_ir::CompiledExprKind::ResolveSelector { selector } => selector.as_ref(),
+            _ => expr,
+        };
         matches!(&expr.kind, reify_ir::CompiledExprKind::Literal(v)
             if v.as_f64().is_some_and(|f| (f - value).abs() < 1e-9))
     })
@@ -1784,17 +1862,17 @@ fn probe_call(name: &str, template: TargetTemplate, args: &[String]) -> Option<P
 }
 
 /// Repair `arity` copies of `start` one position at a time, keeping any
-/// [`BASELINE_FILLERS`] entry that strictly lowers the badness. Two passes let a
-/// later repair unblock an earlier one; the search stops the moment the call is
-/// clean. `None` if the call compiles to no op.
+/// [`BASELINE_FILLERS`] entry that strictly lowers the badness `score` gives
+/// (`None` meaning the call compiles to no op). Two passes let a later repair
+/// unblock an earlier one; the search stops the moment the call is clean.
+/// `None` if the start itself compiles to no op.
 fn greedy_repair(
-    name: &str,
-    template: TargetTemplate,
     arity: usize,
     start: Filler,
+    score: &impl Fn(&[Filler]) -> Option<Badness>,
 ) -> Option<(Vec<Filler>, Badness)> {
     let mut args = vec![start; arity];
-    let mut badness = probe_call(name, template, &filler_sources(&args))?.baseline_badness();
+    let mut badness = score(&args)?;
     for _ in 0..2 {
         for index in 0..arity {
             for filler in BASELINE_FILLERS {
@@ -1803,11 +1881,11 @@ fn greedy_repair(
                 }
                 let mut candidate = args.clone();
                 candidate[index] = filler;
-                let Some(probed) = probe_call(name, template, &filler_sources(&candidate)) else {
+                let Some(candidate_badness) = score(&candidate) else {
                     continue;
                 };
-                if probed.baseline_badness() < badness {
-                    badness = probed.baseline_badness();
+                if candidate_badness < badness {
+                    badness = candidate_badness;
                     args = candidate;
                 }
             }
@@ -1828,27 +1906,31 @@ fn start_fillers() -> Vec<Filler> {
     starts
 }
 
-/// An argument vector for `name` at `arity` that raises no dimension rejection
-/// of its own, or `None` if no start reaches one. It is rejection-free, not
+/// An argument vector of `arity` fillers that `score` finds free of dimension
+/// rejections, or `None` if no start reaches one. It is rejection-free, not
 /// necessarily CLEAN: scalar fillers cannot make a selector, a datum or a count
-/// valid, so the op may still fail.
+/// valid, so the op may still fail. The sweep scores through [`probe_call`]
+/// ([`baseline_args`]); the `baseline_search_traps` tests score through fakes.
 ///
 /// [`greedy_repair`] runs once per filler DIMENSION ([`start_fillers`]), default
-/// start first, because a repair can score WORSE than the state it repairs — a
-/// non-length filler in a `?`-chained length group hides the rejections behind
-/// it, and fixing an early slot exposes a later gate — so one start can stall
-/// where another does not (the `baseline_search` tests pin both). A later start
-/// replaces the best so far only when strictly better, and a clean result ends
-/// the search. `None` outright when the default start compiles to no op: the
-/// arity decides that, not the values.
-fn baseline_args(name: &str, template: TargetTemplate, arity: usize) -> Option<Vec<Filler>> {
+/// start first, because a repair can score no better than the state it repairs
+/// — fixing one member of a `?`-chained group exposes the next member's
+/// rejection, and fixing an early slot exposes a later gate — so one start can
+/// stall where another does not. The `baseline_search_traps` tests pin both. A
+/// later start replaces the best so far only when strictly better, and a clean
+/// result ends the search. `None` outright when the default start compiles to no
+/// op: the arity decides that, not the values.
+fn baseline_search(
+    arity: usize,
+    score: impl Fn(&[Filler]) -> Option<Badness>,
+) -> Option<Vec<Filler>> {
     let mut starts = start_fillers().into_iter();
-    let mut best = greedy_repair(name, template, arity, starts.next()?)?;
+    let mut best = greedy_repair(arity, starts.next()?, &score)?;
     for start in starts {
         if best.1 == CLEAN_BASELINE {
             break;
         }
-        let Some(repaired) = greedy_repair(name, template, arity, start) else {
+        let Some(repaired) = greedy_repair(arity, start, &score) else {
             continue;
         };
         if repaired.1 < best.1 {
@@ -1857,6 +1939,109 @@ fn baseline_args(name: &str, template: TargetTemplate, arity: usize) -> Option<V
     }
     let (args, badness) = best;
     (badness.dimension_rejections == 0).then_some(args)
+}
+
+/// [`baseline_search`] for `name` at `arity`, scored by driving each candidate
+/// call through [`probe_call`].
+fn baseline_args(name: &str, template: TargetTemplate, arity: usize) -> Option<Vec<Filler>> {
+    baseline_search(arity, |fillers: &[Filler]| {
+        probe_call(name, template, &filler_sources(fillers)).map(|p| p.baseline_badness())
+    })
+}
+
+/// Baseline-search regression tests.
+///
+/// Each drives [`baseline_search`] with a FAKE scorer that exhibits one trap
+/// the default start cannot escape, so the multi-start loop is pinned without
+/// depending on any builtin still having that shape.
+#[cfg(test)]
+mod baseline_search_traps {
+    use super::*;
+
+    /// How a fake op judges one slot's filler.
+    #[derive(Clone, Copy)]
+    enum Slot {
+        /// Requires this dimension; anything else is a dimension rejection.
+        Gated(reify_core::DimensionVector),
+        /// Requires a dimensionless integer of at least 1; anything else fails
+        /// the op with an ordinary diagnostic, not a dimension rejection.
+        Count,
+    }
+
+    fn slot_accepts(slot: Slot, filler: &Filler) -> Result<(), Badness> {
+        match slot {
+            Slot::Gated(dimension) if filler.dimension == dimension => Ok(()),
+            Slot::Gated(_) => Err(Badness {
+                dimension_rejections: 1,
+                other_diagnostics: 0,
+                op_failed: true,
+            }),
+            Slot::Count => {
+                let integer = filler.dimension == reify_core::DimensionVector::DIMENSIONLESS
+                    && filler
+                        .source
+                        .parse::<f64>()
+                        .is_ok_and(|v| v >= 1.0 && v == v.floor());
+                if integer {
+                    Ok(())
+                } else {
+                    Err(Badness {
+                        dimension_rejections: 0,
+                        other_diagnostics: 1,
+                        op_failed: true,
+                    })
+                }
+            }
+        }
+    }
+
+    /// A fake op that reads its slots in order and stops at the FIRST failing
+    /// one, as a `?`-chained reader does: every later slot goes unread.
+    fn short_circuiting(slots: &'static [Slot]) -> impl Fn(&[Filler]) -> Option<Badness> {
+        move |fillers: &[Filler]| {
+            assert_eq!(fillers.len(), slots.len(), "the fake op has a fixed arity");
+            let first_failure = slots
+                .iter()
+                .zip(fillers)
+                .find_map(|(slot, filler)| slot_accepts(*slot, filler).err());
+            Some(first_failure.unwrap_or(CLEAN_BASELINE))
+        }
+    }
+
+    fn assert_search_reaches_clean(arity: usize, score: impl Fn(&[Filler]) -> Option<Badness>) {
+        let fillers = baseline_search(arity, &score).expect("no rejection-free baseline found");
+        assert_eq!(
+            score(&fillers),
+            Some(CLEAN_BASELINE),
+            "the search settled on {:?}, which is not clean",
+            filler_sources(&fillers)
+        );
+    }
+
+    /// TRAP: a `?`-chained group hides every member behind the first failing
+    /// one, so fixing that member only exposes the next member's rejection and
+    /// the count never strictly drops.
+    ///
+    /// From the default all-length start, an angle pair followed by a length
+    /// stalls at one rejection; the angle start fixes the length in one step.
+    #[test]
+    fn the_baseline_search_escapes_a_short_circuiting_group() {
+        const ANGLE: Slot = Slot::Gated(reify_core::DimensionVector::ANGLE);
+        const LENGTH: Slot = Slot::Gated(reify_core::DimensionVector::LENGTH);
+        assert_search_reaches_clean(3, short_circuiting(&[ANGLE, ANGLE, LENGTH]));
+    }
+
+    /// TRAP: an early op failure leaves later arguments unread, so repairing it
+    /// surfaces a later slot's rejection, which a search accepting only strict
+    /// improvements reads as worse and refuses.
+    ///
+    /// From the default all-length start, a count followed by an angle stalls
+    /// at an invalid count; the angle start repairs the count to a clean call.
+    #[test]
+    fn the_baseline_search_escapes_a_repair_that_exposes_a_later_gate() {
+        const ANGLE: Slot = Slot::Gated(reify_core::DimensionVector::ANGLE);
+        assert_search_reaches_clean(2, short_circuiting(&[Slot::Count, ANGLE]));
+    }
 }
 
 /// The argument-slot FAMILIES an op exposes — slot names with their trailing
@@ -1947,64 +2132,15 @@ fn observe_universe() -> &'static [Observation] {
     SWEEP.get_or_init(sweep_universe)
 }
 
-/// Baseline-search regression tests.
-///
-/// Each probes ONE `(builtin, template, arity)` — no full sweep — and pins a
-/// general trap the search must escape. The builtin it names is the measured
-/// witness on this tree, not a restated universe.
-#[cfg(test)]
-mod baseline_search {
-    use super::*;
-
-    fn assert_baseline_is_clean(name: &str, template: TargetTemplate, arity: usize) {
-        let fillers = baseline_args(name, template, arity)
-            .unwrap_or_else(|| panic!("{name}/{arity} has no rejection-free baseline"));
-        let probed = probe_call(name, template, &filler_sources(&fillers))
-            .unwrap_or_else(|| panic!("{name}/{arity}'s baseline compiles to no op"));
-        assert_eq!(
-            probed.baseline_badness(),
-            CLEAN_BASELINE,
-            "{name}/{arity}'s baseline still raises rejections, diagnostics or an op \
-             failure, so no position of it can be read cleanly: {:?}",
-            probed.diagnostics
-        );
-    }
-
-    /// TRAP: a repair that HIDES a rejection instead of removing it.
-    ///
-    /// A length group is read with `?`, so the first slot holding a non-length
-    /// filler ends the read and every later slot's rejection vanishes with it.
-    /// A greedy that starts from all-length fillers scores that as an
-    /// improvement and cannot leave it. Witness: `arc` at arity 9, a centre and
-    /// radius length group followed by two angles.
-    #[test]
-    fn the_baseline_search_escapes_a_short_circuiting_length_group() {
-        assert_baseline_is_clean("arc", TargetTemplate::None, 9);
-    }
-
-    /// TRAP: a repair that EXPOSES a later gate.
-    ///
-    /// An op that fails early never reads its later arguments, so repairing the
-    /// early slot surfaces the later slot's rejection — which a search accepting
-    /// only strict improvements reads as WORSE and refuses. Witness:
-    /// `circular_pattern` at arity 8, where a length-filled count is invalid and
-    /// hides the angle behind it.
-    #[test]
-    fn the_baseline_search_escapes_a_repair_that_exposes_a_later_gate() {
-        assert_baseline_is_clean("circular_pattern", TargetTemplate::Solid, 8);
-    }
-}
-
 #[cfg(test)]
 mod seeded_stubbed_gate {
     use super::*;
 
-    /// `mirror`'s plane-origin `ox` — gated on this tree (measured), and the
-    /// origin half of the D3 origin-vs-direction split whose `nx`/`ny`/`nz`
-    /// sibling is deliberately bare.
+    /// `translate`'s displacement `dx` — a live LENGTH gate on this tree
+    /// (measured), reached by a scalar filler.
     const GATED_TODAY: Position = Position {
-        builtin: "mirror",
-        arity: 6,
+        builtin: "translate",
+        arity: 3,
         index: 0,
     };
 
@@ -2035,7 +2171,7 @@ mod seeded_stubbed_gate {
         assert_eq!(stubbed[0].position, GATED_TODAY);
         let rendered = stubbed[0].to_string();
         assert!(
-            rendered.contains("mirror") && rendered.contains('6') && rendered.contains('0'),
+            rendered.contains("translate/3[0]"),
             "violation must name builtin, arity and index; got {rendered:?}"
         );
 
@@ -2093,8 +2229,8 @@ mod seeded_stubbed_gate {
         );
 
         let uncoded = reify_core::Diagnostic::error(
-            "argument 'ox' for mirror expects Length, got Int; pass a dimensioned \
-             length such as `5mm`",
+            "argument 'dx' for translate expects Length, got Int; pass a \
+             dimensioned length such as `5mm`",
         );
         assert!(
             matches!(

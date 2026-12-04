@@ -4,6 +4,17 @@ use reify_compiler::{
 };
 use reify_core::{ContentHash, SourceSpan};
 
+/// A module `test` declaring `templates` and nothing else.
+pub fn module_of(templates: impl IntoIterator<Item = TopologyTemplate>) -> CompiledModule {
+    templates
+        .into_iter()
+        .fold(
+            CompiledModuleBuilder::new(reify_core::ModulePath::single("test")),
+            CompiledModuleBuilder::template,
+        )
+        .build()
+}
+
 /// Builder for `CompiledModule`.
 pub struct CompiledModuleBuilder {
     path: reify_core::ModulePath,
@@ -215,6 +226,7 @@ mod tests {
             variants: vec!["Red".into(), "Blue".into()],
             doc: None,
             type_params: vec![],
+            is_pub: true,
         };
         let module = CompiledModuleBuilder::new(module_path())
             .enum_def(e)
@@ -233,6 +245,7 @@ mod tests {
             resolved_type: Some(Type::length()),
             type_params: vec![],
             type_expr: None,
+            body_scope: None,
             is_pub: true,
             span: SourceSpan::new(0, 0),
             content_hash: ContentHash::of_str("Stress"),
@@ -254,6 +267,7 @@ mod tests {
             resolved_type: Some(Type::length()),
             type_params: vec![],
             type_expr: None,
+            body_scope: None,
             is_pub: true,
             span: SourceSpan::new(0, 0),
             content_hash: ContentHash::of_str("Foo"),

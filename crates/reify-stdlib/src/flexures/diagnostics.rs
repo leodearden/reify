@@ -9,6 +9,7 @@
 //! signals at once (PRD `docs/prds/v0_3/compliant-joints.md` §1 / §5.3):
 //!   • `W_FlexureYielding`            (Warning) — cached `at_yield == true`
 //!   • `W_FlexurePrbOutOfRange`       (Warning) — declared range exceeds ±5°
+//!   • `DimensionedArgRejected`       (Error)   — a wrong-dimension input on Undef
 //!   • `E_FlexureGeometryInvalid`     (Error)   — degenerate geometry on Undef
 //!   • `W_FlexureFatigueCheckMissing` (Info)    — standing advisory, every call
 //!
@@ -20,7 +21,8 @@ use std::collections::BTreeMap;
 use reify_core::{Diagnostic, DiagnosticCode, DimensionVector};
 use reify_ir::{PersistentMap, Value};
 
-use super::common::{classify_geometry_invalid, PRB_ANGLE_LIMIT_RAD};
+use super::common::{InputFault, PRB_ANGLE_LIMIT_RAD};
+use super::input_fault;
 
 /// PRB rotational small-deflection bound in degrees — the human-facing spelling
 /// of [`PRB_ANGLE_LIMIT_RAD`] cited by the `W_FlexurePrbOutOfRange` advisory.
@@ -36,8 +38,10 @@ const PRB_ANGLE_LIMIT_DEG: f64 = 5.0;
 /// recognised PRB ctor it then reads `result`:
 /// - a constructed joint `Value::Map` surfaces `W_FlexureYielding` (cached
 ///   `at_yield`) and `W_FlexurePrbOutOfRange` (declared angular range past ±5°);
-/// - a `Value::Undef` is re-classified via [`classify_geometry_invalid`] and
-///   surfaces `E_FlexureGeometryInvalid` ONLY for degenerate geometry.
+/// - a `Value::Undef` is re-classified by the ctor's own parse fn
+///   ([`input_fault`]): a refused wrong-dimension argument or material field
+///   surfaces one `DimensionedArgRejected` Error naming it, degenerate geometry
+///   surfaces `E_FlexureGeometryInvalid`, and every other refusal stays silent.
 ///
 /// Every recognised PRB ctor call also appends the standing
 /// `W_FlexureFatigueCheckMissing` Info advisory; its once-per-eval-session
@@ -123,20 +127,19 @@ pub fn flexure_diagnose(name: &str, args: &[Value], result: &Value) -> Vec<Diagn
                 diags.push(prb_out_of_range_diagnostic(endpoint));
             }
         }
-        // Undef path: re-classify the rejection. Emit E_FlexureGeometryInvalid
-        // ONLY for degenerate geometry; non-geometry rejections (bad material /
-        // axis / arity) stay silent.
-        Value::Undef => {
-            if let Some(violation) = classify_geometry_invalid(name, args) {
-                diags.push(
-                    Diagnostic::error(format!(
-                        "E_FLEXURE_GEOMETRY_INVALID: {}",
-                        violation.describe()
-                    ))
-                    .with_code(DiagnosticCode::FlexureGeometryInvalid),
-                );
-            }
-        }
+        // Undef path: the ctor's own verdict names why it refused. The other
+        // rejections (bad material / axis / arity) stay silent.
+        Value::Undef => match input_fault(name, args) {
+            Some(InputFault::Rejected(rejection)) => diags.push(rejection.to_error(name)),
+            Some(InputFault::Degenerate(violation)) => diags.push(
+                Diagnostic::error(format!(
+                    "E_FLEXURE_GEOMETRY_INVALID: {}",
+                    violation.describe()
+                ))
+                .with_code(DiagnosticCode::FlexureGeometryInvalid),
+            ),
+            Some(InputFault::Invalid) | None => {}
+        },
         _ => {}
     }
 
@@ -489,7 +492,7 @@ mod tests {
         );
 
         // (c.2) Non-geometry Undef: VALID geometry (t=0.5 mm < L=20 mm) but a
-        // bad material ⇒ Undef. classify_geometry_invalid must NOT fire.
+        // bad material ⇒ Undef. The geometry diagnostic must NOT fire.
         let bad_material = vec![
             Value::length(0.02),
             Value::length(0.005),
@@ -505,6 +508,33 @@ mod tests {
             !has_code(&diags, DiagnosticCode::FlexureGeometryInvalid),
             "valid geometry + bad material does NOT emit FlexureGeometryInvalid"
         );
+    }
+
+    #[test]
+    fn flexure_diagnose_names_a_refused_bare_geometry_length() {
+        // A bare thickness on otherwise degenerate geometry (t ≥ L): the
+        // dimension refusal comes first and is the one Error, named by its
+        // argument; the geometry is never read, so no geometry Error joins it.
+        let bare_thickness = vec![
+            Value::length(0.002),
+            Value::length(0.005),
+            Value::Real(0.003),
+            steel(),
+            origin(),
+            axis_y(),
+        ];
+        let result = crate::eval_builtin("prb_cantilever_beam", &bare_thickness);
+        assert!(result.is_undef(), "a bare thickness returns Undef");
+        let diags = flexure_diagnose("prb_cantilever_beam", &bare_thickness, &result);
+        assert_eq!(count_code(&diags, DiagnosticCode::DimensionedArgRejected), 1);
+        let rejected = find(&diags, DiagnosticCode::DimensionedArgRejected);
+        assert_eq!(rejected.severity, Severity::Error);
+        assert!(
+            rejected.message.starts_with("prb_cantilever_beam: thickness argument expects"),
+            "the Error names the builtin and the refused argument: {}",
+            rejected.message
+        );
+        assert!(!has_code(&diags, DiagnosticCode::FlexureGeometryInvalid));
     }
 
     #[test]
@@ -571,8 +601,8 @@ mod tests {
         // The displacement-family ctors (fixed-fixed beam, prismatic blade) reject
         // degenerate geometry (thickness ≥ length) with Undef; flexure_diagnose
         // re-classifies that Undef as E_FlexureGeometryInvalid (Error), exactly
-        // like the cantilever path (step-7) — confirming classify_geometry_invalid
-        // covers these names too.
+        // like the cantilever path (step-7) — confirming their parse fns report
+        // the degeneracy too.
         let degenerate = vec![
             Value::length(0.002), // L = 2 mm
             Value::length(0.005),
@@ -604,7 +634,7 @@ mod tests {
         // The notch family rejects degenerate geometry t ≥ 2r (web ≥ notch
         // diameter) with Undef; flexure_diagnose re-classifies that Undef as
         // E_FlexureGeometryInvalid (Error) for all three notch variants —
-        // confirming classify_geometry_invalid covers the notch arg layout
+        // confirming the notch parse fn reports its own layout's degeneracy
         // (radius at index 0, web thickness at index 1), distinct from the
         // slender-beam (thickness at index 2) layout.
         let degenerate = vec![
@@ -849,5 +879,106 @@ mod tests {
              intercepted by its own earlier arm in flexure_diagnose and must never \
              reach this ctor guard"
         );
+    }
+
+    /// One known-valid call per PRB ctor with `axis` at its axis slot, as
+    /// `(name, args, axis_index, stores_axis)`. The geometry and material
+    /// mirror each family module's own valid fixture; the rows follow
+    /// [`EXPECTED_PRB_CTOR_NAMES`] order. `prb_two_axis_pivot` validates its
+    /// axis but builds an axis-isotropic spherical joint with no `"axis"` key.
+    fn prb_ctor_calls_with_axis(axis: &Value) -> Vec<(&'static str, Vec<Value>, usize, bool)> {
+        let blade = vec![
+            Value::length(0.02),
+            Value::length(0.005),
+            Value::length(0.0005),
+            steel(),
+            origin(),
+            axis.clone(),
+        ];
+        let notch = vec![
+            Value::length(1e-3),
+            Value::length(2e-4),
+            Value::length(5e-3),
+            steel(),
+            origin(),
+            axis.clone(),
+        ];
+        let let_joint = vec![
+            Value::length(0.02),
+            Value::length(0.005),
+            Value::length(0.0005),
+            Value::Int(2),
+            steel(),
+            origin(),
+            axis.clone(),
+        ];
+        let compound = vec![
+            Value::length(0.02),
+            Value::length(0.005),
+            Value::length(0.0005),
+            Value::length(0.010),
+            steel(),
+            axis.clone(),
+            origin(),
+        ];
+        let cartwheel = vec![
+            Value::Int(4),
+            Value::length(0.02),
+            Value::length(0.005),
+            Value::length(0.0005),
+            steel(),
+            origin(),
+            axis.clone(),
+        ];
+        vec![
+            ("prb_cantilever_beam", blade.clone(), 5, true),
+            ("prb_fixed_fixed_beam", blade.clone(), 5, true),
+            ("prb_notch_circular", notch.clone(), 5, true),
+            ("prb_notch_elliptical", notch.clone(), 5, true),
+            ("prb_notch_right_circular", notch, 5, true),
+            ("prb_living_hinge", blade.clone(), 5, true),
+            ("prb_cross_spring_pivot", blade.clone(), 5, true),
+            ("prb_let_joint", let_joint, 6, true),
+            ("prb_prismatic_blade", blade.clone(), 5, true),
+            ("prb_two_axis_pivot", blade, 5, false),
+            ("prb_parallelogram_flexure", compound.clone(), 5, true),
+            ("prb_double_parallelogram_flexure", compound, 5, true),
+            ("prb_cartwheel_flexure", cartwheel, 6, true),
+        ]
+    }
+
+    /// Every PRB ctor takes its axis as a Direction and builds a joint Map,
+    /// storing the Direction unchanged as `"axis"` when the joint has one; the
+    /// same components spelled as a dimensionless `Value::Vector` evaluate to
+    /// `Undef`.
+    #[test]
+    fn every_prb_ctor_takes_its_axis_as_a_direction() {
+        let direction = reify_test_support::direction_val(0.0, 1.0, 0.0);
+        let vector = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let calls = prb_ctor_calls_with_axis(&direction);
+        let names: Vec<&str> = calls.iter().map(|(name, ..)| *name).collect();
+        assert_eq!(names, EXPECTED_PRB_CTOR_NAMES, "one row per PRB ctor");
+
+        for (name, args, axis_index, stores_axis) in &calls {
+            assert_eq!(args[*axis_index], direction, "{name}: axis slot");
+            let joint = crate::eval_builtin(name, args);
+            assert!(
+                matches!(joint, Value::Map(_)),
+                "{name}: a Direction axis must build a joint Map, got {joint:?}"
+            );
+            let expected_axis = stores_axis.then_some(&direction);
+            assert_eq!(
+                map_get(&joint, "axis"),
+                expected_axis,
+                "{name}: stored axis"
+            );
+
+            let mut with_vector = args.clone();
+            with_vector[*axis_index] = vector.clone();
+            assert!(
+                crate::eval_builtin(name, &with_vector).is_undef(),
+                "{name}: a Vector axis must evaluate to Undef"
+            );
+        }
     }
 }

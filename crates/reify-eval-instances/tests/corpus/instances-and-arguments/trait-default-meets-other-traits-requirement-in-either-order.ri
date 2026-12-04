@@ -1,0 +1,4 @@
+trait A { param x : Real = 1.0 }
+trait C { param x : Real }
+structure def S : A + C {}
+structure def T : C + A {}

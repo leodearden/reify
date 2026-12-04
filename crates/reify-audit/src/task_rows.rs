@@ -128,8 +128,9 @@ impl PathHistory {
     /// still tracked, so no lane ever advertises a path the reader cannot open.
     ///
     /// `None` is the load-bearing arm: git has never seen this path, so it is
-    /// presumed to-be-created and is not a finding in either lane. Any git
-    /// error degrades into that same silence rather than a false positive.
+    /// presumed to-be-created and is not a finding in either lane. A history
+    /// question git did not answer is cached as that same silence rather than
+    /// a false positive, and an unanswered rename question as no rename.
     pub(crate) fn resolve(
         &mut self,
         git: &dyn GitOps,
@@ -139,12 +140,15 @@ impl PathHistory {
         let commit = self
             .last_commit
             .entry(path.to_string())
-            .or_insert_with(|| git.last_commit_for_path(path))
+            .or_insert_with(|| git.last_commit_for_path(path).unwrap_or(None))
             .clone()?;
         let rename_target = self
             .rename_target
             .entry((path.to_string(), commit.sha.clone()))
-            .or_insert_with(|| git.rename_target_for_path(path, &commit.sha))
+            .or_insert_with(|| {
+                git.rename_target_for_path(path, &commit.sha)
+                    .unwrap_or(None)
+            })
             .clone()
             // `path_present_in_tracked`, not a bare `contains`, so this test
             // cannot drift from the one that found the path absent.

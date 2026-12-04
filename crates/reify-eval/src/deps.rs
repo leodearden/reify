@@ -272,19 +272,21 @@ impl ReverseDependencyIndex {
 }
 
 /// GHR-δ: yield each `(realization_id, geometry_cell)` link recorded on the
-/// graph by [`crate::graph::EvaluationGraph::from_templates`] (S2) — the single
+/// graph by [`crate::graph::EvaluationGraph::from_env`] (S2) — the single
 /// source of truth for the Realization→ValueCell freshness edge. Consumed by
 /// the forward trace builder ([`build_trace_map_and_fields`]), the reverse
 /// index builder ([`ReverseDependencyIndex::build_from_graph_and_fields`]), and
 /// the cold/incremental eval-trace wiring in `engine_eval.rs` / `engine_edit.rs`.
 ///
-/// **Cardinality.** A geometry cell is backed by exactly one realization, OR —
-/// for a geometry-LIST cell (task #5385) — by one realization per element:
-/// `from_templates` links a single-geometry realization to the `Type::Geometry`
+/// **Cardinality.** A geometry cell is backed by one realization, OR — for a
+/// geometry-LIST cell (task #5385) — by one realization per element:
+/// `from_env` links a single-geometry realization to the `Type::Geometry`
 /// cell whose `member == realization.name`, and links each `<list>#k` element
 /// realization to the one `Type::List(Box::new(Type::Geometry))` cell named by
-/// its `list_binding`. Realization names are unique within an entity, so the
-/// only fan-in is the list one, and it is N:1 by design.
+/// its `list_binding`. That list fan-in is N:1 by design. Realization names are
+/// not unique within an entity, though: a top-level Solid param and a guarded
+/// same-name override are both named after the member, so that scalar cell is
+/// linked twice.
 ///
 /// Callers that fold these links into a per-cell `realization_reads` list MUST
 /// therefore accumulate, never overwrite-last, so they stay consistent with the
@@ -465,6 +467,99 @@ pub(crate) fn geometry_cell_realization_reads(
         reads.entry(cell).or_default().push(rid);
     }
     reads
+}
+
+/// The cells of `templates` whose value depends on realized geometry: the
+/// `Let` cells whose dependency cone, following value reads transitively,
+/// reaches a geometry cell. A build evaluates each at its `HydrateCell` slot
+/// with the walk's realized world (realized-world PRD §2, §5.5). The graph is
+/// read once for all the templates a walk runs.
+///
+/// Excluded, though their cones may reach geometry: the geometry cells
+/// themselves, cells a compute node produces, and every `Param`. Members of a
+/// guarded group are excluded too, being no template value cell.
+pub(crate) fn derived_member_cells<'t>(
+    graph: &crate::graph::EvaluationGraph,
+    templates: impl IntoIterator<Item = &'t reify_compiler::TopologyTemplate>,
+) -> HashSet<ValueCellId> {
+    let geometry_cells = geometry_cell_realization_reads(graph);
+    let compute_owned: HashSet<&ValueCellId> = graph
+        .compute_nodes
+        .iter()
+        .flat_map(|(_, node)| &node.output_value_cells)
+        .collect();
+    let mut cones = GeometryCones {
+        graph,
+        geometry_cells: &geometry_cells,
+        reaches: HashMap::new(),
+    };
+    templates
+        .into_iter()
+        .flat_map(|template| &template.value_cells)
+        .filter(|cell| cell.kind == reify_compiler::ValueCellKind::Let)
+        .filter(|cell| !geometry_cells.contains_key(&cell.id) && !compute_owned.contains(&cell.id))
+        .filter(|cell| cones.reaches_geometry(&cell.id))
+        .map(|cell| cell.id.clone())
+        .collect()
+}
+
+/// Which cells' dependency cones reach a geometry cell, decided once per cell.
+struct GeometryCones<'g> {
+    graph: &'g crate::graph::EvaluationGraph,
+    geometry_cells: &'g HashMap<ValueCellId, Vec<RealizationNodeId>>,
+    reaches: HashMap<ValueCellId, bool>,
+}
+
+impl GeometryCones<'_> {
+    fn reads_of(&self, cell: &ValueCellId) -> Vec<ValueCellId> {
+        self.graph
+            .value_cells
+            .get(cell)
+            .and_then(|node| node.default_expr.as_ref())
+            .map(|expr| expr.collect_value_refs())
+            .unwrap_or_default()
+    }
+
+    /// Whether `start` reads a geometry cell, directly or through other cells.
+    /// Depth-first with an explicit stack, since a chain of lets can be deep.
+    /// A read already on the walk's path (a cycle) counts as not reaching.
+    fn reaches_geometry(&mut self, start: &ValueCellId) -> bool {
+        enum Visit {
+            Enter(ValueCellId),
+            Decide(ValueCellId, Vec<ValueCellId>),
+        }
+        let mut on_path: HashSet<ValueCellId> = HashSet::new();
+        let mut stack = vec![Visit::Enter(start.clone())];
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::Enter(cell) => {
+                    if self.reaches.contains_key(&cell) {
+                        continue;
+                    }
+                    let reads = self.reads_of(&cell);
+                    let undecided: Vec<ValueCellId> = reads
+                        .iter()
+                        .filter(|read| {
+                            !self.reaches.contains_key(*read) && !on_path.contains(*read)
+                        })
+                        .cloned()
+                        .collect();
+                    on_path.insert(cell.clone());
+                    stack.push(Visit::Decide(cell, reads));
+                    stack.extend(undecided.into_iter().map(Visit::Enter));
+                }
+                Visit::Decide(cell, reads) => {
+                    let reaches = reads.iter().any(|read| {
+                        self.geometry_cells.contains_key(read)
+                            || self.reaches.get(read).copied().unwrap_or(false)
+                    });
+                    on_path.remove(&cell);
+                    self.reaches.insert(cell, reaches);
+                }
+            }
+        }
+        self.reaches[start]
+    }
 }
 
 /// Build a forward dependency trace map for all nodes in the graph.
@@ -791,6 +886,7 @@ fn extract_realization_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DefEnv;
     use crate::cache::NodeId;
     use reify_core::{ConstraintNodeId, Type, ValueCellId};
     use reify_ir::{BinOp, Value};
@@ -938,7 +1034,7 @@ mod tests {
     param width : Length = 10mm
 }"#,
         );
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
 
         let body = ValueCellId::new("Widget", "body");
         let width = ValueCellId::new("Widget", "width");
@@ -948,7 +1044,7 @@ mod tests {
         assert_eq!(
             graph.realizations.get(&r0).unwrap().geometry_cell,
             Some(body.clone()),
-            "precondition: from_templates must link Widget#0 -> Widget.body"
+            "precondition: from_env must link Widget#0 -> Widget.body"
         );
 
         // (a) forward trace carries realization_reads on the GH cell only.
@@ -1082,14 +1178,14 @@ mod tests {
         };
         let elements = (0..3).map(|k| id_named(&format!("holes#{k}"))).collect();
         let merged = id_named("merged");
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         (graph, elements, merged)
     }
 
     /// GHR-δ S2 for geometry lists: each element realization must link to the
     /// `List<Geometry>` cell its list occupies.
     ///
-    /// `from_templates` derived `geometry_cell` by a name match against a
+    /// `from_env` derived `geometry_cell` by a name match against a
     /// `Type::Geometry` cell only. A list element is named `holes#k` and its
     /// cell is `holes` with type `List(Geometry)`, so BOTH halves of that
     /// predicate failed and every element's `geometry_cell` was `None`.
@@ -1360,7 +1456,7 @@ mod tests {
         use reify_test_support::bracket_compiled_module;
 
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph(&graph);
 
         let e = "Bracket";
@@ -1451,7 +1547,7 @@ mod tests {
                 let out = p \
             }",
         );
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph_and_fields(&graph, &[]);
 
         let drum_d_id = ValueCellId::new("T", "drum_d");
@@ -1495,7 +1591,7 @@ mod tests {
                 let out = p \
             }",
         );
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let traces = build_trace_map_and_fields(&graph, &[]);
 
         let p_id = ValueCellId::new("T", "p");
@@ -1542,7 +1638,7 @@ mod tests {
                 let out = p \
             }",
         );
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let traces = build_trace_map_and_fields(&graph, &[]);
         let _index = ReverseDependencyIndex::build_from_graph_and_fields(&graph, &[]);
 
@@ -2182,7 +2278,7 @@ field def f3 : Real -> Real { source = composed { |p| f2(f1(p)) } }
 "#,
         );
 
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(DefEnv::of_module(&module, &[]));
         let index = ReverseDependencyIndex::build_from_graph_and_fields(&graph, &module.fields);
 
         let f1_cell = ValueCellId::new(FIELD_ENTITY_PREFIX, "f1");
@@ -3144,7 +3240,7 @@ mod dependency_map_tests {
     #[test]
     fn dependency_map_forward_deps_bracket() {
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
         let dep_map = DependencyMap::from_graph(&graph);
 
         let e = "Bracket";
@@ -3188,7 +3284,7 @@ mod dependency_map_tests {
     #[test]
     fn dependency_map_contains_all_value_cells() {
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
         let dep_map = DependencyMap::from_graph(&graph);
 
         let e = "Bracket";
@@ -3216,7 +3312,7 @@ mod dependency_map_tests {
     #[test]
     fn dependency_map_dependents_of_width() {
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
         let dep_map = DependencyMap::from_graph(&graph);
 
         let e = "Bracket";
@@ -3235,7 +3331,7 @@ mod dependency_map_tests {
     #[test]
     fn dependency_map_dependents_of_height() {
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
         let dep_map = DependencyMap::from_graph(&graph);
 
         let e = "Bracket";
@@ -3254,7 +3350,7 @@ mod dependency_map_tests {
     #[test]
     fn dependency_map_dependents_of_thickness() {
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
         let dep_map = DependencyMap::from_graph(&graph);
 
         let e = "Bracket";
@@ -3273,7 +3369,7 @@ mod dependency_map_tests {
     #[test]
     fn dependency_map_volume_has_no_dependents() {
         let module = bracket_compiled_module();
-        let graph = EvaluationGraph::from_templates(&module.templates);
+        let graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
         let dep_map = DependencyMap::from_graph(&graph);
 
         let e = "Bracket";
@@ -3448,5 +3544,84 @@ mod dependency_map_tests {
             "diamond must yield 5 distinct cells: {:?}",
             result
         );
+    }
+}
+
+#[cfg(test)]
+mod derived_member_cells_tests {
+    use super::*;
+    use crate::graph::{ComputeNodeData, EvaluationGraph};
+    use reify_core::{ComputeNodeId, ContentHash};
+
+    /// Two lets whose cones reach `body`, one that reads no geometry, and one
+    /// cell of each class excluded although it reads `body`.
+    const SOURCE: &str = r#"structure def P {
+    let body = box(10mm, 20mm, 30mm)
+    let moved = translate(body, 1mm, 0mm, 0mm)
+    let v = volume(body)
+    let twice = v * 2
+    let plain = 3mm
+    let owned = volume(body)
+    param bound : Volume = volume(body)
+    param on : Bool = true
+    where on {
+        let guarded = volume(body)
+    }
+}"#;
+
+    fn compute_node_producing(cell: ValueCellId) -> ComputeNodeData {
+        ComputeNodeData {
+            computation_id: ComputeNodeId::new("P", 0),
+            target: "test::owner".to_string(),
+            value_inputs: vec![],
+            realization_inputs: vec![],
+            options_hash: ContentHash(0),
+            cache_key: ContentHash(0),
+            cached_result: None,
+            result_content_hash: None,
+            opaque_state: None,
+            running: None,
+            output_value_cells: vec![cell],
+        }
+    }
+
+    #[test]
+    fn the_derived_cells_are_the_lets_reading_geometry_less_the_excluded_classes() {
+        let module = reify_test_support::parse_and_compile(SOURCE);
+        let template = module
+            .templates
+            .iter()
+            .find(|t| t.name == "P")
+            .expect("P compiles to a template");
+        let cell = |member: &str| ValueCellId::new("P", member);
+        let mut graph = EvaluationGraph::from_env(crate::DefEnv::of_module(&module, &[]));
+        graph.insert_compute_node(compute_node_producing(cell("owned")));
+        let geometry_cells = geometry_cell_realization_reads(&graph);
+        assert!(
+            geometry_cells.contains_key(&cell("body"))
+                && geometry_cells.contains_key(&cell("moved")),
+            "premise: P.body and P.moved are geometry cells"
+        );
+        let moved_reads = graph
+            .value_cells
+            .get(&cell("moved"))
+            .and_then(|node| node.default_expr.as_ref())
+            .map(|expr| expr.collect_value_refs());
+        assert!(
+            moved_reads.is_some_and(|reads| reads.contains(&cell("body"))),
+            "premise: P.moved's expression reads P.body"
+        );
+        assert!(
+            template
+                .guarded_groups
+                .iter()
+                .flat_map(|group| group.member_decls())
+                .any(|decl| decl.id == cell("guarded")),
+            "premise: P.guarded is a guarded-group member"
+        );
+
+        let derived = derived_member_cells(&graph, [template]);
+
+        assert_eq!(derived, HashSet::from([cell("v"), cell("twice")]));
     }
 }

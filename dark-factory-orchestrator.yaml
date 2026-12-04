@@ -42,6 +42,22 @@
 # warm_lane_pool.task_pool_size_source derives the lane pool from this value at startup
 # (N = max_concurrent_tasks + git.spare_warm_lanes), so a cut here SHRINKS the pool unless
 # spare_warm_lanes absorbs it — see the pool-size invariant at git.spare_warm_lanes.
+# 24 -> 16 (Leo, 2026-11-02, ruling after the 2026-11-01 portfolio review, seat Q3): the
+# per-project task-verify slot is saturated (a waiter is present in 92-99% of heartbeat
+# samples, W43-W44). A closed-loop queue model fitted to W44 keeps the slot >= 99.4% busy
+# at 16 while cutting modelled verify wait from 9.9 h to 4.6 h; reify landed no fewer at
+# 24 than at 48 (15.6 vs 14.3 a day), so the cap is not what limits landings. The warm-lane
+# pool is unchanged: git.spare_warm_lanes goes 32 -> 40 in the same edit, so
+# N = 16 + 40 = 56 = highest resident _lane-K + 1 (POOL-SIZE INVARIANT at
+# git.spare_warm_lanes). Tripwire: if the weekly waiter-present share falls below 0.90 or
+# landings/day fall below the W44 rate, revert at the next redeploy; raise again when task
+# 7977's remote task legs reach this project. Red tier: takes effect at the next redeploy.
+# 16 -> 24 (Leo, 2026-11-16): the trigger above has fired. Remote task verifies went live on
+# 2026-11-16 (verify_task_host_policy: remote_all, commit 49bcf3a18d), so the task-verify
+# slot is no longer workstation-only. git.spare_warm_lanes goes 40 -> 32 in the same edit,
+# so N = 24 + 32 = 56 stays at the POOL-SIZE INVARIANT floor. The 11-02 tripwires still
+# apply in reverse: if landings/day fall below the W44 rate, or verify wait rises, cut back.
+# Red tier: takes effect at the next redeploy.
 max_concurrent_tasks: 24
 max_per_module: 1
 # lock_depth 4→10 (Leo 2026-06-18): make module locks effectively file-granular. At
@@ -57,6 +73,116 @@ max_per_module: 1
 # deep-file coarsening. The residual shared-dispatch-registry contention (compute_targets/
 # mod.rs, engine_build match family) needs data-driven dispatch tables, not lock depth.
 lock_depth: 10
+# Documentation lock keys take unlimited holders (Leo's ruling, 2026-11-13, dark_factory task
+# 5467), switched on by reify task 9995 after reify task 5099 waited 24.4 h on
+# docs/debug-mcp-contract.md (esc-5099-8). The keys stay in every task's lock list; only their
+# capacity changes.
+# EXCLUSIVE, via an exact module_overrides entry at 1, which beats the rule: files a gate-run
+# test takes as its input. That means compiled in, parsed, imported or replayed, checked as a
+# generated artifact, or bound as a normative table that code must match. A concurrent edit to
+# those can break a test, not merely conflict as text. Every ancestor directory key of an
+# exclusive file is pinned too; otherwise a task declaring the directory takes the unlimited
+# limit and co-holds with that file's holder.
+# Guard: tests/infra/test_unlimited_holder_lock_pins.py.
+# SHARED: every other key under docs/ plus root *.md. That includes code no gate test runs,
+# such as the older e3-granularity analysis scripts and the step-assembly-import.evidence C++
+# sources: a concurrent edit to those conflicts only as text. It also includes docs that a test
+# checks only as a description of code: the ones reify-audit's live-tree tests and the doc-sync
+# infra tests read (reify-stdlib-reference.md, invariants.md, PRD status and citations,
+# capability manifests, verify-pipeline-knobs.md), and gui-event-channels.md, whose rows the
+# GUI event-channel contract vitest checks. The merge gate re-runs those checks on the merged
+# tree, and these are the most contended files.
+# Keys are exact lock keys at lock_depth 10. Red tier: takes effect at the next orchestrator
+# restart. Reference: dark-factory skills/orchestrate/references/project-setup.md
+# "Per-subproject module overrides".
+unlimited_holder_locks:
+  prefixes: ["docs/"]
+  root_markdown: true
+module_overrides:
+  # Language spec (include_str! and keyword tests) and its spec-anchor-lint tombstones.
+  docs/reify-language-spec.md: 1
+  docs/reify-language-spec.tombstones: 1
+  # .ri fixtures: the tracked-.ri parse guard and include_str! tests. Drop these and the
+  # fixtures directory pin when #6431 moves them to tests/prd-gate/fixtures/.
+  docs/prds/v0_6/fixtures/adv_csg_boolean_substrate.ri: 1
+  docs/prds/v0_6/fixtures/adv_iso_it_precedent.ri: 1
+  docs/prds/v0_6/fixtures/adv_thread_solid_precollision.ri: 1
+  docs/prds/v0_6/fixtures/appearance_surface.ri: 1
+  docs/prds/v0_6/fixtures/determinacy_intrinsics.ri: 1
+  docs/prds/v0_6/fixtures/dic_inert_connect.ri: 1
+  docs/prds/v0_6/fixtures/dic_min_no_autos.ri: 1
+  docs/prds/v0_6/fixtures/dic_min_unconstrained.ri: 1
+  docs/prds/v0_6/fixtures/dic_min_unread.ri: 1
+  docs/prds/v0_6/fixtures/dic_relate_static_ok.ri: 1
+  docs/prds/v0_6/fixtures/dic_relate_static_violated.ri: 1
+  docs/prds/v0_6/fixtures/dic_string_auto.ri: 1
+  docs/prds/v0_6/fixtures/dimensioned_construction_strictness.ri: 1
+  docs/prds/v0_6/fixtures/discrete_balance_inline.ri: 1
+  docs/prds/v0_6/fixtures/discrete_balance_lets.ri: 1
+  docs/prds/v0_6/fixtures/discrete_balance_min.ri: 1
+  docs/prds/v0_6/fixtures/discrete_enum_auto.ri: 1
+  docs/prds/v0_6/fixtures/discrete_int_auto.ri: 1
+  docs/prds/v0_6/fixtures/discrete_let_cont.ri: 1
+  docs/prds/v0_6/fixtures/discrete_mixed.ri: 1
+  docs/prds/v0_6/fixtures/discrete_set_hint.ri: 1
+  docs/prds/v0_6/fixtures/fit_enum_user_module_wart.ri: 1
+  docs/prds/v0_6/fixtures/fit_if_then_else_let.ri: 1
+  docs/prds/v0_6/fixtures/fit_match_enum_let.ri: 1
+  docs/prds/v0_6/fixtures/helix_sweep_dep_5342.ri: 1
+  docs/prds/v0_6/fixtures/hole_cutter_member_gap.ri: 1
+  docs/prds/v0_6/fixtures/hole_same_struct_cutter.ri: 1
+  docs/prds/v0_6/fixtures/indexed_sub_instantiation_surface.ri: 1
+  docs/prds/v0_6/fixtures/member_chain_geom.ri: 1
+  docs/prds/v0_6/fixtures/member_chain_scalar.ri: 1
+  docs/prds/v0_6/fixtures/member_enum_ctor.ri: 1
+  docs/prds/v0_6/fixtures/member_fn_geometry.ri: 1
+  docs/prds/v0_6/fixtures/member_geom_alias.ri: 1
+  docs/prds/v0_6/fixtures/member_geom_let_instance.ri: 1
+  docs/prds/v0_6/fixtures/member_instance_geom_field.ri: 1
+  docs/prds/v0_6/fixtures/member_let_read.ri: 1
+  docs/prds/v0_6/fixtures/member_sub_geom_baseline.ri: 1
+  docs/prds/v0_6/fixtures/multi_pane_surface.ri: 1
+  docs/prds/v0_6/fixtures/placement_b3_operand_type.ri: 1
+  docs/prds/v0_6/fixtures/placement_b5_world_frame.ri: 1
+  docs/prds/v0_6/fixtures/placement_b8_min_clearance_structs.ri: 1
+  docs/prds/v0_6/fixtures/placement_b9_no_undeclared.ri: 1
+  docs/prds/v0_6/fixtures/placement_relations_surfaces.ri: 1
+  docs/prds/v0_6/fixtures/shadow_oblig_omitted.ri: 1
+  docs/prds/v0_6/fixtures/shadow_oblig_redeclared.ri: 1
+  docs/prds/v0_6/fixtures/shadow_oblig_required.ri: 1
+  docs/prds/v0_6/fixtures/shadow_payload_binder.ri: 1
+  docs/prds/v0_6/fixtures/silent_undef_generate_geometry.ri: 1
+  docs/prds/v0_6/fixtures/silent_undef_unbound_param.ri: 1
+  docs/prds/v0_6/fixtures/surface_finish_area_cost.ri: 1
+  docs/prds/v0_6/fixtures/surface_finish_functional.ri: 1
+  docs/prds/v0_6/fixtures/thread_form_some_geometry.ri: 1
+  docs/prds/v0_6/fixtures/thread_repr_pragma.ri: 1
+  docs/prds/v0_6/fixtures/thread_spec_ctor_derived_lets.ri: 1
+  # Units-length PRD: the ledger test binds its section 6 table.
+  docs/prds/v0_6/units-length-gate-completion.md: 1
+  # Ctor-conformance survey: the committed_survey_* tests read it.
+  docs/prds/struct-ctor-field-type-conformance.survey.md: 1
+  # Jobserver tuning measurements: test_jobserver_tuning_harness.sh runs --check against it.
+  docs/prds/jobserver-merge-priority-balancer.tuning-measurements.json: 1
+  # e3 analysis code: tests/infra/test_e3_* import these modules and run e3_analysis.py.
+  docs/prds/v0_6/e3-granularity/analysis/e3_analysis.py: 1
+  docs/prds/v0_6/e3-granularity/analysis/e3_model.py: 1
+  docs/prds/v0_6/e3-granularity/analysis/e3_protocol.py: 1
+  docs/prds/v0_6/e3-granularity/analysis/e3_sources.py: 1
+  docs/prds/v0_6/e3-granularity/analysis/e3_stats.py: 1
+  # Committed e3 records: CommittedRecordTests reads every results/*/tasks-snapshot.json, so
+  # pin each new record's snapshot and its results/<as-of> directory. A record's report.txt
+  # and endpoints.json stay shared: no gate test reads the committed copies.
+  docs/prds/v0_6/e3-granularity/analysis/results/20261010T200000Z/tasks-snapshot.json: 1
+  # Every ancestor directory key of the files above.
+  docs: 1
+  docs/prds: 1
+  docs/prds/v0_6: 1
+  docs/prds/v0_6/e3-granularity: 1
+  docs/prds/v0_6/e3-granularity/analysis: 1
+  docs/prds/v0_6/e3-granularity/analysis/results: 1
+  docs/prds/v0_6/e3-granularity/analysis/results/20261010T200000Z: 1
+  docs/prds/v0_6/fixtures: 1
 
 # TEMP (Leo 2026-06-18): bumped the per-task verify timeout 1800 (package default) -> 3600 for cold-cache
 # verify-timeout relief until the Phase 6 warm-lane CoW pool (#4665) is live. REVERT at #4665.
@@ -221,8 +347,9 @@ verify_admission_order: arrival
 # frontend-only task skips the Rust pipeline, etc.
 #
 # The merge path (DF_VERIFY_ROLE=merge) keeps full scope: hooks/pre-merge-commit
-# uses --scope all explicitly, and the orchestrator merge pipeline does not
-# invoke test_command / lint_command below.
+# uses --scope all explicitly, and the orchestrator merge pipeline runs
+# test_command / lint_command below with DF_VERIFY_ROLE=merge, under which
+# verify.sh forces --scope all (contract C2).
 #
 # No --profile here: verify.sh derives the profile from DF_VERIFY_ROLE (task 4078).
 # Per-task verifies run with DF_VERIFY_ROLE=task => profile=debug (fast feedback).
@@ -266,6 +393,12 @@ lint_command: "./scripts/verify.sh lint --scope branch --include-infra"
 # Acceptable: clippy is the stricter signal and catches everything cargo check does.
 # verify.sh's `typecheck` action remains a valid standalone/manual entry point unchanged.
 type_check_command: "true"
+# The merge role runs the three commands above verbatim (force_workspace), not
+# file-scoped: DF's fallback otherwise drops test_command for a diff touching a
+# non-test .py (DF task 7041; incident 9761). Red tier: restart-only, inert until
+# the next orchestrator restart. See docs/notes/verify-pipeline-knobs.md; guard:
+# tests/infra/test_merge_verify_workspace_seam.sh.
+merge_verify_workspace: true
 
 # Run test/lint/type sequentially in one verify invocation.
 # Rust workspaces take an advisory lock on target/.cargo-lock, so the three
@@ -570,36 +703,13 @@ warm_lane_pool:
 # the serial-queue backlog. Correctness is the same gate as single merges (the train tip
 # is verified by verify.sh --scope all before advance). df tasks 1704-1708 landed the code.
 merge_train_former_enabled: true
-merge_train_coalesce_enabled: true  # dark_factory:1722; user-authorized 2026-06-10
+# Retroactive coalescing disabled per Leo's ruling 2026-10-30 (task 9612): match Dark
+# Factory (dark_factory 7739, ccaa563020), where deep merge-ahead chains supersede it
+# and compete with it for the same buffered singles. Evidence: dark-factory
+# plans/mcp-coalesce-trains-2026-10-26.md §0, §4.4. Declared atomic trains are unaffected.
+# Restart-only (red tier). Originally enabled by dark_factory:1722, 2026-06-10.
+merge_train_coalesce_enabled: false
 merge_train_max_members: 3  # already the default; explicit per GO-N3
-
-# Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
-# probe (operator decision, 2026-07-19). Reify is the primary consumer: the K=2
-# multi-host queue whose queues actually go deep, and the source of the 2340
-# calibration (p_good≈0.97, N*≈20). probe_fraction=0.5: half of second-slot
-# dispatch rounds target a deeper already-built speculative stack (probe_depths
-# default [2,3,5,8]) instead of the adjacent depth-1 stack, producing genuine
-# depth≥2 merge_verify records (labelled by task 2340's depth field) so
-# scripts/analyze_speculation_depth.py can print the deep P(pass|depth) curve that
-# validates/refutes N*≈20. suppress_flake_rate=0.40 lifts the thrash guard above
-# reify's ~0.33 per-attempt verify fail rate so the probe actually fires (the 0.30
-# default sat at/below the flake floor and self-suppressed).
-# NOTE: 0.5 is ~5x the 2359 design-suggested bound (≤0.1); a failed deep probe
-# skips the safe depth-1 item, so this trades throughput for curve data. Green-tier
-# hot-reloadable (RELOADABLE_FIELDS) — live via reload_config, no restart;
-# probe_fraction=0.0 reverts byte-identically.
-# DEACTIVATED 2026-07-23 (operator decision): the probe CANNOT produce genuine
-# depth≥2 records under K=2 — build-ahead is capped at speculation_depth, so
-# probe_depths 3/5/8 never pass select_probe_depth's availability guard, and a
-# firing d=2 probe is attribution-only (ProbePlacement Phase-1 limitation) with
-# an off-by-one label: it relabels an ordinary 2-item adjacent verify as depth=2,
-# corrupting analyze_speculation_depth.py's depth calibration. Its 5 collected
-# events (all 2026-07-22) are 2-item trees, not the 3-item trees the depth=2
-# label implies — exclude label≥2 events from calibration. Deep P(pass|d) is
-# being measured instead by the offline replay study (reify-replay-study unit).
-speculation_probe:
-  probe_fraction: 0.0
-  suppress_flake_rate: 0.40
 
 # Per-role USD budgets. architect 15 -> 25 (2026-08-19, Leo approved, esc-6090-3).
 #
@@ -900,39 +1010,19 @@ starvation_watchdog:
   skip_threshold: 50
   idle_secs: 86400.0
 
-# Dispatch-admission gate (PsiAdmissionConfig; DF tasks 2327/2328). PROVISIONAL
-# TUNING, Leo 2026-08-03 — green-tier hot-reloadable, so retune via
-# mcp__escalation__reload_config without a restart.
-#
-# cpu_some_avg10: the shipped default 85.0 has NEVER fired on this host. Measured
-# CPU PSI `some` avg10, two 1 Hz samples: 2026-07-31 (load ~85) min 5.5 / med 46.3
-# / max 68.9; 2026-08-03 (load ~190) min 62.2 / med 66.8 / max 74.1. The
-# distribution SLIDES with load rather than spreading, so every value below 62 is
-# a total gate on a busy day and every value above 69 is dead on a quiet one.
-# Fraction of ticks the gate would hold — 55: 22.2%/100%, 60: 13.9%/100%,
-# 65: 1.9%/68.1%, 70: 0.0%/13.5%, 75: 0%/0%. 70 is the only value inert when
-# quiet yet engaged when busy. NOTE CPU PSI `full` is always 0.00 by kernel
-# definition (something is always runnable) — only `some` is usable for CPU.
-#
-# min_inflight_floor: raised 1 -> 3. The gate defers NEW dispatch while saturated;
-# in-flight drains only as tasks finish, so the floor is "always allow dispatch
-# below N", a safety net rather than a target. It is PER-ORCHESTRATOR and seven
-# orchestrator services run here, so 3 is up to 21 guaranteed in the worst case —
-# though five of the seven draw 0.18 cores combined, making the realistic figure ~6.
-#
-# mem_some_avg10 (15.0), mem_full_avg10 (3.0) and io_some_avg10 (40.0) are LEFT AT
-# DEFAULTS deliberately: mem_full=3.0 is exactly the operator's P1 target expressed
-# as a threshold, and both memory axes are correctly specified as hard trips that
-# should fire only when P1 is actually breached (2026-08-03: mem full med 0.6,
-# max 1.9 -> fires 0%; mem some max 2.9 -> fires 0%).
-#
-# DURABLE FIX PENDING: a fixed CPU-PSI threshold is fragile because the variable
-# tracks load instead of discriminating it. The runqueue ratio keeps a stable
-# meaning (2.4x quiet vs 7.1x busy) and reify already ships the detector
-# (scripts/fleet-load-detector.sh); dark_factory:3590 adds the consumer axis.
-psi_admission:
-  cpu_some_avg10: 70.0
+# Dispatch-admission gate (PsiAdmissionConfig; DF tasks 2327/2328). Green-tier
+# hot-reloadable via mcp__escalation__reload_config. The parsed mapping equals
+# dark-factory's own psi_admission block (the PRD's task γ), which the PRD's task-δ
+# calibration script drift-checks as parsed mappings, so comments may differ. PRD §6.2
+# holds the schema and the 2026-11-26 io_full amendment. Rationale lives in the PRD
+# pointed to inline, not here.
+psi_admission:            # PRD dark_factory plans/load-throttle-harmonisation-prd.md 6.2 (2026-09-08)
+  mem_some_avg10: 15.0
+  mem_full_avg10: 3.0
+  io_full_avg10: 8.0      # PRD §6.2 amendment of 2026-11-26 (Leo's ruling, dark_factory #11899)
+  runqueue_ratio: 6.0     # calibrated: dark_factory plans/load-threshold-calibration-2026-11-03.md (esc-5219-1)
   min_inflight_floor: 3
+  # cpu_some_avg10 and own_cpu_some_avg10 deliberately absent: off (D1, D2)
 
 # ── Lever C (multi-host post-merge verify) — ENABLED 2026-06-10 ───────────────
 # leo-laptop is a second verify host. Parity-proven 5/5 (dark-factory
@@ -942,29 +1032,7 @@ psi_admission:
 # `drift_check_every_n_lands` key would have been silently dropped (extra='ignore').
 # K = 1 + enabled runners = 2 (LocalRunner trust-anchor on the workstation +
 # leo-laptop). Fail-safe: an unreachable laptop falls back to local, never stalls.
-verify_runners:
-  - name: laptop
-    ssh_host: leo-laptop
-    git_remote: leo-laptop
-    config_path: /home/leo/.config/orchestrator/reify-laptop.yaml
-    # INV-2 contract-currency auto-sync (dark_factory task 2884; reify #7470).
-    # Path to the remote's DARK-FACTORY CODE checkout -- the tree whose
-    # 'orchestrator verify-merge' gate this runner executes over ssh. Distinct
-    # from git_remote, which is the PROJECT checkout the merge sha is pushed to.
-    # OPT-IN PER RUNNER: merge_queue.py passes df_remote_checkout=r.df_checkout_path,
-    # and while this was UNSET (until 2026-09-12) sync_if_stale returned
-    # configured=False/ok=True and made ZERO ssh/git calls -- so the laptop could
-    # run merge verifies from an arbitrarily stale DF checkout and nothing benched
-    # it. Measured 2026-09-12 at 752 commits behind the dispatcher (laptop
-    # 39676b3c00, last fetch 09-07, vs workstation 99ca5323be), with no second net
-    # because verify_cross_check_remote_green:false (2026-08-21) adopts a remote
-    # green without a local cross-check. That is not theoretical: task 6934's
-    # head-of-line verify died on the laptop ~10 min in without returning a
-    # verdict and left the merge queue on a dead lease for 66+ min.
-    # Set so a stale checkout is pulled --ff-only + uv sync'd before dispatch, and
-    # a FAILED sync BENCHES the runner instead of silently trusting its verdict.
-    df_checkout_path: /home/leo/src/dark-factory
-    enabled: true
+# Remote verify hosts come from the private roster file (dark-factory SETUP.md §12), not from this file.
 # verify_host_policy: prefer_remote — 2026-09-30 (task 7269; dark_factory 5097).
 # Take the laptop first when it is free, fall back to local otherwise (the queue never
 # stalls). Measured 2026-09-03: the laptop runs verifies ~2.5x faster (p50 17.4 vs 43.4
@@ -975,10 +1043,15 @@ verify_runners:
 # guard. Green tier: reload_config applies it live, and `prefer_local` is the one-reload
 # rollback.
 verify_host_policy: prefer_remote
-# Cadence 20 -> 10 (2026-09-30), matching dark_factory D1 (5053). A drift check leases
-# BOTH hosts and runs both legs, so 1-in-10 spends back a little of the local CPU this
-# change frees. Accepted: the guard is the whole safety case for prefer_remote. Restart-only.
-verify_drift_check_every_n_lands: 10
+# Cadence 10 -> 20 (2026-11-27, Leo ruling on the drift investigation for
+# esc-__drift__-8), matching dark_factory's own 20 (dark_factory 10999). None of
+# reify's four drift divergences (11-08..11-26) was a laptop false green: the
+# failures were non-hermetic infra tests (reify 9993, 10282, 10670), and each local
+# drift leg costs about 50 min of workstation CPU. Price: half the sampling of
+# remote greens, the standing fidelity guard under prefer_remote. Revisit when
+# dark_factory 11000 lands. Earlier: 20 -> 10 on 2026-09-30 (dark_factory D1, 5053).
+# Restart-only.
+verify_drift_check_every_n_lands: 20
 #
 # verify_cross_check_remote_green: FALSE again 2026-10-02 (dark_factory 5416 OFF step, Leo
 # ruling on esc-5416-2: window shortened to 1 day, OFF pre-approved). Window 2026-10-01T05:01Z
@@ -1007,6 +1080,47 @@ verify_drift_check_every_n_lands: 10
 # dark_factory:4579 has since landed (done), which is why this is true again.
 verify_cross_check_remote_green: false
 
+# Remote task verifies ON (Leo, 2026-11-16, in the reify L2 watcher session). Task-role
+# verifies may now take a laptop turn and fall back to local otherwise; merge and task
+# verifies hold separate slots on each host (dark_factory 7977 decision 16). Before this,
+# the key was unset, so its default 'local' kept every task verify on the workstation's
+# single task-verify slot (27 strictly serial runs 2026-11-15 20:18Z to 11-16 04:24Z),
+# the binding constraint behind the 11-15/16 starvation alarms. Machinery: dark_factory
+# 6669/7977/6670 (all done). Parity check: every 10th remote verdict is re-run locally
+# with the local verdict authoritative, the same 1-in-10 rate as the merge drift check.
+# A task verify is not the merge gate, so a remote false green is still caught by the
+# merge verify. Green tier, read per dispatch; rollback is one edit to 'local' and
+# mcp__escalation__reload_config. Follow-up: the 2026-11-02 cut of max_concurrent_tasks
+# (24 -> 16) said to raise it again once remote task legs reach this project (red tier).
+verify_task_host_policy: remote_all
+verify_task_remote_cross_check_every_n: 10
+
+# Task verifies stay narrow (scoped to the touched modules); the merge verify is full,
+# the way dark-factory runs it (Leo, 2026-11-17, ruling 3 of the warm-base 6696 study,
+# plans/warm-base-6696-study-2026-11-17/REPORT.md in dark-factory). "full" runs every
+# registered module's suite at merge, and it also tells
+# merge_lane/gates.py::_reverify_rebased_tree that the gate is whole-tree, so the
+# disjoint-delta skip is unsound: every rebased landing is re-verified before it lands
+# instead of being cleared as disjoint unverified. Restart-only (not in
+# RELOADABLE_FIELDS); live from the next orchestrator restart.
+merge_verify_breadth: "full"
+
+# Main-tip sweep cold control: off (Leo, 2026-11-23, reify task 10425). The sweep builds
+# warm (CoW-seeded from the warm-lane base); dark-factory forces one sweep cold per this
+# many seconds as a control against a poisoned base (default 86400, i.e. daily). That
+# daily cold full build is retired here: the weekly warm-versus-cold shadow compare
+# (git.warm_verify_shadow_compare below) is the cold detector. The key has no "never"
+# value (0 means every sweep cold), so ten years is the off switch. A sweep still builds
+# cold if the cold-verdict ledger in runs.db is empty or unreadable, or if its seed fails.
+# Restart-only (not in RELOADABLE_FIELDS); live from the next orchestrator restart.
+main_tip_sweep_cold_interval_secs: 315360000
+
+# Requeue cap: 10, up from dark-factory's default of 3 (Leo, 2026-12-02, reify
+# esc-10648-7). The cap of 3 is not remembered catching anything useful; it blocked
+# θ₂ #10648 after three plan lock-conflict requeues. Dark-factory task 12412 makes 10
+# the shipped default. Remove this override once that task lands.
+requeue_cap: 10
+
 # Pre-merge rebase-and-reverify: run it ONCE and never repeat it (Leo, 2026-09-06,
 # applied to reify after the same ruling on dark-factory). workflow.py's merge
 # phase rebases the task branch onto main and runs a full task-role scoped
@@ -1023,16 +1137,10 @@ verify_cross_check_remote_green: false
 # should run at all when the queue re-verifies on landing.
 max_pre_merge_retries: 1
 #
-# sccache shared backend (κ): both hosts share a redis cache so the laptop free-rides
-# the workstation's warm compilation artifacts. ENABLED 2026-06-10 alongside the C enable.
-# Requires the workstation sccache server to be (re)started with this backend (the running
-# server's backend is fixed at start). Correctness: sccache is input-hashed (caches
-# compilation, not verdicts); the drift detector (every 20 lands) is the standing fidelity
-# guarantee for this env change (the D6 parity was proven pre-sccache).
-sccache:
-  enabled: true
-  backend_env:
-    SCCACHE_REDIS: redis://leo-workstation.tailb08a6b.ts.net:6380
+# No `sccache:` shared-backend block: each verify host's own sccache.service serves a
+# local-disk cache, reached through verify_env's RUSTC_WRAPPER. The shared Redis
+# backend was retired (dark_factory verify-speed ruling R2, 2026-09-11); its container
+# was removed 2026-11-01 after sitting empty, since the running servers never used it.
 # ──────────────────────────────────────────────────────────────────────────────
 
 # Trailing-24h spend ceiling. Default $200 was a backstop from before the
@@ -1386,15 +1494,18 @@ git:
   persistent_offline_deep_worktree: true
   offline_lane_enabled: true
   offline_lane_infra_enabled: true
-  # Main-gate sanction handshake (task 4367 step 1; dark_factory:1678 wired the
-  # orchestrator side). advance_main runs main_gate_mark_command BEFORE its CAS
-  # update-ref, so the reify reference-transaction hook records the orchestrator
-  # merge worker's ~28 landings/day as `sanctioned` (not UNSANCTIONED) in
-  # reify-main-gate.log. The sentinel path matches hooks/main-gate-lib.sh.
-  # Enforcement stays OFF (warn-only) — this only populates the re-observe
-  # window (4367 step 3); the durable ENFORCE flip is 4367 step 4.
-  main_gate_mark_command: 'touch "$(git rev-parse --git-common-dir)/reify-main-gate-ok"'
-  main_gate_unmark_command: 'rm -f "$(git rev-parse --git-common-dir)/reify-main-gate-ok"'
+  # Main-gate sanction handshake: advance_main / recover_red_main run the mark before their CAS
+  # update-ref and the unmark after a failed one (`sh -c`, cwd=project_root). Token format and
+  # consume rules: hooks/main-gate-lib.sh, PRD docs/prds/v0_6/warm-lane-scripts-one-lock-one-env-one-oracle.md D9.
+  # Restart-only: applies at the next scripts/orchestrator-redeploy-restart.sh, so restart right
+  # after landing. Until then the old `touch` runs, and it writes an empty token (which the
+  # hook's legacy arm still sanctions; removed by #8713) only when it creates the sentinel. An
+  # existing sentinel keeps its token, so a bound token that a main move left unconsumed (a
+  # bypassed rollback, a clobbered core.hooksPath) is stale and, under ENFORCE, aborts one
+  # merge-queue CAS. The hook discards the stale token and the old `rm -f` unmark runs, so the
+  # retry lands.
+  main_gate_mark_command: 'scripts/main-gate-mark.sh mark'
+  main_gate_unmark_command: 'scripts/main-gate-mark.sh unmark'
   # Warm-lane base location (DA3/DA4, task 4696 R3).
   # The gen-dir base lives at an XFS sibling of worktrees/ so DF's worktree prune
   # never touches it (it is OUTSIDE worktree_base).  Mount /home/leo/src/warm-lanes
@@ -1418,6 +1529,9 @@ git:
   # the pool as infra-owned and never re-pins it, so its task's branch stays checked out
   # there and every re-dispatch faults rc=128 — #7532's 48 -> 24 cut stranded 24 tasks
   # this way. Hence 24 + 32 = 56; lower it only after draining the high lanes.
+  # 2026-11-02 (Leo, portfolio review Q3): 32 -> 40 to absorb the max_concurrent_tasks cut
+  # 24 -> 16 above; 16 + 40 = 56 keeps N at the invariant floor.
+  # 2026-11-16 (Leo): 40 -> 32, paired with max_concurrent_tasks 16 -> 24; 24 + 32 = 56.
   spare_warm_lanes: 32
   # DF-1933 reclaim-on-exhaustion safety valve: on pool exhaustion, steals the
   # oldest non-dispatched non-terminal lane (with WIP-commit preservation) instead
@@ -1430,6 +1544,13 @@ git:
   # phantom that lazy lowest-numbered-first acquire never demands. Fail-open,
   # idempotent, consulted once at startup.
   warm_lane_prewarm: true
+  # Soft-floor throttle (DF GitOps._warm_lane_soft_pressure_defer): defer FRESH lane
+  # allocations while free space or free inodes are under the soft floors
+  # (GitConfig.warm_lane_soft_free_gib / warm_lane_soft_free_inodes). NOT the top-level
+  # warm_lane_pool.soft_free_gib above: a different key, which this throttle never reads.
+  # warm_lane_disk_guard stays off, so the same check also defers below the HARD floor.
+  # Restart-tier: none of the soft-floor keys is in DF RELOADABLE_FIELDS.
+  warm_lane_soft_floor: true
 
 # Unknown-config-key census allowlist (dark-factory task 2989, filed as reify
 # task 5733 follow-up from escalation agent-followup-2989). 2989 adds a
@@ -1468,3 +1589,44 @@ config_key_census:
 
 # Project root (absolute path)
 project_root: "/home/leo/src/reify"
+
+# Task 3546 (mu gate), Leo's ruling of 2026-10-18 on esc-3546-1: enforce strand
+# conversion (task 3539) fleet-wide. Restart-only, so it takes effect at the next
+# scheduled fleet redeploy.
+convert_to_blocked_enforce: true
+# Task 3546 (mu gate), Leo's ruling E of 2026-10-20 (dark-factory task 7255):
+# enforce the run()-exit contract (task 3542) fleet-wide. Soak clean on
+# 2026-10-22: zero workflow_exit_contract events of any verdict in all 8 fleet
+# run stores since 2026-10-20T01:10Z, after 3113's deploy, with every unit
+# restarted inside the window. Restart-only, so it goes live at the next fleet
+# restart.
+workflow_exit_contract_enforce: true
+# dark_factory:5796 PTODO liveness sweep, per reify PRD reify-audit-ptodo-detector §19. Restart-only.
+ptodo_liveness_sweep_enabled: true
+
+merge_deep:
+  chain_cap: 6
+
+# SHADOW EVAL CONCURRENCY (Leo, 2026-11-01, reify task 9676; dark-factory PRD
+# plans/live-shadow-eval-prd.md decision 7; twin of dark_factory task 8120). Two cells at
+# once. Only max_concurrent is set here: `enabled` stays at its default (off) because
+# enabling is dark-factory gate 5393's ruling.
+# Why 2: a shadow cell's config is a model_copy of the project config, so
+# verify_admission_enabled and verify_admission_slots_dir are inherited unchanged and
+# cells verify with role='task' on the same admission semaphore as production task
+# verifies. Reify's task legs now run remote (verify_task_host_policy: remote_all, above),
+# so the workstation semaphore frees more often and can absorb more verifies.
+# FINDING (dark_factory 8120, 2026-11-19): shadow cell verifies are local-only, so every
+# extra cell lands on the workstation's task slots. Do not raise above 2 without remote
+# cell verifies. The code-level evidence and whether a shadow runner is wired yet live in
+# the `shadow_eval:` block of dark-factory's own dark-factory-orchestrator.yaml; do not
+# restate them here.
+# verify_admission_task_slots is deliberately untouched by this task.
+# Rollback: one reload_config with max_concurrent back at 1 (or delete this block).
+# Green tier; apply with reload_config and read the shadow_eval.max_concurrent disposition.
+shadow_eval:
+  max_concurrent: 2
+
+# Leo 2026-11-29, gate esc-10458-1 ruling 4 (rules gate 11490 early): main-tip sweep off
+# for all projects. Restart-tier: takes effect at this orchestrator's next restart.
+main_tip_sweep_enabled: false

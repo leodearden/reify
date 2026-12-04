@@ -81,7 +81,8 @@
 #   submit_task backstop — the same reify-leads shape as #5726 -> 3117, handled
 #   the same way.
 #
-#   MEASURED 2026-08-27 (#6856) — EXTENSION vector: CONVERGED again at 60.  The
+#   MEASURED 2026-08-27 (#6856), SUPERSEDED 2026-10-15 (#9058, below) —
+#   EXTENSION vector AT TIME OF WRITING: CONVERGED again at 60.  The
 #   γ mirror landed the SAME day as the α widening above (dark-factory commit
 #   9b824da7db, "Widen lock-charter extension allowlist 59 -> 60: add
 #   'tombstones'", confirmed an ancestor of dark-factory main).  Measured by
@@ -95,6 +96,51 @@
 #   window is open on this vector as of that measurement.  The window was
 #   real while it lasted, which is the point of the discipline recorded below,
 #   not a reason to relax it.
+#
+#   STATUS 2026-10-15 (#9058), SUPERSEDED 2026-11-26 (#10618, below) —
+#   EXTENSION vector AT TIME OF WRITING: α LEADS at 61.  α added `tsv`
+#   (reify-evidenced: tests/infra/affected-crates-direct-sets.tsv, landed by
+#   #8662) as the repair for a RED Cycle 10 corpus alarm on main.  Measured at
+#   DF main bbf3a231bb: neither γ copy named below carries `tsv`.  The γ mirror
+#   is dark_factory:6992.  CONSEQUENCE while that held: a `.tsv` path was
+#   declarable in a lock charter at α but REJECTed at the γ submit_task
+#   backstop, and once this widening reached reify main γ's Tier-2 drift guard
+#   (described below) went red — the live DF main-red window this block warns
+#   about, open again.
+#
+#   STATUS 2026-11-26 (#10618), SUPERSEDED 2026-12-03 (#11005, below) —
+#   EXTENSION vector AT TIME OF WRITING: α LEADS at 62.  First, the
+#   61-entry lead above is CLOSED: γ mirrored `tsv` in dark_factory:6992
+#   (dark-factory commits 9fa908f58b and fb0077644f).  Measured at DF main
+#   792d69ef1e by parsing FILE_EXTENSIONS out of both γ copies named below and
+#   diffing them against this script's --list-extensions output: 61 entries
+#   each, set-identical with α's vector before this task, so the `.tsv`
+#   consequence above is DISCHARGED.  Then α added `stderr`: trybuild reads a
+#   must-not-compile case's expected compiler output only from `<case>.stderr`,
+#   so #10554's must_not_compile/*.stderr files cannot be renamed (Leo's ruling,
+#   esc-10554-4).  Unlike `tsv` and `tombstones`, this widening lands AHEAD of
+#   its evidence rather than repairing a RED Cycle 10 alarm: measured on reify
+#   main 2026-11-26, no tracked file ends in `.stderr` yet.  The same DF main
+#   measurement shows `stderr` is the one α entry neither γ copy carries.  The γ
+#   mirror is dark_factory:11872.  CONSEQUENCE while that held: a `.stderr` path
+#   was declarable in a lock charter at α but REJECTed at the γ submit_task
+#   backstop, and γ's Tier-2 drift guard (described below) would red once this
+#   widening reached reify main.
+#
+#   STATUS 2026-12-03 (#11005) — EXTENSION vector: CONVERGED at 63.  First, the
+#   62-entry lead above is CLOSED: γ mirrored `stderr` in dark_factory:11872
+#   (dark-factory commit 8c9484dc60), so the `.stderr` consequence above is
+#   DISCHARGED.  Then `sql`, for #8712's
+#   crates/reify-audit/tests/fixtures/tasks_db_schema.sql (Leo's ruling,
+#   esc-8712-4), and this time γ LANDED FIRST — the second γ-first inversion,
+#   after #6067's `csv`: dark_factory:12485 (merged as dark-factory b5246a2972)
+#   reached DF main before this α widening did.  Measured at DF main 0f41e58725
+#   by parsing FILE_EXTENSIONS out of both γ copies named below and diffing
+#   them against this script's --list-extensions output with `sql` added: 63
+#   entries each, set-identical.  Like `stderr`, `sql` lands AHEAD of its
+#   evidence: measured on reify 2026-12-03, no tracked file ends in `.sql` yet.
+#   CONSEQUENCE until this widening reaches reify main: γ carries one entry α
+#   lacks, so γ's cross-source drift checks see a reify main one entry short.
 #
 #   STATUS 2026-07-31 (#5890), SUPERSEDED 2026-08-27 (#6856, below) —
 #   EXTENSIONLESS vector AT TIME OF WRITING: α LEADS, γ LAGS.  This
@@ -187,13 +233,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # ---------------------------------------------------------------------------
 # Canonical extension allowlist (OQ#2 resolved — PRD §11 Q2).
 # Single source of truth for the α (reify) enforcement point: used by
-# _is_file_path(), classify, and --list-extensions.  60 entries, and α/γ are
-# converged there (measured 2026-08-27, #6856):
-# dark_factory:3117 landed at 58, then dark_factory 43410b3418 + #6067
-# widened both sides to 59, then #6758 added `tombstones` at α with the γ mirror
-# following the same day — see the "Cross-repo seam: γ" status notes in
-# the header above, which are also where the extensionless vector's own
-# convergence is recorded.
+# _is_file_path(), classify, and --list-extensions.  The current α/γ convergence
+# state of this vector, and of the extensionless one, is recorded in the
+# "Cross-repo seam: γ" status notes in the header above, not here.
 # PRD-explicit: rs ri toml cpp c h hpp md json yaml yml lock py sh ts tsx js txt step stl
 # Corpus-evidenced: css mjs html jsonc gcode service
 # Common source siblings: cc cxx hh mts cts cjs jsx scss svg png
@@ -217,6 +259,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # is PRD-normative, docs/prds/v0_6/spec-conformance-suite.md D3, so renaming it to dodge the
 # allowlist was not available).  γ mirrored it the same day (dark-factory 9b824da7db), so this
 # vector is converged again at 60 — see the header status note.
+# Widened 60 -> 61 on 2026-10-15 (#9058): `tsv` — reify-evidenced: #8662 landed the tracked
+# tests/infra/affected-crates-direct-sets.tsv (chosen deliberately, so not renamed), which
+# Cycle 10's live-corpus alarm flagged RED on main.  The γ mirror is dark_factory:6992 — see
+# the header status note.
+# Widened 61 -> 62 on 2026-11-26 (#10618): `stderr` — trybuild reads expected compiler output
+# only from `<case>.stderr`, so #10554's must_not_compile/*.stderr files cannot be renamed
+# (Leo's ruling, esc-10554-4).  The γ mirror is dark_factory:11872 — see the header status note.
+# Widened 62 -> 63 on 2026-12-03 (#11005): `sql` — for #8712's tasks_db_schema.sql fixture,
+# whose name #8712's delivered_check pins, so not renamed (Leo's ruling, esc-8712-4).  γ
+# landed it first, in dark_factory:12485 — see the header status note.
 # A LIVE ALARM NOW GUARDS THIS LIST: Cycle 10 of tests/infra/test_lock_charter_guard.sh
 # sweeps the tracked corpus and goes RED if a tracked reify extension is missing here —
 # the standing signal a pin inside this repo (Cycle 4's CANONICAL_EXTS) cannot give, since
@@ -226,7 +278,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # and is deliberately not restated here — follow it rather than guessing, because this is
 # a SHARED α/γ vector and a unilateral α widening re-opens the seam divergence noted above.
 # ---------------------------------------------------------------------------
-_EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-config gcode gitattributes gitignore gitkeep gitmodules golden grammar h hh hpp html icns ico jq js json jsonc jsonl jsx lock log manifest md mjs mts npmrc png py python-version ri rs scss service sh step stl svg template timer tombstones toml ts tsx txt typed yaml yml"
+_EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-config gcode gitattributes gitignore gitkeep gitmodules golden grammar h hh hpp html icns ico jq js json jsonc jsonl jsx lock log manifest md mjs mts npmrc png py python-version ri rs scss service sh sql stderr step stl svg template timer tombstones toml ts tsv tsx txt typed yaml yml"
 
 # ---------------------------------------------------------------------------
 # Canonical extensionless-basename allowlist (C-P1 clause (ii) — PRD §11 Q2;
@@ -261,9 +313,11 @@ _EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-conf
 # to RED against a basename that does not exist.  All three copies of the
 # command (here, Cycle 7's provenance comment, Cycle 9's executable form) are
 # kept identical on purpose.
-# reify-evidenced (7, all real tracked files):
+# reify-evidenced (8, all real tracked files):
 #   LICENSE cargo cargo-audit-orphans pre-commit pre-merge-commit
-#   project-checks reference-transaction
+#   project-checks reference-transaction sccache
+#   (sccache, added by #10232: scripts/canon-bin/guard/sccache, the compile
+#   guard, which must carry that exact name; see its header)
 # dark-factory-evidenced only (1): Dockerfile — kept because this is a SHARED
 #   α/γ vector, and omitting it would break the cross-source drift comparison
 #   dark_factory:3248 enables.
@@ -274,7 +328,9 @@ _EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-conf
 # Bounded by measurement, not by heuristic: the same sweep found ZERO
 # directory-name collisions for any of the 8 names across ALL path components
 # (not just leaves) of either corpus — 177 distinct reify directory names, 97
-# dark-factory — so no real directory becomes declarable.
+# dark-factory — so no real directory becomes declarable.  The 9th, sccache,
+# re-measured 2026-11-23 (#10232): zero directory components named sccache in
+# either corpus.
 #
 # UNIVERSE OF THAT MEASUREMENT: TRACKED path components only.  That is the right
 # universe and not merely the convenient one — a lock charter declares paths in
@@ -294,7 +350,7 @@ _EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-conf
 # lockstep; Cycle 9's live-corpus alarm goes RED if a new tracked extensionless
 # basename lands here without one.
 # ---------------------------------------------------------------------------
-_EXTLESS="Dockerfile LICENSE cargo cargo-audit-orphans pre-commit pre-merge-commit project-checks reference-transaction"
+_EXTLESS="Dockerfile LICENSE cargo cargo-audit-orphans pre-commit pre-merge-commit project-checks reference-transaction sccache"
 
 # ---------------------------------------------------------------------------
 # _is_file_path <path>
@@ -392,10 +448,9 @@ case "$_subcmd" in
         # LC_ALL=C for the same reason as --list-extensionless below: γ's Tier-2
         # comparison is against Python sorted() (code-point order), so byte order
         # is the only ordering the two sides can agree on and the only one that is
-        # host-independent as C-P3 requires.  Today's 60 entries (re-measured
-        # 2026-08-27 after #6758 added `tombstones`) still sort identically under C and
-        # en_US.UTF-8 (md5-identical), so this remains a no-op on the current
-        # vector — but the list already carries
+        # host-independent as C-P3 requires.  Re-measured 2026-10-15 after #9058
+        # added `tsv`, the vector still sorts identically under C and en_US.UTF-8
+        # (md5-identical), so this was a no-op on it then — but the list already carries
         # hyphenated members (example-systemd-config, python-version) and glibc
         # collation ignores punctuation at the primary level, so one future
         # hyphen/underscore entry could silently reorder this output on a

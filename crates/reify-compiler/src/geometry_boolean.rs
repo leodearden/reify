@@ -1,29 +1,40 @@
-use super::*;
+use std::collections::{HashMap, HashSet};
+
+use reify_core::{Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan};
+use reify_ir::CompiledFunction;
+
+use crate::arg_check::{check_arg_count_at_least, check_arg_count_exact};
+use crate::expr::try_emit_cross_sub_geometry;
+use crate::geometry::{GeometryConstraintSink, compile_geometry_call};
+use crate::geometry_list::{GeometryListArg, push_element_cap_error, resolve_geometry_list_arg};
+use crate::geometry_operand;
+use crate::scope::CompilationScope;
+use crate::types::{BooleanOp, CompiledGeometryOp, GeomRef};
 
 /// Resolve a single boolean-op geometry argument into its `GeomRef` and the
 /// sub-ops that must be emitted before the binary `Boolean` op.
 ///
-/// Encapsulates the "cross-sub pre-check OR fall back to recursive
-/// `compile_geometry_call`" branch that previously appeared four times in
-/// this file (left/right of binary ops; first arg + loop iter of n-ary ops).
-/// Extracted (amendment) so the cross-sub fast path lives in one place and
-/// future changes — e.g. recognising geometry-let `Ident`s earlier — become
-/// a one-line patch.
+/// Classify, then lower: `geometry_operand` decides whether the operand is
+/// accepted (its static type is `Geometry`) and how it lowers; this fn owns the
+/// boolean-position lowering policy.
 ///
-/// Returns:
-/// - `Some((GeomRef::Sub(...), vec![]))` when the arg is `self.<sub>.<member>`
-///   that the cross-sub pre-check recognises.  No sub-ops are emitted; the
-///   eval side seeds `named_steps["<sub>.<member>"]` (task 3441).
-/// - `Some((GeomRef::Step(step), ops))` when the arg compiles to a regular
-///   sequence of `ops`; `step` indexes the final result inside
-///   `step_offset + ops`.
-/// - `None` on error.  An "argument N must be a geometry expression"
-///   diagnostic is emitted **only when** `compile_geometry_call` did not
-///   already emit one (i.e. when the arg is neither a `FunctionCall` nor an
-///   `Ident` naming a geometry-let).  Matches the prior call-site semantics.
+/// - A sub's realized member and a let-instance's geometry member lower to a
+///   reference (`GeomRef::Sub` / `GeomRef::InstanceMember`) with no sub-ops.
+/// - A constructed operand, a geometry-typed `if`/`match` and a geometry-let
+///   identifier lower INLINE through `compile_geometry_call` — a geometry let's
+///   initializer is re-compiled here rather than referenced (kept in
+///   esc-5385-3; see `union_all` below). The result is
+///   `GeomRef::Step(step_offset + ops.len() - 1)`.
+/// - A non-Geometry or not-yet-lowerable operand is reported, typed, and
+///   `None` returned.
+/// - An operand whose inline lowering fails returns `None` with no report of
+///   its own: its reporter is the nested consumer, the declaring let, or the
+///   value-level compile. Only an operand with no static verdict that nothing
+///   reported is rejected here, in the untyped form
+///   (`GeometryOperand::has_no_static_verdict`).
 ///
 /// `arg_idx_for_diag` is the 1-based position of `arg` in the surrounding
-/// boolean op's argument list — used purely for the fallback diagnostic.
+/// boolean op's argument list.
 #[allow(clippy::too_many_arguments)]
 fn resolve_boolean_arg(
     arg: &reify_ast::Expr,
@@ -38,42 +49,55 @@ fn resolve_boolean_arg(
     visiting: &mut HashSet<String>,
     constraint_sink: &mut GeometryConstraintSink<'_>,
 ) -> Option<(GeomRef, Vec<CompiledGeometryOp>)> {
-    // Task 3441: cross-sub pre-check — `self.<sub>.<member>` for a
-    // non-collection sub's realised geometry member lowers to a
-    // `GeomRef::Sub` with no sub-op accumulation.
-    if let Some(sub_ref) = try_resolve_cross_sub_geom_ref(arg, scope) {
-        return Some((sub_ref, Vec::new()));
+    use geometry_operand::{DeferredOperand, GeometryOperand, GeometrySlot};
+
+    let slot = GeometrySlot {
+        op: op_name,
+        position: arg_idx_for_diag,
+        role: None,
+        span: arg.span,
+    };
+    let operand = geometry_operand::classify_geometry_operand(
+        arg,
+        scope,
+        enum_defs,
+        functions,
+        geometry_lets,
+    );
+    let no_static_verdict = operand.has_no_static_verdict();
+    match operand {
+        GeometryOperand::SubMember(sub_ref) => return Some((sub_ref, Vec::new())),
+        GeometryOperand::InstanceMember(member) => {
+            return Some((GeomRef::InstanceMember(member), Vec::new()));
+        }
+        GeometryOperand::NotGeometry(found) => {
+            diagnostics.push(geometry_operand::not_geometry_diagnostic(
+                &slot, &found, scope,
+            ));
+            return None;
+        }
+        GeometryOperand::Unsupported(operand) => {
+            diagnostics.push(geometry_operand::unsupported_diagnostic(&slot, &operand));
+            return None;
+        }
+        // Task 3512: the specific per-instance deferral diagnostic, the same
+        // one the value-level collection-sub call sites in `expr.rs` emit.
+        GeometryOperand::Deferred(DeferredOperand::CollectionSubMember { sub, member }) => {
+            if try_emit_cross_sub_geometry(scope, &sub, &member, arg.span, diagnostics).is_none() {
+                diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(&slot));
+            }
+            return None;
+        }
+        // Already reported, attributed, by the value-level compile of the
+        // enclosing member — see `DeferredOperand::MemberPathRejected`.
+        GeometryOperand::Deferred(DeferredOperand::MemberPathRejected(_)) => return None,
+        GeometryOperand::Constructed
+        | GeometryOperand::ControlFlow
+        | GeometryOperand::GeometryLet { .. }
+        | GeometryOperand::Deferred(DeferredOperand::Poisoned | DeferredOperand::Legacy) => {}
     }
-    // Task 3512: near-miss cross-sub routing — when the working path returned
-    // None (e.g. because `<sub>` is a collection sub), pattern-match the
-    // `self.<sub>.<member>` shape and route through `try_emit_cross_sub_geometry`
-    // to emit the specific v0.1 deferred diagnostic naming the sub and member,
-    // rather than falling through to the generic "argument N must be a geometry
-    // expression" fallback.
-    //
-    // Mirrors the value-level call sites at expr.rs:1307 (bare collection sub)
-    // and expr.rs:1562 (indexed collection sub) that already use this helper.
-    // The returned `Option<CompiledExpr>` is consumed only for its is_some()
-    // signal — the CompiledExpr value is discarded because boolean-arg position
-    // needs a GeomRef, not a CompiledExpr (task 3512 design decision).
-    //
-    // Scope note: only the `self.<sub>.<member>` two-level MemberAccess shape is
-    // matched here.  Indexed forms such as `self.<sub>[i].<member>` (where the
-    // outer object is an IndexAccess rather than a MemberAccess) are intentionally
-    // out of scope for task 3512 and fall through to the generic diagnostic.
-    // Extending boolean-arg routing to that shape is a post-3512 follow-up.
-    if let Some((sub_name, member)) = match_self_sub_member(arg)
-        && try_emit_cross_sub_geometry(scope, sub_name, member, arg.span, diagnostics).is_some()
-    {
-        // Specific deferred diagnostic emitted; skip generic fallback.
-        return None;
-    }
-    // Helper returned None: member is not a geometry realization on this sub
-    // (e.g. scalar param), or the arg is not a self.<sub>.<member> shape.
-    // Fall through to compile_geometry_call + generic fallback so the existing
-    // "must be a geometry expression" message fires correctly for scalar-member
-    // shapes.
-    let ops = match compile_geometry_call(
+    let diag_len_before = diagnostics.len();
+    let Some(ops) = compile_geometry_call(
         arg,
         scope,
         enum_defs,
@@ -83,26 +107,16 @@ fn resolve_boolean_arg(
         geometry_lets,
         visiting,
         constraint_sink,
-    ) {
-        Some(ops) => ops,
-        None => {
-            // Only emit the fallback diagnostic when the arg is not itself a
-            // shape `compile_geometry_call` would have flagged (FunctionCall
-            // or geometry-let Ident).  Preserves the pre-extraction call-site
-            // diagnostic semantics.
-            if !matches!(arg.kind, reify_ast::ExprKind::FunctionCall { .. })
-                && !matches!(
-                    &arg.kind,
-                    reify_ast::ExprKind::Ident(n) if geometry_lets.contains_key(n.as_str())
-                )
-            {
-                diagnostics.push(Diagnostic::error(format!(
-                    "{}() argument {} must be a geometry expression",
-                    op_name, arg_idx_for_diag
-                )));
-            }
-            return None;
+    ) else {
+        // A Constructed, ControlFlow or GeometryLet operand is Geometry: its
+        // failure belongs to its own reporter, which may stay silent on
+        // purpose, and a poisoned one was reported by its poisoner. An operand
+        // with no static verdict has no reporter, so it is reported here
+        // unless lowering already said why (an unknown callee's wildcard).
+        if no_static_verdict && diagnostics.len() == diag_len_before {
+            diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(&slot));
         }
+        return None;
     };
     let step = step_offset + ops.len() - 1;
     Some((GeomRef::Step(step), ops))
@@ -137,8 +151,7 @@ pub(crate) fn compile_boolean_op(
                 "difference" => BooleanOp::Difference,
                 _ => unreachable!(),
             };
-            // Resolve left arg via the shared helper (task 3441 cross-sub
-            // pre-check + recursive compile fallback).
+            // Each operand is classified, then lowered, by `resolve_boolean_arg`.
             let (left_geom_ref, left_ops) = resolve_boolean_arg(
                 &args[0],
                 name,
@@ -153,7 +166,6 @@ pub(crate) fn compile_boolean_op(
                 &mut constraint_sink.reborrow(),
             )?;
             let right_offset = step_offset + left_ops.len();
-            // Resolve right arg via the same helper.
             let (right_geom_ref, right_ops) = resolve_boolean_arg(
                 &args[1],
                 name,
@@ -189,9 +201,10 @@ pub(crate) fn compile_boolean_op(
             // it is NOT a deviation this task introduced — `compile_geometry_call`'s
             // `Ident` arm (geometry.rs) recursively compiles a geometry let's
             // INITIALIZER, so `union(a, b)` over two geometry lets already
-            // duplicates both operands the same way. The zero-op `GeomRef::Sub`
-            // fast path in `resolve_boolean_arg` matches only the cross-sub
-            // `self.<sub>.<member>` shape, never a sibling let. Referencing the
+            // duplicates both operands the same way. `resolve_boolean_arg`
+            // lowers to a zero-op reference only what `geometry_operand`
+            // classifies as a sub's realized member or a let-instance's
+            // geometry member, never a sibling let. Referencing the
             // already-emitted `<list>#k` realizations instead is a worthwhile
             // change to the whole boolean-arg path — and only worthwhile there,
             // since scoping it to geometry lists alone would leave the identical
@@ -317,11 +330,10 @@ pub(crate) fn compile_boolean_op(
             // After each pair (accumulator, next_arg), emit a Boolean op whose
             // result becomes the next accumulator.
             //
-            // Task 3441: each arg first goes through the cross-sub pre-check
-            // inside `resolve_boolean_arg`; when it matches `self.<sub>.<member>`,
-            // we record a `GeomRef::Sub` and emit zero sub-ops (so
-            // `current_offset` is unchanged for that arg).  Only on the binary
-            // Boolean op emission does the accumulator advance by 1.
+            // An arg that `resolve_boolean_arg` lowers to a reference (a sub's
+            // realized member, a let-instance's geometry member) emits zero
+            // sub-ops, so `current_offset` is unchanged for it. Only on the
+            // binary Boolean op emission does the accumulator advance by 1.
             let mut all_ops: Vec<CompiledGeometryOp> = Vec::new();
             let mut current_offset = step_offset;
 

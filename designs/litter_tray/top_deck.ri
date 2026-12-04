@@ -1,5 +1,10 @@
 module top_deck
 
+import std.io
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // Two-deck cat litter tray — TOP DECK (sieve tray), v2 (round 3, 2026-09-03).
 //
 // Function: holds the fresh compressed-wood pellets (Ø6mm). Cats use it;
@@ -108,7 +113,7 @@ structure def TopDeck : Rigid {
     let cav_r = corner_r - wall_t
     let end_x = outer_length / 2                           // end-wall mid-plane
     let slot_flat = slot_w - slot_h                        // straight part of slot
-    let up = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
 
     // Shell: rounded prism minus rounded cavity above the floor.
     aux let outer_blank = translate(box(outer_length, outer_width, deck_height), 0mm, 0mm, deck_height / 2)
@@ -125,8 +130,8 @@ structure def TopDeck : Rigid {
     // Sieve field: two interleaved grids = hex packing. Spacings carry units
     // (a bare number is an eval error since task #5214).
     aux let holes = union_all(
-        linear_pattern_2d(translate(cylinder(hole_d / 2, floor_t + 2mm), x0a, y0a, -1mm), 1, 0, 0, nx_a, hole_pitch, 0, 1, 0, ny_a, 2 * row_step),
-        linear_pattern_2d(translate(cylinder(hole_d / 2, floor_t + 2mm), x0b, y0b, -1mm), 1, 0, 0, nx_b, hole_pitch, 0, 1, 0, ny_b, 2 * row_step)
+        linear_pattern_2d(translate(cylinder(hole_d / 2, floor_t + 2mm), x0a, y0a, -1mm), dir(1, 0, 0), nx_a, hole_pitch, dir(0, 1, 0), ny_a, 2 * row_step),
+        linear_pattern_2d(translate(cylinder(hole_d / 2, floor_t + 2mm), x0b, y0b, -1mm), dir(1, 0, 0), nx_b, hole_pitch, dir(0, 1, 0), ny_b, 2 * row_step)
     )
     aux let perforated = difference(base_soft, holes)
 
@@ -140,11 +145,11 @@ structure def TopDeck : Rigid {
     // Hand slots through both end walls (rounded ends).
     aux let slots = union_all(
         translate(box(4 * wall_t, slot_flat, slot_h), end_x, 0mm, slot_z),
-        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), 0, 1, 0, 90deg), end_x - 2 * wall_t, slot_flat / 2, slot_z),
-        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), 0, 1, 0, 90deg), end_x - 2 * wall_t, 0mm - slot_flat / 2, slot_z),
+        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), dir(0, 1, 0), 90deg), end_x - 2 * wall_t, slot_flat / 2, slot_z),
+        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), dir(0, 1, 0), 90deg), end_x - 2 * wall_t, 0mm - slot_flat / 2, slot_z),
         translate(box(4 * wall_t, slot_flat, slot_h), 0mm - end_x, 0mm, slot_z),
-        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), 0, 1, 0, 90deg), 0mm - end_x - 2 * wall_t, slot_flat / 2, slot_z),
-        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), 0, 1, 0, 90deg), 0mm - end_x - 2 * wall_t, 0mm - slot_flat / 2, slot_z)
+        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), dir(0, 1, 0), 90deg), 0mm - end_x - 2 * wall_t, slot_flat / 2, slot_z),
+        translate(rotate(cylinder(slot_h / 2, 4 * wall_t), dir(0, 1, 0), 90deg), 0mm - end_x - 2 * wall_t, 0mm - slot_flat / 2, slot_z)
     )
 
     param geometry : Solid = difference(padded, slots)

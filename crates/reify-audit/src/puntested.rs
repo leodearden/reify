@@ -32,15 +32,33 @@
 //! `reached: true` is genuinely reached by some test path and must not be flagged
 //! (it is not untested). The detector drops these before emitting findings so
 //! only `reached: false` symbols surface.
+//!
+//! A FAILED `get_untested_symbols` query is not a fully tested repo: it
+//! replaces the run's result with one Low [`Pattern::PUntestedUnexamined`]
+//! ([`crate::model::corpus_unexamined`]).
+//!
+//! [`Pattern::PUntestedUnexamined`]: crate::Pattern::PUntestedUnexamined
 
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::Kind;
+use crate::{AuditContext, Finding, Severity, pattern_flag};
 
 const DEFAULT_MIN_CONFIDENCE: f64 = 0.5;
 
 pub fn check(ctx: &AuditContext) -> Vec<Finding> {
+    let symbols = match ctx.jcodemunch().get_untested_symbols(DEFAULT_MIN_CONFIDENCE) {
+        Ok(symbols) => symbols,
+        Err(failure) => {
+            return vec![crate::model::corpus_unexamined(
+                Kind::PUntestedUnexamined,
+                pattern_flag::PUNTESTED,
+                "untested",
+                &failure,
+            )];
+        }
+    };
     let mut findings = Vec::new();
 
-    for sym in ctx.jcodemunch.get_untested_symbols(DEFAULT_MIN_CONFIDENCE) {
+    for sym in symbols {
         // A reached symbol is not untested — suppress it.
         if sym.reached {
             continue;
@@ -59,14 +77,14 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
             sym.name, sym.file, sym.confidence,
         );
 
-        findings.push(Finding {
-            pattern: Pattern::PUntested,
-            severity: Severity::Low,
-            // Empty task_id is intentional: PUNTESTED is repo-wide, not task-scoped.
-            task_id: String::new(),
+        findings.push(Finding::at_line(
+            Kind::PUntested,
+            Severity::Low,
+            sym.file,
+            sym.line,
+            Some(sym.name),
             summary,
-            evidence: vec![EvidenceRef::File { path: sym.file.clone() }],
-        });
+        ));
     }
 
     findings

@@ -269,6 +269,18 @@ fn error_diagnostics(compiled: &reify_compiler::CompiledModule) -> Vec<&reify_co
         .collect()
 }
 
+/// The messages of the `errors` carrying `code`, in emission order.
+fn messages_with_code<'d>(
+    errors: &[&'d reify_core::Diagnostic],
+    code: reify_core::DiagnosticCode,
+) -> Vec<&'d str> {
+    errors
+        .iter()
+        .filter(|d| d.code == Some(code))
+        .map(|d| d.message.as_str())
+        .collect()
+}
+
 // ─── step-1: geometry let should be in scope for subsequent let ───
 
 #[test]
@@ -279,7 +291,7 @@ fn geometry_let_in_scope_for_subsequent_let() {
     param r: Length = 5mm
     param h: Length = 10mm
     let hole = cylinder(r, h)
-    let pattern = circular_pattern(hole, 0mm, 0mm, 0mm, 0, 0, 1, 6, 360deg)
+    let pattern = circular_pattern(hole, axis_z(point3(0mm, 0mm, 0mm)), 6, 360deg)
 }"#;
     let compiled = compile_source(source);
     let errors: Vec<_> = compiled
@@ -718,8 +730,8 @@ fn multiple_geometry_lets_all_produce_realizations() {
     param r: Length = 5mm
     param h: Length = 10mm
     let base = cylinder(r, h)
-    let pattern = circular_pattern(base, 0mm, 0mm, 0mm, 0, 0, 1, 6, 360deg)
-    let mirrored = mirror(base, 0mm, 0mm, 0mm, 0, 1, 0)
+    let pattern = circular_pattern(base, axis_z(point3(0mm, 0mm, 0mm)), 6, 360deg)
+    let mirrored = mirror(base, point3(0mm, 0mm, 0mm), dir(0, 1, 0))
 }"#;
     let compiled = parse_and_compile(source);
     let template = &compiled.templates[0];
@@ -764,7 +776,7 @@ fn rotate_let_bound_target_ops() {
     param r: Length = 5mm
     param h: Length = 10mm
     let hole = cylinder(r, h)
-    let result = rotate(hole, 0, 0, 1, 90deg)
+    let result = rotate(hole, dir(0, 0, 1), 90deg)
 }"#;
     let compiled = compile_no_errors(source);
     let template = &compiled.templates[0];
@@ -804,11 +816,11 @@ fn rotate_around_let_bound_target_ops() {
     param r: Length = 5mm
     param h: Length = 10mm
     let hole = cylinder(r, h)
-    let result = rotate_around(hole, 0mm, 0mm, 0mm, 0, 0, 1, 90deg)
+    let result = rotate_around(hole, point3(0mm, 0mm, 0mm), dir(0, 0, 1), 90deg)
 }"#;
-    // C6 MIGRATION (task 5750): only the PIVOT `px`/`py`/`pz` is dimensioned.
-    // The `0, 0, 1` that follows is the axis DIRECTION — a dimensionless unit
-    // vector — and `90` is an ANGLE owned by
+    // C6 MIGRATION (task 5750): only the PIVOT `point3(..)` is dimensioned.
+    // The `dir(0, 0, 1)` that follows is the axis DIRECTION — a dimensionless
+    // unit vector — and `90` is an ANGLE owned by
     // docs/prds/v0_6/angle-units-surface-convergence.md. Dimensioning either
     // would assert a gate this leaf deliberately does not add. Same
     // origin-vs-direction split as the two `revolve` rows above.
@@ -832,7 +844,7 @@ fn circular_pattern_let_bound_ops() {
     param r: Length = 5mm
     param h: Length = 10mm
     let hole = cylinder(r, h)
-    let result = circular_pattern(hole, 0mm, 0mm, 0mm, 0, 0, 1, 6, 360deg)
+    let result = circular_pattern(hole, axis_z(point3(0mm, 0mm, 0mm)), 6, 360deg)
 }"#;
     let compiled = compile_no_errors(source);
     let template = &compiled.templates[0];
@@ -849,7 +861,7 @@ fn linear_pattern_let_bound_ops() {
     param r: Length = 5mm
     param h: Length = 10mm
     let hole = cylinder(r, h)
-    let result = linear_pattern(hole, 1, 0, 0, 3, 10mm)
+    let result = linear_pattern(hole, dir(1, 0, 0), 3, 10mm)
 }"#;
     let compiled = compile_no_errors(source);
     let template = &compiled.templates[0];
@@ -866,7 +878,7 @@ fn mirror_let_bound_ops() {
     param r: Length = 5mm
     param h: Length = 10mm
     let hole = cylinder(r, h)
-    let result = mirror(hole, 0mm, 0mm, 0mm, 0, 1, 0)
+    let result = mirror(hole, point3(0mm, 0mm, 0mm), dir(0, 1, 0))
 }"#;
     let compiled = compile_no_errors(source);
     let template = &compiled.templates[0];
@@ -905,13 +917,8 @@ fn revolve_let_bound_profile_ops() {
     param r: Length = 5mm
     param h: Length = 10mm
     let profile = cylinder(r, h)
-    let result = revolve(profile, 0mm, 0mm, 0mm, 0, 0, 1, 90deg)
+    let result = revolve(profile, point3(0mm, 0mm, 0mm), dir(0, 0, 1), 90deg)
 }"#;
-    // C6 MIGRATION (task 5750): only the axis ORIGIN `ox`/`oy`/`oz` is
-    // dimensioned. The `0, 0, 1` that follows is the axis DIRECTION — a
-    // dimensionless unit vector — and `90` is an ANGLE owned by
-    // docs/prds/v0_6/angle-units-surface-convergence.md. Dimensioning either
-    // would assert a gate this leaf deliberately does not add.
     let compiled = compile_no_errors(source);
     let template = &compiled.templates[0];
     let realization = realization_named(template, &["profile", "result"], "result");
@@ -930,13 +937,8 @@ fn revolve_full_let_bound_profile_ops() {
     param r: Length = 5mm
     param h: Length = 10mm
     let profile = cylinder(r, h)
-    let result = revolve_full(profile, 0mm, 0mm, 0mm, 0, 0, 1)
+    let result = revolve_full(profile, point3(0mm, 0mm, 0mm), dir(0, 0, 1))
 }"#;
-    // C6 MIGRATION (task 5750), same origin-vs-direction split as
-    // `revolve_let_bound_profile_ops` above. NOT in this leaf's plan-time
-    // measured migration list — surfaced by re-running the full
-    // `cargo test -p reify-compiler` suite after landing the sweep slots,
-    // which is why step-7 mandates that rerun rather than trusting the list.
     // `revolve_full` takes no angle argument at all: the compiler injects a
     // literal 2π at lowering.
     let compiled = compile_no_errors(source);
@@ -1245,7 +1247,7 @@ fn cyclic_refs_through_transforms_resolve_to_sub() {
     param r: Length = 5mm
     param h: Length = 10mm
     let a = translate(b, 1mm, 0mm, 0mm)
-    let b = rotate(a, 0, 0, 1, 90deg)
+    let b = rotate(a, dir(0, 0, 1), 90deg)
 }"#;
     // With the sibling-let pre-check (task #4668), a bare Ident arg that names a
     // sibling geometry realization is emitted as GeomRef::Sub — no inline recursion,
@@ -1304,7 +1306,7 @@ fn translate_inline_geometry_arg_ops() {
 
 #[test]
 fn chained_transforms_step_indices() {
-    // let a = cylinder(r, h); let b = translate(a, 1mm, 0mm, 0mm); let c = rotate(b, 0, 0, 1, 90deg)
+    // let a = cylinder(r, h); let b = translate(a, 1mm, 0mm, 0mm); let c = rotate(b, dir(0, 0, 1), 90deg)
     // With sibling-let pre-check (task #4668): b → Sub("b") in c's rotate op; no inlining.
     // c's realization: [Rotate(Sub("b"))]
     // (b itself has [Translate(Sub("a"))]; a itself has [Cylinder])
@@ -1313,7 +1315,7 @@ fn chained_transforms_step_indices() {
     param h: Length = 10mm
     let a = cylinder(r, h)
     let b = translate(a, 1mm, 0mm, 0mm)
-    let c = rotate(b, 0, 0, 1, 90deg)
+    let c = rotate(b, dir(0, 0, 1), 90deg)
 }"#;
     let compiled = compile_no_errors(source);
     let template = &compiled.templates[0];
@@ -1743,24 +1745,23 @@ fn sweep_non_geometry_path_emits_error() {
     );
 }
 
-/// The geom_ref fallback survives, and all THREE displacement rejections fire.
+/// The geom_ref fallback survives; arg0 is rejected by type and all THREE
+/// displacement rejections fire.
 ///
 /// FLIPPED by task 5750 (units-length η), contract C6 of
-/// `docs/prds/v0_6/units-length-gate-completion.md`. This test used to assert
-/// `translate(42, 1, 0, 0)` produced NO errors at all. That is no longer true
-/// and flipping it IS THE FIX, not a regression to suppress: `1, 0, 0` are the
-/// `dx`/`dy`/`dz` displacement, and η's whole point is that a bare component
-/// there is a compile-time Error rather than a silent 1-SI-METRE shift.
+/// `docs/prds/v0_6/units-length-gate-completion.md`: `1, 0, 0` are the
+/// `dx`/`dy`/`dz` displacement, and a bare component there is a compile-time
+/// Error rather than a silent 1-SI-METRE shift.
 ///
-/// WHY arg0 IS NOT AMONG THEM, and why the op-sequence assertion below is KEPT:
-/// `42` sits at the geometry-handle position, which is deliberately unchecked
-/// (ε=4358's territory), so the silent geom_ref fallback this test was
-/// ORIGINALLY written to pin is UNCHANGED — three errors, not four. The
-/// fallback still resolves to `GeomRef::Step(step_offset)` and the Translate op
-/// is STILL LOWERED despite the diagnostics, because
-/// `check_builtin_arg_types` is anti-cascade: it touches only `diagnostics`,
-/// never lowering or result-type inference. The surviving `ExpectedOp::Transform`
-/// assertion is what pins that, so the test now pins BOTH facts.
+/// FLIPPED again by task #5425 (PRD `docs/prds/v0_6/uniform-member-access.md`
+/// C2): `42` sits at the geometry-handle position, which `geometry_operand`
+/// now types, so it is a fourth Error — a coded `GeometryOperandNotGeometry`
+/// naming `Int` — rather than a silent fallback.
+///
+/// The op-sequence assertion is KEPT: the fallback still resolves to
+/// `GeomRef::Step(step_offset)` and the Translate op is STILL LOWERED despite
+/// the diagnostics, because both rejections are anti-cascade — they touch
+/// only `diagnostics`, never lowering or result-type inference.
 #[test]
 fn translate_non_geometry_target_uses_fallback() {
     let source = r#"structure S {
@@ -1768,10 +1769,21 @@ fn translate_non_geometry_target_uses_fallback() {
 }"#;
     let compiled = compile_with_diagnostics(source);
     let errors = error_diagnostics(&compiled);
+    assert_eq!(errors.len(), 4, "got: {:?}", errors);
 
-    let messages: Vec<&str> = errors.iter().map(|d| d.message.as_str()).collect();
     assert_eq!(
-        messages,
+        messages_with_code(
+            &errors,
+            reify_core::DiagnosticCode::GeometryOperandNotGeometry
+        ),
+        vec!["translate() argument 1 must be a geometry expression, found Int"],
+        "arg0 (the geometry handle) is rejected by type. Got: {:?}",
+        errors
+    );
+    // Each displacement rejection carries the COMPILE-layer code, not the eval
+    // layer's DimensionedArgRejected (PRD decision D2).
+    assert_eq!(
+        messages_with_code(&errors, reify_core::DiagnosticCode::ArgTypeMismatch),
         vec![
             "translate: dx argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
@@ -1780,17 +1792,7 @@ fn translate_non_geometry_target_uses_fallback() {
             "translate: dz argument expects Length, got Int; \
              pass a dimensioned length such as `5mm`",
         ],
-        "expected exactly the three displacement rejections — arg0 (the \
-         geometry handle) must still fall back silently, so there is no fourth. \
-         Got: {:?}",
-        errors
-    );
-    assert!(
-        errors
-            .iter()
-            .all(|d| d.code == Some(reify_core::DiagnosticCode::ArgTypeMismatch)),
-        "each rejection must carry the COMPILE-layer code, not the eval layer's \
-         DimensionedArgRejected (PRD decision D2); got: {:?}",
+        "expected exactly the three displacement rejections. Got: {:?}",
         errors
     );
 
@@ -1807,21 +1809,26 @@ fn translate_non_geometry_target_uses_fallback() {
     );
 }
 
+/// `loft(42, 43)`: each profile is rejected by type (task #5425, PRD
+/// `docs/prds/v0_6/uniform-member-access.md` C2), and the op still lowers with
+/// per-profile `GeomRef::Step` fallbacks (anti-cascade).
 #[test]
 fn loft_non_geometry_profiles_uses_fallback() {
-    // loft(42, 43): both args are literal numbers, not geometry expressions.
-    // loft silently falls back with GeomRef::Step offsets (matching geom_ref convention).
-    // This should compile without errors.
     let source = r#"structure S {
     let result = loft(42, 43)
 }"#;
     let compiled = compile_with_diagnostics(source);
     let errors = error_diagnostics(&compiled);
-    // No error expected — loft silently falls back (consistent with extrude/revolve_full).
-    assert!(
-        errors.is_empty(),
-        "loft() with non-geometry profiles should not produce errors (silent fallback), got: {:?}",
-        errors
+    assert_eq!(errors.len(), 2, "got: {:?}", errors);
+    assert_eq!(
+        messages_with_code(
+            &errors,
+            reify_core::DiagnosticCode::GeometryOperandNotGeometry
+        ),
+        vec![
+            "loft() argument 1 must be a geometry expression, found Int",
+            "loft() argument 2 must be a geometry expression, found Int",
+        ],
     );
     let template = &compiled.templates[0];
     assert_eq!(template.realizations.len(), 1);
@@ -1834,24 +1841,23 @@ fn loft_non_geometry_profiles_uses_fallback() {
     );
 }
 
-/// The geom_ref fallback survives, and the arg-1 LENGTH rejection now FIRES.
+/// The geom_ref fallback survives; arg 0 is rejected by type and the arg-1
+/// LENGTH rejection fires.
 ///
 /// FLIPPED by task 5750 (units-length η), contract C6 of
-/// `docs/prds/v0_6/units-length-gate-completion.md`. This test used to assert
-/// `extrude(42, 10)` produced NO errors at all. That is no longer true and
-/// flipping it IS THE FIX, not a regression to suppress: `10` sits at
-/// `extrude`'s `distance` position, and η's whole point is that a bare
-/// magnitude there is a compile-time Error rather than a silent 10-SI-METRE
-/// extrusion.
+/// `docs/prds/v0_6/units-length-gate-completion.md`: `10` sits at `extrude`'s
+/// `distance` position, and a bare magnitude there is a compile-time Error
+/// rather than a silent 10-SI-METRE extrusion.
 ///
-/// The half this test was ORIGINALLY written for is untouched and still pinned
-/// below. `42` sits at arg 0 — the geometry-handle position, permanently
-/// unchecked (ε=4358's territory) — so the geom_ref closure still falls back
-/// silently to `GeomRef::Step(step_offset)`, and the op is STILL LOWERED
-/// despite the arg-1 diagnostic. That second fact is not incidental:
-/// `check_builtin_arg_types` is anti-cascade, touching only `diagnostics` and
-/// never lowering or result-type inference, and the surviving op-sequence
-/// assertion is what pins it.
+/// FLIPPED again by task #5425 (PRD `docs/prds/v0_6/uniform-member-access.md`
+/// C2): `42` sits at arg 0, the geometry-handle position, which
+/// `geometry_operand` now types — a coded `GeometryOperandNotGeometry` naming
+/// `Int` rather than a silent fallback.
+///
+/// The op-sequence assertion is KEPT: the geom_ref closure still falls back to
+/// `GeomRef::Step(step_offset)`, and the op is STILL LOWERED despite both
+/// diagnostics, because both rejections are anti-cascade — they touch only
+/// `diagnostics`, never lowering or result-type inference.
 #[test]
 fn extrude_non_geometry_target_uses_fallback() {
     let source = r#"structure S {
@@ -1859,26 +1865,25 @@ fn extrude_non_geometry_target_uses_fallback() {
 }"#;
     let compiled = compile_with_diagnostics(source);
     let errors = error_diagnostics(&compiled);
+    assert_eq!(errors.len(), 2, "got: {:?}", errors);
 
-    // Exactly one error, and it is the LENGTH rejection on arg 1 — NOT a
-    // geometry-handle complaint about arg 0.
     assert_eq!(
-        errors.len(),
-        1,
-        "expected exactly the arg-1 LENGTH rejection; arg 0 must still fall \
-         back silently. Got: {:?}",
+        messages_with_code(
+            &errors,
+            reify_core::DiagnosticCode::GeometryOperandNotGeometry
+        ),
+        vec!["extrude() argument 1 must be a geometry expression, found Int"],
+        "arg 0 (the geometry handle) is rejected by type. Got: {:?}",
         errors
     );
+    // The COMPILE-layer code, not the eval layer's DimensionedArgRejected
+    // (PRD decision D2).
     assert_eq!(
-        errors[0].code,
-        Some(reify_core::DiagnosticCode::ArgTypeMismatch),
-        "the rejection must carry the COMPILE-layer code, not the eval layer's \
-         DimensionedArgRejected (PRD decision D2)"
-    );
-    assert_eq!(
-        errors[0].message,
-        "extrude: distance argument expects Length, got Int; \
-         pass a dimensioned length such as `5mm`"
+        messages_with_code(&errors, reify_core::DiagnosticCode::ArgTypeMismatch),
+        vec![
+            "extrude: distance argument expects Length, got Int; \
+             pass a dimensioned length such as `5mm`"
+        ],
     );
 
     // ANTI-CASCADE: the diagnostic did not stop lowering. The realization is

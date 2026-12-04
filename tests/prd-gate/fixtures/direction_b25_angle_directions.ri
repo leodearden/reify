@@ -1,0 +1,10 @@
+// direction-typing §6 B25 (task 9651): `angle` between two let-bound
+// Directions in a geometry-bearing module.
+module direction_b25_angle_directions
+
+structure def B25 {
+    let body = box(10mm, 10mm, 10mm)
+    let a = dir(1, 0, 0)
+    let b = dir(0, 1, 0)
+    let between = angle(a, b)
+}

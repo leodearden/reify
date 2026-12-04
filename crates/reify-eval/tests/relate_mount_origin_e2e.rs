@@ -42,17 +42,16 @@ fn occt_engine() -> reify_eval::Engine {
     let checker = reify_constraints::SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)))
+    reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)))
 }
 
 /// Read the §1 bolt-plate example source (same file as `relate_solve_e2e.rs` uses),
 /// so the two test files exercise identical geometry without source drift.
 fn bolt_plate_source() -> String {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/geometric_relations/bolt_plate.ri"
-    );
-    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read §1 example {path}: {e}"))
+    let path = reify_test_support::examples_corpus::examples_dir()
+        .join("geometric_relations/bolt_plate.ri");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read §1 example {}: {e}", path.display()))
 }
 
 /// An identity seed Frame for the bolt's `at auto` unknown.  Realization is
@@ -180,8 +179,8 @@ fn relate_solve_chain_writes_solved_frame_origin_into_joint() {
     assert_eq!(solution.redundant, 0, "§1 has 0 redundant relations");
 
     // 4. Construct a bare revolute joint (no origin), apply set_mount_origin.
-    // Axis: unit +Z vector (the standard revolute axis in the test fixtures).
-    let axis = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]);
+    // Axis: unit +Z Direction (the standard revolute axis in the test fixtures).
+    let axis = reify_test_support::direction_val(0.0, 0.0, 1.0);
     // Range: [0, π] angle range.
     let range = Value::Range {
         lower: Some(Box::new(Value::angle(0.0))),
@@ -280,7 +279,7 @@ structure Plate {
 }
 
 structure BoltPlateWithJoint {
-    let arm_joint = revolute(vec3(0, 0, 1), 0rad .. 3.14rad)
+    let arm_joint = revolute(dir(0, 0, 1), 0rad .. 3.14rad)
     sub bolt : Bolt at auto
     sub plate : Plate
     relate {
@@ -361,7 +360,7 @@ fn pure_mechanism_module_joint_has_no_origin() {
 
     let source = r#"
 structure PureMechanism {
-    let j = revolute(vec3(0, 0, 1), 0rad .. 3.14rad)
+    let j = revolute(dir(0, 0, 1), 0rad .. 3.14rad)
 }
 "#;
 

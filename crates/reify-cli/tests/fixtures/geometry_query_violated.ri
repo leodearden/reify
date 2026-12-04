@@ -1,5 +1,10 @@
 module geometry_query_violated
 
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+import std.units
+
 // Task 5748 fixture (D1, exit-code leg): a `: Rigid` body whose ONLY explicit
 // constraint reads a geometry-query cell and is FALSE once that cell resolves.
 //
@@ -18,7 +23,7 @@ module geometry_query_violated
 // degraded to INDETERMINATE at exit 0.  MEASURED on this tree with the routing
 // in place: `VIOLATED OverweightBlock#constraint[2]`, exit 1.
 //
-// Pinning test: crates/reify-cli/tests/harness_cli/cli_check.rs::
+// Pinning test: crates/reify-cli/tests/harness_cli_check/cli_check.rs::
 //   check_geometry_module_upgrades_indeterminate_to_violated_and_exits_failure
 structure def OverweightBlock : Rigid {
     param geometry : Solid = box(100mm, 100mm, 100mm)

@@ -1,0 +1,8 @@
+// direction-typing §6 B3 (task 9651): a dimensioned component is
+// DimensionedArgRejected.
+module direction_b03_dimensioned_dir
+
+structure def B03 {
+    let scalar_mm = dir(1mm, 0, 0)
+    let vector_mm = dir(vec3(1mm, 0mm, 0mm))
+}

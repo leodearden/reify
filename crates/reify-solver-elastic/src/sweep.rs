@@ -22,7 +22,8 @@
 //! # Node layout
 //!
 //! Node `(layer ℓ, base i)` lives at global flat index `ℓ * n_base + i`.
-//! Layer ℓ=0 is the "bottom" (origin) plane; layer ℓ=K is the "top" plane.
+//! Layer ℓ=0 is the "bottom" plane (the profile plane, or `start_offset` from
+//! it for [`SweepParams::Extrude`]); layer ℓ=K is the "top" plane.
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -129,19 +130,23 @@ pub fn check_sweep_through_thickness(
 /// Parameters that describe the sweep trajectory.
 ///
 /// All coordinates are in the same profile-local frame as the input [`crate::Mesh2d`].
-/// The 2D mesh's `[x, y]` plane embeds at z=0; sweep directions are relative
-/// to that frame.
+/// The 2D mesh's `[x, y]` plane (the profile plane) embeds at z=0; sweep
+/// directions and offsets are relative to that frame.
 #[derive(Debug, Clone)]
 pub enum SweepParams {
     /// Straight extrusion along a constant axis direction.
     ///
     /// `axis` need not be unit-length — it is normalised internally. `length`
-    /// is the total extrusion distance along `axis`.
+    /// is the total extrusion distance along `axis`, measured from layer 0.
     Extrude {
         /// Direction of extrusion (any non-zero vector).
         axis: [f64; 3],
         /// Total extrusion distance (must be > 0 and finite).
         length: f64,
+        /// Signed distance along the unit-normalised `axis` from the profile
+        /// plane to layer 0: `0.0` for a one-sided extrude, `-length / 2.0`
+        /// for one centred on the profile plane. Must be finite.
+        start_offset: f64,
     },
     /// Rotation of the profile around a line in 3D.
     ///
@@ -158,7 +163,8 @@ pub enum SweepParams {
     /// Single-profile straight-path loft (Phase A semantics = Extrude).
     ///
     /// PRD Phase A restricts `SweepLinear` to `LineSegment`-pathed sweeps,
-    /// which are geometrically identical to [`SweepParams::Extrude`]. The
+    /// which are geometrically identical to [`SweepParams::Extrude`] with
+    /// `start_offset: 0.0`. The
     /// variant is kept distinct to preserve diagnostic-routing contracts
     /// (PRD task #11 emits different fallback messages per variant).
     ///
@@ -248,6 +254,10 @@ pub enum SweepError {
     DegenerateAxis,
     /// The sweep magnitude (length or angle) is zero, negative, or non-finite.
     DegenerateMagnitude,
+    /// [`SweepParams::Extrude`]'s `start_offset` is NaN or infinite. Distinct
+    /// from [`SweepError::DegenerateMagnitude`], which is about the length or
+    /// angle; any finite offset, including zero or negative, is valid.
+    NonFiniteStartOffset,
 }
 
 /// Warning emitted when the swept mesh has fewer than `min_layers` elements
@@ -337,16 +347,18 @@ fn validate_sweep_inputs(
 
     // 3. Axis + magnitude per variant.
     match params {
-        SweepParams::Extrude { axis, length } | SweepParams::SweepLinear { axis, length } => {
-            let norm = norm3(*axis);
-            if norm < DEGENERATE_TOL {
-                return Err(SweepError::DegenerateAxis);
+        SweepParams::Extrude {
+            axis,
+            length,
+            start_offset,
+        } => {
+            let unit_axis = validate_linear_sweep(*axis, *length)?;
+            if !start_offset.is_finite() {
+                return Err(SweepError::NonFiniteStartOffset);
             }
-            if !length.is_finite() || *length <= 0.0 {
-                return Err(SweepError::DegenerateMagnitude);
-            }
-            Ok([axis[0] / norm, axis[1] / norm, axis[2] / norm])
+            Ok(unit_axis)
         }
+        SweepParams::SweepLinear { axis, length } => validate_linear_sweep(*axis, *length),
         SweepParams::Revolve {
             axis_dir, angle, ..
         } => {
@@ -360,6 +372,19 @@ fn validate_sweep_inputs(
             Ok([axis_dir[0] / norm, axis_dir[1] / norm, axis_dir[2] / norm])
         }
     }
+}
+
+/// Axis and length checks shared by [`SweepParams::Extrude`] and
+/// [`SweepParams::SweepLinear`]; returns the unit axis.
+fn validate_linear_sweep(axis: [f64; 3], length: f64) -> Result<[f64; 3], SweepError> {
+    let norm = norm3(axis);
+    if norm < DEGENERATE_TOL {
+        return Err(SweepError::DegenerateAxis);
+    }
+    if !length.is_finite() || length <= 0.0 {
+        return Err(SweepError::DegenerateMagnitude);
+    }
+    Ok([axis[0] / norm, axis[1] / norm, axis[2] / norm])
 }
 
 /// Euclidean norm of a 3-vector.
@@ -386,7 +411,8 @@ fn norm3(v: [f64; 3]) -> f64 {
 /// # Node layout
 ///
 /// Node `(layer ℓ, base i)` → global index `ℓ * n_base + i`.
-/// Layer 0 is at the profile origin; layer K is at the sweep end.
+/// Layer 0 is at the profile plane (offset by `start_offset` along the unit
+/// axis for [`SweepParams::Extrude`]); layer K is at the sweep end.
 pub fn sweep_2d_mesh_to_3d(
     mesh2d: &crate::Mesh2d,
     params: &SweepParams,
@@ -432,20 +458,13 @@ fn build_vertices(
     let mut out = Vec::with_capacity(n_base * (layers + 1) * 3);
 
     match params {
-        SweepParams::Extrude { length, .. } | SweepParams::SweepLinear { length, .. } => {
-            let [ax, ay, az] = *unit_axis;
-            for layer in 0..=layers {
-                // Per-layer translation offset — constant across all base nodes.
-                let d = layer as f64 / layers as f64 * length;
-                let (dx, dy, dz) = (ax * d, ay * d, az * d);
-                for i in 0..n_base {
-                    let x2 = verts2d[i * 2] as f64;
-                    let y2 = verts2d[i * 2 + 1] as f64;
-                    out.push((x2 + dx) as f32);
-                    out.push((y2 + dy) as f32);
-                    out.push(dz as f32);
-                }
-            }
+        SweepParams::Extrude {
+            length,
+            start_offset,
+            ..
+        } => push_translated_layers(&mut out, verts2d, unit_axis, *start_offset, *length, layers),
+        SweepParams::SweepLinear { length, .. } => {
+            push_translated_layers(&mut out, verts2d, unit_axis, 0.0, *length, layers)
         }
         SweepParams::Revolve {
             axis_origin, angle, ..
@@ -486,6 +505,36 @@ fn build_vertices(
         }
     }
     out
+}
+
+/// Append K+1 translated copies of the 2D base layer: layer ℓ sits at
+/// `start + ℓ/K * length` along `unit_axis` from the profile plane.
+///
+/// The one translation loop behind both [`SweepParams::Extrude`] and
+/// [`SweepParams::SweepLinear`], so a `SweepLinear` and an `Extrude` with
+/// `start = 0.0` produce byte-identical vertices by construction.
+fn push_translated_layers(
+    out: &mut Vec<f32>,
+    verts2d: &[f32],
+    unit_axis: &[f64; 3],
+    start: f64,
+    length: f64,
+    layers: usize,
+) {
+    let n_base = verts2d.len() / 2;
+    let [ax, ay, az] = *unit_axis;
+    for layer in 0..=layers {
+        // Per-layer translation offset — constant across all base nodes.
+        let d = start + layer as f64 / layers as f64 * length;
+        let (dx, dy, dz) = (ax * d, ay * d, az * d);
+        for i in 0..n_base {
+            let x2 = verts2d[i * 2] as f64;
+            let y2 = verts2d[i * 2 + 1] as f64;
+            out.push((x2 + dx) as f32);
+            out.push((y2 + dy) as f32);
+            out.push(dz as f32);
+        }
+    }
 }
 
 /// Build element connectivity by sweeping a 2D face list across K layers.
@@ -564,6 +613,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let r = sweep_2d_mesh_to_3d(&empty_verts, &params, 1);
         assert!(matches!(r, Err(SweepError::EmptyMesh2d)), "got: {r:?}");
@@ -579,6 +629,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let r = sweep_2d_mesh_to_3d(&no_faces, &params, 1);
         assert!(matches!(r, Err(SweepError::EmptyMesh2d)), "got: {r:?}");
@@ -590,6 +641,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let r = sweep_2d_mesh_to_3d(&unit_triangle(), &params, 0);
         assert!(
@@ -604,6 +656,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 0.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let r = sweep_2d_mesh_to_3d(&unit_triangle(), &params, 1);
         assert!(matches!(r, Err(SweepError::DegenerateAxis)), "got: {r:?}");
@@ -615,6 +668,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 0.0,
+            start_offset: 0.0,
         };
         let r = sweep_2d_mesh_to_3d(&unit_triangle(), &params, 1);
         assert!(
@@ -629,12 +683,29 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: f64::NAN,
+            start_offset: 0.0,
         };
         let r = sweep_2d_mesh_to_3d(&unit_triangle(), &params, 1);
         assert!(
             matches!(r, Err(SweepError::DegenerateMagnitude)),
             "got: {r:?}"
         );
+    }
+
+    #[test]
+    fn sweep_rejects_non_finite_start_offset() {
+        for start_offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let params = SweepParams::Extrude {
+                axis: [0.0, 0.0, 1.0],
+                length: 1.0,
+                start_offset,
+            };
+            let r = sweep_2d_mesh_to_3d(&unit_triangle(), &params, 1);
+            assert!(
+                matches!(r, Err(SweepError::NonFiniteStartOffset)),
+                "start_offset {start_offset}: got {r:?}"
+            );
+        }
     }
 
     #[test]
@@ -755,7 +826,11 @@ mod tests {
         let axis = [0.0_f64, 0.0, 1.0];
         let length = 3.0_f64;
 
-        let extrude_params = SweepParams::Extrude { axis, length };
+        let extrude_params = SweepParams::Extrude {
+            axis,
+            length,
+            start_offset: 0.0,
+        };
         let linear_params = SweepParams::SweepLinear { axis, length };
 
         let extrude_mesh =
@@ -794,6 +869,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 3.0,
+            start_offset: 0.0,
         };
         let mesh = sweep_2d_mesh_to_3d(&mesh2d, &params, 3).expect("should succeed");
 
@@ -826,6 +902,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn extrude_start_offset_places_first_layer_along_unit_axis() {
+        struct Case {
+            name: &'static str,
+            params: SweepParams,
+            per_layer_shift: [[f32; 3]; 3],
+        }
+        let cases = [
+            Case {
+                name: "non-unit +Z axis",
+                params: SweepParams::Extrude {
+                    axis: [0.0, 0.0, 2.0],
+                    length: 1.0,
+                    start_offset: -0.5,
+                },
+                per_layer_shift: [[0.0, 0.0, -0.5], [0.0, 0.0, 0.0], [0.0, 0.0, 0.5]],
+            },
+            Case {
+                name: "+X axis",
+                params: SweepParams::Extrude {
+                    axis: [1.0, 0.0, 0.0],
+                    length: 2.0,
+                    start_offset: -1.0,
+                },
+                per_layer_shift: [[-1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            },
+        ];
+        let mesh2d = unit_triangle();
+        let Mesh2d::Triangle { vertices: base, .. } = &mesh2d else {
+            unreachable!("unit_triangle is a Triangle mesh");
+        };
+        let n_base = base.len() / 2;
+        let eps = 1e-6_f32;
+        for case in &cases {
+            let mesh = sweep_2d_mesh_to_3d(&mesh2d, &case.params, 2)
+                .unwrap_or_else(|e| panic!("{}: sweep failed: {e:?}", case.name));
+            for (layer, shift) in case.per_layer_shift.iter().enumerate() {
+                for i in 0..n_base {
+                    let expected = [base[i * 2] + shift[0], base[i * 2 + 1] + shift[1], shift[2]];
+                    for (coord, want) in expected.iter().enumerate() {
+                        let got = mesh.vertices[(layer * n_base + i) * 3 + coord];
+                        assert!(
+                            (got - want).abs() < eps,
+                            "{}: layer {layer} node {i} coord {coord}: got {got}, want {want}",
+                            case.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // step-11: Extrude single CCW unit-square quad, K=1
 
     #[test]
@@ -834,6 +962,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 0.5,
+            start_offset: 0.0,
         };
         let mesh = sweep_2d_mesh_to_3d(&mesh2d, &params, 1).expect("should succeed");
 
@@ -866,6 +995,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 0.5,
+            start_offset: 0.0,
         };
         let mesh = sweep_2d_mesh_to_3d(&mesh2d, &params, 1).expect("should succeed");
 
@@ -1026,6 +1156,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let _ = sweep_2d_mesh_to_3d(&mesh, &params, 1);
     }
@@ -1046,6 +1177,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let _ = sweep_2d_mesh_to_3d(&mesh, &params, 1);
     }
@@ -1065,6 +1197,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let _ = sweep_2d_mesh_to_3d(&mesh, &params, 1);
     }
@@ -1084,6 +1217,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 1.0,
+            start_offset: 0.0,
         };
         let _ = sweep_2d_mesh_to_3d(&mesh, &params, 1);
     }
@@ -1101,6 +1235,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 0.5,
+            start_offset: 0.0,
         };
         let swept = sweep_2d_mesh_to_3d(&quad, &params, 1).expect("hex sweep must succeed");
         let expected_indices = match &swept.connectivity {
@@ -1137,6 +1272,7 @@ mod tests {
         let params = SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 0.5,
+            start_offset: 0.0,
         };
         let swept = sweep_2d_mesh_to_3d(&tri, &params, 1).expect("wedge sweep must succeed");
         let expected_indices = match &swept.connectivity {

@@ -67,7 +67,7 @@ fn descendants_pre_order_nesting_with_aux() {
     );
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     // (a) n == Int(3): Arm.motor + Arm.motor.shaft + Arm.motor.bushing
@@ -163,7 +163,7 @@ fn descendants_flattens_collection_sub() {
     );
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     // n == Int(5): motor + motor.shaft + bolts[0] + bolts[1] + bolts[2]
@@ -254,7 +254,7 @@ fn descendants_self_reference_terminates_bounded() {
     );
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     engine.set_max_unfold_depth(5);
     // eval must return without panic; the depth guard terminates the walk.
     let result = engine.eval(&compiled);
@@ -289,10 +289,9 @@ fn descendants_self_reference_terminates_bounded() {
 
 // ─── step-5: example file eval (RED until step-6 creates the file) ───
 
-const EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/structural_query_descendants.ri"
-);
+fn example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("structural_query_descendants.ri")
+}
 
 /// Reads `examples/structural_query_descendants.ri`, parses, compiles, and
 /// evaluates it.  Asserts zero Error diagnostics at both stages and that
@@ -301,7 +300,7 @@ const EXAMPLE_PATH: &str = concat!(
 /// RED until step-6 creates the file (read_to_string fails / file missing).
 #[test]
 fn example_structural_query_descendants_ri_evals_clean() {
-    let source = std::fs::read_to_string(EXAMPLE_PATH)
+    let source = std::fs::read_to_string(example_path())
         .expect("examples/structural_query_descendants.ri should exist (created by step-6)");
 
     let parsed = reify_syntax::parse(&source, ModulePath::single("structural_query_descendants_example"));
@@ -324,7 +323,7 @@ fn example_structural_query_descendants_ri_evals_clean() {
     );
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
 
     let eval_errors: Vec<_> = result

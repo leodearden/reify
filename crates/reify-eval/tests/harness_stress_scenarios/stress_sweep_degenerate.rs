@@ -6,19 +6,17 @@
 //!   - negative_extrude_distance_is_valid: negative distance passes through (reverse direction)
 //!   - negative_revolve_angle_is_valid: negative angle passes through (clockwise rotation)
 //!   - loft_one_profile_rejected: compiler rejects loft with < 2 profiles
+//!   - loft_non_geometry_profiles_are_rejected_by_type: scalar profiles are typed rejections
 //!   - self_intersecting_path_sweep: kernel failure produces diagnostic
 //!   - sweep_degenerate_ri_parses: fixture parses and compiles without errors
 
 use std::f64::consts::PI;
 
 use reify_compiler::{CompiledGeometryOp, GeomRef, PrimitiveKind, SweepKind};
-use reify_core::{ModulePath, Severity, Type};
-use reify_ir::{ExportFormat, GeometryOp, Value};
+use reify_core::{DiagnosticCode, ModulePath, Severity, Type};
+use reify_ir::{CompiledExpr, ExportFormat, GeometryOp};
 use reify_test_support::*;
 
-#[path = "../common/angle_expr.rs"]
-mod angle_expr;
-use angle_expr::angle_literal;
 
 // ---------------------------------------------------------------------------
 // step-13: zero_extrude_distance — failing test
@@ -32,7 +30,6 @@ use angle_expr::angle_literal;
 #[test]
 fn zero_extrude_distance() {
     let e = "TestZeroExtrude";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere (profile provider at Step(0))
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -62,7 +59,7 @@ fn zero_extrude_distance() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -103,15 +100,28 @@ fn zero_extrude_distance() {
 // step-17/18: revolve_720_degrees — edge-case valid operation
 // ---------------------------------------------------------------------------
 
+/// The op args of `revolve(profile, point3(0mm, 0mm, 0mm), dir(0, 0, 1), angle)`
+/// as the compiler lowers it.
+fn revolve_about_z_args(angle_rad: f64) -> Vec<(String, CompiledExpr)> {
+    vec![
+        (
+            "origin".into(),
+            CompiledExpr::literal(point3(0.0, 0.0, 0.0), Type::point3(Type::length())),
+        ),
+        (
+            "direction".into(),
+            CompiledExpr::literal(direction_val(0.0, 0.0, 1.0), Type::direction()),
+        ),
+        ("angle".into(), angle_literal(angle_rad)),
+    ]
+}
+
 /// Build a Revolve op with angle=4π (720° — double full revolution).
 /// This is a valid but edge-case operation (double full revolution).
 /// The evaluator should dispatch it with angle_rad ≈ 4π.
 #[test]
 fn revolve_720_degrees() {
     let e = "TestRevolve720";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal =
-        |v: f64| reify_ir::CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar());
 
     // Op 0: Sphere (profile provider at Step(0))
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -125,16 +135,7 @@ fn revolve_720_degrees() {
     let revolve_op = CompiledGeometryOp::Sweep {
         kind: SweepKind::Revolve,
         profiles: vec![GeomRef::Step(0)],
-        args: vec![
-            ("profile".into(), mm_literal(5.0)),
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)), // z-axis
-            ("angle".into(), angle_literal(angle_720_rad)),
-        ],
+        args: revolve_about_z_args(angle_720_rad),
     };
 
     let template = TopologyTemplateBuilder::new(e)
@@ -149,7 +150,7 @@ fn revolve_720_degrees() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -197,7 +198,6 @@ fn revolve_720_degrees() {
 #[test]
 fn negative_extrude_distance_is_valid() {
     let e = "TestNegExtrude";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere (profile provider at Step(0))
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -227,7 +227,7 @@ fn negative_extrude_distance_is_valid() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -290,9 +290,6 @@ fn negative_extrude_distance_is_valid() {
 #[test]
 fn negative_revolve_angle_is_valid() {
     let e = "TestNegRevolve";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
-    let real_literal =
-        |v: f64| reify_ir::CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar());
 
     // Op 0: Sphere (profile provider at Step(0))
     let sphere_op = CompiledGeometryOp::Primitive {
@@ -306,16 +303,7 @@ fn negative_revolve_angle_is_valid() {
     let revolve_op = CompiledGeometryOp::Sweep {
         kind: SweepKind::Revolve,
         profiles: vec![GeomRef::Step(0)],
-        args: vec![
-            ("profile".into(), mm_literal(5.0)),
-            ("ox".into(), mm_literal(0.0)),
-            ("oy".into(), mm_literal(0.0)),
-            ("oz".into(), mm_literal(0.0)),
-            ("ax".into(), real_literal(0.0)),
-            ("ay".into(), real_literal(0.0)),
-            ("az".into(), real_literal(1.0)), // z-axis
-            ("angle".into(), angle_literal(angle_neg_180_rad)), // NEGATIVE angle — clockwise
-        ],
+        args: revolve_about_z_args(angle_neg_180_rad),
     };
 
     let template = TopologyTemplateBuilder::new(e)
@@ -330,7 +318,7 @@ fn negative_revolve_angle_is_valid() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();
@@ -405,18 +393,16 @@ fn loft_one_profile_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// task-1752: loft_non_geometry_profiles_silent_fallback
+// task-1752 / task #5425: loft_non_geometry_profiles_are_rejected_by_type
 // ---------------------------------------------------------------------------
 
 #[test]
-fn loft_non_geometry_profiles_silent_fallback() {
+fn loft_non_geometry_profiles_are_rejected_by_type() {
     // Compiling loft(x, y) where x and y are scalar params (not geometry)
-    // should silently fall back per profile (no diagnostic emitted), matching
-    // the geom_ref convention used by extrude/revolve/translate/etc.
-    // The op is still produced (with distinct GeomRef::Step indices per
-    // profile, so loft's "distinct cross-sections" semantics are preserved
-    // for downstream analysis), and no per-argument geometry-expression
-    // error is added.
+    // reports each profile as a coded GeometryOperandNotGeometry (task #5425,
+    // PRD docs/prds/v0_6/uniform-member-access.md C2) instead of the silent
+    // per-profile fallback task-1752 pinned. Filtered by code so the assertion
+    // is robust to unrelated diagnostics elsewhere in the pipeline.
     let source = r#"structure S {
     param x: Length = 5
     param y: Length = 10
@@ -425,27 +411,27 @@ fn loft_non_geometry_profiles_silent_fallback() {
     let parsed = reify_syntax::parse(source, ModulePath::single("test_loft_diag"));
     let compiled = reify_compiler::compile(&parsed);
 
-    // No per-argument geometry-expression diagnostics should be emitted by
-    // the loft fallback path. Filter by message content so the assertion is
-    // robust to unrelated diagnostics elsewhere in the pipeline.
-    let geom_expr_diags: Vec<_> = compiled
+    let typed: Vec<&str> = compiled
         .diagnostics
         .iter()
         .filter(|d| {
             d.severity == Severity::Error
-                && d.message.contains("must be a geometry expression")
-                && d.message.contains("loft()")
+                && d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
         })
+        .map(|d| d.message.as_str())
         .collect();
-    assert!(
-        geom_expr_diags.is_empty(),
-        "expected loft() to silently fall back for non-geometry args (no per-arg \
-         diagnostics), got: {:?}",
-        geom_expr_diags
+    assert_eq!(
+        typed.len(),
+        2,
+        "one typed rejection per profile, got: {:?}",
+        compiled
+            .diagnostics
             .iter()
             .map(|d| &d.message)
             .collect::<Vec<_>>()
     );
+    assert!(typed[0].starts_with("loft() argument 1 must be a geometry expression"));
+    assert!(typed[1].starts_with("loft() argument 2 must be a geometry expression"));
 }
 
 // ---------------------------------------------------------------------------
@@ -458,7 +444,6 @@ fn loft_non_geometry_profiles_silent_fallback() {
 #[test]
 fn self_intersecting_path_sweep() {
     let e = "TestSelfIntersect";
-    let mm_literal = |v: f64| reify_ir::CompiledExpr::literal(mm(v), Type::length());
 
     // Op 0: Sphere (stand-in profile)
     let sphere_op_0 = CompiledGeometryOp::Primitive {
@@ -493,7 +478,7 @@ fn self_intersecting_path_sweep() {
     let checker = MockConstraintChecker::new();
     let kernel = FailingMockGeometryKernel;
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let result = engine.build(&module, ExportFormat::Step);
 
     // Kernel failure → no geometry output

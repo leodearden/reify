@@ -88,7 +88,7 @@ fn findings_from_stderr(stderr: &str) -> Vec<serde_json::Value> {
 fn pdcheck_command(repo: &Path, aux: &Path) -> Command {
     let tasks_file = write_empty_tasks_json(aux);
     let runs_db = write_empty_runs_db(aux);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_reify-audit"));
+    let mut cmd = Command::new(reify_test_support::test_package::bin_exe("reify-audit"));
     cmd.args([
         "--pattern",
         "PDCHECK",
@@ -154,7 +154,7 @@ fn pattern_pdcheck_reports_a_seeded_unsatisfiable_row_and_exits_one() {
         "the dispatch arm must route to the PDCHECK lane, not another detector: {finding:#}"
     );
     assert_eq!(finding["severity"].as_str(), Some("High"));
-    assert_eq!(finding["task_id"].as_str(), Some("5778"));
+    assert_eq!(finding["subject_key"].as_str(), Some("5778"));
     assert!(
         finding["summary"]
             .as_str()

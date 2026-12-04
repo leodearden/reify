@@ -7,9 +7,11 @@ description = "Mesh morphing classifier and engine for Reify"
 build = "build.rs"
 
 [features]
-# Compiles in the crate's `#[cfg(any(test, feature = "testing"))]` test-isolation
-# hooks — the process-global counter resets and the shared
-# `diagnostics::TEST_LOCK` — for consumers' `[dev-dependencies]`.
+# Compiles `diagnostics::reset_for_test`, `diagnostics::seed_for_test` and the
+# shared `diagnostics::TEST_LOCK` into the artifact (not just the same-crate
+# `#[cfg(test)]` context), so cross-crate tests can serialize on, reset and seed
+# the process-global diagnostic counters. Activate from a consumer's
+# `[dev-dependencies]`.
 testing = []
 
 [build-dependencies]
@@ -18,6 +20,7 @@ testing = []
 reify-build-utils.workspace = true
 
 [dependencies]
+workspace-feature-union.workspace = true
 reify-core.workspace = true
 reify-ir.workspace = true
 reify-eval.workspace = true

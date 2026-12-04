@@ -49,8 +49,9 @@
 # So: ANY non-zero exit from this script is the escalation trigger.  Every check
 # below is deliberately fatal — this script must fail loudly rather than deploy
 # half-way or deploy the wrong thing.  It is also idempotent: a second run over
-# an already-deployed system re-installs the binary, finds the systemd line
-# already pointing at the wrapper, and skips the edit.
+# an already-deployed system finds the binary current (the installer is a
+# no-op), finds the systemd line already pointing at the wrapper, and skips the
+# edit.
 #
 # THE DISRUPTIVE STEP
 # -------------------
@@ -68,9 +69,11 @@
 #      crates/reify-audit/src/p5_phantom_done.rs).  Deploying before that lands
 #      would refresh the binary to still-vacuous P5 logic and burn the action.
 #      The dependency gate is not trusted — it is verified.
-#   2. Rebuild:  cargo install --path crates/reify-audit --root ~/.cargo --force
-#   3. Verify the rebuild took: the installed binary's mtime must now satisfy
-#      the same freshness predicate reify_audit_guard uses.
+#   2. Install: scripts/reify-audit-reinstall.sh --no-escalate (the installer
+#      hooks/reference-transaction also launches on every main landing; this
+#      attended run reports its own failure, so it files no escalation).
+#   3. Verify the install took: reify_audit_is_stale, the predicate the
+#      wrapper's guard applies (the build record the installer writes).
 #   4. Repoint the systemd Environment line, idempotently, after backing the
 #      unit file up to a timestamped copy.
 #   5. daemon-reload + restart, then wait for `is-active` and confirm the unit's
@@ -93,7 +96,7 @@
 #               When omitted, step 6 is SKIPPED gracefully (never invented).
 #   --dry-run   Run every non-mutating check, print the exact commands and the
 #               exact replacement unit line that a real run would apply, and
-#               mutate nothing: no cargo install, no unit-file edit, no
+#               mutate nothing: no install, no unit-file edit, no
 #               daemon-reload, no restart.  Steps whose meaning depends on a
 #               mutation having happened (3, and 5's freshness verify) degrade
 #               to informational.  Step 1 and the step-4 unit-file validation
@@ -111,8 +114,8 @@
 #                                   (default $HOME/.config/systemd/user/fused-memory.service)
 #   REIFY_PREDONE_SERVICE           unit name (default fused-memory.service)
 #   REIFY_AUDIT_BIN                 installed binary (default $HOME/.cargo/bin/reify-audit)
-#   REIFY_AUDIT_INSTALL_TARGET_DIR  cargo --target-dir for the install
-#                                   (default $REPO_ROOT/target — see step 2)
+#   REIFY_AUDIT_REINSTALL_HOME,     passed through to scripts/reify-audit-reinstall.sh
+#   REIFY_MAIN_CHECKOUT             (see its header)
 #   REIFY_DEPLOY_ACTIVE_WAIT_SECS   seconds to wait for is-active (default 90)
 #   REIFY_DEPLOY_PROBE_RETRIES      step-6 retries while the MCP is still
 #                                   coming back up (default 12, 5s apart)
@@ -121,6 +124,8 @@
 # -------
 #   scripts/reify-audit-predone-wrapper.sh   the wrapper being wired in
 #   scripts/reify-audit-freshness.sh         the WARN-OPEN guard it sources
+#   scripts/reify-audit-reinstall.sh         the installer step 2 delegates to
+#   docs/architecture-audit/f-infra-design.md §11.1.6   install design
 #   task #6939 (this deploy), #6345 (the P5 vacuity fix it waits for)
 #   provenance: reify esc-6345-6, ruled by Leo 2026-08-28
 
@@ -128,8 +133,8 @@ set -euo pipefail
 
 # ── PATH / session hardening ─────────────────────────────────────────────────
 # The orchestrator spawns this as a plain subprocess and its environment is not
-# guaranteed to carry ~/.cargo/bin or a user-bus address.  Both are required:
-# cargo for step 2, XDG_RUNTIME_DIR for every `systemctl --user` call.
+# guaranteed to carry ~/.cargo/bin or a user-bus address.  XDG_RUNTIME_DIR is
+# required for every `systemctl --user` call.
 export PATH="$HOME/.cargo/bin:$PATH"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
@@ -139,6 +144,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # portable_mtime() — the house helper; see scripts/lib_portable.sh.
 # shellcheck source=scripts/lib_portable.sh
 source "$REPO_ROOT/scripts/lib_portable.sh"
+# reify_audit_is_stale() — the wrapper guard's own predicate (step 3) — and the
+# guard's REIFY_AUDIT_E_* token variables (step 6).
+# shellcheck source=scripts/reify-audit-freshness.sh
+source "$REPO_ROOT/scripts/reify-audit-freshness.sh"
 
 MAIN_CHECKOUT="${REIFY_DEPLOY_MAIN_CHECKOUT:-/home/leo/src/reify}"
 UNIT_FILE="${REIFY_PREDONE_UNIT_FILE:-$HOME/.config/systemd/user/fused-memory.service}"
@@ -162,7 +171,7 @@ usage() {
     cat <<EOF
 Usage: deploy-reify-audit-predone-hook.sh [<task-id>] [--dry-run] [--help]
 
-Rebuilds reify-audit and repoints $SERVICE's $ENV_VAR
+Installs reify-audit and repoints $SERVICE's $ENV_VAR
 Environment line at scripts/reify-audit-predone-wrapper.sh, then restarts the
 service.  Invoked as reify task #6939's before_done action; any non-zero exit
 becomes an infra_issue escalation.
@@ -222,29 +231,24 @@ note "wrapper:   $WRAPPER"
 # The vacuous early bail this greps for is what made P5 phantom-done detection a
 # no-op: `let prov = meta.done_provenance.as_ref()?;` returns None (= "no
 # finding") for exactly the tasks that lack provenance, i.e. the ones the
-# detector exists to catch.
+# detector exists to catch.  The whole statement is matched: a bare
+# `done_provenance.as_ref()?` also matches later, legitimate Option chains
+# (h2_range's), which made this step refuse every tree.
 step "Step 1: precondition — #6345's P5 vacuity fix is present"
 P5_SRC="$REPO_ROOT/crates/reify-audit/src/p5_phantom_done.rs"
+P5_VACUOUS_BAIL='let prov = meta.done_provenance.as_ref()?;'
 [ -f "$P5_SRC" ] || die "expected source file missing: $P5_SRC
      Either the crate was restructured or this is not a reify checkout.
      Refusing to deploy against an unrecognised tree."
 
-if grep -qF 'done_provenance.as_ref()?' "$P5_SRC"; then
+if grep -qF "$P5_VACUOUS_BAIL" "$P5_SRC"; then
     die "the vacuous P5 bail is STILL PRESENT in $P5_SRC:
-$(grep -nF 'done_provenance.as_ref()?' "$P5_SRC" | sed 's/^/       /')
+$(grep -nF "$P5_VACUOUS_BAIL" "$P5_SRC" | sed 's/^/       /')
      The dependency gate opened but #6345's fix did NOT land on main.
      Deploying now would refresh the binary to still-vacuous P5 logic and burn
      the action. Aborting — re-run this deploy once #6345 is genuinely on main."
 fi
 note "vacuous bail absent — #6345's fix is in the tree"
-
-CRATE_EPOCH="$(git -C "$REPO_ROOT" log -1 --format=%ct -- crates/reify-audit/ 2>/dev/null || true)"
-case "$CRATE_EPOCH" in
-    ''|*[!0-9]*) die "could not resolve the crates/reify-audit tip commit epoch
-     (git -C $REPO_ROOT log -1 --format=%ct -- crates/reify-audit/ returned '$CRATE_EPOCH').
-     Without it the post-install freshness assertion in step 3 cannot be made." ;;
-esac
-note "crates/reify-audit tip epoch: $CRATE_EPOCH ($(date -d "@$CRATE_EPOCH" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '?'))"
 
 if [ -e "$AUDIT_BIN" ]; then
     _before_mtime="$(portable_mtime "$AUDIT_BIN" 2>/dev/null || echo '?')"
@@ -253,63 +257,43 @@ else
     note "installed binary absent (before): $AUDIT_BIN"
 fi
 
-# ── Step 2: rebuild ──────────────────────────────────────────────────────────
-# --target-dir defaults to the repo's own target/ rather than cargo install's
-# private temp dir. reify-audit depends on reify-test-support, which pulls the
-# whole reify compiler stack; a private temp dir means a full COLD release build
-# every time. The repo target/ already carries release artifacts for this exact
-# graph (scripts/reify-audit-freshness.sh's rebuild mode builds there), so the
-# install is normally near-incremental. Cargo's own lock serialises against any
-# concurrent build in that directory.
-step "Step 2: rebuild and install reify-audit"
-INSTALL_TARGET_DIR="${REIFY_AUDIT_INSTALL_TARGET_DIR:-$REPO_ROOT/target}"
-CARGO_BIN="$(command -v cargo || true)"
-[ -n "$CARGO_BIN" ] || die "cargo not found on PATH ($PATH) — cannot rebuild reify-audit."
-note "cargo: $CARGO_BIN"
-note "target-dir: $INSTALL_TARGET_DIR"
-
-install_cmd=(
-    "$CARGO_BIN" install
-    --path "$REPO_ROOT/crates/reify-audit"
-    --root "$HOME/.cargo"
-    --target-dir "$INSTALL_TARGET_DIR"
-    --force
-)
+# ── Step 2: install ──────────────────────────────────────────────────────────
+# The installer builds committed main in its own shared clone and writes the
+# binary's build record; it resolves the main checkout itself (step 0 has
+# already asserted REPO_ROOT is it). --no-escalate: this attended deploy reports
+# its own failure, and the runner escalates a non-zero exit.
+step "Step 2: install reify-audit"
+REINSTALL="$REPO_ROOT/scripts/reify-audit-reinstall.sh"
+[ -x "$REINSTALL" ] || die "installer not found or not executable: $REINSTALL"
 
 if [ "$DRY_RUN" = "1" ]; then
-    plan "(cd $REPO_ROOT && ${install_cmd[*]})"
+    plan "$REINSTALL --no-escalate"
 else
-    if ! (cd "$REPO_ROOT" && "${install_cmd[@]}"); then
-        die "cargo install failed — reify-audit was NOT rebuilt. Nothing has been
-     changed: the systemd unit is untouched and the service was not restarted."
+    if ! "$REINSTALL" --no-escalate; then
+        die "scripts/reify-audit-reinstall.sh failed — reify-audit was NOT installed. Nothing has been
+     changed: the systemd unit is untouched and the service was not restarted.
+     The failed stage and its build log are named in the installer's output above."
     fi
     note "install completed"
 fi
 
-# ── Step 3: verify the rebuild actually took ─────────────────────────────────
-# The predicate is deliberately the SAME one reify_audit_guard uses for
-# "fresh" (binary mtime >= crate tip epoch), so a pass here is exactly the
-# condition step 6's wrapper probe will re-evaluate.
+# ── Step 3: verify the install actually took ─────────────────────────────────
+# The predicate is deliberately the SAME one the wrapper's guard applies, so a
+# pass here is exactly the condition step 6's wrapper probe will re-evaluate.
 step "Step 3: verify the installed binary is now fresh"
 if [ "$DRY_RUN" = "1" ]; then
     note "[dry-run] skipped — nothing was installed, so this assertion is vacuous here."
 else
-    [ -f "$AUDIT_BIN" ] || die "cargo install reported success but '$AUDIT_BIN' does not exist.
-     Check --root/\$HOME resolution: HOME=$HOME"
+    [ -f "$AUDIT_BIN" ] || die "the installer reported success but '$AUDIT_BIN' does not exist.
+     Check REIFY_AUDIT_BIN/\$HOME resolution: HOME=$HOME"
     [ -x "$AUDIT_BIN" ] || die "'$AUDIT_BIN' exists but is not executable."
-    BIN_MTIME="$(portable_mtime "$AUDIT_BIN" 2>/dev/null || true)"
-    case "$BIN_MTIME" in
-        ''|*[!0-9]*) die "could not read the mtime of '$AUDIT_BIN'." ;;
-    esac
-    if [ "$BIN_MTIME" -lt "$CRATE_EPOCH" ]; then
-        die "the rebuild did NOT take: '$AUDIT_BIN' mtime $BIN_MTIME still predates the
-     crates/reify-audit tip commit epoch $CRATE_EPOCH. cargo install exited 0 but
-     the binary on disk is unchanged (wrong --root? a shadowing binary earlier on
-     PATH? an install into a different HOME?).
+    if reify_audit_is_stale "$AUDIT_BIN" "$REPO_ROOT"; then
+        die "the install did NOT take: '$AUDIT_BIN' is still stale at $REPO_ROOT HEAD:
+       $(reify_audit_stale_evidence "$AUDIT_BIN" "$REPO_ROOT")
      Refusing to repoint systemd at a wrapper whose guard would immediately
      report the binary as stale."
     fi
-    note "binary mtime $BIN_MTIME >= crate epoch $CRATE_EPOCH — fresh"
+    note "'$AUDIT_BIN' is fresh at $REPO_ROOT HEAD"
 fi
 
 # ── Step 4: repoint the systemd Environment line, idempotently ───────────────
@@ -422,13 +406,11 @@ else
         probe_rc=0
         "$WRAPPER" --task "$PROBE_TASK_ID" --pre-done >/dev/null 2>"$probe_err" || probe_rc=$?
 
-        # Task #7139: the wrapper now FAILS OPEN on a stale-but-runnable binary
-        # (rc 0 + an E_AUDIT_BIN_STALE advisory on stderr), so an rc-only test
-        # would fall through to the success branch below and report a green
-        # deploy over a stale fleet.  Check the token regardless of rc, and
-        # branch on the TOKEN rather than message prose (the convention in
-        # crates/reify-audit/src/jcodemunch_index.rs:522).
-        if grep -qF 'E_AUDIT_BIN_STALE' "$probe_err"; then
+        # The wrapper FAILS OPEN on a stale-but-runnable binary (task #7139: rc 0
+        # plus a stale advisory), so the stale token is checked regardless of rc.
+        # The probe branches on the guard's token variables, never on message
+        # prose: see the token block in scripts/reify-audit-freshness.sh.
+        if grep -qF "$REIFY_AUDIT_E_BIN_STALE" "$probe_err"; then
             msg="$(head -8 "$probe_err")"
             rm -f "$probe_err"
             die "the wrapper judges '$AUDIT_BIN' STALE after the deploy (exit $probe_rc):
@@ -439,13 +421,12 @@ else
      not blocked, but every one of them is now running a stale detector."
         fi
 
-        if [ "$probe_rc" = "125" ] && grep -q 'reinstall with: cargo install' "$probe_err"; then
+        if [ "$probe_rc" = "125" ] && grep -qF "$REIFY_AUDIT_E_BIN_MISSING" "$probe_err"; then
             msg="$(head -5 "$probe_err")"
             rm -f "$probe_err"
-            die "the wrapper still REFUSES as stale after the deploy (exit 125):
+            die "the wrapper finds no runnable reify-audit at '$AUDIT_BIN' after the deploy (exit 125):
        $msg
-     The freshness guard is wired in but judges '$AUDIT_BIN' stale — the deploy
-     did not achieve its purpose."
+     Step 3 saw it installed; something removed or replaced it since."
         fi
 
         if [ "$probe_rc" = "125" ]; then
@@ -468,7 +449,7 @@ else
     done
     [ "$probe_ok" = "1" ] || die "the wrapper never got past exit 125 in $PROBE_RETRIES attempts.
      The pre-done hook is wired in but is failing for an infrastructure reason
-     (fused-memory MCP unreachable? jq/curl missing?). Every done-flip on reify
+     (fused-memory MCP unreachable?). Every done-flip on reify
      will now be blocked until this is fixed — this needs a human now.
      Reproduce: $WRAPPER --task $PROBE_TASK_ID --pre-done"
 fi
@@ -476,5 +457,5 @@ fi
 if [ "$DRY_RUN" = "1" ]; then
     step "DRY RUN complete — validated, nothing changed."
 else
-    step "Deploy complete: reify-audit rebuilt, $SERVICE now routes $ENV_VAR through the staleness guard."
+    step "Deploy complete: reify-audit installed, $SERVICE now routes $ENV_VAR through the staleness guard."
 fi

@@ -9,7 +9,7 @@
 //! evaluation through dimensioned defaults all work as expected.
 //!
 //! All tests use the production-path `load_stdlib_module()` helper that
-//! exercises the same embedded + sequential-prelude compilation path as
+//! exercises the same embedded + strict (declared-imports) compilation path as
 //! production (not a standalone `.ri` file re-read). This mirrors the pattern
 //! in `materials_thermal_tests.rs` and `materials_electrical_tests.rs`.
 
@@ -58,7 +58,8 @@ fn param_cells(template: &TopologyTemplate) -> Vec<&ValueCellDecl> {
 
 /// Return the `std/materials/fea` CompiledModule from the production stdlib
 /// loader. Exercises the exact same code path as production: embedded source,
-/// sequential compilation with growing prelude, OnceLock caching.
+/// each stdlib module compiled against its declared imports (strict build),
+/// OnceLock caching.
 ///
 /// Panics if the module is not found — which is the expected failure mode
 /// until step-2 lands the .ri file and loader registration.
@@ -950,10 +951,10 @@ fn prd_gate_damped_material_fixtures_compile_clean() {
     // re-derives the coupled set, so this spelling is what makes the two
     // fixtures visible to the drift guard at all.
     for rel in [
-        "../../tests/prd-gate/fixtures/damped_material_mixin_conformance.ri",
-        "../../tests/prd-gate/fixtures/damped_material_preset_conformance.ri",
+        "tests/prd-gate/fixtures/damped_material_mixin_conformance.ri",
+        "tests/prd-gate/fixtures/damped_material_preset_conformance.ri",
     ] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let path = reify_test_support::workspace_root::workspace_root().join(rel);
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read fixture {}: {}", path.display(), e));
 
@@ -1014,17 +1015,18 @@ structure ProbeTransitiveConformance {
     let a = solve_elastic_static(
         ABS_Plastic(),
         1000mm, 100mm, 100mm,
-        [PointLoad(point: "tip", force: 1000.0)],
-        [FixedSupport(target: "root")],
+        [PointLoad(point: vertex(body, "tip"), force: 1000.0N)],
+        [FixedSupport(target: face(body, "root"))],
         ElasticOptions()
     )
     let b = solve_buckling(
         Steel_AISI_1045(),
         1000mm, 100mm, 100mm,
-        [PointLoad(point: "tip", force: 1000.0)],
-        [FixedSupport(target: "root")],
+        [PointLoad(point: vertex(body, "tip"), force: 1000.0N)],
+        [FixedSupport(target: face(body, "root"))],
         BucklingOptions()
     )
+    let body = box(1000mm, 100mm, 100mm)
 }
 "#;
     let compiled = compile_source_with_stdlib(satisfies_source);

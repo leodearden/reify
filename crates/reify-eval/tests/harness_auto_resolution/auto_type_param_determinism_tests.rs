@@ -48,10 +48,9 @@ use reify_test_support::{
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 /// Absolute path to the bearing_auto_seal.ri fixture.
-const EXAMPLE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/bearing_auto_seal.ri"
-);
+fn example_path() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("bearing_auto_seal.ri")
+}
 
 /// Conservative absolute floor, chosen below current corpus size to leave
 /// headroom for ordinary SKIP_SET churn without flaking this guard. If the
@@ -129,7 +128,7 @@ const SKIP_SET: &[(&str, SkipKind, &str)] = &[
          — it is a perf-only skip (SkipKind::PerfBudget) and is deliberately \
          NOT mirrored into examples_smoke.rs::SKIP_SET (which is \
          reserved for files that do not yet compile). Compile-correctness stays \
-         covered by examples_smoke.rs::all_examples_parse_and_compile_with_stdlib \
+         covered by examples_smoke.rs::all_examples_parse_and_compile_strict \
          and crates/reify-compiler/tests/tots_optimal_ptp_example_tests.rs.",
     ),
     (
@@ -144,7 +143,7 @@ const SKIP_SET: &[(&str, SkipKind, &str)] = &[
          — it is a perf-only skip and is deliberately NOT mirrored into \
          examples_smoke.rs::SKIP_SET (which is reserved for files that do not yet \
          compile). Compile-correctness stays covered by \
-         examples_smoke.rs::all_examples_parse_and_compile_with_stdlib, \
+         examples_smoke.rs::all_examples_parse_and_compile_strict, \
          crates/reify-compiler/tests/printer_print_envelope_example_tests.rs, \
          and crates/reify-eval/tests/printer_print_envelope_e2e.rs.",
     ),
@@ -188,12 +187,12 @@ const SKIP_SET: &[(&str, SkipKind, &str)] = &[
         SkipKind::CompileError,
         "Multi-file cfg-gated entry: `param p : Platform` in type position resolves only \
          through the #cfg(target)-gated import (platform_linux or platform_wasm), using the \
-         reify check cfg DAG (compile_entry_with_stdlib_cfg_checked). The single-file \
+         reify check cfg DAG (program::compile_program_with_parsed_entry). The single-file \
          check_source_with_stdlib path cannot follow gated imports, so `Platform` is an \
          unresolved-type Error — check_source_with_stdlib panics on compile errors. \
          The two-way symmetric behaviour (both --cfg target=linux and --cfg target=wasm \
          exit 0, each resolving the platform-correct Platform variant) is exercised \
-         end-to-end by crates/reify-cli/tests/harness_cli/cli_check_cfg_example.rs. \
+         end-to-end by crates/reify-cli/tests/harness_cli_check/cli_check_cfg_example.rs. \
          The siblings (platform_linux.ri, platform_wasm.ri) compile clean single-file \
          and are intentionally NOT skipped. \
          Mirrored from examples_smoke.rs::SKIP_SET (task 3995 ε).",
@@ -234,7 +233,7 @@ const SKIP_SET: &[(&str, SkipKind, &str)] = &[
 fn source() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
     S.get_or_init(|| {
-        std::fs::read_to_string(EXAMPLE_PATH).expect("examples/bearing_auto_seal.ri should exist")
+        std::fs::read_to_string(example_path()).expect("examples/bearing_auto_seal.ri should exist")
     })
     .as_str()
 }
@@ -713,7 +712,7 @@ fn per_file_gate_violation_contract() {
 /// compile" by `errors_only` rather than aborting the whole test.
 ///
 /// Every offending entry is accumulated and reported in a single panic,
-/// mirroring `examples_smoke.rs::all_examples_parse_and_compile_with_stdlib`'s
+/// mirroring `examples_smoke.rs::all_examples_parse_and_compile_strict`'s
 /// report-everything style, so one run surfaces every stale entry rather
 /// than stopping at the first.
 ///

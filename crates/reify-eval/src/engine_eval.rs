@@ -6,11 +6,9 @@ use std::panic;
 use std::sync::Arc;
 use std::time::Instant;
 
-use reify_compiler::{
-    CompiledModule, TopologyTemplate, ValueCellDecl, ValueCellKind, find_template,
-};
+use reify_compiler::{CompiledModule, TopologyTemplate, ValueCellDecl, ValueCellKind};
 use reify_core::{
-    ConstraintNodeId, ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, DimensionVector,
+    ConstraintNodeId, ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel,
     FIELD_ENTITY_PREFIX, SnapshotId, SourceSpan, ValueCellId, VersionId,
 };
 use reify_ir::sampled::{LinspaceError, linspace_inclusive};
@@ -24,57 +22,25 @@ use reify_ir::{
 
 use crate::cache::{CachedResult, EvalOutcome, NodeId};
 use crate::cell_commit::{
-    CacheLeg, CommitLegs, DeterminacyRule, TraceSource, commit_cell_result, commit_cell_result_at,
+    CacheLeg, CommitLegs, DeterminacyRule, commit_cell_result, commit_cell_result_at,
 };
 use crate::cell_eval_ctx::cell_eval_ctx;
+use crate::def_env::DefEnv;
 use crate::demand::DemandRegistry;
 use crate::deps::{DependencyTrace, ReverseDependencyIndex, extract_dependency_trace, take_trace};
 use crate::dirty::topological_sort;
 use crate::engine_admin::{ParamOverrideRejection, validate_param_override};
 use crate::engine_helpers::collect_member_list;
-use crate::journal::{EvalEvent, EventKind, EventPayload};
+use crate::geometry_ops::symbolic_cell_mint::{
+    RealizationSource, SymbolicMintOutcome, SymbolicMintScope, mint_symbolic_if_undef,
+};
+use crate::journal::{EvalEvent, EventKind, EventPayload, TraceSource};
 use crate::snapshot::Snapshot;
 use crate::unfold::{elaborate_child_instance, unfold_recursive_sub};
 use crate::{
     CacheStats, CachedEvalResult, Engine, EvalResult, EvaluationState, GuardLookup,
     OptimizedComputeDispatcher, build_meta_map, eval_ctx_with_meta, guard_state_fingerprint,
-    merge_functions,
 };
-
-/// Resolve a sub-component's `structure_name` against the user module's
-/// templates first (module definitions shadow the prelude), then fall back to
-/// the engine's compiled stdlib prelude modules.
-///
-/// Stdlib occurrence templates (e.g. `STLOutput`, `stdlib/io.ri`) live in
-/// `Engine::prelude` and are deliberately NOT merged into
-/// `CompiledModule::templates`, so a module-only lookup reports them as
-/// unknown structures and `sub o = STLOutput(...)` never elaborates
-/// (io-export δ / esc-4287-15). Used by BOTH resolver sites — the elaborating
-/// sub-component loop in `eval()` and the validation-only mirror in
-/// `eval_cached()` — which must agree on which names are unknown, or cached
-/// re-evals emit false "unknown structure" errors.
-///
-/// `pub(crate)` so the io-export δ occurrence-driven export driver
-/// ([`Engine::build_outputs`], `engine_build.rs`) resolves each `sub`'s
-/// occurrence template through the SAME module-first/prelude-fallback rule the
-/// evaluator uses — stdlib `Output` occurrence templates (`STLOutput` et al.)
-/// live in the prelude, not `CompiledModule::templates`.
-/// This is a thin `&CompiledModule` adapter over
-/// [`crate::unfold::find_template_in_scope`], which is the single source of
-/// truth for the module-first/prelude-fallback rule. `unfold.rs` cannot call
-/// this overload — its recursion carries `&[TopologyTemplate]`, not the owning
-/// `CompiledModule` — so the rule lives there and this delegates. Keep it that
-/// way: the two sites diverging is exactly the defect esc-5360-9 reported (the
-/// instance-scope nesting recursion resolved module-only, so a prelude-typed
-/// nested sub was silently skipped AND then falsely reported "not found in this
-/// module").
-pub(crate) fn find_template_with_prelude<'a>(
-    module: &'a CompiledModule,
-    prelude: &'a [CompiledModule],
-    name: &str,
-) -> Option<&'a TopologyTemplate> {
-    crate::unfold::find_template_in_scope(&module.templates, prelude, name)
-}
 
 /// Sentinel substring included in every panic raised by
 /// [`assert_value_cell_types_representable`].  Used by the unit test
@@ -339,10 +305,11 @@ pub(crate) fn build_compute_value_inputs(
 /// (e.g. `as_printed_material(body, ..)`) sees the symbolic handle at its
 /// FIRST dispatch, and `build_compute_realization_inputs` (which matches
 /// `Value::GeometryHandle{..}` regardless of `kernel_handle`) records a
-/// NON-EMPTY `realization_inputs` from a placeholder with no real content —
-/// which then defeats `Engine::redispatch_geometry_consuming_compute_nodes`'s
-/// (task #4726) candidate gate (`realization_inputs.is_empty()`), permanently
-/// stranding the node's degraded (`lambda=Undef`) first-dispatch result.
+/// NON-EMPTY `realization_inputs` from a placeholder with no real content: a
+/// dependency edge and a cache-key term for a realization that has delivered
+/// nothing. That record is not the redispatch gate (see
+/// `RedispatchPassState::redispatched` in `engine_build.rs`), so it does not
+/// strand the node, but it is still a record of something the node never read.
 ///
 /// Call site 3 is pinned by
 /// `a_symbolic_sibling_arg_is_kept_out_of_realization_inputs` in
@@ -352,16 +319,16 @@ pub(crate) fn build_compute_value_inputs(
 /// `realization_ref` out of `realization_inputs`. Reverting this downgrade at
 /// that call site reddens exactly that test.
 ///
-/// Task #5951 measured exactly that stranding through call site 3. The
-/// redispatch runs once per template (`engine_build.rs`, inside `build()`'s
-/// `for (t_idx, template)` loop) and scans ALL compute nodes on every call, so
-/// any template declared AHEAD of a geometry-consuming one triggers a pass
-/// while that consumer's body is still symbolic. Passing raw `arg_values` there
-/// wrote a content-free `realization_inputs`, tripped the one-shot
-/// `is_empty()` latch, and the later — correct, post-hydration — pass for the
-/// consumer's own template was skipped forever. Silently: the `ReprKind::BRep`
-/// arm of `project_realization_read_handle` is identity-only by design (PRD
-/// §4 D1) and emits no diagnostic.
+/// Call site 3 is where a content-free write DOES strand the node (task #5951
+/// measured it). The redispatch runs once per template (`engine_build.rs`,
+/// inside `build()`'s `for (t_idx, template)` loop) and scans ALL compute
+/// nodes on every call, so any template declared AHEAD of a geometry-consuming
+/// one triggers a pass while that consumer's body is still symbolic. Passing
+/// raw `arg_values` there would write a content-free `realization_inputs` and
+/// mark the node redispatched, so the later — correct, post-hydration — pass
+/// for the consumer's own template would be skipped for the rest of the build.
+/// Silently: the `ReprKind::BRep` arm of `project_realization_read_handle` is
+/// identity-only by design (PRD §4 D1) and emits no diagnostic.
 ///
 /// Only the probe fed to `build_compute_realization_inputs` is downgraded;
 /// the raw `arg_values` passed to `run_compute_dispatch`/`persistent_cache_key`
@@ -498,7 +465,9 @@ fn record_eval_completed(
     journal.record(EvalEvent {
         timestamp: Instant::now(),
         node_id,
-        kind: EventKind::Completed { outcome },
+        kind: EventKind::Completed {
+            outcome: Some(outcome),
+        },
         version,
         payload: Some(EventPayload::Duration(start.elapsed())),
     });
@@ -510,11 +479,11 @@ fn record_eval_completed(
 ///
 /// task #5238: both let evaluators (`evaluate_params_and_lets_unified`'s Let
 /// arm and `evaluate_let_bindings`) used to emit one shared
-/// `Started(payload: None)` at the TOP of the loop body, covering every exit.
+/// untagged `Started` at the TOP of the loop body, covering every exit.
 /// Migrating the main success-path commit onto `commit_cell_result` — which
-/// emits its own `Started(Custom(<provenance slug>))` — meant that shared
-/// event had to go, or it would be the FIRST `Started` observed for the cell
-/// and would mask the migrated commit's slug (§2.6).
+/// emits its own `Started` carrying a `CommitTag` — meant that shared event
+/// had to go, or it would be the FIRST `Started` observed for the cell and
+/// would mask the migrated commit's tag (§2.6).
 ///
 /// Deleting it outright, however, would leave every OTHER exit from the loop
 /// body emitting a terminal event with no paired `Started` — silently breaking
@@ -536,7 +505,7 @@ fn record_subpath_started(
     journal.record(EvalEvent {
         timestamp: start,
         node_id,
-        kind: EventKind::Started,
+        kind: EventKind::Started { commit: None },
         version,
         payload: None,
     });
@@ -846,9 +815,9 @@ fn build_combined_param_let_graph(
 /// why that probe is not a flat membership test over the readers.
 ///
 /// Called in `Engine::eval` AFTER the resolution loop and OUTSIDE the
-/// `has_active_solver` gate so the warning surfaces on `reify check` even
-/// when no constraint solver is attached (exactly as `detect_scope_coupling`
-/// does).
+/// `has_active_solver` gate so the warning surfaces on a solver-free engine
+/// (reify-lsp's cold path) as well as on `reify check` / `reify eval`
+/// (exactly as `detect_scope_coupling` does).
 ///
 /// **Global vs per-template scan:** the global read-set prevents false positives
 /// for cross-scope-referenced auto cells (e.g. `Leaf.k` read by a sibling
@@ -874,11 +843,12 @@ fn build_combined_param_let_graph(
 /// discoverability (grep/log searches on the scope name alone hit this message)
 /// and the redundancy is pinned by existing tests.
 fn detect_underdetermined<'t>(
-    templates: &'t [reify_compiler::TopologyTemplate],
+    env: DefEnv<'t>,
     read_index: &std::cell::OnceCell<CellReadIndex<'t>>,
     max_unfold_depth: usize,
     max_unfold_nodes: usize,
 ) -> Vec<Diagnostic> {
+    let templates = &env.module().templates;
     // EARLY RETURN before any index work (task #5467 amendment, review
     // suggestion 4). The loop at the tail can only emit for a STRICTLY-auto
     // (non-`auto(free)`) cell, so a module with none — every solver-free model,
@@ -918,8 +888,8 @@ fn detect_underdetermined<'t>(
     // `OnceCell` per eval and every consumer draws from it, so the template
     // sweep and the budgeted instance-path unfold are paid ONCE per eval. This
     // consumer used to build its own throwaway index right here.
-    let index = read_index
-        .get_or_init(|| CellReadIndex::build(templates, max_unfold_depth, max_unfold_nodes));
+    let index =
+        read_index.get_or_init(|| CellReadIndex::build(env, max_unfold_depth, max_unfold_nodes));
     // The budgets above are honoured only when THIS consumer wins `get_or_init`
     // — otherwise the index already exists and was built with whatever budgets
     // `build_solver_problem` (or layer 1) passed. Every call site currently
@@ -1158,8 +1128,9 @@ fn auto_is_pinned_through_a_reader(
 /// (task δ #4825; PRD `docs/prds/v0_6/objective-scope-inheritance.md` §3.4/§6.4, BT8).
 ///
 /// Called in `Engine::eval` AFTER the resolution loop and OUTSIDE the
-/// `has_active_solver` gate, so the warning surfaces on `reify check` (no
-/// solver attached) as well as `reify eval`.  `eval_cached` (the LSP cached
+/// `has_active_solver` gate, so the warning surfaces on a solver-free engine
+/// (reify-lsp's cold path) as well as `reify check` / `reify eval`.
+/// `eval_cached` (the LSP cached
 /// path) intentionally does NOT call this — same asymmetry as W_SCOPE_COUPLING
 /// (see the `eval_cached` call site comment at engine_eval.rs:4495).
 ///
@@ -1716,7 +1687,7 @@ pub(crate) fn connector_pin_if_determined(
     cell: &reify_compiler::ValueCellDecl,
     template: &reify_compiler::TopologyTemplate,
     prefix: &str,
-    all_templates: &[reify_compiler::TopologyTemplate],
+    env: DefEnv<'_>,
     snap_values: &PersistentMap<ValueCellId, (Value, DeterminacyState)>,
 ) -> Option<Value> {
     // Gate: strict auto only.
@@ -1740,7 +1711,7 @@ pub(crate) fn connector_pin_if_determined(
         .iter()
         .find(|s| s.name == sub_name)?;
     // Find the connector child template by structure_name.
-    let child_template = find_template(all_templates, &sub_decl.structure_name)?;
+    let child_template = env.resolve_template(&sub_decl.structure_name)?;
     // Check whether the child template's corresponding cell is Determined.
     let child_cell_id = ValueCellId::new(&child_template.name, &cell.id.member);
     if let Some((val, DeterminacyState::Determined)) = snap_values.get(&child_cell_id)
@@ -1982,7 +1953,7 @@ fn build_auto_param_list(cells: &[&ValueCellDecl]) -> Vec<AutoParam> {
 pub(crate) fn expand_solver_position_expr(
     expr: &mut CompiledExpr,
     template: &TopologyTemplate,
-    all_templates: &[TopologyTemplate],
+    env: DefEnv<'_>,
     values: &ValueMap,
     max_unfold_depth: usize,
     max_unfold_nodes: usize,
@@ -1996,18 +1967,18 @@ pub(crate) fn expand_solver_position_expr(
     crate::structural_query::expand_structural_query(
         expr,
         template,
-        all_templates,
+        env,
         values,
         max_unfold_depth,
         &mut node_budget,
         diagnostics,
     );
     // δ: rewrite filter(list_literal, TraitObject) nodes to filtered subsets.
-    crate::structural_query::apply_trait_filters(expr, all_templates, trait_registry);
+    crate::structural_query::apply_trait_filters(expr, env, trait_registry);
     // γ (task 5015): rewrite cost(list_literal) → [ValueRef(line_cost) ...].sum.
     // MUST run after apply_trait_filters so self.descendants / any explicit
     // filter(...) is already a list_literal of entity-refs.
-    crate::structural_query::apply_cost_aggregation(expr, all_templates, trait_registry);
+    crate::structural_query::apply_cost_aggregation(expr, env, trait_registry);
 }
 
 /// True iff `expr` is an `@optimized` `UserFunctionCall` — it resolves via
@@ -2121,26 +2092,23 @@ struct CellReadIndex<'t> {
     /// and a suppressor that unflags what the emitter dropped is exactly the
     /// silent-`Undef` regression this branch guards against.
     alias_paths: std::cell::OnceCell<HashMap<String, String>>,
-    /// The templates this index was built over, and the budgets it was built
-    /// at, retained so a consumer that needs a SECOND walk of the same shape —
-    /// [`build_dependent_cells`]' stage-(g) [`build_single_instance_alias_paths`]
-    /// — cannot be handed a different slice or a different budget than the one
-    /// the rest of its own answer was derived from. Retaining them also keeps
-    /// that consumer under clippy's `too_many_arguments` ceiling without an
-    /// `allow`.
-    templates: &'t [TopologyTemplate],
+    /// The environment this index was built over — its declared templates are
+    /// the ones swept, and their subs resolve in it — and the budgets it was
+    /// built at, retained so a consumer that needs a SECOND walk of the same
+    /// shape — [`build_dependent_cells`]' stage-(g)
+    /// [`build_single_instance_alias_paths`] — cannot be handed a different
+    /// environment or budget than the one the rest of its own answer was
+    /// derived from. Retaining them also keeps that consumer under clippy's
+    /// `too_many_arguments` ceiling without an `allow`.
+    env: DefEnv<'t>,
     max_unfold_depth: usize,
     max_unfold_nodes: usize,
 }
 
 impl<'t> CellReadIndex<'t> {
-    fn build(
-        all_templates: &'t [TopologyTemplate],
-        max_unfold_depth: usize,
-        max_unfold_nodes: usize,
-    ) -> Self {
+    fn build(env: DefEnv<'t>, max_unfold_depth: usize, max_unfold_nodes: usize) -> Self {
         let mut cell_map: HashMap<ValueCellId, &'t CompiledExpr> = HashMap::new();
-        for template in all_templates {
+        for template in &env.module().templates {
             for cell in &template.value_cells {
                 if cell.kind.is_auto() {
                     continue;
@@ -2151,7 +2119,7 @@ impl<'t> CellReadIndex<'t> {
             }
         }
         let path_map = crate::resolve_order::build_instance_path_structure_map(
-            all_templates,
+            env,
             max_unfold_depth,
             max_unfold_nodes,
         );
@@ -2160,7 +2128,7 @@ impl<'t> CellReadIndex<'t> {
             path_map,
             reverse: std::cell::OnceCell::new(),
             alias_paths: std::cell::OnceCell::new(),
-            templates: all_templates,
+            env,
             max_unfold_depth,
             max_unfold_nodes,
         }
@@ -2191,7 +2159,7 @@ impl<'t> CellReadIndex<'t> {
     fn single_instance_alias_paths(&self) -> &HashMap<String, String> {
         self.alias_paths.get_or_init(|| {
             build_single_instance_alias_paths(
-                self.templates,
+                self.env,
                 self.max_unfold_depth,
                 self.max_unfold_nodes,
             )
@@ -3040,13 +3008,13 @@ fn optimality_unproven_finding(optimality_status: Option<&OptimalityStatus>) -> 
 /// pre-#5189 behaviour for that cell (its template-keyed entry still folds).
 /// This is the fixture's documented depth-1 / single-instance v1 boundary.
 fn build_single_instance_alias_paths(
-    all_templates: &[TopologyTemplate],
+    env: DefEnv<'_>,
     max_depth: usize,
     max_nodes: usize,
 ) -> HashMap<String, String> {
     fn walk(
         template: &TopologyTemplate,
-        templates: &[TopologyTemplate],
+        env: DefEnv<'_>,
         prefix: &str,
         depth: usize,
         max_depth: usize,
@@ -3068,12 +3036,12 @@ fn build_single_instance_alias_paths(
             out.entry(sub.structure_name.clone())
                 .or_default()
                 .push(node_path.clone());
-            let Some(child) = templates.iter().find(|t| t.name == sub.structure_name) else {
+            let Some(child) = env.resolve_template(&sub.structure_name) else {
                 continue;
             };
             walk(
                 child,
-                templates,
+                env,
                 &node_path,
                 depth + 1,
                 max_depth,
@@ -3085,10 +3053,10 @@ fn build_single_instance_alias_paths(
 
     let mut collected: HashMap<String, Vec<String>> = HashMap::new();
     let mut node_budget = max_nodes;
-    for template in all_templates {
+    for template in &env.module().templates {
         walk(
             template,
-            all_templates,
+            env,
             &template.name,
             0,
             max_depth,
@@ -3194,7 +3162,7 @@ fn build_solver_problem<'t>(
     objective: Option<&ObjectiveSet>,
     values: &ValueMap,
     functions: Arc<[CompiledFunction]>,
-    all_templates: &'t [reify_compiler::TopologyTemplate],
+    env: DefEnv<'t>,
     snap_values: &PersistentMap<ValueCellId, (Value, DeterminacyState)>,
     max_unfold_depth: usize,
     max_unfold_nodes: usize,
@@ -3244,7 +3212,7 @@ fn build_solver_problem<'t>(
             cell,
             template,
             &connector_prefix,
-            all_templates,
+            env,
             snap_values,
         ) {
             pinned_connector_autos.push((cell.id.clone(), pinned_val));
@@ -3285,8 +3253,8 @@ fn build_solver_problem<'t>(
     // identical recomputation of it.
     //
     // HOISTED, and LAZY (task #5467 amendment, review suggestion 4). The index
-    // is a pure function of `(all_templates, max_unfold_depth,
-    // max_unfold_nodes)` — all three loop-invariant — but building it sweeps
+    // is a pure function of `(env, max_unfold_depth, max_unfold_nodes)` — all
+    // three loop-invariant — but building it sweeps
     // every template's `value_cells`, runs the budgeted
     // `build_instance_path_structure_map` unfold, and (on first
     // `cells_reaching`) an `extract_value_deps` pass over the whole `cell_map`.
@@ -3301,8 +3269,8 @@ fn build_solver_problem<'t>(
     // NO autos anywhere must keep paying ZERO, exactly as it did when the
     // build sat below that early return. `get_or_init` fires only on the first
     // scope that actually reaches this line.
-    let read_index = read_index
-        .get_or_init(|| CellReadIndex::build(all_templates, max_unfold_depth, max_unfold_nodes));
+    let read_index =
+        read_index.get_or_init(|| CellReadIndex::build(env, max_unfold_depth, max_unfold_nodes));
     let reaching = read_index.cells_reaching(&auto_ids);
 
     let mut filtered_constraints =
@@ -3323,7 +3291,7 @@ fn build_solver_problem<'t>(
         expand_solver_position_expr(
             cexpr,
             template,
-            all_templates,
+            env,
             values,
             max_unfold_depth,
             max_unfold_nodes,
@@ -3336,7 +3304,7 @@ fn build_solver_problem<'t>(
             expand_solver_position_expr(
                 &mut term.expr,
                 template,
-                all_templates,
+                env,
                 values,
                 max_unfold_depth,
                 max_unfold_nodes,
@@ -3455,7 +3423,7 @@ fn build_solver_problem<'t>(
 #[allow(clippy::too_many_arguments)]
 fn build_merged_solver_problem<'t>(
     cluster: &crate::resolve_order::Cluster,
-    templates: &'t [TopologyTemplate],
+    env: DefEnv<'t>,
     governance: &[GoverningObjective],
     values: &ValueMap,
     functions: Arc<[CompiledFunction]>,
@@ -3465,6 +3433,7 @@ fn build_merged_solver_problem<'t>(
     trait_registry: &HashMap<String, &reify_compiler::CompiledTrait>,
     read_index: &'t std::cell::OnceCell<CellReadIndex<'t>>,
 ) -> ResolutionProblem {
+    let templates = &env.module().templates;
     // Union each member's auto cells, in cluster.scopes (ascending source
     // index) × value_cells declaration order — a pure function of stable Vec
     // iteration; no HashMap/HashSet contributes to this ordering (§5.2 BT5).
@@ -3523,8 +3492,8 @@ fn build_merged_solver_problem<'t>(
     // note for why the hoist is lazy rather than eager. A cluster always has
     // at least one auto (an auto-free scope never forms one), so this
     // `get_or_init` does fire; the laziness is inherited, not needed here.
-    let read_index = read_index
-        .get_or_init(|| CellReadIndex::build(templates, max_unfold_depth, max_unfold_nodes));
+    let read_index =
+        read_index.get_or_init(|| CellReadIndex::build(env, max_unfold_depth, max_unfold_nodes));
     let reaching = read_index.cells_reaching(&auto_ids);
 
     // Shared per-scope tail with `build_solver_problem` (amendment, task
@@ -3548,7 +3517,7 @@ fn build_merged_solver_problem<'t>(
             expand_solver_position_expr(
                 cexpr,
                 &templates[idx],
-                templates,
+                env,
                 values,
                 max_unfold_depth,
                 max_unfold_nodes,
@@ -3632,7 +3601,7 @@ fn build_merged_solver_problem<'t>(
                 expand_solver_position_expr(
                     &mut term.expr,
                     owner_template,
-                    templates,
+                    env,
                     values,
                     max_unfold_depth,
                     max_unfold_nodes,
@@ -3874,149 +3843,30 @@ fn governing_objective(
         .collect()
 }
 
-/// Recursively check whether a compiled expression contains any inequality
-/// sub-expression (Ge/Gt/Le/Lt) at the top level or nested under BinOp::And.
-///
-/// **Intentional duplication**: `solver.rs::collect_slack_terms` applies the same
-/// rule (same ops, same And-recursion, same skips).  The two cannot share a helper
-/// because reify-eval src does not depend on reify-constraints (only a dev-dep).
-/// If you change which ops decompose (e.g. add Or handling, treat Eq as two
-/// inequalities), apply the matching change to `collect_slack_terms` as well.
-fn has_inequality_slack(expr: &reify_ir::CompiledExpr) -> bool {
-    match &expr.kind {
-        reify_ir::CompiledExprKind::BinOp { op, left, right } => match op {
-            reify_ir::BinOp::Ge
-            | reify_ir::BinOp::Gt
-            | reify_ir::BinOp::Le
-            | reify_ir::BinOp::Lt => true,
-            reify_ir::BinOp::And => has_inequality_slack(left) || has_inequality_slack(right),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// Return `true` when a template qualifies for the default Chebyshev-centre
-/// centrality objective synthesis (PRD η, I5 provenance hook).
-///
-/// The predicate mirrors `solver.rs::build_centrality_objective`'s gate:
-///   1. At least one auto cell (otherwise `build_solver_problem` returns `None`).
-///   2. **Continuous-only guard (B7)**: every auto cell has `Type::Scalar { .. }`.
-///   3. At least one constraint contains an inequality slack (Ge/Gt/Le/Lt,
-///      possibly nested under BinOp::And) — checked across ALL constraints,
-///      NOT filtered by whether the constraint reads an auto cell.
-///
-/// **Why no auto-read filter (alignment with solver)**: `build_centrality_objective`
-/// collects slacks from ALL constraints regardless of auto-cell involvement.
-/// An earlier engine version filtered by `trace.reads ∩ auto_ids`, but this diverged
-/// from the solver: a scope whose only inequality constraint involves no auto cell
-/// would get a synthetic objective from the solver but be absent from
-/// `centrality_synthesized_scopes` (under-reporting).  Removing the filter aligns
-/// the two predicates.
-///
-/// **Known limitation (finite-bounds)**: `build_centrality_objective` also returns
-/// `None` when any auto param has non-finite (NaN/Inf) effective bounds.  This check
-/// cannot be replicated here because `ValueCellDecl` does not carry numeric bounds
-/// (they are derived from runtime values in `build_solver_problem`).  In the rare
-/// case where bounds are degenerate the engine over-reports (records the scope as
-/// centrality-synthesized even though the solver returns `None`), but this is a
-/// benign inaccuracy and the scope is otherwise a degenerate problem.
-///
-/// Cross-reference: `solver.rs::build_centrality_objective`.
+/// Whether `template` gets the default Chebyshev-centre objective (PRD η, I5
+/// provenance hook): `reify_constraints::centrality_gate` over its auto cells'
+/// types and its constraint expressions.
 fn scope_qualifies_for_centrality(template: &reify_compiler::TopologyTemplate) -> bool {
-    let auto_cells: Vec<_> = template
-        .value_cells
-        .iter()
-        .filter(|cell| cell.kind.is_auto())
-        .collect();
-
-    if auto_cells.is_empty() {
-        return false;
-    }
-
-    // Continuous-only guard: all auto cells must have a Scalar type.
-    if !auto_cells
-        .iter()
-        .all(|cell| matches!(cell.cell_type, reify_core::Type::Scalar { .. }))
-    {
-        return false;
-    }
-
-    // At least one constraint (anywhere in the scope) must contain an inequality.
-    // We do NOT filter by auto-cell reads — see the doc comment above.
-    template
-        .constraints
-        .iter()
-        .any(|c| has_inequality_slack(&c.expr))
-}
-
-/// Return `true` when an objective is purely Money-dimensioned.
-///
-/// An objective is Money-dimensioned when all of its terms' expression result types
-/// carry `DimensionVector::MONEY`.  An empty term list returns `false` (no terms
-/// ≠ Money-dimensioned objective).
-///
-/// **Intentional duplication**: mirrors `solver.rs::objective_is_money`.
-/// reify-eval src does NOT depend on reify-constraints (only a dev-dep), so this
-/// predicate is independently reproduced here following the documented
-/// intentional-duplication convention (same as `has_inequality_slack` /
-/// `collect_slack_terms`).  If you change the predicate in either location, apply
-/// the same change to the other.
-///
-/// Cross-reference: `solver.rs::objective_is_money` (the primary impl).
-fn objective_is_money(obj: &ObjectiveSet) -> bool {
-    !obj.terms.is_empty()
-        && obj.terms.iter().all(|t| {
-            matches!(
-                &t.expr.result_type,
-                reify_core::Type::Scalar { dimension } if *dimension == DimensionVector::MONEY
-            )
-        })
-}
-
-/// Return `true` when a template qualifies for the robustness floor synthesis
-/// (task #4789, PRD §2.2/§8.1).
-///
-/// Gate:
-///   1. The template's objective is Money-dimensioned (`objective_is_money`).
-///   2. At least one constraint contains an inequality slack (`has_inequality_slack`).
-///   3. The objective is NOT a `cost_robustness_tradeoff` form (task γ #4791,
-///      PRD §2.4/§8.1: `cost_robustness_lambda.is_none()`) — the tradeoff's own
-///      two-anchor blend REPLACES the floor rather than composing with it, so a
-///      tradeoff-marked objective must never qualify here even though it is
-///      Money-dimensioned.
-///
-/// All three conditions are necessary: (1) activates the solver-side floor; (2)
-/// ensures there is at least one slack term to floor; (3) excludes the tradeoff
-/// override.
-///
-/// **Intentional duplication**: this predicate mirrors the solver-side gate in
-/// `solver.rs::collect_floor_terms` / `solver.rs::objective_is_money` (and, for
-/// (3), the `cost_robustness_lambda` gate in `solver.rs::solve_with_meta`'s
-/// dispatch).  The eval-side cannot call the solver gate directly because
-/// reify-eval src does NOT depend on reify-constraints (only a dev-dep).  This
-/// follows the same intentional-duplication convention as `has_inequality_slack`
-/// ↔ `collect_slack_terms` and `scope_qualifies_for_centrality` ↔
-/// `build_centrality_objective`.  If you change any of these gates, apply the
-/// change to all sides.
-///
-/// **Known limitation (bounds)**: same as `scope_qualifies_for_centrality` — this
-/// predicate cannot inspect numeric bounds (not carried by `TopologyTemplate`), so
-/// in pathological cases (degenerate bounds) it may over-report a floor as applied
-/// even if the solver returns `None`.  This is a benign inaccuracy (rare and
-/// accepted; matches the accepted limitation in `scope_qualifies_for_centrality`).
-///
-/// Cross-reference: `solver.rs::objective_is_money`, `solver.rs::collect_floor_terms`,
-/// `solver.rs::solve_with_meta` (`cost_robustness_lambda` dispatch).
-fn scope_qualifies_for_robustness_floor(template: &TopologyTemplate) -> bool {
-    template
-        .objective
-        .as_ref()
-        .is_some_and(|obj| objective_is_money(obj) && obj.cost_robustness_lambda.is_none())
-        && template
-            .constraints
+    reify_constraints::centrality_gate(
+        template
+            .value_cells
             .iter()
-            .any(|c| has_inequality_slack(&c.expr))
+            .filter(|c| c.kind.is_auto())
+            .map(|c| &c.cell_type),
+        template.constraints.iter().map(|c| &c.expr),
+    )
+}
+
+/// Whether `template` gets the robustness floor (task #4789, PRD §2.2/§8.1):
+/// `reify_constraints::robustness_floor_applies` over its objective and its
+/// constraint expressions.
+fn scope_qualifies_for_robustness_floor(template: &TopologyTemplate) -> bool {
+    template.objective.as_ref().is_some_and(|obj| {
+        reify_constraints::robustness_floor_applies(
+            obj,
+            template.constraints.iter().map(|c| &c.expr),
+        )
+    })
 }
 
 /// Emit `Diagnostic::info` (code `RobustnessFloorApplied`) for every template
@@ -4120,13 +3970,13 @@ fn emit_param_override_rejection_warning(
 ///
 /// **Cache / journal**: every value-write path in this helper funnels through
 /// [`commit_cell_result`] (task γ #5053), which writes the values/snapshot/
-/// cache/journal legs atomically and tags the `Started` event with the
-/// `guarded-group` [`TraceSource`] slug. Task-2195 first added journal+cache
+/// cache/journal legs atomically and tags the `Started` event with
+/// [`TraceSource::GuardedGroup`]. Task-2195 first added journal+cache
 /// recording here — mirroring the top-level Param branch in `Engine::eval`'s
 /// first pass, including the symmetric `REJECTED-OVERRIDE-NO-DEFAULT` arm — to
 /// make guarded-group Param evals visible to tooling that joins journal events
 /// against cache state; the γ migration preserves that visibility (identical
-/// values/snapshot/cache writes) while making the provenance slug explicit.
+/// values/snapshot/cache writes) while making the provenance explicit.
 ///
 /// **Journal-timing delta (γ #5053, non-load-bearing).** The pre-migration
 /// contract emitted the `Started` event *before* resolution and computed the
@@ -4885,8 +4735,11 @@ fn record_failed_autos(
     }
 }
 
-/// γ (task 4323): post-eval pass — record `OpContractFailed` causes for undef cells
-/// whose `default_expr` returned `Value::Undef` with ALL inputs determined.
+/// γ (task 4323): post-eval pass — record the eval-time cause of each undef cell
+/// whose `default_expr` returned `Value::Undef` with ALL inputs determined: an
+/// `OpContractFailed`, or `AwaitingRealization` when the cell reads a
+/// realization-dependent member that no realized world answered (realized-world
+/// α, task 10154, row B18).
 ///
 /// Called immediately after [`classify_undef_origins`] inside the
 /// `if self.capture_undef_causes` block.  For each cell that:
@@ -4898,10 +4751,10 @@ fn record_failed_autos(
 ///
 /// it re-evaluates `default_expr` via `reify_expr::eval_expr` with a fresh
 /// undef-cause sink attached (no diagnostics sink — existing diagnostics must
-/// not double-emit).  If the sink receives any `OpContractFailed` push (from
-/// `push_op_contract_failure` in reify-expr), we insert
-/// `UndefCause::OpContractFailed { code, span: decl.span }` into `causes` —
-/// re-stamping the span with the cell's declaration span because
+/// not double-emit).  The first `OpContractFailed` push (from
+/// `push_op_contract_failure` in reify-expr) or `AwaitingRealization` push (from
+/// a realized-world probe with no world) is inserted into `causes`; an
+/// `OpContractFailed` is re-stamped with the cell's declaration span because
 /// `CompiledExpr` carries no span (spans are lost at compile).
 ///
 /// **Re-eval faithfulness**: value cells are already evaluated via
@@ -4913,7 +4766,7 @@ fn record_failed_autos(
 /// **A1/G3 structural transparency**: `snap_values` and `decls` are read-only;
 /// this function only modifies `causes`.  The hot eval loop remains completely
 /// untouched; all pushes are no-ops when no sink is attached (the normal path).
-fn record_op_contract_failures(
+fn record_eval_time_undef_causes(
     causes: &mut HashMap<ValueCellId, reify_ir::UndefCause>,
     snap_values: &PersistentMap<ValueCellId, (Value, DeterminacyState)>,
     decls: &HashMap<&ValueCellId, &reify_compiler::ValueCellDecl>,
@@ -4951,21 +4804,64 @@ fn record_op_contract_failures(
             .with_undef_cause_sink(&sink);
         let _ = reify_expr::eval_expr(default_expr, &ctx);
 
-        // If the sink has any OpContractFailed, record the first one for this
-        // cell — re-stamping the span with decl.span (CompiledExpr has no span).
-        let sink_borrow = sink.borrow();
-        for cause in sink_borrow.iter() {
-            if let UndefCause::OpContractFailed { code, .. } = cause {
-                causes.insert(
-                    id.clone(),
-                    UndefCause::OpContractFailed {
-                        code: *code,
-                        span: decl.span,
-                    },
-                );
-                break;
-            }
+        if let Some(cause) = first_eval_time_cause(&sink.borrow(), decl.span) {
+            causes.insert(id.clone(), cause);
         }
+    }
+}
+
+/// The first cause an evaluation's undef-cause sink holds that this
+/// evaluation originated, with an `OpContractFailed` re-stamped with the
+/// cell's declaration span (`span`), since a `CompiledExpr` carries none.
+fn first_eval_time_cause(
+    sink: &[reify_ir::UndefCause],
+    span: reify_core::SourceSpan,
+) -> Option<reify_ir::UndefCause> {
+    use reify_ir::UndefCause;
+
+    sink.iter().find_map(|cause| match cause {
+        UndefCause::OpContractFailed { code, .. } => {
+            Some(UndefCause::OpContractFailed { code: *code, span })
+        }
+        UndefCause::AwaitingRealization => Some(UndefCause::AwaitingRealization),
+        _ => None,
+    })
+}
+
+/// Revise the `AwaitingRealization` causes of `template`'s cells once a
+/// realization walk has run (realized-world PRD D10). A cell the build
+/// resolved has no cause. One still Undef takes the cause its expression gives
+/// with the walk's realized `world` attached, such as its receiver's failed
+/// realization, or none when it gives none. What the world reports is not
+/// read here; the caller gives it a walk whose memo no slot reads.
+pub(crate) fn revise_awaiting_realization_causes(
+    causes: &mut HashMap<ValueCellId, reify_ir::UndefCause>,
+    template: &TopologyTemplate,
+    values: &ValueMap,
+    functions: &[CompiledFunction],
+    meta_map: &HashMap<String, HashMap<String, String>>,
+    world: &crate::realized_world::RealizedWorld<'_>,
+) {
+    for decl in &template.value_cells {
+        if causes.get(&decl.id) != Some(&reify_ir::UndefCause::AwaitingRealization) {
+            continue;
+        }
+        if values.get(&decl.id).is_some_and(|value| !value.is_undef()) {
+            causes.remove(&decl.id);
+            continue;
+        }
+        let Some(expr) = decl.default_expr.as_ref() else {
+            continue;
+        };
+        let sink = RefCell::new(Vec::new());
+        let _ = crate::op_env::OpEnv::new(values, functions, meta_map)
+            .with_realized(world)
+            .with_undef_causes(&sink)
+            .eval(expr);
+        match first_eval_time_cause(&sink.borrow(), decl.span) {
+            Some(cause) => causes.insert(decl.id.clone(), cause),
+            None => causes.remove(&decl.id),
+        };
     }
 }
 
@@ -5088,7 +4984,6 @@ impl reify_expr::ContainmentQuery for Engine {
             _ => return None,
         };
         // Extract 3 finite f64 coordinates from a Point3<Length>.
-        // Mirrors `geometry_ops::point3_components` (private to geometry_ops).
         let [px, py, pz] = match point {
             Value::Point(c) if c.len() == 3 => {
                 let a = c[0].as_f64().filter(|v| v.is_finite())?;
@@ -5121,24 +5016,13 @@ impl Engine {
     /// Uses `eval_ctx_with_meta` + `reify_expr::eval_expr` to evaluate term expressions.
     ///
     /// A non-Scalar or failed eval records `realized_value = f64::NAN` (noisy sentinel).
-    /// Contribution is `weight × σ(sense) × realized_value` with σ(Minimize)=+1,
-    /// σ(Maximize)=−1 (PRD §6.2 invariant I3).
+    /// Contribution is `reify_constraints::signed_term_contribution(term, realized_value)`:
+    /// `weight × realized_value`, negated for `Maximize` (PRD §6.2 invariant I3).
     ///
-    /// **Note — I3 fold duplicated:** The σ(sense) sign convention and the
-    /// `weight × σ × realized_value` fold are intentionally re-implemented here.
-    /// The canonical instances live in `reify-constraints/src/solver.rs` (see
-    /// `eval_objective_set`) and `reify-constraints/src/registry.rs`.  Those are
-    /// across a crate boundary that `reify-eval` does not import for this path.
-    /// If PRD §6.2 invariant I3 changes, update all three call sites.
-    ///
-    /// **Also triplicated — I-UNITS coherence assert (PRD D2/I-UNITS, task α
-    /// #5018):** each of the three fold sites above carries an identical
-    /// non-diagnosing `debug_assert!(reify_ir::objective_terms_coherent(...).is_ok())`
-    /// backstop guarding the same units-coherence invariant that the compile-time
-    /// gate (`E_OBJECTIVE_MIXED_DIMENSION`, `check_objective_dimension_coherence` in
-    /// reify-compiler/src/entity.rs) enforces as the sole user-facing diagnostic.
-    /// If that assert's wording or the `objective_terms_coherent` contract changes,
-    /// update all three fold sites' debug_assert too.
+    /// The `objective_terms_coherent` debug_assert is a non-diagnosing I-UNITS
+    /// backstop (PRD D2/I-UNITS, task α #5018); the compile-time gate
+    /// (`E_OBJECTIVE_MIXED_DIMENSION`, `check_objective_dimension_coherence` in
+    /// reify-compiler/src/entity.rs) is the sole user-facing diagnostic.
     fn objective_term_contributions(
         &self,
         objective: &ObjectiveSet,
@@ -5161,11 +5045,8 @@ impl Engine {
                     Value::Scalar { si_value, .. } => si_value,
                     _ => f64::NAN,
                 };
-                let sigma = match term.sense {
-                    ObjectiveSense::Minimize => 1.0_f64,
-                    ObjectiveSense::Maximize => -1.0_f64,
-                };
-                let contribution = term.weight * sigma * realized_value;
+                let contribution =
+                    reify_constraints::signed_term_contribution(term, realized_value);
                 TermContribution {
                     sense: term.sense,
                     weight: term.weight,
@@ -5176,16 +5057,28 @@ impl Engine {
             .collect()
     }
 
+    /// Report `graph`'s unresolved subs as this call's unknown-structure
+    /// diagnostics: the graph is eval's one detector of a sub whose structure
+    /// the definition environment cannot resolve.
+    fn report_unresolved_subs(
+        &mut self,
+        graph: &crate::graph::EvaluationGraph,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        self.last_sub_component_unknown_structure_errors = graph.unresolved_sub_diagnostics.len();
+        diagnostics.extend(graph.unresolved_sub_diagnostics.iter().cloned());
+    }
+
     /// Evaluate a compiled module, returning computed values.
     ///
     /// This is a cold-start evaluation that builds a new Snapshot and
     /// dependency structures. Subsequent calls to edit_param() can perform
     /// incremental re-evaluation using these structures.
     pub fn eval(&mut self, module: &CompiledModule) -> EvalResult {
-        // Build the merged function table (user functions first, then prelude —
-        // SHADOWING INVARIANT) and seal it in an Arc so clones are O(1).
-        // See `merge_functions` in lib.rs for the full contract.
-        self.functions = merge_functions(module, &self.prelude_functions);
+        // The dispatch table of the environment `module` resolves in, sealed
+        // in an Arc so clones are O(1): one function per signature, in
+        // precedence order (see `DefEnv::function_table`).
+        self.functions = self.env_of(module).env().function_table();
         // Incrementally refresh the structure side-table from the user
         // module's `structure def` templates (task 3540 / SIR-α step-12).
         // `intern` is idempotent on name: prelude-seeded structures keep
@@ -5238,8 +5131,8 @@ impl Engine {
         // when signatures collide, while prelude functions with distinct
         // (name, arity, param types) triples remain callable.
         //
-        // Arc::clone is O(1) — a single refcount increment. The merged table was
-        // built and sealed by `merge_functions` (see lib.rs) at the assignment above;
+        // Arc::clone is O(1) — a single refcount increment. The table was
+        // built and sealed by `DefEnv::function_table` at the assignment above;
         // this local binding lets `evaluate_let_bindings` borrow `self` mutably
         // (it takes &mut self) without conflicting with any immutable borrow of
         // `self.functions`. The Arc keeps the table alive for the lifetime of this
@@ -5283,9 +5176,10 @@ impl Engine {
         let version_id = ver_id.0;
         let version = ver_id;
 
-        let mut snapshot = Snapshot::from_compiled_module(module);
+        let mut snapshot = Snapshot::from_env(self.env_of(module).env());
         #[cfg(debug_assertions)]
         assert_value_cell_types_representable(&snapshot.graph);
+        self.report_unresolved_subs(&snapshot.graph, &mut diagnostics);
         snapshot.id = snap_id;
         snapshot.version = version;
         snapshot.provenance = SnapshotProvenance::Initial;
@@ -5564,37 +5458,17 @@ impl Engine {
 
         // Sub-component elaboration: evaluate child template params/lets
         // for each sub_component in each template.
+        let env_scope = self.env_of(module);
+        let env = env_scope.env();
         for template in &module.templates {
             for sub in &template.sub_components {
-                // Keyed subs (task 3931 γ) carry the element structure in
-                // `type_args[0]`; their `structure_name` is the "Keyed" wrapper,
-                // which find_template would miss (emitting a spurious "unknown
-                // structure Keyed" error). Resolve the element name so the child
-                // template is found and any genuine diagnostic names the element.
-                let effective_structure_name: &str = if sub.keyed_members.is_empty() {
-                    &sub.structure_name
-                } else {
-                    match sub.type_args.first() {
-                        Some(reify_core::Type::StructureRef(name)) => name,
-                        _ => &sub.structure_name,
-                    }
-                };
-                // Find the referenced child template by name — module
-                // templates first, then the stdlib prelude (esc-4287-15).
-                let child_template = match find_template_with_prelude(
-                    module,
-                    self.prelude,
-                    effective_structure_name,
-                ) {
-                    Some(t) => t,
-                    None => {
-                        self.last_sub_component_unknown_structure_errors += 1;
-                        diagnostics.push(Diagnostic::error(format!(
-                            "sub-component \"{}\" references unknown structure \"{}\"",
-                            sub.name, effective_structure_name
-                        )));
-                        continue;
-                    }
+                // Find the referenced child template by name in the module's
+                // definition environment, stdlib prelude included
+                // (esc-4287-15). A sub that does not resolve was already
+                // reported from the graph (`report_unresolved_subs`).
+                let Some(child_template) = env.resolve_template(sub.element_structure_name())
+                else {
+                    continue;
                 };
 
                 // Collection sub: determine count, then elaborate N instances
@@ -5624,8 +5498,7 @@ impl Engine {
                                 &sub.args,
                                 &self.meta_map,
                                 &mut diagnostics,
-                                &module.templates,
-                                self.prelude,
+                                env,
                             );
                         }
 
@@ -5682,8 +5555,7 @@ impl Engine {
                             overrides,
                             &self.meta_map,
                             &mut diagnostics,
-                            &module.templates,
-                            self.prelude,
+                            env,
                         );
 
                         // Per-key SIR-α StructureInstance at
@@ -5701,7 +5573,7 @@ impl Engine {
                         let si = Value::StructureInstance(Box::new(
                             reify_ir::StructureInstanceData {
                                 type_id: reify_ir::StructureTypeId(0),
-                                type_name: effective_structure_name.to_string(),
+                                type_name: sub.element_structure_name().to_string(),
                                 version: child_template.version(),
                                 fields,
                             },
@@ -5745,8 +5617,7 @@ impl Engine {
                         self.max_unfold_depth,
                         &self.meta_map,
                         &mut diagnostics,
-                        &module.templates,
-                        self.prelude,
+                        env,
                         &mut unfold_budget,
                     );
                     continue;
@@ -5767,8 +5638,7 @@ impl Engine {
                     &sub.args,
                     &self.meta_map,
                     &mut diagnostics,
-                    &module.templates,
-                    self.prelude,
+                    env,
                 );
 
                 // task 3540 (SIR-α), handler esc-3540-182 (A): expose the
@@ -5862,12 +5732,9 @@ impl Engine {
         // list_literal of entity-refs, apply_trait_filters rewrites any
         // `filter(list_literal, TraitObject-marker)` nodes to their filtered
         // subset.  trait_registry is built once here via the shared helper in
-        // structural_query.rs (prelude traits first so module traits shadow
-        // them; mirrors the canonical pattern in engine_constraints.rs:1504-1511).
-        let sq_trait_registry = crate::structural_query::build_trait_registry(
-            self.prelude.iter().flat_map(|m| m.trait_defs.iter())
-                .chain(module.trait_defs.iter()),
-        );
+        // structural_query.rs from the environment's bound traits, one per
+        // name (`DefEnv::traits`).
+        let sq_trait_registry = crate::structural_query::build_trait_registry(env.traits());
         for template in &module.templates {
             for cell in &template.value_cells {
                 if !matches!(cell.kind, ValueCellKind::Let) {
@@ -5885,7 +5752,7 @@ impl Engine {
                 crate::structural_query::expand_structural_query(
                     &mut expanded,
                     template,
-                    &module.templates,
+                    env,
                     &values,
                     self.max_unfold_depth,
                     &mut node_budget,
@@ -5894,7 +5761,7 @@ impl Engine {
                 // δ: rewrite filter(list_literal, TraitObject) nodes to filtered subsets.
                 crate::structural_query::apply_trait_filters(
                     &mut expanded,
-                    &module.templates,
+                    env,
                     &sq_trait_registry,
                 );
                 // task 5015 (M-WHOLE γ): rewrite cost(list_literal) nodes to
@@ -5903,7 +5770,7 @@ impl Engine {
                 // list_literal of entity-refs.
                 crate::structural_query::apply_cost_aggregation(
                     &mut expanded,
-                    &module.templates,
+                    env,
                     &sq_trait_registry,
                 );
                 let val = reify_expr::eval_expr(
@@ -5974,7 +5841,7 @@ impl Engine {
                     if let Some(expanded) = crate::structural_query::expand_constraint_expr(
                         &cnode.expr,
                         template,
-                        &module.templates,
+                        env,
                         &values,
                         self.max_unfold_depth,
                         self.max_unfold_nodes,
@@ -5987,63 +5854,11 @@ impl Engine {
             }
         }
 
-        // Self-datum projection pass (geometric-relations η, task 4387).
-        //
-        // `self.origin / .frame / .x / .y / .z / .xy_plane / .yz_plane /
-        // .zx_plane` lower to a `MethodCall` on the `__self` StructureRef ref
-        // (η step-8). There is no `__self` value cell at eval time, so the pure
-        // `eval_expr` short-circuits each projection to `Undef` during the main
-        // pass. Here we rewrite every such projection node to its intrinsic
-        // identity-frame constant (kernel-free) and re-evaluate the containing
-        // Let cell — mirroring the structural-query expansion above. The rewrite
-        // is a full tree-walk, so nested operands resolve too (e.g.
-        // `midplane(self.xy_plane, self.zx_plane)`).
-        for template in &module.templates {
-            for cell in &template.value_cells {
-                if !matches!(cell.kind, ValueCellKind::Let) {
-                    continue;
-                }
-                let expr = match &cell.default_expr {
-                    Some(e) => e,
-                    None => continue,
-                };
-                if !crate::geometry_ops::contains_self_datum_projection(expr) {
-                    continue;
-                }
-                let mut rewritten = expr.clone();
-                crate::geometry_ops::rewrite_self_datum_projections(&mut rewritten);
-                let val = reify_expr::eval_expr(
-                    &rewritten,
-                    &eval_ctx_with_meta(&values, &functions, &self.meta_map)
-                        .with_determinacy(&snapshot.values),
-                );
-                // Commit-only migration (task γ #5053, impl-5): the
-                // determinacy-only eval ctx above is left as-is. CacheLeg::Skip
-                // makes the pre-existing no-cache decision explicit + auditable
-                // instead of silently omitting the cache leg.
-                commit_cell_result(
-                    CommitLegs {
-                        values: &mut values,
-                        snapshot_values: &mut snapshot.values,
-                        cache: &mut self.cache,
-                        journal: &mut self.journal,
-                    },
-                    cell.id.clone(),
-                    val,
-                    DeterminacyRule::UnconditionalDetermined,
-                    TraceSource::PostPassOverwrite,
-                    DependencyTrace::default(),
-                    version,
-                    CacheLeg::Skip("self-datum projection overwrite"),
-                );
-            }
-        }
-
         // Resolution phase: resolve auto params using the constraint solver.
         //
         // `resolve_solver_for_module` consults `module.solver_pragma` against the
         // named-solver registry (`Engine::register_solver`, Task 2300) and falls
-        // back to `self.solver` if the named back-end isn't registered. It is
+        // back to the default solver if the named back-end isn't registered. It is
         // called once before the template loop so the "not registered" warning
         // is emitted at most once per eval call. The inner loop re-looks-up the
         // active solver via `lookup_solver_for_module` (no warning, single
@@ -6070,7 +5885,7 @@ impl Engine {
         // `cost(self.descendants)` is expanded).
         //
         // PRECONDITION — `values` is fully populated here: the field, Param+Let,
-        // Auto-preseed, sub-component, structural-query and self-datum phases
+        // Auto-preseed, sub-component and structural-query phases
         // have all run above, so the `__count_*` collection cells cluster-time
         // `enumerate_descendants` needs are live (the same precondition the
         // Let-cell structural-query pass above documents). Autos are still
@@ -6090,6 +5905,7 @@ impl Engine {
                 trait_registry: &sq_trait_registry,
                 max_unfold_depth: self.max_unfold_depth,
                 max_unfold_nodes: self.max_unfold_nodes,
+                env,
             };
             crate::resolve_order::resolve_order(&module.templates, Some(&cluster_ctx))
         };
@@ -6152,8 +5968,8 @@ impl Engine {
                     // γ (#4824): inherited scopes are excluded (INV-3 — centrality suppressed
                     // in favour of the inherited objective).
                     //
-                    // This mirrors solver.rs::build_centrality_objective's gate predicate;
-                    // cross-reference that function when updating either site.
+                    // The gate is reify_constraints::centrality_gate, the same one
+                    // build_centrality_objective asks.
                     self.centrality_synthesized_scopes
                         .insert(template.name.clone());
                 }
@@ -6217,6 +6033,7 @@ impl Engine {
                         &ro.clusters[cluster_idx],
                         idx,
                         module,
+                        env,
                         &governance,
                         &mut values,
                         &mut snapshot,
@@ -6256,7 +6073,7 @@ impl Engine {
                     governance[idx].objective.as_ref(),
                     &values,
                     Arc::clone(&functions),
-                    &module.templates,
+                    env,
                     &snapshot.values,
                     // α (task #5188): objective/constraint-position expansion
                     // context. `sq_trait_registry` (built above for the Let-cell
@@ -6279,7 +6096,7 @@ impl Engine {
                 // routing without re-emitting the warning.
                 //
                 // Cost: per-iteration this is one `solver_pragma.as_ref()` match
-                // plus at most one `HashMap::get` plus an `or(self.solver.as_deref())`
+                // plus at most one `HashMap::get` plus an `or(self.default_solver())`
                 // — negligible relative to the `.solve(&problem)` call that follows.
                 // Hoisting the resolved name outside the loop would require either
                 // (a) a slimmer inner helper taking `Option<&str>`, or
@@ -6387,7 +6204,7 @@ impl Engine {
                             self.journal.record(EvalEvent {
                                 timestamp: start,
                                 node_id: node_id.clone(),
-                                kind: EventKind::Started,
+                                kind: EventKind::Started { commit: None },
                                 version: VersionId(res_version_id),
                                 payload: None,
                             });
@@ -6415,7 +6232,9 @@ impl Engine {
                             self.journal.record(EvalEvent {
                                 timestamp: Instant::now(),
                                 node_id,
-                                kind: EventKind::Completed { outcome },
+                                kind: EventKind::Completed {
+                                    outcome: Some(outcome),
+                                },
                                 version: VersionId(res_version_id),
                                 payload: Some(EventPayload::Duration(start.elapsed())),
                             });
@@ -6622,7 +6441,7 @@ impl Engine {
         // Inactive-branch Auto-cell policy: skip (preserve solver value).
         // Canonical rule documented on `engine_edit.rs`'s module-level `//!` doc
         // and `deactivate_if_not_auto`.
-        if self.solver.is_some() {
+        if self.solve_stage.is_some() {
             for template in &module.templates {
                 for group in &template.guarded_groups {
                     let guard_val = reify_expr::eval_expr(
@@ -6893,11 +6712,12 @@ impl Engine {
                 .collect();
             self.last_undef_causes =
                 classify_undef_origins(&snapshot.values, &decls, &solve_failed_autos);
-            // γ (task 4323): fill in OpContractFailed for cells α left unclassified
+            // γ (task 4323): fill in the eval-time cause for cells α left unclassified
             // (the `_ => continue` arm in classify_undef_origins: non-undef default_expr
             // with all determined inputs). Re-evaluates each such cell's default_expr with
-            // a fresh undef-cause sink; the first OpContractFailed found is recorded.
-            record_op_contract_failures(
+            // a fresh undef-cause sink; the first OpContractFailed or
+            // AwaitingRealization found is recorded.
+            record_eval_time_undef_causes(
                 &mut self.last_undef_causes,
                 &snapshot.values,
                 &decls,
@@ -7069,7 +6889,8 @@ impl Engine {
         // cycle-only coupling_diagnostics (irreducible SCC crossings only).
         // Acyclic crossings are resolved by the ordering itself and do NOT warn.
         // Placed OUTSIDE the `has_active_solver` gate so cycle warnings surface
-        // on `reify check` (which attaches no solver) — same placement as before.
+        // on a solver-free engine (reify-lsp's cold path) as well as `reify
+        // check` / `reify eval` — same placement as before.
         // `ro` was bound before the gate above so it is in scope here.
         diagnostics.extend(std::mem::take(&mut ro.coupling_diagnostics));
 
@@ -7078,8 +6899,9 @@ impl Engine {
         // BT2). For each over-cap / un-mergeable cluster (ApproximatedFallback),
         // emit ONE named warning by reading `ro.clusters` (populated by
         // resolve_order's structural clustering pass). Placed at the same site +
-        // gate as the coupling_diagnostics extend above, so it surfaces on
-        // `reify check` (no solver) and `reify eval` alike. This is the non-test
+        // gate as the coupling_diagnostics extend above, so it surfaces on a
+        // solver-free engine (reify-lsp's cold path) as well as `reify check` /
+        // `reify eval`. This is the non-test
         // consumer of ro.clusters, so the field is not dead code — β consumes
         // the identical field to drive the merged solve. eval_cached deliberately
         // does NOT emit (mirrors its existing no-W_SCOPE_COUPLING policy — eval
@@ -7112,7 +6934,7 @@ impl Engine {
         // Emits a warning for each auto value cell absent from the global constraint read-set —
         // TRANSITIVELY since task #5467, so an auto pinned only through a `let` is not flagged.
         diagnostics.extend(detect_underdetermined(
-            &module.templates,
+            env,
             &read_index,
             self.max_unfold_depth,
             self.max_unfold_nodes,
@@ -7120,7 +6942,8 @@ impl Engine {
 
         // Ambiguous objective inheritance detection (task δ #4825 — W_OBJECTIVE_INHERIT_AMBIGUOUS,
         // PRD §3.4/§6.4, BT8). Placed OUTSIDE the `has_active_solver` gate so the warning
-        // surfaces on `reify check` (no solver) and `reify eval` alike. Emits one warning per
+        // surfaces on a solver-free engine (reify-lsp's cold path) as well as `reify check` /
+        // `reify eval`. Emits one warning per
         // objective-less structure reachable under ≥2 distinct-objective containers.
         diagnostics.extend(detect_ambiguous_inherited_objectives(&module.templates));
 
@@ -7128,7 +6951,7 @@ impl Engine {
         // Placed OUTSIDE the `has_active_solver` gate: the floor is synthesised in the solver, but
         // this Info diagnostic is emitted from the eval post-pass (decoupled from the two solve
         // sites) so that it surfaces on `reify check` and `reify eval` alike.
-        // Predicate: scope_qualifies_for_robustness_floor (Money objective + inequality slack).
+        // Predicate: scope_qualifies_for_robustness_floor (robustness_floor_applies).
         // Suppressed when RobustnessFloorInfeasible is already in `diagnostics` (see fn doc).
         // NB: compute into a local first to avoid a simultaneous mut+immut borrow of `diagnostics`.
         let floor_applied_diags =
@@ -7195,7 +7018,7 @@ impl Engine {
     /// so downstream consumers never observe a partially-materialized annotation.
     ///
     /// Kept a shared HELPER rather than a λ `PostPassDetector` because its state
-    /// shape — `module` / `self.prelude` / `functions` / `self.meta_map` (via a
+    /// shape — `module`'s environment / `functions` / `self.meta_map` (via a
     /// constructed `EvalContext`) plus `self.cache` / `self.journal` for the
     /// `commit_cell_result` overlay — deliberately exceeds `PostPassState` (which
     /// carries only `values` / `snapshot_values` / `diagnostics`). Do NOT bloat
@@ -7253,6 +7076,8 @@ impl Engine {
             String,
             Vec<reify_compiler::MaterializationAnnotationArg>,
         > = std::collections::HashMap::new();
+        let env_scope = self.env_of(module);
+        let env = env_scope.env();
 
         // Collect instances that carry AtMaterialization args.
         // Releasing the immutable borrow on `values` before any mutable
@@ -7267,19 +7092,15 @@ impl Engine {
                 let margs = margs_by_type
                     .entry(data.type_name.clone())
                     .or_insert_with(|| {
-                        find_template_with_prelude(
-                            module,
-                            self.prelude,
-                            &data.type_name,
-                        )
-                        .map(|t| {
-                            reify_compiler::compile_materialization_annotation_args(
-                                t,
-                                &module.enum_defs,
-                                functions,
-                            )
-                        })
-                        .unwrap_or_default()
+                        env.resolve_template(&data.type_name)
+                            .map(|t| {
+                                reify_compiler::compile_materialization_annotation_args(
+                                    t,
+                                    &module.enum_defs,
+                                    functions,
+                                )
+                            })
+                            .unwrap_or_default()
                     });
                 if margs.is_empty() {
                     return None;
@@ -7605,6 +7426,7 @@ impl Engine {
         cluster: &crate::resolve_order::Cluster,
         idx: usize,
         module: &'t CompiledModule,
+        env: DefEnv<'t>,
         governance: &[GoverningObjective],
         values: &mut ValueMap,
         snapshot: &mut Snapshot,
@@ -7622,17 +7444,13 @@ impl Engine {
     ) {
         // α (task #5188): trait registry for objective/constraint-position
         // structural-query expansion inside build_merged_solver_problem.
-        // `self.prelude` is &'static and `module` is a param, so this borrows
-        // neither self nor conflicts with the &mut self write-back below.
-        let expansion_trait_registry = crate::structural_query::build_trait_registry(
-            self.prelude
-                .iter()
-                .flat_map(|m| m.trait_defs.iter())
-                .chain(module.trait_defs.iter()),
-        );
+        // `env` borrows only `module` and the &'static prelude, so this
+        // borrows neither self nor conflicts with the &mut self write-back
+        // below.
+        let expansion_trait_registry = crate::structural_query::build_trait_registry(env.traits());
         let problem = build_merged_solver_problem(
             cluster,
-            &module.templates,
+            env,
             governance,
             values,
             Arc::clone(&functions),
@@ -7794,7 +7612,7 @@ impl Engine {
                     self.journal.record(EvalEvent {
                         timestamp: start,
                         node_id: node_id.clone(),
-                        kind: EventKind::Started,
+                        kind: EventKind::Started { commit: None },
                         version: VersionId(res_version_id),
                         payload: None,
                     });
@@ -7820,7 +7638,9 @@ impl Engine {
                     self.journal.record(EvalEvent {
                         timestamp: Instant::now(),
                         node_id,
-                        kind: EventKind::Completed { outcome },
+                        kind: EventKind::Completed {
+                            outcome: Some(outcome),
+                        },
                         version: VersionId(res_version_id),
                         payload: Some(EventPayload::Duration(start.elapsed())),
                     });
@@ -8174,8 +7994,8 @@ impl Engine {
         // eval_cached is called without a prior eval().
         self.meta_map = build_meta_map(module);
 
-        // R3e (#4907): build the merged function table (same logic as eval(),
-        // see `merge_functions`'s doc). Without this, `self.functions` stays
+        // R3e (#4907): build the function table (same logic as eval(), see
+        // `DefEnv::function_table`). Without this, `self.functions` stays
         // empty when `eval_cached` is called without a prior `eval()` on this
         // Engine, so `reify_expr::find_matching_compiled_function` can never
         // find a `UserFunctionCall` target — every user-fn call (including
@@ -8184,7 +8004,7 @@ impl Engine {
         // of the function body. Mirrors the `meta_map` fix immediately above:
         // both are Engine state that `eval()` populates as a side effect, and
         // `eval_cached` must independently ensure for standalone use.
-        self.functions = merge_functions(module, &self.prelude_functions);
+        self.functions = self.env_of(module).env().function_table();
 
         // Resolve the active solver once per call so the named-vs-default
         // routing (Task 2300) is identical to eval(): `resolve_solver_for_module`
@@ -8194,7 +8014,7 @@ impl Engine {
         // Inside the template loop, `lookup_solver_for_module` re-runs the
         // unwarned lookup so the &self borrow only spans the `.solve(&problem)`
         // expression and doesn't conflict with `&mut self` mutations elsewhere
-        // in the loop body (e.g. `self.last_sub_component_unknown_structure_errors`).
+        // in the loop body (e.g. `self.journal.record(..)`).
         let has_active_solver = self
             .resolve_solver_for_module(module, &mut diagnostics)
             .is_some();
@@ -8288,7 +8108,7 @@ impl Engine {
                     self.journal.record(EvalEvent {
                         timestamp: start,
                         node_id: node_id.clone(),
-                        kind: EventKind::Started,
+                        kind: EventKind::Started { commit: None },
                         version,
                         payload: None,
                     });
@@ -8313,7 +8133,9 @@ impl Engine {
                     self.journal.record(EvalEvent {
                         timestamp: Instant::now(),
                         node_id,
-                        kind: EventKind::Completed { outcome },
+                        kind: EventKind::Completed {
+                            outcome: Some(outcome),
+                        },
                         version,
                         payload: Some(EventPayload::Duration(start.elapsed())),
                     });
@@ -8464,8 +8286,8 @@ impl Engine {
                             // primitive via CacheLeg::RecordWithFreshness(preserved), carrying
                             // the entry's own freshness forward verbatim (still
                             // record_evaluation_with_freshness under the hood) and emitting a
-                            // typed Started/Completed pair carrying the `cached-reuse`
-                            // provenance slug in place of the prior bare CacheHit — the sole
+                            // typed Started/Completed pair carrying a `CachedReuse`
+                            // commit tag in place of the prior bare CacheHit — the sole
                             // observable delta, since value/determinacy/cache-content/freshness
                             // are all preserved. See cell_commit.rs "Known scope gaps"
                             // (Freshness dimension — CLOSED) + PRD §2.4/§7.2. (The Auto-cell
@@ -8546,7 +8368,7 @@ impl Engine {
                             self.journal.record(EvalEvent {
                                 timestamp: start,
                                 node_id: node_id.clone(),
-                                kind: EventKind::Started,
+                                kind: EventKind::Started { commit: None },
                                 version,
                                 payload: None,
                             });
@@ -8590,42 +8412,26 @@ impl Engine {
                             // &runtime_sink before the mutable snapshot_values.insert below.
                             let _ = default_or;
 
-                            // R3d (#4900): if eval returned Undef, try in-walk symbolic mint
-                            // (geometry handle for solid params, then selector).
-                            let was_undef = matches!(val, Value::Undef);
-                            let (val, det) = if was_undef {
-                                let geom = Engine::mint_symbolic_geometry_handle_for_cell(
-                                    &cell.id,
-                                    &template.realizations,
-                                    &values,
-                                    &self.functions,
-                                    &self.meta_map,
-                                );
-                                if let Some(v) = geom {
-                                    (v, DeterminacyState::Determined)
-                                } else if let Some(ref expr) = cell.default_expr {
-                                    if let Some(v) =
-                                        crate::geometry_ops::try_eval_symbolic_topology_selector(
-                                            expr,
-                                            &values,
-                                            &mut diagnostics,
-                                        )
-                                    {
-                                        (v, DeterminacyState::Determined)
-                                    } else {
-                                        (val, det)
-                                    }
-                                } else {
-                                    (val, det)
-                                }
-                            } else {
-                                (val, det)
-                            };
+                            // R3d (#4900): see `symbolic_cell_mint`.
+                            let SymbolicMintOutcome { value: val, minted } = mint_symbolic_if_undef(
+                                val,
+                                cell.kind,
+                                &cell.id,
+                                cell.default_expr.as_ref(),
+                                &SymbolicMintScope {
+                                    realizations: RealizationSource::Template(template),
+                                    values: &values,
+                                    functions: &self.functions,
+                                    meta_map: &self.meta_map,
+                                },
+                                &mut diagnostics,
+                            );
+                            let det = if minted { DeterminacyState::Determined } else { det };
                             // R3e (#4907): record cells the in-walk mint
                             // actually resolved, so the post-mint re-eval pass
                             // below knows which same-pass consumers to
                             // re-check.
-                            if was_undef && !matches!(val, Value::Undef) {
+                            if minted {
                                 minted_in_walk.insert(cell.id.clone());
                             }
 
@@ -8652,7 +8458,9 @@ impl Engine {
                             self.journal.record(EvalEvent {
                                 timestamp: Instant::now(),
                                 node_id,
-                                kind: EventKind::Completed { outcome },
+                                kind: EventKind::Completed {
+                                    outcome: Some(outcome),
+                                },
                                 version,
                                 payload: Some(EventPayload::Duration(start.elapsed())),
                             });
@@ -8701,8 +8509,8 @@ impl Engine {
                             // primitive via CacheLeg::RecordWithFreshness(preserved), carrying
                             // the entry's own freshness forward verbatim (still
                             // record_evaluation_with_freshness under the hood) and emitting a
-                            // typed Started/Completed pair carrying the `cached-reuse`
-                            // provenance slug in place of the prior bare CacheHit — the sole
+                            // typed Started/Completed pair carrying a `CachedReuse`
+                            // commit tag in place of the prior bare CacheHit — the sole
                             // observable delta, since value/determinacy/cache-content/freshness
                             // are all preserved. See cell_commit.rs "Known scope gaps"
                             // (Freshness dimension — CLOSED) + PRD §2.4/§7.2.
@@ -8802,36 +8610,25 @@ impl Engine {
                                 ),
                             );
 
-                            // R3d (#4900): if eval returned Undef, try in-walk symbolic mint
-                            // (selector for Let cells, then geometry handle).
-                            let was_undef = matches!(val, Value::Undef);
-                            let val = if was_undef {
-                                let sel =
-                                    crate::geometry_ops::try_eval_symbolic_topology_selector(
-                                        expr,
-                                        &values,
-                                        &mut diagnostics,
-                                    );
-                                if let Some(v) = sel {
-                                    v
-                                } else {
-                                    Engine::mint_symbolic_geometry_handle_for_cell(
-                                        &cell.id,
-                                        &template.realizations,
-                                        &values,
-                                        &self.functions,
-                                        &self.meta_map,
-                                    )
-                                    .unwrap_or(val)
-                                }
-                            } else {
-                                val
-                            };
+                            // R3d (#4900): see `symbolic_cell_mint`.
+                            let SymbolicMintOutcome { value: val, minted } = mint_symbolic_if_undef(
+                                val,
+                                cell.kind,
+                                &cell.id,
+                                Some(expr),
+                                &SymbolicMintScope {
+                                    realizations: RealizationSource::Template(template),
+                                    values: &values,
+                                    functions: &self.functions,
+                                    meta_map: &self.meta_map,
+                                },
+                                &mut diagnostics,
+                            );
                             // R3e (#4907): record cells the in-walk mint
                             // actually resolved, so the post-mint re-eval pass
                             // below knows which same-pass consumers to
                             // re-check.
-                            if was_undef && !matches!(val, Value::Undef) {
+                            if minted {
                                 minted_in_walk.insert(cell.id.clone());
                             }
 
@@ -8848,7 +8645,7 @@ impl Engine {
                             // to `start.elapsed()`, spanning the eval. `commit_cell_result`
                             // captures its own `start` at the top of the commit — after the eval
                             // — so `Started` is now post-eval and the `Completed` `Duration`
-                            // covers only the four-leg commit. The added `cached-serve` slug is
+                            // covers only the four-leg commit. The added `CachedServe` tag is
                             // additive; the `Duration` magnitude is unconsumed (all journal
                             // consumers match `Duration(_)` for presence only).
                             let commit_outcome = commit_cell_result(
@@ -8864,21 +8661,20 @@ impl Engine {
                                 // `CachedServe` denotes eval_cached-PASS provenance, not a cache
                                 // hit: this is the cache-MISS arm (`stats.cache_misses` above) —
                                 // a cold eval within the cached-serve pass. Kept as CachedServe
-                                // (not ColdEval) per the frozen γ plan; `TraceSource::as_str`
-                                // declares these strings stable once shipped.
+                                // (not ColdEval) per the frozen γ plan.
                                 //
-                                // task #5238: `cached-serve` identifies THIS arm uniquely. The
+                                // task #5238: `CachedServe` identifies THIS arm uniquely. The
                                 // two migrated preserve-freshness re-serves earlier in this
                                 // function stamp the distinct `TraceSource::CachedReuse`
-                                // (`cached-reuse`) instead, precisely so a §2.6 divergence
-                                // audit can separate a re-serve from a miss FROM THE JOURNAL
-                                // ALONE — neither the commit's `CacheLeg` (consumed inside
-                                // commit_cell_result, never recorded) nor `stats.cache_hits`/
+                                // instead, precisely so a §2.6 divergence audit can separate
+                                // a re-serve from a miss FROM THE JOURNAL ALONE — neither the
+                                // commit's `CacheLeg` variant (its tag records only Recorded
+                                // vs Skipped) nor `stats.cache_hits`/
                                 // `cache_misses` (per-pass, not per-node) is reachable from a
                                 // journal event.
                                 //
                                 // Still true: the Auto-cell pre-seed re-serve does NOT route
-                                // through commit_cell_result and emits no slug at all — see its
+                                // through commit_cell_result and records no tag at all — see its
                                 // own note for why it stays unmigrated.
                                 TraceSource::CachedServe,
                                 trace,
@@ -8886,7 +8682,6 @@ impl Engine {
                                 CacheLeg::Record,
                             );
                             let outcome = commit_outcome
-                                .cache_outcome()
                                 .expect("CacheLeg::Record always yields Some(outcome)");
 
                             // μ (#5062): store this freshly-evaluated cell's
@@ -8927,23 +8722,6 @@ impl Engine {
                     false,
                 );
             }
-
-            // Sub-component validation pass: emit "unknown structure" error for any
-            // sub_component whose structure_name has no matching template in the
-            // module OR the stdlib prelude (the lookup set must match eval()'s
-            // elaborating loop, esc-4287-15). Mirrors eval()'s resolver. We do NOT
-            // elaborate child instances here — this is lookup-only by design (see
-            // design decision in plan).
-            for sub in &template.sub_components {
-                if find_template_with_prelude(module, self.prelude, &sub.structure_name).is_none() {
-                    self.last_sub_component_unknown_structure_errors += 1;
-                    diagnostics.push(Diagnostic::error(format!(
-                        "sub-component \"{}\" references unknown structure \"{}\"",
-                        sub.name, sub.structure_name
-                    )));
-                }
-            }
-
         }
 
         // β #4822: Solver sub-pass in ro.order (dependency-ordered).
@@ -8975,16 +8753,14 @@ impl Engine {
             let governance = governing_objective(&module.templates, &containment);
             // α (task #5188): objective/constraint-position structural-query
             // expansion registry — built identically to eval()'s
-            // `sq_trait_registry` (prelude first so module traits shadow) so
-            // both paths hand the solver byte-identical expanded exprs. Borrows
-            // only &'static prelude + &module, never self, so it lives across
+            // `sq_trait_registry` (`DefEnv::traits`) so both paths hand the
+            // solver byte-identical expanded exprs. Borrows only &'static
+            // prelude + &module, never self, so it lives across
             // the &mut self resolution loop below without a borrow clash.
-            let expansion_trait_registry = crate::structural_query::build_trait_registry(
-                self.prelude
-                    .iter()
-                    .flat_map(|m| m.trait_defs.iter())
-                    .chain(module.trait_defs.iter()),
-            );
+            let env_scope = self.env_of(module);
+            let env = env_scope.env();
+            let expansion_trait_registry =
+                crate::structural_query::build_trait_registry(env.traits());
 
             // β #4822: compute dependency-ordered resolve order so the solver sub-pass
             // (below) runs in read-DAG order — a later-declared scope that reads
@@ -9052,6 +8828,7 @@ impl Engine {
                     trait_registry: &expansion_trait_registry,
                     max_unfold_depth: self.max_unfold_depth,
                     max_unfold_nodes: self.max_unfold_nodes,
+                    env,
                 };
                 crate::resolve_order::resolve_order_ordering_and_clusters(
                     &module.templates,
@@ -9114,6 +8891,7 @@ impl Engine {
                         &ro.clusters[cluster_idx],
                         idx,
                         module,
+                        env,
                         &governance,
                         &mut values,
                         &mut snapshot_values,
@@ -9140,7 +8918,7 @@ impl Engine {
                     governance[idx].objective.as_ref(),
                     &values,
                     Arc::clone(&self.functions),
-                    &module.templates,
+                    env,
                     &snapshot_values,
                     self.max_unfold_depth,
                     self.max_unfold_nodes,
@@ -9522,11 +9300,12 @@ impl Engine {
         // unified Param+Let topological pass above.  Cells absent from `values`
         // (cells that were short-circuited by a fast-path or that have no entry
         // yet) keep the (Undef, Undetermined/Auto) initialised by
-        // Snapshot::from_compiled_module.
+        // Snapshot::from_env.
         {
             let snapshot_id = self.next_snapshot_id; // version-id-gate: allow — snapshot-only re-stamp in eval_cached, reuses the caller-supplied `version`
             self.next_snapshot_id += 1; // version-id-gate: allow — snapshot-only re-stamp in eval_cached; routing through allocate_snapshot_version would spuriously bump next_version_id too
-            let mut snapshot = Snapshot::from_compiled_module(module);
+            let mut snapshot = Snapshot::from_env(self.env_of(module).env());
+            self.report_unresolved_subs(&snapshot.graph, &mut diagnostics);
             snapshot.id = SnapshotId(snapshot_id);
             snapshot.version = version;
             snapshot.provenance = SnapshotProvenance::Initial;
@@ -9644,6 +9423,7 @@ impl Engine {
         cluster: &crate::resolve_order::Cluster,
         idx: usize,
         module: &'t CompiledModule,
+        env: DefEnv<'t>,
         governance: &[GoverningObjective],
         values: &mut ValueMap,
         snapshot_values: &mut PersistentMap<ValueCellId, (Value, DeterminacyState)>,
@@ -9671,18 +9451,12 @@ impl Engine {
         // α (task #5188): trait registry for objective/constraint-position
         // structural-query expansion inside `build_merged_solver_problem`,
         // built EXACTLY as cold `dispatch_merged_cluster_solve` builds it.
-        // `self.prelude` is `&'a [CompiledModule]` and `module` is a param, so
-        // this borrows neither `self` nor conflicts with the `&mut self`
-        // write-back below.
-        let expansion_trait_registry = crate::structural_query::build_trait_registry(
-            self.prelude
-                .iter()
-                .flat_map(|m| m.trait_defs.iter())
-                .chain(module.trait_defs.iter()),
-        );
+        // `env` borrows only `module` and the prelude, so this borrows
+        // neither `self` nor conflicts with the `&mut self` write-back below.
+        let expansion_trait_registry = crate::structural_query::build_trait_registry(env.traits());
         let problem = build_merged_solver_problem(
             cluster,
-            &module.templates,
+            env,
             governance,
             values,
             Arc::clone(&self.functions),
@@ -9798,7 +9572,7 @@ impl Engine {
                     // preserved -- caller-supplied `version`,
                     // `DependencyTrace::default()`, `CacheLeg::Record` -- and
                     // `TraceSource::CachedServe` records the warm-serve
-                    // provenance slug (any `EventPayload::Custom` slug proves
+                    // provenance (any commit tag on the Started event proves
                     // the routing to the §2.6 divergence audit).
                     commit_cell_result(
                         CommitLegs {
@@ -10021,7 +9795,7 @@ impl Engine {
         let width = scalar_si(&arg_values[2])?;
         let height = scalar_si(&arg_values[3])?;
 
-        let (shell_force, shell_threshold) = extract_shell_route_params(&arg_values[6]);
+        let (shell_force, shell_threshold) = extract_shell_route_params(&arg_values[6]).ok()?;
         if classify_shell(shell_force, length, width, height, shell_threshold) != ShellRoute::Shell
         {
             return None;
@@ -10213,7 +9987,7 @@ impl Engine {
                 self.journal.record(EvalEvent {
                     timestamp: start,
                     node_id: node_id.clone(),
-                    kind: EventKind::Started,
+                    kind: EventKind::Started { commit: None },
                     version,
                     payload: None,
                 });
@@ -10235,7 +10009,9 @@ impl Engine {
                 self.journal.record(EvalEvent {
                     timestamp: Instant::now(),
                     node_id,
-                    kind: EventKind::Completed { outcome },
+                    kind: EventKind::Completed {
+                        outcome: Some(outcome),
+                    },
                     version,
                     payload: Some(EventPayload::Duration(start.elapsed())),
                 });
@@ -10330,7 +10106,7 @@ impl Engine {
                     self.journal.record(EvalEvent {
                         timestamp: start,
                         node_id: node_id_p.clone(),
-                        kind: EventKind::Started,
+                        kind: EventKind::Started { commit: None },
                         version,
                         payload: None,
                     });
@@ -10360,41 +10136,26 @@ impl Engine {
                         );
                         continue;
                     };
-                    // R3d (#4900): if eval returned Undef, try the in-walk
-                    // symbolic mint — geometry handle first (for solid params),
-                    // then topology selector — so downstream consumer cells that
-                    // reference this cell read the minted value at topo-order
-                    // time rather than Undef.  Invariant: upstream params are
+                    // R3d (#4900): see `symbolic_cell_mint`. Upstream params are
                     // already in `values` at this slot, so the GHR-β hash fold
                     // is byte-identical to the build path.
-                    let was_undef = matches!(val, Value::Undef);
-                    let val = if was_undef {
-                        let geom = Engine::mint_symbolic_geometry_handle_for_cell(
-                            &cell.id,
-                            &template.realizations,
+                    let SymbolicMintOutcome { value: val, minted } = mint_symbolic_if_undef(
+                        val,
+                        cell.kind,
+                        &cell.id,
+                        cell.default_expr.as_ref(),
+                        &SymbolicMintScope {
+                            realizations: RealizationSource::Template(template),
                             values,
                             functions,
                             meta_map,
-                        );
-                        if let Some(geom) = geom {
-                            geom
-                        } else if let Some(ref expr) = cell.default_expr {
-                            crate::geometry_ops::try_eval_symbolic_topology_selector(
-                                expr,
-                                values,
-                                diagnostics,
-                            )
-                            .unwrap_or(val)
-                        } else {
-                            val
-                        }
-                    } else {
-                        val
-                    };
+                        },
+                        diagnostics,
+                    );
                     // R3e (#4907): record cells the in-walk mint actually
                     // resolved, so the post-mint re-eval pass below knows
                     // which same-pass consumers to re-check.
-                    if was_undef && !matches!(val, Value::Undef) {
+                    if minted {
                         minted_in_walk.insert(cell.id.clone());
                     }
                     values.insert(cell.id.clone(), val.clone());
@@ -10422,10 +10183,10 @@ impl Engine {
 
                     // task #5238: the main success-path commit below is now
                     // routed through `commit_cell_result`, which emits its OWN
-                    // Started(Custom slug)+Completed pair. No SHARED
-                    // Started(payload:None) is emitted here — it would be the
-                    // FIRST Started observed for the cell and would mask the
-                    // migrated commit's `cold-eval` provenance slug (§2.6).
+                    // tagged Started+Completed pair. No SHARED untagged
+                    // Started is emitted here — it would be the FIRST Started
+                    // observed for the cell and would mask the migrated
+                    // commit's `ColdEval` tag (§2.6).
                     //
                     // The sibling sub-paths in this arm (pre-eval Pending gate,
                     // @optimized Final-gate reuse, the three compute-dispatch
@@ -10481,7 +10242,7 @@ impl Engine {
                                 timestamp: Instant::now(),
                                 node_id: node_id.clone(),
                                 kind: EventKind::Completed {
-                                    outcome: EvalOutcome::Unchanged,
+                                    outcome: Some(EvalOutcome::Unchanged),
                                 },
                                 version: VersionId(version_id),
                                 payload: Some(EventPayload::Duration(start.elapsed())),
@@ -10543,7 +10304,7 @@ impl Engine {
                                         timestamp: Instant::now(),
                                         node_id,
                                         kind: EventKind::Completed {
-                                            outcome: EvalOutcome::Unchanged,
+                                            outcome: Some(EvalOutcome::Unchanged),
                                         },
                                         version: VersionId(version_id),
                                         payload: Some(EventPayload::Duration(start.elapsed())),
@@ -10694,7 +10455,7 @@ impl Engine {
                                             timestamp: Instant::now(),
                                             node_id,
                                             kind: EventKind::Completed {
-                                                outcome: EvalOutcome::Changed,
+                                                outcome: Some(EvalOutcome::Changed),
                                             },
                                             version: VersionId(version_id),
                                             payload: Some(EventPayload::Duration(start.elapsed())),
@@ -10725,7 +10486,7 @@ impl Engine {
                                             timestamp: Instant::now(),
                                             node_id,
                                             kind: EventKind::Completed {
-                                                outcome: EvalOutcome::Unchanged,
+                                                outcome: Some(EvalOutcome::Unchanged),
                                             },
                                             version: VersionId(version_id),
                                             payload: Some(EventPayload::Duration(start.elapsed())),
@@ -10793,8 +10554,8 @@ impl Engine {
                                 // diagnostic, then fall through to body-inlining.
                                 // Task 5311: Warning when this engine's compute
                                 // registry is entirely EMPTY (a declared
-                                // trampoline-free posture, e.g. `reify check` /
-                                // reify-lsp), Error otherwise (a driver that
+                                // trampoline-free posture, e.g. reify-lsp),
+                                // Error otherwise (a driver that
                                 // registered some trampolines is genuinely missing
                                 // this one). Wording, code AND that emptiness
                                 // predicate all live in the constructor — see
@@ -10823,12 +10584,7 @@ impl Engine {
                     let val = match panic_result {
                         Ok(v) => v,
                         Err(payload) => {
-                            let msg = payload
-                                .downcast_ref::<String>()
-                                .map(|s| s.as_str())
-                                .or_else(|| payload.downcast_ref::<&str>().copied())
-                                .unwrap_or("<non-string panic>")
-                                .to_string();
+                            let msg = reify_core::panic_payload_to_string(payload.as_ref());
                             let error = ErrorRef::new(msg);
                             let trace = take_trace(
                                 &mut combined_traces,
@@ -10870,33 +10626,24 @@ impl Engine {
                             continue;
                         }
                     };
-                    // R3d (#4900): if eval returned Undef, try the in-walk
-                    // symbolic mint — topology selector first (for selector lets),
-                    // then geometry handle (for any geometry let with a value cell).
-                    let was_undef = matches!(val, Value::Undef);
-                    let val = if was_undef {
-                        let sel = crate::geometry_ops::try_eval_symbolic_topology_selector(
-                            expr, values, diagnostics,
-                        );
-                        if let Some(sel) = sel {
-                            sel
-                        } else {
-                            Engine::mint_symbolic_geometry_handle_for_cell(
-                                &cell_id,
-                                &template.realizations,
-                                values,
-                                functions,
-                                meta_map,
-                            )
-                            .unwrap_or(val)
-                        }
-                    } else {
-                        val
-                    };
+                    // R3d (#4900): see `symbolic_cell_mint`.
+                    let SymbolicMintOutcome { value: val, minted } = mint_symbolic_if_undef(
+                        val,
+                        cell.kind,
+                        &cell_id,
+                        Some(expr),
+                        &SymbolicMintScope {
+                            realizations: RealizationSource::Template(template),
+                            values,
+                            functions,
+                            meta_map,
+                        },
+                        diagnostics,
+                    );
                     // R3e (#4907): record cells the in-walk mint actually
                     // resolved, so the post-mint re-eval pass below knows
                     // which same-pass consumers to re-check.
-                    if was_undef && !matches!(val, Value::Undef) {
+                    if minted {
                         minted_in_walk.insert(cell_id.clone());
                     }
                     let dep_trace = take_trace(
@@ -10913,7 +10660,7 @@ impl Engine {
                     // false` + `UnconditionalDetermined` byte-match the pre-migration
                     // `record_evaluation_propagating_freshness(val, Determined, false)`,
                     // so value/determinacy/freshness are all preserved; the added
-                    // `cold-eval` Started slug is the only observable delta.
+                    // `ColdEval` Started tag is the only observable delta.
                     // `&mut *values` reborrows the &mut param (this commit is inside
                     // the topo loop; `values` is reused by later iterations and by
                     // `re_eval_consumers_of_in_walk_mints` after the loop).
@@ -11353,11 +11100,10 @@ impl Engine {
             };
 
             // task #5238: the main success-path commit below is now routed
-            // through `commit_cell_result`, which emits its OWN
-            // Started(Custom slug)+Completed pair. No SHARED Started(payload:None)
-            // is emitted here — it would be the FIRST Started observed for the
-            // cell and would mask the migrated commit's `cold-eval` provenance
-            // slug (§2.6).
+            // through `commit_cell_result`, which emits its OWN tagged
+            // Started+Completed pair. No SHARED untagged Started is emitted
+            // here — it would be the FIRST Started observed for the cell and
+            // would mask the migrated commit's `ColdEval` tag (§2.6).
             //
             // The sibling sub-paths in this loop body (pre-eval Pending gate,
             // @optimized Final-gate reuse, the three compute-dispatch outcomes,
@@ -11453,7 +11199,7 @@ impl Engine {
                         timestamp: Instant::now(),
                         node_id: node_id.clone(),
                         kind: EventKind::Completed {
-                            outcome: EvalOutcome::Unchanged,
+                            outcome: Some(EvalOutcome::Unchanged),
                         },
                         version: VersionId(version_id),
                         payload: Some(EventPayload::Duration(start.elapsed())),
@@ -11527,7 +11273,7 @@ impl Engine {
                                 timestamp: Instant::now(),
                                 node_id,
                                 kind: EventKind::Completed {
-                                    outcome: EvalOutcome::Unchanged,
+                                    outcome: Some(EvalOutcome::Unchanged),
                                 },
                                 version: VersionId(version_id),
                                 payload: Some(EventPayload::Duration(start.elapsed())),
@@ -11791,7 +11537,7 @@ impl Engine {
                                     timestamp: Instant::now(),
                                     node_id,
                                     kind: EventKind::Completed {
-                                        outcome: EvalOutcome::Changed,
+                                        outcome: Some(EvalOutcome::Changed),
                                     },
                                     version: VersionId(version_id),
                                     payload: Some(EventPayload::Duration(start.elapsed())),
@@ -11835,7 +11581,7 @@ impl Engine {
                                     timestamp: Instant::now(),
                                     node_id,
                                     kind: EventKind::Completed {
-                                        outcome: EvalOutcome::Unchanged,
+                                        outcome: Some(EvalOutcome::Unchanged),
                                     },
                                     version: VersionId(version_id),
                                     payload: Some(EventPayload::Duration(start.elapsed())),
@@ -11911,7 +11657,7 @@ impl Engine {
                         // body-inlining.
                         // Task 5311: Warning when this engine's compute registry
                         // is entirely EMPTY (a declared trampoline-free posture,
-                        // e.g. `reify check` / reify-lsp), Error otherwise (a
+                        // e.g. reify-lsp), Error otherwise (a
                         // driver that registered some trampolines is genuinely
                         // missing this one). Wording, code AND that emptiness
                         // predicate all live in the constructor — see
@@ -11958,15 +11704,7 @@ impl Engine {
             let val = match panic_result {
                 Ok(v) => v,
                 Err(payload) => {
-                    // Downcast the panic payload to a string message — same
-                    // pattern as `invariant_tests::panics_on_unrepresentable_cell_types`
-                    // (engine_eval.rs:2098-2107).
-                    let msg = payload
-                        .downcast_ref::<String>()
-                        .map(|s| s.as_str())
-                        .or_else(|| payload.downcast_ref::<&str>().copied())
-                        .unwrap_or("<non-string panic>")
-                        .to_string();
+                    let msg = reify_core::panic_payload_to_string(payload.as_ref());
                     let error = ErrorRef::new(msg);
                     // Ensure the cache entry exists so `mark_failed` can flip
                     // its freshness in place. We write a stub Undef result so
@@ -12014,7 +11752,7 @@ impl Engine {
             // `still_refining: false` + `UnconditionalDetermined` byte-match the
             // pre-migration `record_evaluation_propagating_freshness(val,
             // Determined, false)`, so value/determinacy/freshness are all
-            // preserved; the added `cold-eval` Started slug is the only
+            // preserved; the added `ColdEval` Started tag is the only
             // observable delta. Uses the freshly-computed `trace` (not the old
             // cached trace) so derivation is keyed off the current reads;
             // sorted_lets and let_traces share a key set, so take_trace cannot
@@ -12176,22 +11914,14 @@ mod invariant_tests {
     #[test]
     #[allow(clippy::single_element_loop)]
     fn panics_on_unrepresentable_cell_types() {
-        use std::panic;
         {
             let ty = Type::TypeParam("T".into());
             let mut graph = EvaluationGraph::default();
             let (id, node) = bad_node(ty);
             graph.value_cells.insert(id, node);
-            let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                super::assert_value_cell_types_representable(&graph);
-            }));
-            assert!(result.is_err(), "expected panic but helper returned Ok");
-            let err = result.unwrap_err();
-            let msg = err
-                .downcast_ref::<String>()
-                .map(|s| s.as_str())
-                .or_else(|| err.downcast_ref::<&str>().copied())
-                .unwrap_or("<non-string panic>");
+            let msg = reify_test_support::panic_message_of(|| {
+                super::assert_value_cell_types_representable(&graph)
+            });
             assert!(
                 msg.starts_with(&format!("{}:", super::ASSERT_MSG_PREFIX)),
                 "panic message did not start with {:?} followed by colon: {msg}",
@@ -12701,9 +12431,9 @@ mod combined_param_let_graph_geometry_let_tests {
     param height : Length = 20mm
     param depth  : Length = 30mm
     let loc_box = box(width, height, depth)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
-    let loc = faces_by_normal(loc_box, dir, tol)
+    let loc = faces_by_normal(loc_box, up, tol)
 }"#,
         );
         let template = &module.templates[0];
@@ -12768,7 +12498,7 @@ mod combined_param_let_graph_geometry_let_tests {
 /// exactly as the impl-2 plan step's fallback describes.
 ///
 /// RED today: `reeval_cone_cell` records ONLY to `self.cache` (@~5346),
-/// emitting NO journal event, so `started_payload` is `None` in both cases
+/// emitting NO journal event, so `first_started_commit` is `None` in both cases
 /// below. GREEN after impl-2 migrates the commit onto `commit_cell_result`
 /// with `TraceSource::ConeReeval`.
 ///
@@ -12786,27 +12516,22 @@ mod reeval_cone_cell_provenance_and_determinacy_tests {
 
     use crate::Engine;
     use crate::cache::NodeId;
-    use crate::journal::{EventKind, EventPayload};
+    use crate::journal::{CacheLegKind, CommitTag, TraceSource};
     use reify_test_support::mocks::MockConstraintChecker;
 
-    /// Mirrors the integration test file's `started_payload` helper: the
-    /// first `Started` event's `EventPayload::Custom` slug for `id`, or
-    /// `None` if there is no such event or its payload isn't `Custom`.
-    fn started_payload(engine: &Engine, id: &ValueCellId) -> Option<String> {
-        let node_id = NodeId::Value(id.clone());
-        let events = engine.journal().events_for_node(&node_id);
-        let started = events
-            .iter()
-            .find(|event| matches!(event.kind, EventKind::Started))?;
-        match &started.payload {
-            Some(EventPayload::Custom(slug)) => Some(slug.clone()),
-            _ => None,
-        }
+    /// Mirrors the integration test file's `first_started_commit` helper: the
+    /// commit tag of the first `Started` event for `id`, or `None` if there is
+    /// no such event or it carries no tag.
+    fn first_started_commit(engine: &Engine, id: &ValueCellId) -> Option<CommitTag> {
+        engine
+            .journal()
+            .first_commit_for_node(&NodeId::Value(id.clone()))
+            .cloned()
     }
 
     #[test]
     fn reeval_cone_cell_undef_records_undetermined_with_cone_reeval_provenance() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let vcid = ValueCellId::new("S", "cone_cell");
         let node_id = NodeId::Value(vcid.clone());
         let expr = CompiledExpr::literal(Value::Undef, Type::dimensionless_scalar());
@@ -12826,10 +12551,13 @@ mod reeval_cone_cell_provenance_and_determinacy_tests {
         );
 
         assert_eq!(
-            started_payload(&engine, &vcid),
-            Some("cone-reeval".to_string()),
-            "reeval_cone_cell's Started event should carry the 'cone-reeval' \
-             TraceSource slug once migrated onto commit_cell_result"
+            first_started_commit(&engine, &vcid),
+            Some(CommitTag {
+                trace: TraceSource::ConeReeval,
+                cache: CacheLegKind::Recorded,
+            }),
+            "reeval_cone_cell's Started event should carry the ConeReeval \
+             commit tag once migrated onto commit_cell_result"
         );
         assert_eq!(
             snapshot_values.get(&vcid),
@@ -12842,7 +12570,7 @@ mod reeval_cone_cell_provenance_and_determinacy_tests {
 
     #[test]
     fn reeval_cone_cell_non_undef_records_determined_with_cone_reeval_provenance() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         let vcid = ValueCellId::new("S", "cone_cell");
         let node_id = NodeId::Value(vcid.clone());
         let expr = CompiledExpr::literal(Value::Real(2.5), Type::dimensionless_scalar());
@@ -12862,10 +12590,13 @@ mod reeval_cone_cell_provenance_and_determinacy_tests {
         );
 
         assert_eq!(
-            started_payload(&engine, &vcid),
-            Some("cone-reeval".to_string()),
-            "reeval_cone_cell's Started event should carry the 'cone-reeval' \
-             TraceSource slug once migrated onto commit_cell_result"
+            first_started_commit(&engine, &vcid),
+            Some(CommitTag {
+                trace: TraceSource::ConeReeval,
+                cache: CacheLegKind::Recorded,
+            }),
+            "reeval_cone_cell's Started event should carry the ConeReeval \
+             commit tag once migrated onto commit_cell_result"
         );
         assert_eq!(
             snapshot_values.get(&vcid),
@@ -12901,9 +12632,10 @@ mod cell_read_index_tests {
 
     use reify_core::{Type, ValueCellId};
     use reify_ir::BinOp;
-    use reify_test_support::{TopologyTemplateBuilder, binop, literal, mm, value_ref};
+    use reify_test_support::{TopologyTemplateBuilder, binop, literal, mm, module_of, value_ref};
 
     use super::CellReadIndex;
+    use crate::DefEnv;
 
     /// Same budgets the sibling `dependent_cells_admissibility_tests` use — far
     /// above anything these hand-built templates need, so the budgets are not
@@ -12946,8 +12678,12 @@ mod cell_read_index_tests {
     /// `S.a`, so `S.a` must be in the closure.
     #[test]
     fn read_closure_follows_a_let_through_to_the_auto_behind_it() {
-        let templates = single_template();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(single_template());
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
         let seed = value_ref("S", "s");
         let closure = index.read_closure(std::iter::once(&seed));
@@ -12979,8 +12715,12 @@ mod cell_read_index_tests {
     /// two sets' union silently order-dependent to reason about.
     #[test]
     fn cells_reaching_returns_the_let_but_not_the_auto_itself() {
-        let templates = single_template();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(single_template());
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
         let autos: HashSet<ValueCellId> = [ValueCellId::new("S", "a")].into_iter().collect();
         let reaching = index.cells_reaching(&autos);
@@ -13004,8 +12744,12 @@ mod cell_read_index_tests {
     /// would leak.
     #[test]
     fn cells_reaching_excludes_a_cell_that_reads_no_auto() {
-        let templates = single_template();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(single_template());
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
         let autos: HashSet<ValueCellId> = [ValueCellId::new("S", "a")].into_iter().collect();
         let reaching = index.cells_reaching(&autos);
@@ -13085,8 +12829,12 @@ mod cell_read_index_tests {
     /// against layer 4's [`auto_is_pinned_through_a_reader`].
     #[test]
     fn cells_reaching_seeds_both_spellings_of_an_instance_path_auto() {
-        let templates = child_side_let_templates();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(child_side_let_templates());
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
         let autos: HashSet<ValueCellId> = [ValueCellId::new("Holder.b", "bore")]
             .into_iter()
@@ -13173,8 +12921,12 @@ mod cell_read_index_tests {
     /// test green while breaking the user-visible signal.
     #[test]
     fn read_closure_keeps_both_spellings_of_an_instance_path_seed() {
-        let templates = instance_path_templates();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(instance_path_templates());
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
         // The seed is INSTANCE-PATH keyed, exactly as an aggregated objective
         // term's read is.
@@ -13216,8 +12968,12 @@ mod cell_read_index_tests {
     /// `total`'s own `default_expr`.
     #[test]
     fn read_closure_keeps_both_spellings_of_a_mid_walk_hop() {
-        let templates = instance_path_templates();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(instance_path_templates());
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
         let seed = value_ref("RivetedPanel", "total");
         let closure = index.read_closure(std::iter::once(&seed));
@@ -13252,8 +13008,12 @@ mod cell_read_index_tests {
     /// in the closure VERBATIM.
     #[test]
     fn read_closure_is_a_superset_of_the_unnormalised_reads() {
-        let templates = instance_path_templates();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(instance_path_templates());
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
         let seeds = [
             value_ref("RivetedPanel.rivets", "line_cost"),
@@ -13311,9 +13071,12 @@ mod transitive_constraint_admission_tests {
 
     use reify_core::{Type, ValueCellId};
     use reify_ir::BinOp;
-    use reify_test_support::{TopologyTemplateBuilder, binop, eq, gt, literal, mm, value_ref};
+    use reify_test_support::{
+        TopologyTemplateBuilder, binop, eq, gt, literal, mm, module_of, value_ref,
+    };
 
     use super::{CellReadIndex, filter_constraints_reading_autos};
+    use crate::DefEnv;
 
     const TEST_MAX_UNFOLD_DEPTH: usize = 64;
     const TEST_MAX_UNFOLD_NODES: usize = 10_000;
@@ -13384,14 +13147,19 @@ mod transitive_constraint_admission_tests {
     /// direct reader alongside them.
     #[test]
     fn a_constraint_reading_an_auto_only_through_a_let_is_admitted() {
-        let templates = fixture();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(fixture());
+        let templates = &module.templates;
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let autos: HashSet<ValueCellId> = [ValueCellId::new("S", "a"), ValueCellId::new("S", "b")]
             .into_iter()
             .collect();
         let reaching = index.cells_reaching(&autos);
 
-        let got = surviving(&templates, &reaching, &index);
+        let got = surviving(templates, &reaching, &index);
         for idx in [0u32, 1] {
             assert!(
                 got.contains(&idx),
@@ -13414,14 +13182,19 @@ mod transitive_constraint_admission_tests {
     /// into "admit everything" and hand the solver residuals it cannot move.
     #[test]
     fn a_constraint_reaching_no_auto_is_still_dropped() {
-        let templates = fixture();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(fixture());
+        let templates = &module.templates;
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let autos: HashSet<ValueCellId> = [ValueCellId::new("S", "a"), ValueCellId::new("S", "b")]
             .into_iter()
             .collect();
         let reaching = index.cells_reaching(&autos);
 
-        let got = surviving(&templates, &reaching, &index);
+        let got = surviving(templates, &reaching, &index);
         assert!(
             !got.contains(&2),
             "constraint[2] reads only `S.c = 1.0 + p`, which reaches no auto — \
@@ -13533,8 +13306,13 @@ mod transitive_constraint_admission_tests {
     /// constraint is dropped whatever the probe does.
     #[test]
     fn a_constraint_pinning_an_instance_path_declared_auto_through_a_child_let_is_admitted() {
-        let templates = child_side_let_fixture();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(child_side_let_fixture());
+        let templates = &module.templates;
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let autos: HashSet<ValueCellId> = [ValueCellId::new("Holder.b", "bore")]
             .into_iter()
             .collect();
@@ -13573,8 +13351,13 @@ mod transitive_constraint_admission_tests {
     /// other test in this module green.
     #[test]
     fn a_parent_constraint_reading_a_childs_let_through_an_instance_path_is_admitted() {
-        let templates = cross_template_let_fixture();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(cross_template_let_fixture());
+        let templates = &module.templates;
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let auto = ValueCellId::new("Rivet", "quantity_produced");
         let autos: HashSet<ValueCellId> = [auto.clone()].into_iter().collect();
         let reaching = index.cells_reaching(&autos);
@@ -13615,8 +13398,13 @@ mod transitive_constraint_admission_tests {
     /// every constraint unconditionally.
     #[test]
     fn an_empty_reaching_set_drops_the_instance_path_constraint_too() {
-        let templates = cross_template_let_fixture();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(cross_template_let_fixture());
+        let templates = &module.templates;
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let auto_ids: HashSet<ValueCellId> = [ValueCellId::new("Rivet", "quantity_produced")]
             .into_iter()
             .collect();
@@ -13646,10 +13434,15 @@ mod transitive_constraint_admission_tests {
     /// dependent cells is unchanged" an asserted invariant rather than a claim.
     #[test]
     fn an_empty_reaching_set_reproduces_the_direct_only_filter_exactly() {
-        let templates = fixture();
-        let index = CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let module = module_of(fixture());
+        let templates = &module.templates;
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
 
-        let got = surviving(&templates, &HashSet::new(), &index);
+        let got = surviving(templates, &HashSet::new(), &index);
         assert_eq!(
             got,
             vec![3u32],
@@ -13691,9 +13484,10 @@ mod dependent_cells_admissibility_tests {
 
     use reify_core::{Diagnostic, DiagnosticCode, DimensionVector, Severity, Type, ValueCellId};
     use reify_ir::{BinOp, CompiledExpr, CompiledFunction};
-    use reify_test_support::{TopologyTemplateBuilder, binop, literal, mm, value_ref};
+    use reify_test_support::{TopologyTemplateBuilder, binop, literal, mm, module_of, value_ref};
 
     use super::{CellReadIndex, build_dependent_cells};
+    use crate::DefEnv;
 
     /// Expansion budgets for the instance-path bridge. Matching δ's own
     /// `build_instance_path_structure_map` fixtures (`resolve_order.rs`), these
@@ -13782,7 +13576,7 @@ mod dependent_cells_admissibility_tests {
             )
             .build();
 
-        let templates = vec![alpha, beta];
+        let module = module_of(vec![alpha, beta]);
         let seed = binop(
             BinOp::Add,
             value_ref("Alpha", "x"),
@@ -13793,8 +13587,11 @@ mod dependent_cells_admissibility_tests {
         let no_fns: [CompiledFunction; 0] = [];
 
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
-        let index =
-            CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let reaching = index.cells_reaching(&auto_ids);
         let cells = build_dependent_cells(
             &seed_exprs,
@@ -13893,15 +13690,18 @@ mod dependent_cells_admissibility_tests {
             )
             .build();
 
-        let templates = vec![parent, child];
+        let module = module_of(vec![parent, child]);
         let seed = value_ref("Parent", "total");
         let seed_exprs: Vec<&CompiledExpr> = vec![&seed];
         let auto_ids: HashSet<ValueCellId> = [ValueCellId::new("Child", "q")].into_iter().collect();
         let no_fns: [CompiledFunction; 0] = [];
 
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
-        let index =
-            CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let reaching = index.cells_reaching(&auto_ids);
         let cells = build_dependent_cells(
             &seed_exprs,
@@ -13999,7 +13799,7 @@ mod dependent_cells_admissibility_tests {
             )
             .build();
 
-        let templates = vec![parent, child];
+        let module = module_of(vec![parent, child]);
         // The objective reads the INSTANCE PATH, exactly as `apply_cost_aggregation`
         // expands `cost(self.descendants)`.
         let seed = value_ref("RivetedPanel.rivets", "line_cost");
@@ -14008,8 +13808,11 @@ mod dependent_cells_admissibility_tests {
         let no_fns: [CompiledFunction; 0] = [];
 
         let mut diagnostics: Vec<Diagnostic> = Vec::new();
-        let index =
-            CellReadIndex::build(&templates, TEST_MAX_UNFOLD_DEPTH, TEST_MAX_UNFOLD_NODES);
+        let index = CellReadIndex::build(
+            DefEnv::of_module(&module, &[]),
+            TEST_MAX_UNFOLD_DEPTH,
+            TEST_MAX_UNFOLD_NODES,
+        );
         let reaching = index.cells_reaching(&auto_ids);
         let cells = build_dependent_cells(
             &seed_exprs,
@@ -14098,8 +13901,8 @@ mod dependent_cells_admissibility_tests {
 // elaboration pass, gated on `!template.sub_components.is_empty()`), and even
 // then the now-migrated
 // `evaluate_params_and_lets_unified` (#5238 impl-2) emits its OWN first
-// `Started(Custom "cold-eval")` event for the same let cell, so
-// `started_payload`'s first-match semantics could not isolate
+// `ColdEval`-tagged `Started` event for the same let cell, so
+// `first_started_commit`'s first-match semantics could not isolate
 // `evaluate_let_bindings`' own commit. Calling `evaluate_let_bindings` directly
 // on a pre-seeded two-cell module (param `a` + let `b = a * 2.0`) makes its
 // `Started` event the SOLE one recorded for `b`, giving a clean RED signal.
@@ -14114,26 +13917,21 @@ mod evaluate_let_bindings_provenance_and_freshness_tests {
 
     use crate::Engine;
     use crate::cache::NodeId;
-    use crate::journal::{EventKind, EventPayload};
+    use crate::journal::{CacheLegKind, CommitTag, EventKind, TraceSource};
     use crate::snapshot::Snapshot;
     use reify_test_support::builders::{binop, literal, value_ref_typed};
     use reify_test_support::mocks::MockConstraintChecker;
     use reify_test_support::{CompiledModuleBuilder, TopologyTemplateBuilder};
 
-    /// First `Started`-event `Custom` slug for `id` (mirrors the integration
-    /// file's `started_payload` helper): `None` if there is no `Started` event
-    /// for `id` or if its payload isn't `Custom` — today's un-migrated
-    /// `payload: None` baseline.
-    fn started_payload(engine: &Engine, id: &ValueCellId) -> Option<String> {
-        let node_id = NodeId::Value(id.clone());
-        let events = engine.journal().events_for_node(&node_id);
-        let started = events
-            .iter()
-            .find(|event| matches!(event.kind, EventKind::Started))?;
-        match &started.payload {
-            Some(EventPayload::Custom(slug)) => Some(slug.clone()),
-            _ => None,
-        }
+    /// Commit tag of the first `Started` event for `id` (mirrors the
+    /// integration file's `first_started_commit` helper): `None` if there is
+    /// no `Started` event for `id` or it carries no tag — the un-migrated
+    /// baseline.
+    fn first_started_commit(engine: &Engine, id: &ValueCellId) -> Option<CommitTag> {
+        engine
+            .journal()
+            .first_commit_for_node(&NodeId::Value(id.clone()))
+            .cloned()
     }
 
     /// The 2-cell synthetic module — param `a` = `Real(5.0)`, let `b = a * 2.0`
@@ -14171,7 +13969,7 @@ mod evaluate_let_bindings_provenance_and_freshness_tests {
     /// journal event with `payload: None` (from the shared pre-eval `Started`
     /// at the top of its loop body) and writes the cache leg via a direct
     /// `record_evaluation_propagating_freshness(val, Determined, false)` call,
-    /// so `started_payload(&engine, &b)` is `None`, not `Some("cold-eval")`.
+    /// so `first_started_commit(&engine, &b)` is `None`, not a `ColdEval` tag.
     /// GREEN after impl-3 migrates the commit onto `commit_cell_result` with
     /// `TraceSource::ColdEval` + `CacheLeg::RecordPropagating { still_refining:
     /// false }` (removing the superseded manual `Started(None)`/`Completed` pair
@@ -14188,8 +13986,8 @@ mod evaluate_let_bindings_provenance_and_freshness_tests {
     fn evaluate_let_bindings_main_let_provenance_and_freshness() {
         let module = two_cell_module();
         let template = &module.templates[0];
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
-        let mut snapshot = Snapshot::from_compiled_module(&module);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
+        let mut snapshot = Snapshot::from_env(crate::DefEnv::of_module(&module, &[]));
 
         let e = "T";
         let a_id = ValueCellId::new(e, "a");
@@ -14225,7 +14023,10 @@ mod evaluate_let_bindings_provenance_and_freshness_tests {
             &runtime_sink,
         );
 
-        eprintln!("b started_payload = {:?}", started_payload(&engine, &b_id));
+        eprintln!(
+            "b first_started_commit = {:?}",
+            first_started_commit(&engine, &b_id)
+        );
         eprintln!("b snapshot value = {:?}", snapshot.values.get(&b_id));
         eprintln!(
             "b freshness = {:?}",
@@ -14233,12 +14034,15 @@ mod evaluate_let_bindings_provenance_and_freshness_tests {
         );
         eprintln!("diagnostics = {:?}", diagnostics);
 
-        // (1) Provenance — RED today (the main let path's Started payload is None).
+        // (1) Provenance — RED today (the main let path's Started is untagged).
         assert_eq!(
-            started_payload(&engine, &b_id),
-            Some("cold-eval".to_string()),
-            "evaluate_let_bindings' main let commit should carry the 'cold-eval' \
-             TraceSource slug once migrated onto commit_cell_result"
+            first_started_commit(&engine, &b_id),
+            Some(CommitTag {
+                trace: TraceSource::ColdEval,
+                cache: CacheLegKind::Recorded,
+            }),
+            "evaluate_let_bindings' main let commit should carry the ColdEval \
+             commit tag once migrated onto commit_cell_result"
         );
 
         // (2) Value + determinacy preserved (characterization guard — green throughout).
@@ -14270,7 +14074,7 @@ mod evaluate_let_bindings_provenance_and_freshness_tests {
         let shape: Vec<&'static str> = events
             .iter()
             .filter_map(|e| match e.kind {
-                EventKind::Started => Some("Started"),
+                EventKind::Started { .. } => Some("Started"),
                 EventKind::Completed { .. } => Some("Completed"),
                 EventKind::Failed { .. } => Some("Failed"),
                 _ => None,
@@ -14365,8 +14169,8 @@ mod evaluate_let_bindings_provenance_and_freshness_tests {
     #[test]
     fn evaluate_let_bindings_non_migrated_subpaths_emit_paired_started_events() {
         let module = two_cell_module();
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
-        let mut snapshot = Snapshot::from_compiled_module(&module);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
+        let mut snapshot = Snapshot::from_env(crate::DefEnv::of_module(&module, &[]));
 
         let a_id = ValueCellId::new("T", "a");
         let b_id = ValueCellId::new("T", "b");
@@ -14518,7 +14322,7 @@ structure LetSiteProbe {
     fn drive_let_site(engine: &mut Engine) -> Vec<Diagnostic> {
         let module = parse_and_compile_with_stdlib(SOURCE);
         let template = &module.templates[0];
-        let mut snapshot = Snapshot::from_compiled_module(&module);
+        let mut snapshot = Snapshot::from_env(crate::DefEnv::of_module(&module, &[]));
 
         let input_id = ValueCellId::new("LetSiteProbe", "input");
         let mut values = ValueMap::new();
@@ -14556,12 +14360,12 @@ structure LetSiteProbe {
         diagnostics
     }
 
-    /// EMPTY registry ⇒ `Severity::Warning`, coded. This is `reify check`'s and
-    /// `reify-lsp`'s posture: no trampolines registered at all, so a missing one
-    /// is the declared posture rather than a defect.
+    /// EMPTY registry ⇒ `Severity::Warning`, coded. This is `reify-lsp`'s
+    /// posture: no trampolines registered at all, so a missing one is the
+    /// declared posture rather than a defect.
     #[test]
     fn evaluate_let_bindings_unregistered_target_warns_on_an_empty_registry() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
 
         let diagnostics = drive_let_site(&mut engine);
 
@@ -14602,7 +14406,7 @@ structure LetSiteProbe {
     /// unconditional one.
     #[test]
     fn evaluate_let_bindings_unregistered_target_stays_an_error_on_a_nonempty_registry() {
-        let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         engine.register_compute_fn(NONEMPTY_REGISTRY_PROBE, probe_fn as ComputeFn);
 
         let diagnostics = drive_let_site(&mut engine);

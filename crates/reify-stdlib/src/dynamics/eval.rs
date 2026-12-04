@@ -29,36 +29,46 @@
 //!   * `inverse_dynamics_at_snapshot_lower`  — open-chain snapshot RNEA (step-6)
 //!   * `inverse_dynamics_lower`              — trajectory variant (step-8)
 
-use crate::dynamics::closed_chain::{reduce_constraint_rank, solve_closed_chain, DEFAULT_PIVOT_EPS};
+use crate::dynamics::closed_chain::{DEFAULT_PIVOT_EPS, loop_constraint_rows, solve_closed_chain};
+use crate::dynamics::mass_props::MassProperties;
 use crate::dynamics::rnea::{
     assemble_joint_space_inertia, default_gravity, inverse_dynamics_open_chain, JointCompliance,
     RneaLink,
 };
 use crate::dynamics::spatial::{Frame3, SpatialTransform6, SpatialVector6};
+use crate::helpers::{mint_registry_free_instance as mint_instance, vec3_cells};
 use crate::joints::motion_subspace_columns;
-use crate::loop_closure::{extract_loop_closure_chains, loop_residual_jacobian_by_joint};
+use crate::loop_closure::{
+    DEFAULT_LOOP_JACOBIAN_FD_STEP, extract_loop_closure_chains, loop_residual_jacobian_by_joint,
+};
+use crate::loop_closure_value::JointValue;
 use crate::mechanism::is_world;
 use reify_core::diagnostics::{Diagnostic, DiagnosticCode};
 use reify_core::dimension::DimensionVector;
-use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_ir::Value;
+use reify_ir::arg_acceptance::{
+    ArgRejection, ArgSpec, FieldRejection, mass_spec, read_arg_or_bare, read_entry_or_bare,
+    rotational_damping_spec, rotational_stiffness_spec, translational_damping_spec,
+    translational_stiffness_spec,
+};
 use std::collections::BTreeMap;
 
-/// Sentinel `StructureTypeId` for engine-assembled (registry-free) instances.
-/// The `eval_builtin` path has no `StructureRegistry`, so result instances are
-/// minted with the nominal `type_name` as the source of truth for downstream
-/// hooks — mirrors `dynamics_ops::assemble_mass_properties` /
-/// `modal_ops::degenerate_modal_result`.
-const REGISTRY_FREE_TYPE_ID: StructureTypeId = StructureTypeId(u32::MAX);
-
 /// Extract an `f64` from a numeric value cell (`Int` / `Real` / dimensioned
-/// `Scalar`). Mirrors `dynamics_ops::cell_f64`; non-numeric cells yield `None`.
+/// `Scalar`); non-numeric cells yield `None`. The ONE dimension-erasing numeric
+/// cell reader of the dynamics surface, shared with `reify-eval`'s
+/// `dynamics_ops` and `dynamics_psd`.
 ///
 /// **This is where the dimension is ERASED.** The `Value::Scalar` arm takes
 /// `si_value` and DISCARDS the `DimensionVector` outright, so every `f64` this
 /// function returns is an undimensioned SI magnitude and the caller carries the
-/// dimensional meaning implicitly. See [`compliance_cell_f64`] for the full
-/// declaration of that contract and why it is not gated here (#6184).
-fn cell_f64(v: &Value) -> Option<f64> {
+/// dimensional meaning implicitly. A position whose dimension is chartered
+/// reads through `read_arg_or_bare` instead; see [`compliance_cell_f64`] for
+/// the positions that deliberately stay erased (#6184).
+///
+/// `#[doc(hidden)]`: public only so `reify-eval` can share it, not advertised
+/// as crate API.
+#[doc(hidden)]
+pub fn cell_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Int(n) => Some(*n as f64),
         Value::Real(r) => Some(*r),
@@ -67,98 +77,34 @@ fn cell_f64(v: &Value) -> Option<f64> {
     }
 }
 
-/// Extract an `f64` from a **mass** value cell.
-///
-/// Accepts dimensionless numerics (`Int`, `Real`) and `Scalar`s whose dimension
-/// is exactly [`DimensionVector::MASS`].  Rejects any `Scalar` with a different
-/// dimension (e.g. `Length`, `Angle`) — a caller passing `5 m` as a mass
-/// argument would otherwise be silently accepted and treated as `5 kg`,
-/// producing a physically-wrong `MassProperties` with no diagnostic.
-///
-/// This is intentionally stricter than the bare [`cell_f64`] used elsewhere:
-/// the mass field of a `MassProperties` is dimension-aware (it is stored as a
-/// `Scalar{dimension:MASS}`), so input validation must be too.  Dimensionless
-/// numerics are still accepted for ergonomics (`point_mass(2.5)` in unit-free
-/// test helpers), matching the sibling `dynamics_ops` behaviour.
-fn cell_mass_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Scalar { si_value, dimension } if *dimension == DimensionVector::MASS => {
-            Some(*si_value)
-        }
-        // Wrong dimension (e.g. Length, Angle): reject so the caller can
-        // surface Value::Undef rather than silently producing wrong mass.
-        Value::Scalar { .. } => None,
-        // Dimensionless Int/Real are accepted for test ergonomics.
-        other => cell_f64(other),
-    }
+/// Read `point_mass`'s **mass** argument: a `Scalar{MASS}` or a bare number.
+/// `Ok(None)` for an unresolved cell; `Err` for a cell the mass reader refuses
+/// (a `Scalar` of any other dimension, `5 m`, is not a mass). The one reader
+/// behind the `point_mass` builtin and its `diagnose` classifier.
+fn cell_mass_f64(v: &Value) -> Result<Option<f64>, ArgRejection> {
+    read_arg_or_bare(v, &mass_spec())
 }
 
-/// Extract an `f64` from a compliant-field value cell: handles the
-/// `Value::Option(Some(inner))` wrapper (recursing into `inner`) and
-/// `Value::Option(None)` (→ `None`), plus all the bare shapes that
-/// `cell_f64` accepts (`Int` / `Real` / dimensioned `Scalar`).
-/// Non-finite values are filtered to `None`.
-///
-/// This mirrors `flexures::common::scalar_si` but delegates to `cell_f64`
-/// for the dimension-stripping step, accepting `Int` and `Real` as well as
-/// `Scalar`. Used by `joint_compliance` to read `spring_rate`, `damping`,
-/// and `neutral` from a flexure joint Map in either the bare-Scalar shape
-/// that `make_flexure_joint` emits today or an Option-wrapped future shape —
-/// and by the RNEA link loop to read the joint coordinate `q` itself (both
-/// call sites are enumerated under "Dimension erasure" below).
+/// Extract an `f64` from a joint-coordinate value cell: unwraps
+/// `Value::Option(Some(inner))`, reads `Option(None)` as `None`, accepts the
+/// bare shapes [`cell_f64`] accepts, and filters non-finite values to `None`.
 ///
 /// # Dimension erasure — a declared, deliberate one (INV-AD-4; #6184)
 ///
-/// This reader takes the SI-coherent magnitude and DISCARDS the
-/// `DimensionVector` (the erasure itself happens in [`cell_f64`]). Every value
-/// it returns is an undimensioned SI `f64`, and each caller carries the
-/// dimensional meaning implicitly. There are TWO callers, not one, and they
-/// erase different things:
+/// It reads the two COORDINATE-dimensioned positions of the compliance
+/// bridge, and erases their dimension: a flexure joint's `neutral` (read by
+/// `joint_compliance`), and the per-body generalized coordinate `q` itself
+/// (read by the RNEA link loop in `snapshot_inverse_dynamics` and handed to
+/// `joint_compliance` as `position`). Both are an ANGLE for a revolute joint and
+/// a LENGTH for a prismatic one, and the spring term `−k·(q − neutral)` is only
+/// meaningful because they agree; under rad = 1 SI coherence the erased `f64`
+/// is numerically correct.
 ///
-/// 1. `joint_compliance` reads the flexure-joint Map — `spring_rate`,
-///    `damping`, `neutral`. Their dimensions are whatever the joint's own
-///    generalized coordinate implies.
-/// 2. The RNEA link-building loop in `snapshot_inverse_dynamics` reads the
-///    per-body generalized coordinate `q` ITSELF out of `positions`, and hands
-///    the bare `f64` straight to `joint_compliance` as its `position` argument.
-///    That site erases the COORDINATE's own dimension — an ANGLE for a revolute
-///    joint, a LENGTH for a prismatic one.
-///
-/// Site 2 is the one an audit of the erasure surface most needs to find, and it
-/// is what makes that surface more than just the spring/damping constants:
-/// `spring_rate` (possibly `ROTATIONAL_STIFFNESS`, carrying rad⁻²), `neutral`
-/// (an ANGLE) and `q` (the same ANGLE) are erased as a COHERENT SET, not as
-/// three unrelated scalars. The spring term `−k·(q − neutral)` is only
-/// meaningful because all three agree, and after this reader nothing in the
-/// types records that they do.
-///
-/// The ANGULAR cases are why this site is declared here rather than left
-/// implicit: for a ROTATIONAL PRB flexure joint, `spring_rate` may be
-/// `ROTATIONAL_STIFFNESS` (N·m/rad², i.e. carrying rad⁻²) and `neutral` is an
-/// ANGLE (this module's own tests use `neutral = π/12` with `position = π/6`).
-/// Under rad = 1 SI coherence the erased `f64` is NUMERICALLY CORRECT — the
-/// defect INV-AD-4 names is that nothing DECLARED it.
-///
-/// ## Contrast: the house declared-bridge pattern
-///
-/// The guarded sibling is `spring_rate_for_lumped_dof` in
-/// `crates/reify-eval/src/modal_ops.rs`, whose `StiffnessSkipKind` enum REFUSES
-/// `ROTATIONAL_STIFFNESS` outright (and refuses any other unexpected dimension
-/// rather than silently propagating an upstream labelling bug).
-///
-/// The two differ for a real reason, not by oversight: that model's eigenvalue
-/// is `λ = k / m_body`, which is only valid for ONE dimension, so it MUST gate —
-/// `k_θ / m` is dimensionally wrong and the correct eigenvalue there is
-/// `k_θ / I_body`. This reader instead hands each value on in whatever
-/// generalized coordinate the joint already declares, so a gate would need that
-/// coordinate's dimension threaded in at BOTH call sites above — and site 2 is
-/// the harder half, because `positions` carries a bare per-body value with no
-/// joint-type context at that point, so the joint's DECLARED coordinate
-/// dimension would have to be plumbed through to reach it. That is exactly the
-/// dimension-checked-readers work PRD 5 owns (see the PRD-5 reader-gating
-/// bookmark in `docs/prds/v0_6/angle-dimension-completion.md`). Adding a guard
-/// here today would be a behaviour change, which this declarations-only leaf
-/// deliberately does not make.
+/// The constants of that term are NOT read here: `spring_rate` and `damping`
+/// go through `read_arg_or_bare` with the joint kind's stiffness / damping
+/// spec (PRD `dimension-checked-readers.md` §6 decision 5). Gating `q` would
+/// need the joint's declared coordinate dimension threaded to a site where
+/// `positions` carries a bare per-body value, which is #6941's territory.
 fn compliance_cell_f64(v: &Value) -> Option<f64> {
     match v {
         Value::Option(Some(inner)) => compliance_cell_f64(inner),
@@ -168,56 +114,6 @@ fn compliance_cell_f64(v: &Value) -> Option<f64> {
             if f.is_finite() { Some(f) } else { None }
         }
     }
-}
-
-/// Mint a registry-free `Value::StructureInstance` with the given nominal
-/// `type_name` and field map. Single assembler for every result type this
-/// module produces (`MotionTrajectory`, `TrajectorySample`, the `JointForce`
-/// family), mirroring `dynamics_ops::assemble_mass_properties`.
-fn mint_instance(type_name: &str, fields: Vec<(String, Value)>) -> Value {
-    let fields: PersistentMap<String, Value> = fields.into_iter().collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: REGISTRY_FREE_TYPE_ID,
-        type_name: type_name.to_string(),
-        version: 1,
-        fields,
-    }))
-}
-
-/// Mint the default zero-`Frame3` `Value::StructureInstance` used for
-/// `MassProperties.origin` (task 4547, Disposition 1).
-///
-/// `Frame3` (declared in `std.ports`, `ports.ri`) has four 3-vector members whose
-/// quantity slots are NOT uniform (task 5848): `origin` is a position, so
-/// `Vector3<Length>`; `x_axis` / `y_axis` / `z_axis` are directions, so
-/// `Vector3<Dimensionless>`. The default is therefore one zero length-vector plus
-/// three zero dimensionless vectors — the axes as `Value::Real`, the house
-/// representation for a dimensionless quantity (Invariant V), which is also what
-/// the DSL spelling `vec3(0.0, 0.0, 0.0)` evaluates to.
-/// This replaces the former `Value::Real(0.0)` `origin`
-/// sentinel: the `MassProperties` structure_def now declares `origin : Frame3`,
-/// so minting a real `Frame3` keeps the runtime value faithful to the declared
-/// type instead of leaving a type/value divergence. `frame3_from_transform_value`
-/// only builds the *internal* Rust [`Frame3`] (for RNEA), not a `Value`, so this
-/// is the sole `Frame3`-`Value` minter; it is shared with
-/// `dynamics_ops::assemble_mass_properties` so both producers emit an identical
-/// `origin`.
-pub fn default_frame3() -> Value {
-    // The ZERO magnitude is load-bearing, not a placeholder: this minter is shared
-    // with `dynamics_ops::assemble_mass_properties` and both producers must emit an
-    // identical `origin`, so the degenerate basis must NOT be "improved" into an
-    // identity basis here.
-    let zero_position = || Value::Vector(vec![Value::length(0.0); 3]);
-    let zero_direction = || Value::Vector(vec![Value::Real(0.0); 3]);
-    mint_instance(
-        "Frame3",
-        vec![
-            ("origin".to_string(), zero_position()),
-            ("x_axis".to_string(), zero_direction()),
-            ("y_axis".to_string(), zero_direction()),
-            ("z_axis".to_string(), zero_direction()),
-        ],
-    )
 }
 
 /// Evaluate an RBD-η dynamics intrinsic by name.
@@ -356,76 +252,12 @@ fn trajectory_sample(t: f64, q: f64, v: f64, a: f64) -> Value {
 // These are consumed by the open-chain dispatch (`snapshot_inverse_dynamics`,
 // step-6) and exercised directly by the step-4 unit tests.
 
-/// Extract three SI-unit components from a `Value::Point` / `Value::Vector` /
-/// `Value::List` of exactly three numeric cells (dimensions stripped via
-/// `si_value`). Returns `None` for any other shape or arity.
+/// Extract three SI-unit components (dimensions stripped via [`cell_f64`])
+/// from a three-cell vector; see [`vec3_cells`] for the accepted shapes. Shared
+/// with Transform translations (`frame3_from_transform_value`).
 fn vec3_from_value(v: &Value) -> Option<[f64; 3]> {
-    let comps = match v {
-        Value::Point(c) | Value::Vector(c) | Value::List(c) => c,
-        _ => return None,
-    };
-    if comps.len() != 3 {
-        return None;
-    }
-    Some([cell_f64(&comps[0])?, cell_f64(&comps[1])?, cell_f64(&comps[2])?])
-}
-
-/// Parse a 3×3 inertia matrix from a `Value::Matrix` (or nested `Value::List` /
-/// `Value::Vector`) of numeric cells. Re-spelled locally from
-/// `reify_eval::dynamics_psd::inertia_3x3_from_value` (that one lives in another
-/// crate). Returns `None` unless the value is exactly 3×3 and all-numeric.
-fn inertia_3x3_from_value(v: &Value) -> Option<[[f64; 3]; 3]> {
-    fn row3(vals: &[Value]) -> Option<[f64; 3]> {
-        if vals.len() != 3 {
-            return None;
-        }
-        Some([cell_f64(&vals[0])?, cell_f64(&vals[1])?, cell_f64(&vals[2])?])
-    }
-    match v {
-        Value::Matrix(rows) => {
-            if rows.len() != 3 {
-                return None;
-            }
-            Some([row3(&rows[0])?, row3(&rows[1])?, row3(&rows[2])?])
-        }
-        Value::List(outer) => {
-            if outer.len() != 3 {
-                return None;
-            }
-            let parse_row = |r: &Value| -> Option<[f64; 3]> {
-                match r {
-                    Value::List(row) | Value::Vector(row) => row3(row),
-                    _ => None,
-                }
-            };
-            Some([
-                parse_row(&outer[0])?,
-                parse_row(&outer[1])?,
-                parse_row(&outer[2])?,
-            ])
-        }
-        _ => None,
-    }
-}
-
-/// Extract `(mass, com, inertia)` from a `MassProperties` `Value::StructureInstance`.
-///
-/// Accepts the canonical `dynamics_ops::assemble_mass_properties` shape (mass: a
-/// Mass-scalar; com: a `Value::Point` of Length-scalars; inertia: a 3×3
-/// `Value::Matrix` of MomentOfInertia-dimensioned scalars, kg·m²) plus the
-/// equivalent list-shaped encodings a user-authored MassProperties may produce.
-/// The `com` Length dimension and inertia MomentOfInertia dimension are both
-/// stripped to raw SI f64 values via `cell_f64`. Returns `None` for any
-/// non-MassProperties value or a malformed/absent field.
-pub fn mass_properties_from_value(v: &Value) -> Option<(f64, [f64; 3], [[f64; 3]; 3])> {
-    let data = match v {
-        Value::StructureInstance(d) if d.type_name == "MassProperties" => d,
-        _ => return None,
-    };
-    let mass = cell_f64(data.fields.get("mass")?)?;
-    let com = vec3_from_value(data.fields.get("com")?)?;
-    let inertia = inertia_3x3_from_value(data.fields.get("inertia")?)?;
-    Some((mass, com, inertia))
+    let c = vec3_cells(v)?;
+    Some([cell_f64(&c[0])?, cell_f64(&c[1])?, cell_f64(&c[2])?])
 }
 
 // ── resolve_body_mass — single mass read-path (task 4278) ────────────────────
@@ -444,7 +276,7 @@ pub fn mass_properties_from_value(v: &Value) -> Option<(f64, [f64; 3], [[f64; 3]
 /// (c) **Unresolvable** — neither rung above matched → `None`.
 ///
 /// Consumers extract fields from the returned `Value` via
-/// [`mass_properties_from_value`].
+/// [`MassProperties::from_value`].
 pub fn resolve_body_mass(body: &Value) -> Option<Value> {
     let bm = match body {
         Value::Map(m) => m,
@@ -470,14 +302,26 @@ pub fn resolve_body_mass(body: &Value) -> Option<Value> {
 
 // ── dynamics diagnose hook (task 4278) ───────────────────────────────────────
 
-/// Undef-path diagnostic hook for `inverse_dynamics` intrinsics.
+/// Undef-path diagnostic hook for the dynamics builtins.
 ///
 /// Mirrors the `stackup_diagnose` / `fea_diagnose` / `geometry_diagnose`
 /// pattern: called by `reify-expr`'s `emit_undef_builtin_diagnostics` after
-/// the builtin returns `Value::Undef`, re-derives the cause by inspecting the
-/// mechanism's spanning-tree bodies, and emits
+/// the builtin returns `Value::Undef`. It consults the SAME readers the
+/// builtins use (PRD-5 §7 I1), so a field they refuse is the field it names:
+///
+/// - `mass_properties` / `point_mass`: a refused argument
+///   (`mass_properties(2m, …)`) yields its `DimensionedArgRejected` Error.
+/// - `inverse_dynamics_lower` / `inverse_dynamics_at_snapshot_lower`: see
+///   below.
+///
+/// For the inverse-dynamics intrinsics it inspects the mechanism's
+/// spanning-tree bodies, and emits
 /// [`DiagnosticCode::DynamicsBodyMassUnresolved`] for the first body whose mass
 /// cannot be resolved via [`resolve_body_mass`].
+///
+/// A body whose mass DOES resolve but whose `MassProperties` field, or whose
+/// joint's `spring_rate` / `damping`, is refused yields that field's
+/// `DimensionedArgRejected` Error instead (task 6922).
 ///
 /// Returns `None` for non-dynamics names, non-mechanism args[0], or fully-
 /// resolvable mechanisms (no spurious fire). Closing-edge bodies are excluded
@@ -493,10 +337,25 @@ pub fn resolve_body_mass(body: &Value) -> Option<Value> {
 /// is acceptable — the hook provides a best-effort hint, not an authoritative
 /// root-cause analysis.
 pub fn diagnose(name: &str, args: &[Value]) -> Option<Diagnostic> {
-    match name {
-        "inverse_dynamics_lower" | "inverse_dynamics_at_snapshot_lower" => {}
-        _ => return None,
+    match (name, args) {
+        ("mass_properties", [mass, com, inertia]) => {
+            let (field, rejection) = MassProperties::read(mass, com, inertia).err()?;
+            Some(rejection.to_error(name, field))
+        }
+        ("point_mass", [mass]) => {
+            let rejection = cell_mass_f64(mass).err()?;
+            Some(rejection.to_error(name, "mass"))
+        }
+        ("inverse_dynamics_lower" | "inverse_dynamics_at_snapshot_lower", _) => {
+            diagnose_inverse_dynamics(args)
+        }
+        _ => None,
     }
+}
+
+/// The inverse-dynamics arm of [`diagnose`]: the first spanning-tree body
+/// whose mass is unresolvable, or whose mass / joint compliance is rejected.
+fn diagnose_inverse_dynamics(args: &[Value]) -> Option<Diagnostic> {
     let mech = match args.first() {
         Some(Value::Map(m)) => m,
         _ => return None,
@@ -513,7 +372,7 @@ pub fn diagnose(name: &str, args: &[Value]) -> Option<Diagnostic> {
     };
     let n_tree = bodies.len().saturating_sub(n_lc);
     for body in &bodies[..n_tree] {
-        if resolve_body_mass(body).is_none() {
+        let Some(mass_properties) = resolve_body_mass(body) else {
             let id_str = match body {
                 Value::Map(bm) => match map_get(bm, "id") {
                     Some(Value::Int(k)) => k.to_string(),
@@ -528,78 +387,31 @@ pub fn diagnose(name: &str, args: &[Value]) -> Option<Diagnostic> {
                 ))
                 .with_code(DiagnosticCode::DynamicsBodyMassUnresolved),
             );
+        };
+        // The same readers the RNEA uses (I1): a field they refuse is named.
+        let rejection = MassProperties::rejection(&mass_properties).or_else(|| match body {
+            Value::Map(bm) => joint_compliance(map_get(bm, "at")?, None).err(),
+            _ => None,
+        });
+        if let Some(rejection) = rejection {
+            return Some(rejection.to_error("inverse_dynamics"));
         }
     }
     None
 }
 
-// ── MassProperties constructor helpers (task 4278) ──────────────────────────
-
-/// Build a canonical registry-free `MassProperties` `Value::StructureInstance`
-/// matching the `assemble_mass_properties` shape:
-/// - `mass`   → `Value::Scalar { dimension: MASS }`
-/// - `com`    → `Value::Point` of `Value::length` scalars (SI metres)
-/// - `inertia`→ `Value::Matrix` of `Value::Scalar { dimension: MOMENT_OF_INERTIA }` (3×3, kg·m²)
-/// - `origin` → default zero-`Frame3` via [`default_frame3`] (task 4547 retarget;
-///   was a `Value::Real(0.0)` placeholder before the `origin : Frame3` field type)
-///
-/// Inertia cells are MomentOfInertia-dimensioned scalars (kg·m²), matching the
-/// `inertia_value` populate pattern in `dynamics_ops`. The PSD hook and
-/// `inertia_3x3_from_value` both read them unchanged via `cell_f64`, which strips
-/// `si_value` from any `Value::Scalar`.
-fn make_mass_properties(mass: f64, com: [f64; 3], inertia: [[f64; 3]; 3]) -> Value {
-    let com_point = Value::Point(com.iter().map(|&c| Value::length(c)).collect());
-    let inertia_matrix = Value::Matrix(
-        inertia
-            .iter()
-            .map(|row| {
-                row.iter()
-                    .map(|&x| Value::Scalar {
-                        si_value: x,
-                        dimension: DimensionVector::MOMENT_OF_INERTIA,
-                    })
-                    .collect()
-            })
-            .collect(),
-    );
-    mint_instance(
-        "MassProperties",
-        vec![
-            (
-                "mass".to_string(),
-                Value::Scalar {
-                    si_value: mass,
-                    dimension: DimensionVector::MASS,
-                },
-            ),
-            ("com".to_string(), com_point),
-            ("inertia".to_string(), inertia_matrix),
-            ("origin".to_string(), default_frame3()),
-        ],
-    )
-}
-
 /// Evaluate `mass_properties(mass, com, inertia)` — a full `MassProperties`
 /// with caller-supplied centre-of-mass and inertia tensor. Validates arity and
-/// field shapes; returns `Value::Undef` on any malformed input, including a
-/// mass argument whose dimension is not `MASS` (e.g. a `Length` scalar).
+/// reads the fields through [`MassProperties::read`]; returns `Value::Undef` on
+/// any malformed input or a field of the wrong dimension (e.g. a `Length` mass).
 fn eval_mass_properties(args: &[Value]) -> Value {
-    if args.len() != 3 {
+    let [mass, com, inertia] = args else {
         return Value::Undef;
+    };
+    match MassProperties::read(mass, com, inertia) {
+        Ok(Some(mass_properties)) => mass_properties.to_value(),
+        _ => Value::Undef,
     }
-    let mass = match cell_mass_f64(&args[0]) {
-        Some(m) => m,
-        None => return Value::Undef,
-    };
-    let com = match vec3_from_value(&args[1]) {
-        Some(c) => c,
-        None => return Value::Undef,
-    };
-    let inertia = match inertia_3x3_from_value(&args[2]) {
-        Some(i) => i,
-        None => return Value::Undef,
-    };
-    make_mass_properties(mass, com, inertia)
 }
 
 /// Evaluate `point_mass(mass)` — a degenerate `MassProperties` with com at the
@@ -611,11 +423,15 @@ fn eval_point_mass(args: &[Value]) -> Value {
     if args.len() != 1 {
         return Value::Undef;
     }
-    let mass = match cell_mass_f64(&args[0]) {
-        Some(m) => m,
-        None => return Value::Undef,
+    let Ok(Some(mass)) = cell_mass_f64(&args[0]) else {
+        return Value::Undef;
     };
-    make_mass_properties(mass, [0.0, 0.0, 0.0], [[0.0; 3]; 3])
+    MassProperties {
+        mass,
+        com: [0.0; 3],
+        inertia: [[0.0; 3]; 3],
+    }
+    .to_value()
 }
 
 /// Convert a `Value::Transform { rotation: Orientation, translation: Vector }`
@@ -714,15 +530,16 @@ fn snapshot_inverse_dynamics(
         return None;
     }
 
-    // ── closed-chain guard: deferred to task 4146 ──────────────────────────────
-    // A mechanism with a non-empty `loop_closures` list is a closed chain.
-    // Silently routing it through the open-chain RNEA would produce finite but
-    // physically-incorrect torques (the spanning-tree RNEA ignores the loop
-    // constraints) — a plausible-but-wrong number rather than the `Undef` the
-    // caller would expect for unsupported input. Return `None` (→ `Value::Undef`)
-    // so closed mechanisms fail loudly until task 4146 wires the closed-chain path.
-    // This guard is placed before the bodies.is_empty() early-return so it fires
-    // regardless of body count.
+    // ── closed-chain guard (design decision esc-3836-226) ──────────────────────
+    // A mechanism with a non-empty `loop_closures` list is a closed chain, and
+    // returns `None` (→ `Value::Undef`) HERE by design: a snapshot carries no
+    // spanning-tree q to extract the loop-closure chains from. Routing it
+    // through the open-chain RNEA instead would yield finite but physically
+    // wrong torques (the spanning-tree RNEA ignores the loop constraints). The
+    // supported closed-chain entry is the trajectory variant `inverse_dynamics`,
+    // which routes through `closed_chain_inverse_dynamics` via
+    // `inverse_dynamics_sample`. This guard is placed before the
+    // bodies.is_empty() early-return so it fires regardless of body count.
     if let Some(Value::List(lc)) = map_get(mech, "loop_closures")
         && !lc.is_empty()
     {
@@ -852,7 +669,11 @@ fn snapshot_inverse_dynamics(
     let mut links: Vec<RneaLink> = Vec::with_capacity(n);
     for &bi in &ordered {
         let mp = resolve_body_mass(&bodies[bi])?;
-        let (mass, com, inertia_about_com) = mass_properties_from_value(&mp)?;
+        let MassProperties {
+            mass,
+            com,
+            inertia: inertia_about_com,
+        } = MassProperties::from_value(&mp)?;
         let child_frame = frame3_from_transform_value(world_tf.get(&ids[bi])?)?;
         let xc = SpatialTransform6::from_frame3(&child_frame);
         // X_{p→i}: base link is ᶜXᵂ = from_frame3(world_transform) (pins the
@@ -892,8 +713,10 @@ fn snapshot_inverse_dynamics(
         let joint_pos = positions
             .and_then(|p| p.get(bi))
             .and_then(compliance_cell_f64);
+        // A compliance constant of the wrong dimension is not read (I2): the
+        // whole dispatch is Undef, and `diagnose` names the field.
         let compliance = if subspaces[bi].len() == 1 {
-            joint_compliance(at_joints[bi], joint_pos)
+            joint_compliance(at_joints[bi], joint_pos).ok()?
         } else {
             None
         };
@@ -935,36 +758,40 @@ fn map_str<'a>(map: &'a BTreeMap<Value, Value>, key: &str) -> Option<&'a str> {
 }
 
 /// Build a [`JointCompliance`] from the compliant-field keys of a joint
-/// `Value::Map` (`spring_rate`, `damping`, `neutral`), or `None` for joints
+/// `Value::Map` (`spring_rate`, `damping`, `neutral`), or `Ok(None)` for joints
 /// that carry neither term (plain revolute / prismatic joints stay
 /// byte-identical to pre-ι behaviour, i.e. `compliance: None`).
+///
+/// `spring_rate` and `damping` are read through the joint KIND's specs (PRD
+/// `dimension-checked-readers.md` §6 decision 5): a revolute joint's must be
+/// rotational, a prismatic joint's translational, and a bare number is still
+/// the legacy spelling. A refused value is `Err` naming `<kind>.<field>`;
+/// any other kind has no compliance.
 ///
 /// `position` is the current joint coordinate `q`, required to apply the
 /// spring term `−k·(q − neutral)`.  When `position` is `None` (the
 /// `inverse_dynamics_at_snapshot` entry point cannot recover `q` from the
 /// snapshot because the snapshot body record does not retain the scalar
-/// coordinate), the `spring_rate` key is silently ignored; damping `−c·q̇`
-/// depends only on `q̇` and is applied on **both** entry points whenever the
-/// `damping` key is set.
-///
-/// Both bare-`Scalar` and `Value::Option(Some(Scalar))` shapes are accepted
-/// for all three compliant fields (via [`compliance_cell_f64`]), covering the
-/// shape `make_flexure_joint` emits today and any future wrapped form.
-fn joint_compliance(joint: &Value, position: Option<f64>) -> Option<JointCompliance> {
-    let m = match joint {
-        Value::Map(m) => m,
-        _ => return None,
+/// coordinate), the spring term is dropped; damping `−c·q̇` depends only on
+/// `q̇` and is applied on **both** entry points whenever the `damping` key is
+/// set. Both bare and `Value::Option(Some(..))` shapes are accepted.
+fn joint_compliance(
+    joint: &Value,
+    position: Option<f64>,
+) -> Result<Option<JointCompliance>, FieldRejection> {
+    let Value::Map(m) = joint else {
+        return Ok(None);
     };
+    let Some((kind, stiffness_spec, damping_spec)) = compliance_specs(m) else {
+        return Ok(None);
+    };
+    let spring_rate = compliance_constant(m, kind, "spring_rate", &stiffness_spec)?;
+    let damping = compliance_constant(m, kind, "damping", &damping_spec)?;
     // Spring term requires a known joint coordinate.
-    let spring_rate = if position.is_some() {
-        map_get(m, "spring_rate").and_then(compliance_cell_f64)
-    } else {
-        None
-    };
-    let damping = map_get(m, "damping").and_then(compliance_cell_f64);
+    let spring_rate = spring_rate.filter(|_| position.is_some());
     // Neither term active → plain joint; return None (no regression).
     if spring_rate.is_none() && damping.is_none() {
-        return None;
+        return Ok(None);
     }
     // Neutral is only relevant for the spring term (`−k·(q − neutral)`).
     // Gate its read on `spring_rate` being present so that a malformed or
@@ -973,20 +800,47 @@ fn joint_compliance(joint: &Value, position: Option<f64>) -> Option<JointComplia
     // malformed (e.g. NaN): fail-honest — the equilibrium is undefined, return
     // None rather than silently shifting it to 0.  Absent `neutral` with spring
     // active → 0.0 (sensible default, matches make_flexure_joint behaviour).
-    let neutral = if spring_rate.is_some() {
-        match map_get(m, "neutral") {
-            None => 0.0,
-            Some(v) => compliance_cell_f64(v)?,
-        }
-    } else {
-        0.0
+    let neutral = match (spring_rate, map_get(m, "neutral")) {
+        (Some(_), Some(v)) => match compliance_cell_f64(v) {
+            Some(neutral) => neutral,
+            None => return Ok(None),
+        },
+        _ => 0.0,
     };
-    Some(JointCompliance {
+    Ok(Some(JointCompliance {
         spring_rate,
         damping,
         neutral,
         position: position.unwrap_or(0.0),
-    })
+    }))
+}
+
+/// A joint's kind with its `(stiffness, damping)` specs, or `None` for a kind
+/// that carries no compliance. Only joints with a one-column motion subspace
+/// reach the compliance bridge, and those are exactly revolute and prismatic.
+fn compliance_specs(joint: &BTreeMap<Value, Value>) -> Option<(&str, ArgSpec, ArgSpec)> {
+    match map_str(joint, "kind")? {
+        kind @ "revolute" => Some((kind, rotational_stiffness_spec(), rotational_damping_spec())),
+        kind @ "prismatic" => Some((
+            kind,
+            translational_stiffness_spec(),
+            translational_damping_spec(),
+        )),
+        _ => None,
+    }
+}
+
+/// A compliance constant through `spec`, unwrapping `Option`: absent, `none`,
+/// unresolved or non-finite → `Ok(None)`; a refused value → `Err` naming
+/// `<kind>.<field>`.
+fn compliance_constant(
+    joint: &BTreeMap<Value, Value>,
+    kind: &str,
+    field: &str,
+    spec: &ArgSpec,
+) -> Result<Option<f64>, FieldRejection> {
+    let constant = read_entry_or_bare(kind, field, map_get(joint, field), spec)?;
+    Ok(constant.filter(|c| c.is_finite()))
 }
 
 /// The `kind` discriminant of a joint `Value::Map` (e.g. `"revolute"`).
@@ -1063,7 +917,7 @@ fn joint_force_value(kind: &str, tau: &[f64]) -> Option<Value> {
     let components = |t: &[f64]| Value::List(t.iter().map(|&x| Value::Real(x)).collect());
     // `ScalarForce.magnitude` / `ScalarTorque.magnitude` are declared `: Force`
     // / `: Torque` in stdlib/dynamics.ri (task 6098), so mint them dimensioned —
-    // same shape `make_mass_properties` already uses for `mass`. A bare
+    // same shape `MassProperties::to_value` already uses for `mass`. A bare
     // `Value::Real` here would pass `reify check` but evaluate to undef with an
     // OpContractViolation as soon as the field is read into dimensioned
     // arithmetic.
@@ -1286,7 +1140,7 @@ fn snapshot_for_sample(mechanism: &Value, values: &[Value]) -> Option<(Value, Ve
         // `bind`'s happy path returns for driving joints, so driving-joint
         // behaviour is unchanged. This is the same internal constructor that
         // loop-closure free-joint synthesis already calls at snapshot.rs:384.
-        bindings.push(crate::snapshot::make_binding(at.clone(), value.clone()));
+        bindings.push(crate::snapshot::make_binding(at.clone(), sample_bind_value(at, value)));
     }
     let snapshot =
         crate::eval_builtin("snapshot", &[mechanism.clone(), Value::List(bindings.clone())]);
@@ -1294,6 +1148,25 @@ fn snapshot_for_sample(mechanism: &Value, values: &[Value]) -> Option<(Value, Ve
         return None;
     }
     Some((snapshot, bindings))
+}
+
+/// The bind value for a trajectory sample's position at joint `at`.
+///
+/// A sample position is a bare `JointValue` BY DECLARATION
+/// (`pub type JointValue = Real`, #5412) in SI units, while `snapshot`
+/// refuses a bare number at a LENGTH position. So a bare value is dimensioned
+/// here — the one boundary where the type is declared bare — through
+/// [`crate::loop_closure::value_for_joint`], the SPOT for "JointValue →
+/// per-kind dimensioned Value" (prismatic → metres, revolute → radians,
+/// coupling → its parent's). Any other value passes through unchanged.
+fn sample_bind_value(at: &Value, value: &Value) -> Value {
+    let bare = match value {
+        Value::Real(r) => *r,
+        Value::Int(i) => *i as f64,
+        other => return other.clone(),
+    };
+    crate::loop_closure::value_for_joint(at, &JointValue::Scalar(bare))
+        .unwrap_or_else(|| value.clone())
 }
 
 // ── closed_chain_inverse_dynamics — KKT bridge (task 4146 step-8) ─────────────
@@ -1428,7 +1301,11 @@ fn closed_chain_inverse_dynamics(
     let mut links: Vec<RneaLink> = Vec::with_capacity(n_tree);
     for &bi in &ordered {
         let mp = resolve_body_mass(&tree_bodies[bi])?;
-        let (mass, com, inertia_about_com) = mass_properties_from_value(&mp)?;
+        let MassProperties {
+            mass,
+            com,
+            inertia: inertia_about_com,
+        } = MassProperties::from_value(&mp)?;
         let child_frame = frame3_from_transform_value(world_tf.get(&ids[bi])?)?;
         let xc = SpatialTransform6::from_frame3(&child_frame);
         let parent_to_child = match parent_idx[bi] {
@@ -1478,29 +1355,17 @@ fn closed_chain_inverse_dynamics(
         let (chain_a, vals_a, chain_b, vals_b, _free_b) =
             extract_loop_closure_chains(record, bindings)?;
 
-        // Raw 6×n Jacobian via central FD over all spanning-tree joints.
-        let raw_cols =
-            loop_residual_jacobian_by_joint(&chain_a, &vals_a, &chain_b, &vals_b, &ordered_joints, 1e-7)?;
-
-        // raw_cols: one [f64;6] column per spanning-tree DOF in topo order.
-        // Convert to 6×n row-major.
-        let mut a_raw = vec![0.0f64; 6 * n];
-        for (col_idx, col) in raw_cols.iter().enumerate() {
-            for row_idx in 0..6 {
-                a_raw[row_idx * n + col_idx] = col[row_idx];
-            }
-        }
-
-        // Closing joint's motion subspace (for rank-reduction projection).
-        let closing_joint = match record {
-            Value::Map(m) => m.get(&Value::String("closing_joint".to_string()))?,
-            _ => return None,
-        };
-        let closing_sv: Vec<SpatialVector6> = motion_subspace_columns(closing_joint)?;
-        let closing_sub: Vec<[f64; 6]> = closing_sv.iter().map(|sv| sv.as_array()).collect();
-
-        // Project out the closing joint's absorbed directions and row-reduce.
-        let (a_red, m_eff) = reduce_constraint_rank(&a_raw, 6, n, &closing_sub, 1e-10);
+        // One residual-twist column per spanning-tree DOF, in topo order,
+        // reduced to full row rank without dropping any live row.
+        let raw_cols = loop_residual_jacobian_by_joint(
+            &chain_a,
+            &vals_a,
+            &chain_b,
+            &vals_b,
+            &ordered_joints,
+            DEFAULT_LOOP_JACOBIAN_FD_STEP,
+        )?;
+        let (a_red, m_eff) = loop_constraint_rows(&raw_cols);
 
         // b = −Ȧ·q̇.  For the cases exercised here (q̇=0 smoke test; 4-bar
         // power-identity e2e where τ·q̇ = τ_open·q̇ for any consistent q̇) b=0
@@ -1551,121 +1416,9 @@ mod tests {
     use super::*;
     use crate::dynamics::spatial::Frame3;
 
-    /// The default zero-`Frame3` that `MassProperties.origin` now carries (task
-    /// 4547, Disposition 1). Delegates to the production [`super::default_frame3`]
-    /// minter so test expectations stay byte-identical to what
-    /// `make_mass_properties` / `assemble_mass_properties` emit.
-    fn default_frame3_fixture() -> Value {
-        super::default_frame3()
-    }
-
-    /// Task 5848: `default_frame3()` must mint each member with the quantity the
-    /// retyped `Frame3` declaration gives it — `origin` a LENGTH zero (it is a
-    /// position), the three axes DIMENSIONLESS zeros (they are directions).
-    ///
-    /// This guards task 4547's stated invariant, quoted in `default_frame3`'s own
-    /// doc: the mint exists so "minting a real `Frame3` keeps the runtime value
-    /// faithful to the declared type instead of leaving a type/value divergence".
-    /// Once ports.ri retypes the axes, an all-`Value::length(0.0)` mint
-    /// reintroduces exactly the divergence 4547 removed — and the ctor-conformance
-    /// walker cannot catch it, because its Vector arm is arity-only (accepts any
-    /// vector-shaped arg regardless of quantity). So this test is the only thing
-    /// standing between the retype and a silent regression.
-    ///
-    /// The axes are `Value::Real`, not `Value::Scalar { dimension: DIMENSIONLESS }`:
-    /// a dimensionless quantity is represented as `Value::Real` house-wide
-    /// (Invariant V — see `reify-eval/tests/dimensionless_unification_example_e2e.rs`),
-    /// which is also what the DSL spelling `vec3(0.0, 0.0, 0.0)` evaluates to.
-    #[test]
-    fn default_frame3_mints_length_origin_and_dimensionless_axes() {
-        let frame = super::default_frame3();
-        let Value::StructureInstance(data) = &frame else {
-            panic!("default_frame3() must mint a StructureInstance, got {frame:?}")
-        };
-
-        let components = |member: &str| -> Vec<Value> {
-            match data.fields.get(member) {
-                Some(Value::Vector(c)) if c.len() == 3 => c.clone(),
-                other => panic!("Frame3.{member} must be a 3-component Vector, got {other:?}"),
-            }
-        };
-
-        // origin is a POSITION — Length-dimensioned zeros.
-        for (i, c) in components("origin").into_iter().enumerate() {
-            assert_eq!(
-                c,
-                Value::length(0.0),
-                "Frame3.origin[{i}] is a position component, so it must be a \
-                 LENGTH-dimensioned zero"
-            );
-        }
-
-        // The three axes are DIRECTIONS — dimensionless zeros.
-        for member in ["x_axis", "y_axis", "z_axis"] {
-            for (i, c) in components(member).into_iter().enumerate() {
-                assert_eq!(
-                    c,
-                    Value::Real(0.0),
-                    "Frame3.{member}[{i}] is a direction component, so it must be a \
-                     dimensionless zero (Value::Real per Invariant V), not a Length"
-                );
-                assert!(
-                    c.dimension().is_dimensionless(),
-                    "Frame3.{member}[{i}] must carry a dimensionless quantity"
-                );
-            }
-        }
-
-        // The ZERO magnitude is deliberate and must be preserved: this degenerate
-        // basis is the production default shared with
-        // `dynamics_ops::assemble_mass_properties`, so "improving" it into an
-        // identity basis would smuggle a behaviour change into a retype.
-        assert!(
-            components("z_axis").iter().all(|c| c.as_f64() == Some(0.0)),
-            "default_frame3()'s basis must stay all-zero (shared with \
-             assemble_mass_properties; both producers must emit an identical origin)"
-        );
-    }
-
-    /// Build a canonical `MassProperties` `Value::StructureInstance` matching
-    /// `dynamics_ops::assemble_mass_properties`'s shape: `mass` a Mass-scalar,
-    /// `com` a `Value::Point` of Length-scalars, `inertia` a 3×3 `Value::Matrix`
-    /// of MomentOfInertia-dimensioned scalars (kg·m²), `origin` a default
-    /// zero-`Frame3` (task 4547 retarget — was a `Real` sentinel).
-    fn mass_properties_fixture(
-        mass: f64,
-        com: [f64; 3],
-        inertia: [[f64; 3]; 3],
-    ) -> Value {
-        let com_point = Value::Point(com.iter().map(|&c| Value::length(c)).collect());
-        let inertia_matrix = Value::Matrix(
-            inertia
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|&x| Value::Scalar {
-                            si_value: x,
-                            dimension: DimensionVector::MOMENT_OF_INERTIA,
-                        })
-                        .collect()
-                })
-                .collect(),
-        );
-        mint_instance(
-            "MassProperties",
-            vec![
-                (
-                    "mass".to_string(),
-                    Value::Scalar {
-                        si_value: mass,
-                        dimension: DimensionVector::MASS,
-                    },
-                ),
-                ("com".to_string(), com_point),
-                ("inertia".to_string(), inertia_matrix),
-                ("origin".to_string(), default_frame3_fixture()),
-            ],
-        )
+    /// A resolved `MassProperties` value through the owner's one minter.
+    fn mass_properties_fixture(mass: f64, com: [f64; 3], inertia: [[f64; 3]; 3]) -> Value {
+        MassProperties { mass, com, inertia }.to_value()
     }
 
     /// Build a `Value::Transform` from a `(w, x, y, z)` quaternion and a metres
@@ -1683,41 +1436,6 @@ mod tests {
                 translation.iter().map(|&t| Value::length(t)).collect(),
             )),
         }
-    }
-
-    // ── step-3 RED: mass_properties_from_value ─────────────────────────────────
-
-    #[test]
-    fn mass_properties_from_value_extracts_mass_com_inertia() {
-        let inertia = [
-            [0.10, 0.01, 0.02],
-            [0.03, 0.20, 0.04],
-            [0.05, 0.06, 0.30],
-        ];
-        let mp = mass_properties_fixture(1.0, [0.0, 0.0, -0.1], inertia);
-
-        let (mass, com, got_inertia) = mass_properties_from_value(&mp)
-            .expect("a well-formed MassProperties must parse");
-        assert!((mass - 1.0).abs() < 1e-12, "mass");
-        assert!((com[0]).abs() < 1e-12 && (com[1]).abs() < 1e-12, "com x/y");
-        assert!((com[2] - (-0.1)).abs() < 1e-12, "com z");
-        for r in 0..3 {
-            for c in 0..3 {
-                assert!(
-                    (got_inertia[r][c] - inertia[r][c]).abs() < 1e-12,
-                    "inertia[{r}][{c}]"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn mass_properties_from_value_rejects_non_mass_properties() {
-        // A plain numeric cell is not a MassProperties.
-        assert!(mass_properties_from_value(&Value::Real(1.0)).is_none());
-        // A StructureInstance with a different type_name is rejected.
-        let other = mint_instance("Block", vec![("name".to_string(), Value::Real(0.0))]);
-        assert!(mass_properties_from_value(&other).is_none());
     }
 
     // ── step-3 RED: frame3_from_transform_value ────────────────────────────────
@@ -1907,7 +1625,7 @@ mod tests {
         // Revolute about +y. The range only needs to be a bounded ANGLE range
         // (validated at construction); `transform_at` does not clamp the bound
         // value, so a symmetric [−π, π] range admits θ = −30°.
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(-PI))),
             upper: Some(Box::new(Value::angle(PI))),
@@ -1964,7 +1682,7 @@ mod tests {
         use crate::eval_builtin;
         use std::f64::consts::PI;
         let mp = mass_properties_fixture(1.0, [0.0, 0.0, -0.1], [[0.0; 3]; 3]);
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(-PI))),
             upper: Some(Box::new(Value::angle(PI))),
@@ -2098,7 +1816,8 @@ mod tests {
 
     /// `snapshot_inverse_dynamics` must return `Value::Undef` for a mechanism
     /// with a non-empty `loop_closures` list instead of silently computing
-    /// physically-incorrect open-chain torques (task 4146 deferred).
+    /// physically-incorrect open-chain torques (design decision esc-3836-226:
+    /// a snapshot carries no spanning-tree q).
     #[test]
     fn snapshot_inverse_dynamics_rejects_closed_mechanism() {
         // Build a minimal mechanism Map that passes kind/error validation but has
@@ -2137,7 +1856,7 @@ mod tests {
         assert_eq!(
             result,
             Value::Undef,
-            "closed mechanism (non-empty loop_closures) must return Value::Undef until task 4146"
+            "closed mechanism (non-empty loop_closures) must return Value::Undef at the snapshot entry (esc-3836-226)"
         );
     }
 
@@ -2185,9 +1904,9 @@ mod tests {
     /// to the `error` key rather than to an incidental shape failure.
     #[test]
     fn closed_chain_inverse_dynamics_rejects_errored_mechanism() {
-        let axis_x = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
-        let axis_z = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]);
+        let axis_x = reify_test_support::direction_val(1.0, 0.0, 0.0);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
+        let axis_z = reify_test_support::direction_val(0.0, 0.0, 1.0);
         let range_0_1m = || Value::Range {
             lower: Some(Box::new(Value::length(0.0))),
             upper: Some(Box::new(Value::length(1.0))),
@@ -2674,7 +2393,7 @@ mod tests {
             [[0.05, 0.0, 0.0], [0.0, 0.05, 0.0], [0.0, 0.0, 0.05]],
         );
 
-        let axis_x = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
+        let axis_x = reify_test_support::direction_val(1.0, 0.0, 0.0);
         let range_1m = Value::Range {
             lower: Some(Box::new(Value::length(0.0))),
             upper: Some(Box::new(Value::length(1.0))),
@@ -2713,9 +2432,10 @@ mod tests {
         );
 
         // ── 1-sample MotionTrajectory ─────────────────────────────────────────
-        // values[0] = j_a driver (0.5m); values[1] = spanning-tree j_b (1.0m);
-        // values[2] = closing j_b initial guess (0.5m).
-        // Closure identity: spanning(j_b) = j_a + free(j_b) → 1.0 = 0.5 + 0.5. ✓
+        // One value per body. The loop's closure is q_b == q_a, so the sample
+        // sits ON closure at q_a = q_b = 0.5 m. values[2] (the closing body's
+        // `at`, j_b again) is structurally required and inert for chain
+        // extraction, which reads the FIRST j_b binding.
         let sample = mint_instance(
             "TrajectorySample",
             vec![
@@ -2729,9 +2449,9 @@ mod tests {
                 (
                     "values".to_string(),
                     Value::List(vec![
-                        Value::length(0.5), // m1@j_a: driver = 0.5 m
-                        Value::length(1.0), // m2@j_b: spanning-tree position = 1.0 m
-                        Value::length(0.5), // m3@j_b: closing-edge initial guess = 0.5 m
+                        Value::length(0.5), // m1@j_a: q_a = 0.5 m
+                        Value::length(0.5), // m2@j_b: q_b = 0.5 m (closure q_b == q_a)
+                        Value::length(0.5), // m3@j_b: closing body, inert for chains
                     ]),
                 ),
                 (
@@ -2833,16 +2553,19 @@ mod tests {
     /// (identity-pose) form, so that combination was previously inferred rather
     /// than exercised.
     ///
-    /// Fixture — `j_a` prismatic +x and `j_b` prismatic +z, both parented to
-    /// world, closed by a third body that re-parents `j_b` onto `j_a` carrying
-    /// a pose of `translate(0, 0, 0.5 m)`:
+    /// Fixture — `j_a` and `j_b` both prismatic +z (distinct ranges keep the
+    /// joint Maps distinct), both parented to world, closed by a third body
+    /// that re-parents `j_b` onto `j_a` carrying a pose of
+    /// `translate(0, 0, 0.5 m)`:
     ///
     ///     path_a = [world, j_b]                  T_a = translate(0, 0, q_b)
-    ///     path_b = [world, j_a, fixed(pose)]     T_b = translate(q_a, 0, 0.5)
+    ///     path_b = [world, j_a, fixed(pose)]     T_b = translate(0, 0, q_a + 0.5)
     ///
-    /// At `q_a = 0, q_b = 0.5` the closure is EXACTLY satisfied, and the pose is
-    /// what satisfies it — a pose link dropped anywhere on this path surfaces as
-    /// a 0.5 m residual rather than as a silently different answer.
+    /// The closure is `q_b = q_a + 0.5`: one live constraint row v_z = [1, −1]
+    /// and one degree of mobility along q̇ = [1, 1]. At `q_a = 0, q_b = 0.5`
+    /// the closure is EXACTLY satisfied, and the pose is what satisfies it — a
+    /// pose link dropped anywhere on this path surfaces as a 0.5 m residual
+    /// rather than as a silently different answer.
     ///
     /// The workless-constraint identity is checked against a τ_open measured on
     /// the same two spanning-tree bodies with the closing call dropped. That
@@ -2856,16 +2579,14 @@ mod tests {
             extract_loop_closure_chains, loop_residual_jacobian_by_joint, loop_residual_twist,
         };
 
-        let unit = |x: f64, y: f64, z: f64| {
-            Value::Vector(vec![Value::Real(x), Value::Real(y), Value::Real(z)])
-        };
+        let unit = reify_test_support::direction_val;
         let len_range = |up: f64| Value::Range {
             lower: Some(Box::new(Value::length(0.0))),
             upper: Some(Box::new(Value::length(up))),
             lower_inclusive: true,
             upper_inclusive: true,
         };
-        let j_a = eval_builtin("prismatic", &[unit(1.0, 0.0, 0.0), len_range(1.0)]);
+        let j_a = eval_builtin("prismatic", &[unit(0.0, 0.0, 1.0), len_range(1.0)]);
         let j_b = eval_builtin("prismatic", &[unit(0.0, 0.0, 1.0), len_range(2.0)]);
 
         let mp_a = mass_properties_fixture(
@@ -2979,7 +2700,7 @@ mod tests {
             &chain_b,
             &vals_b,
             &ordered_joints,
-            1e-7,
+            DEFAULT_LOOP_JACOBIAN_FD_STEP,
         )
         .expect("FD Jacobian must resolve with a 0-DOF link in chain_b");
         assert_eq!(
@@ -2988,6 +2709,20 @@ mod tests {
             "one column per spanning-tree DOF, even though chain_b holds {} entries",
             chain_b.len()
         );
+
+        // The reduced constraint is the single live v_z row [1, −1] — the row a
+        // closing-joint (+z) projection would delete.
+        let (a_red, m_eff) = loop_constraint_rows(&raw_cols);
+        assert_eq!(
+            m_eff, 1,
+            "the closure q_b = q_a + 0.5 is one live constraint row"
+        );
+        for (i, (got, want)) in a_red.iter().zip([1.0, -1.0]).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-6,
+                "reduced row[{i}]: got {got:.6e}, want {want:.6e} (the v_z row [1, −1])"
+            );
+        }
 
         // (d) End-to-end: the closed path returns finite torques.
         let sample = |values: Vec<Value>| {
@@ -3050,24 +2785,23 @@ mod tests {
             assert!(t.is_finite(), "tau_closed[{i}] must be finite, got {t}");
         }
 
-        // (e) Workless constraints: the reduced constraint row is [1, 0] (the
-        // v_z row is absorbed by the closing +z prismatic — see
-        // `closed_chain::tests::reduce_constraint_rank_on_builder_produced_closed_chain`),
-        // so q̇ = [0, 1] lies in its null space and τ·q̇ must equal τ_open·q̇:
-        // λ does no work along it. Non-vacuous — j_b carries its 2 kg link
-        // against gravity, so the shared value is ≈ 19.62 N, not 0.
+        // (e) Workless constraints: the tangent virtual velocity q̇ = [1, 1]
+        // satisfies A·q̇ = 0, so Σ τ_closed·q̇ must equal Σ τ_open·q̇ — λ does
+        // no work along it. Non-vacuous: both sliders carry their links against
+        // gravity, so Σ τ_open·q̇ ≈ (1 + 2)·9.81 = 29.43 N, not 0. The
+        // difference λ·(A·q̇) is a product of two FD-roundoff terms, far below 1e-9.
+        let q_dot = [1.0, 1.0];
+        let power = |tau: &[f64]| -> f64 { tau.iter().zip(q_dot).map(|(t, qd)| t * qd).sum() };
+        let (power_closed, power_open) = (power(&tau_closed), power(&tau_open));
         assert!(
-            tau_open[1].abs() > 1.0,
-            "the +z prismatic must carry a real gravity load for this identity to \
-             discriminate, got {}",
-            tau_open[1]
+            power_open.abs() > 1.0,
+            "both +z sliders must carry a real gravity load for this identity to \
+             discriminate, got Σ τ_open·q̇ = {power_open}"
         );
         assert!(
-            (tau_closed[1] - tau_open[1]).abs() < 1e-9,
-            "virtual work along the null-space direction q̇ = [0, 1]: τ_closed[1] = {}, \
-             τ_open[1] = {} — constraint forces must do no work along it",
-            tau_closed[1],
-            tau_open[1]
+            (power_closed - power_open).abs() < 1e-9,
+            "virtual work along the tangent q̇ = [1, 1]: Σ τ_closed·q̇ = {power_closed}, \
+             Σ τ_open·q̇ = {power_open} — constraint forces must do no work along it"
         );
     }
 
@@ -3110,8 +2844,8 @@ mod tests {
     fn snapshot_for_sample_with_coupled_body_does_not_regress() {
         use crate::eval_builtin;
 
-        let axis_x = Value::Vector(vec![Value::Real(1.0), Value::Real(0.0), Value::Real(0.0)]);
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_x = reify_test_support::direction_val(1.0, 0.0, 0.0);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range_0_1m = || Value::Range {
             lower: Some(Box::new(Value::length(0.0))),
             upper: Some(Box::new(Value::length(1.0))),
@@ -3240,7 +2974,7 @@ mod tests {
     fn joint_compliance_plain_joint_returns_none() {
         use crate::eval_builtin;
         use std::f64::consts::PI;
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(-PI))),
             upper: Some(Box::new(Value::angle(PI))),
@@ -3249,7 +2983,7 @@ mod tests {
         };
         let plain_joint = eval_builtin("revolute", &[axis_y, range]);
         assert!(
-            joint_compliance(&plain_joint, Some(PI / 6.0)).is_none(),
+            matches!(joint_compliance(&plain_joint, Some(PI / 6.0)), Ok(None)),
             "a plain revolute joint (no compliant keys) must return None"
         );
     }
@@ -3260,6 +2994,8 @@ mod tests {
         use std::f64::consts::PI;
         let joint = make_compliant_revolute_joint(Some(2.0), None, PI / 12.0);
         let c = joint_compliance(&joint, Some(PI / 6.0))
+            .ok()
+            .flatten()
             .expect("compliant joint with position must return Some");
         assert!(
             (c.spring_rate.expect("spring_rate must be Some") - 2.0).abs() < 1e-12,
@@ -3277,7 +3013,7 @@ mod tests {
         use std::f64::consts::PI;
         let joint = make_compliant_revolute_joint(Some(2.0), None, PI / 12.0);
         assert!(
-            joint_compliance(&joint, None).is_none(),
+            matches!(joint_compliance(&joint, None), Ok(None)),
             "spring-only compliant joint (damping=None) without position must return None"
         );
     }
@@ -3297,6 +3033,8 @@ mod tests {
         );
         let joint = Value::Map(m);
         let c = joint_compliance(&joint, None)
+            .ok()
+            .flatten()
             .expect("damping-only joint must return Some even without position");
         assert!(c.spring_rate.is_none(), "spring_rate must be None");
         assert!(
@@ -3329,6 +3067,8 @@ mod tests {
         );
         let joint = Value::Map(m);
         let c = joint_compliance(&joint, Some(PI / 6.0))
+            .ok()
+            .flatten()
             .expect("Option-wrapped spring_rate must unwrap and return Some");
         assert!(
             (c.spring_rate.expect("spring_rate must be Some") - 2.0).abs() < 1e-12,
@@ -3364,7 +3104,10 @@ mod tests {
         );
         let joint = Value::Map(m);
         assert!(
-            joint_compliance(&joint, Some(std::f64::consts::PI / 6.0)).is_none(),
+            matches!(
+                joint_compliance(&joint, Some(std::f64::consts::PI / 6.0)),
+                Ok(None)
+            ),
             "malformed (NaN) neutral must make joint_compliance return None"
         );
     }
@@ -3395,6 +3138,8 @@ mod tests {
         );
         let joint = Value::Map(m);
         let c = joint_compliance(&joint, None)
+            .ok()
+            .flatten()
             .expect("damping-only joint with malformed neutral must still return Some");
         assert!(c.spring_rate.is_none(), "spring_rate must be None");
         assert!(
@@ -3402,6 +3147,187 @@ mod tests {
             "damping must be 3.5"
         );
         assert_eq!(c.neutral, 0.0, "neutral defaults to 0.0 when spring_rate absent");
+    }
+
+    // ── task 6922 ε: compliance reads are gated by joint kind ─────────────────
+
+    fn joint_map(kind: &str, fields: Vec<(&str, Value)>) -> Value {
+        let mut m = BTreeMap::new();
+        m.insert(
+            Value::String("kind".to_string()),
+            Value::String(kind.to_string()),
+        );
+        for (key, value) in fields {
+            m.insert(Value::String(key.to_string()), value);
+        }
+        Value::Map(m)
+    }
+
+    fn dimensioned(si_value: f64, dimension: DimensionVector) -> Value {
+        Value::Scalar {
+            si_value,
+            dimension,
+        }
+    }
+
+    /// The rejected path of `joint_compliance` on a one-field joint.
+    fn rejected_compliance_path(kind: &str, field: &str, value: Value) -> String {
+        match joint_compliance(&joint_map(kind, vec![(field, value)]), Some(0.1)) {
+            Err(rejection) => rejection.path,
+            Ok(_) => unreachable!("{kind}.{field} must be rejected"),
+        }
+    }
+
+    #[test]
+    fn joint_compliance_gates_spring_rate_by_joint_kind() {
+        use DimensionVector as DV;
+        let rotational = (DV::ROTATIONAL_STIFFNESS, DV::TRANSLATIONAL_STIFFNESS);
+        let translational = (DV::TRANSLATIONAL_STIFFNESS, DV::ROTATIONAL_STIFFNESS);
+        for (kind, (right, wrong)) in [("revolute", rotational), ("prismatic", translational)] {
+            let joint = joint_map(kind, vec![("spring_rate", dimensioned(2.0, right))]);
+            let Ok(Some(c)) = joint_compliance(&joint, Some(0.1)) else {
+                unreachable!("{kind}: a {kind} spring rate must be accepted");
+            };
+            assert_eq!(c.spring_rate, Some(2.0), "{kind}: value unchanged");
+            assert_eq!(
+                rejected_compliance_path(kind, "spring_rate", dimensioned(2.0, wrong)),
+                format!("{kind}.spring_rate")
+            );
+        }
+    }
+
+    #[test]
+    fn joint_compliance_gates_damping_by_joint_kind() {
+        use DimensionVector as DV;
+        let joint = joint_map(
+            "revolute",
+            vec![("damping", dimensioned(3.5, DV::ROTATIONAL_DAMPING))],
+        );
+        let Ok(Some(c)) = joint_compliance(&joint, None) else {
+            unreachable!("a rotational damping must be accepted on a revolute joint");
+        };
+        assert_eq!(c.damping, Some(3.5));
+        assert_eq!(
+            rejected_compliance_path(
+                "revolute",
+                "damping",
+                dimensioned(3.5, DV::TRANSLATIONAL_DAMPING)
+            ),
+            "revolute.damping"
+        );
+        let prismatic = joint_map(
+            "prismatic",
+            vec![("damping", dimensioned(3.5, DV::TRANSLATIONAL_DAMPING))],
+        );
+        assert!(matches!(joint_compliance(&prismatic, None), Ok(Some(_))));
+    }
+
+    #[test]
+    fn joint_compliance_keeps_the_bare_and_none_spellings() {
+        let joint = joint_map(
+            "revolute",
+            vec![
+                ("spring_rate", Value::Real(2.0)),
+                ("damping", Value::Option(None)),
+            ],
+        );
+        let Ok(Some(c)) = joint_compliance(&joint, Some(0.1)) else {
+            unreachable!("a bare spring rate is the transitional legacy spelling");
+        };
+        assert_eq!(c.spring_rate, Some(2.0));
+        assert_eq!(c.damping, None, "Option(None) damping is absent");
+        let bare_damping = joint_map("revolute", vec![("damping", Value::Real(3.5))]);
+        assert!(matches!(joint_compliance(&bare_damping, None), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_non_numeric_compliance_constant_is_refused_not_dropped() {
+        let joint = joint_map("revolute", vec![("damping", Value::Bool(true))]);
+        let Err(rejection) = joint_compliance(&joint, None) else {
+            unreachable!("a Bool damping must be refused, not read as absent");
+        };
+        assert_eq!(rejection.path, "revolute.damping");
+    }
+
+    #[test]
+    fn diagnose_refuses_a_non_number_mass_like_a_wrong_dimension() {
+        let code = |mass: Value| diagnose("point_mass", &[mass]).map(|d| d.code);
+        for refused in [dimensioned(2.0, DimensionVector::LENGTH), Value::Bool(true)] {
+            assert_eq!(
+                code(refused),
+                Some(Some(DiagnosticCode::DimensionedArgRejected))
+            );
+        }
+        assert_eq!(code(dimensioned(2.0, DimensionVector::MASS)), None);
+    }
+
+    /// The RNEA applies compliance to exactly the joints whose motion subspace
+    /// has one column, so every such kind needs compliance specs: without
+    /// them its `spring_rate`/`damping` would be dropped silently.
+    #[test]
+    fn every_one_dof_joint_kind_has_compliance_specs() {
+        let axis = reify_test_support::direction_val;
+        for &kind in crate::joints::JOINT_KINDS {
+            let joint = joint_map(
+                kind,
+                vec![
+                    ("axis", axis(0.0, 0.0, 1.0)),
+                    ("axis_x", axis(1.0, 0.0, 0.0)),
+                    ("axis_y", axis(0.0, 1.0, 0.0)),
+                ],
+            );
+            let columns = motion_subspace_columns(&joint);
+            assert!(
+                columns.is_some() || !crate::joints::DRIVING_JOINT_KINDS.contains(&kind),
+                "the fixture must give the driving kind {kind} a motion subspace"
+            );
+            let one_dof = columns.is_some_and(|c| c.len() == 1);
+            let Value::Map(m) = &joint else {
+                unreachable!("joint_map builds a Map");
+            };
+            assert_eq!(
+                compliance_specs(m).is_some(),
+                one_dof,
+                "{kind}: compliance specs exist exactly for a 1-DOF kind"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnose_names_a_translational_spring_rate_on_a_revolute_joint() {
+        use crate::eval_builtin;
+
+        let Value::Map(mut joint) = make_compliant_revolute_joint(Some(2.0), None, 0.0) else {
+            unreachable!("make_compliant_revolute_joint returns a Map");
+        };
+        joint.insert(
+            Value::String("spring_rate".to_string()),
+            dimensioned(2.0, DimensionVector::TRANSLATIONAL_STIFFNESS),
+        );
+        let pm = eval_builtin("point_mass", &[dimensioned(1.0, DimensionVector::MASS)]);
+        let mech = eval_builtin(
+            "body",
+            &[eval_builtin("mechanism", &[]), pm, Value::Map(joint)],
+        );
+        let traj = motionless_trajectory(std::f64::consts::PI / 6.0);
+
+        let result = eval_dynamics("inverse_dynamics_lower", &[mech.clone(), traj.clone()])
+            .expect("inverse_dynamics_lower is a recognised intrinsic");
+        assert!(
+            matches!(result, Value::Undef),
+            "a wrong-dimension spring rate must not be read, got {result:?}"
+        );
+        let diagnostic = diagnose("inverse_dynamics_lower", &[mech, traj])
+            .expect("the rejected spring rate must be diagnosed");
+        assert_eq!(
+            diagnostic.code,
+            Some(DiagnosticCode::DimensionedArgRejected)
+        );
+        assert!(
+            diagnostic.message.contains("revolute.spring_rate"),
+            "got {:?}",
+            diagnostic.message
+        );
     }
 
     // ── step-3 RED: end-to-end compliance torque tests ────────────────────────
@@ -3428,8 +3354,7 @@ mod tests {
     ) -> Value {
         use crate::eval_builtin;
         use std::f64::consts::PI;
-        let axis_y =
-            Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(-PI))),
             upper: Some(Box::new(Value::angle(PI))),
@@ -3735,8 +3660,7 @@ mod tests {
         use std::f64::consts::PI;
 
         // Build a standard 2-DOF cylindrical joint (translation + rotation along +z).
-        let axis_z =
-            Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]);
+        let axis_z = reify_test_support::direction_val(0.0, 0.0, 1.0);
         let length_range = Value::Range {
             lower: Some(Box::new(Value::length(-1.0))),
             upper: Some(Box::new(Value::length(1.0))),
@@ -4055,8 +3979,8 @@ mod tests {
             !matches!(result, Value::Undef),
             "point_mass with valid arg must not return Undef"
         );
-        let (mass, com, inertia) =
-            mass_properties_from_value(&result).expect("result must be a MassProperties");
+        let MassProperties { mass, com, inertia } =
+            MassProperties::from_value(&result).expect("result must be a MassProperties");
         assert!((mass - 2.5).abs() < 1e-12, "mass should be 2.5 kg, got {mass}");
         for &c in &com {
             assert!(c.abs() < 1e-12, "com should be origin, got {com:?}");
@@ -4123,14 +4047,15 @@ mod tests {
             !matches!(r, Value::Undef),
             "dimensionless Real must still be accepted, got {r:?}"
         );
-        let (mass, _, _) = mass_properties_from_value(&r).expect("must be MassProperties");
+        let MassProperties { mass, .. } =
+            MassProperties::from_value(&r).expect("must be MassProperties");
         assert!((mass - 3.0).abs() < 1e-12, "mass should be 3.0, got {mass}");
     }
 
     // ── task-4278 step-3 RED: mass_properties(mass, com, inertia) constructor ───
     //
     // eval_dynamics("mass_properties", &[mass, com, inertia]) must round-trip via
-    // mass_properties_from_value. RED until step-4 adds the dispatch arm.
+    // MassProperties::from_value. RED until step-4 adds the dispatch arm.
 
     #[test]
     fn eval_dynamics_mass_properties_roundtrip() {
@@ -4145,8 +4070,11 @@ mod tests {
             .expect("mass_properties is a recognised dynamics constructor");
         assert!(!matches!(result, Value::Undef), "valid args must not return Undef");
 
-        let (m, com, got_inertia) = mass_properties_from_value(&result)
-            .expect("result must be a MassProperties");
+        let MassProperties {
+            mass: m,
+            com,
+            inertia: got_inertia,
+        } = MassProperties::from_value(&result).expect("result must be a MassProperties");
         assert!((m - 3.0).abs() < 1e-12, "mass mismatch: {m}");
         assert!((com[0] - 0.1).abs() < 1e-12, "com[0] mismatch: {}", com[0]);
         assert!((com[1] - 0.2).abs() < 1e-12, "com[1] mismatch: {}", com[1]);
@@ -4165,49 +4093,32 @@ mod tests {
         }
     }
 
-    // ── task-4547 step-3 RED: MassProperties.origin is a Frame3, not Real ───────
+    // ── B10 (direction-typing η): MassProperties carries no origin ──────────────
     //
-    // Disposition 1 retargets `MassProperties.origin` from the `Real` placeholder
-    // (the `Value::Real(0.0)` sentinel) to the real `Frame3` struct (declared in
-    // std.ports). Both production minters route through `make_mass_properties`, so
-    // `mass_properties(...)` and `point_mass(...)` must mint `origin` as a
-    // `Value::StructureInstance` with `type_name == "Frame3"`. RED until step-4
-    // wires `default_frame3()` into `make_mass_properties` / `assemble_mass_properties`.
+    // Both constructors mint through `MassProperties::to_value`, so neither
+    // `mass_properties(...)` nor `point_mass(...)` may print an `origin` field.
     #[test]
-    fn mass_properties_origin_is_frame3_not_real() {
-        fn origin_of(mp: &Value) -> Value {
+    fn mass_properties_and_point_mass_mint_no_origin_field() {
+        fn assert_no_origin(mp: &Value, ctor: &str) {
             match mp {
-                Value::StructureInstance(d) => d
-                    .fields
-                    .get("origin")
-                    .cloned()
-                    .expect("MassProperties must carry an `origin` field"),
-                other => panic!("expected a MassProperties StructureInstance, got {other:?}"),
-            }
-        }
-        fn assert_frame3(origin: &Value, ctor: &str) {
-            match origin {
-                Value::StructureInstance(d) => assert_eq!(
-                    d.type_name, "Frame3",
-                    "{ctor}: origin must be a Frame3 StructureInstance, got type_name {:?}",
-                    d.type_name
+                Value::StructureInstance(d) => assert!(
+                    d.fields.get("origin").is_none(),
+                    "{ctor}: MassProperties must carry no `origin` field, got {:?}",
+                    d.fields.get("origin")
                 ),
-                other => panic!(
-                    "{ctor}: origin must be a Frame3 StructureInstance (not the old \
-                     Value::Real(0.0) placeholder), got {other:?}"
-                ),
+                other => panic!("{ctor}: expected a MassProperties StructureInstance, got {other:?}"),
             }
         }
 
-        // point_mass(mass) → make_mass_properties
+        // point_mass(mass) → MassProperties::to_value
         let pm = eval_dynamics(
             "point_mass",
             &[Value::Scalar { si_value: 2.5, dimension: DimensionVector::MASS }],
         )
         .expect("point_mass is a recognised dynamics constructor");
-        assert_frame3(&origin_of(&pm), "point_mass");
+        assert_no_origin(&pm, "point_mass");
 
-        // mass_properties(mass, com, inertia) → make_mass_properties
+        // mass_properties(mass, com, inertia) → MassProperties::to_value
         let com_val =
             Value::Point(vec![Value::length(0.1), Value::length(0.2), Value::length(0.3)]);
         let inertia_val = Value::Matrix(
@@ -4225,7 +4136,7 @@ mod tests {
             ],
         )
         .expect("mass_properties is a recognised dynamics constructor");
-        assert_frame3(&origin_of(&mp), "mass_properties");
+        assert_no_origin(&mp, "mass_properties");
     }
 
     #[test]
@@ -4239,7 +4150,8 @@ mod tests {
         let result = eval_dynamics("mass_properties", &[mass_val, com_val, inertia_val])
             .expect("mass_properties recognised");
         assert!(!matches!(result, Value::Undef), "List com must be accepted");
-        let (_, com, _) = mass_properties_from_value(&result).expect("must be MassProperties");
+        let MassProperties { com, .. } =
+            MassProperties::from_value(&result).expect("must be MassProperties");
         assert!((com[2] - 0.5).abs() < 1e-12, "com[2] via List: {}", com[2]);
     }
 
@@ -4362,7 +4274,7 @@ mod tests {
         let body = body_with_solid_and_derived(Value::Real(0.0), mp.clone());
         let resolved = resolve_body_mass(&body)
             .expect("body with derived_mass_props must resolve to Some");
-        let (mass, com, _) = mass_properties_from_value(&resolved)
+        let MassProperties { mass, com, .. } = MassProperties::from_value(&resolved)
             .expect("resolved value must be a valid MassProperties");
         assert!((mass - 1.0).abs() < 1e-12, "mass = {mass}");
         assert!((com[2] - (-0.1)).abs() < 1e-12, "com[2] = {}", com[2]);
@@ -4376,7 +4288,7 @@ mod tests {
         let body = body_with_solid_and_derived(mp_solid, mp_derived);
         let resolved = resolve_body_mass(&body)
             .expect("body with MassProperties solid must resolve via rung (a)");
-        let (mass, _, _) = mass_properties_from_value(&resolved)
+        let MassProperties { mass, .. } = MassProperties::from_value(&resolved)
             .expect("resolved value must be a valid MassProperties");
         // Rung (a) wins: mass = 5.0 (from solid), not 1.0 (from derived).
         assert!((mass - 5.0).abs() < 1e-12, "rung (a) mass = {mass}; expected 5.0");
@@ -4407,7 +4319,7 @@ mod tests {
 
         let mp = mass_properties_fixture(1.0, [0.0, 0.0, -0.1], [[0.0; 3]; 3]);
 
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(-PI))),
             upper: Some(Box::new(Value::angle(PI))),
@@ -4472,7 +4384,7 @@ mod tests {
     fn body_with_solid(solid: Value) -> Value {
         use crate::eval_builtin;
         use std::f64::consts::PI;
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(-PI))),
             upper: Some(Box::new(Value::angle(PI))),
@@ -4504,7 +4416,7 @@ mod tests {
         let body = body_with_solid(pm);
 
         let resolved = resolve_body_mass(&body).expect("MassProperties solid must resolve");
-        let (mass, com, _) = mass_properties_from_value(&resolved)
+        let MassProperties { mass, com, .. } = MassProperties::from_value(&resolved)
             .expect("resolved value must be a valid MassProperties");
         assert!((mass - 2.5).abs() < 1e-12, "mass should be 2.5 kg, got {mass}");
         for &c in &com {
@@ -4570,7 +4482,7 @@ mod tests {
     fn revolute_mechanism_with_solid(solid: Value) -> Value {
         use crate::eval_builtin;
         use std::f64::consts::PI;
-        let axis_y = Value::Vector(vec![Value::Real(0.0), Value::Real(1.0), Value::Real(0.0)]);
+        let axis_y = reify_test_support::direction_val(0.0, 1.0, 0.0);
         let range = Value::Range {
             lower: Some(Box::new(Value::angle(-PI))),
             upper: Some(Box::new(Value::angle(PI))),
@@ -4668,56 +4580,10 @@ mod tests {
         );
     }
 
-    // ── step-5 RED (task 4494): make_mass_properties + eval_point_mass populate ──
+    // ── step-5 RED (task 4494): eval_point_mass populate ──
     //
-    // make_mass_properties/eval_point_mass must produce inertia cells as
+    // eval_point_mass must produce inertia cells as
     // Value::Scalar{MOMENT_OF_INERTIA}, not plain Value::Real.
-    // RED until step-6 (task 4494) changes make_mass_properties to emit
-    // dimensioned scalars.
-
-    /// make_mass_properties must build the inertia field as a Value::Matrix of
-    /// Value::Scalar{dimension == MOMENT_OF_INERTIA} cells, mirroring the
-    /// eval_body_mass_props_core populate pattern. si_value must equal the
-    /// supplied f64 entry within 1e-12.
-    #[test]
-    fn make_mass_properties_inertia_cells_are_moment_of_inertia_scalars() {
-        let input_inertia = [[1.0_f64, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]];
-        let mp = make_mass_properties(2.5, [0.1, 0.2, 0.3], input_inertia);
-
-        let data = match &mp {
-            Value::StructureInstance(d) => d,
-            other => panic!("expected MassProperties StructureInstance, got {other:?}"),
-        };
-        assert_eq!(data.type_name, "MassProperties");
-        let inertia_rows = match data.fields.get("inertia").expect("inertia field") {
-            Value::Matrix(rows) => rows,
-            other => panic!("inertia field must be Value::Matrix, got {other:?}"),
-        };
-        assert_eq!(inertia_rows.len(), 3, "inertia must have 3 rows");
-        for r in 0..3 {
-            assert_eq!(inertia_rows[r].len(), 3, "inertia row {r} must have 3 cols");
-            for c in 0..3 {
-                match &inertia_rows[r][c] {
-                    Value::Scalar { si_value, dimension } => {
-                        assert_eq!(
-                            *dimension,
-                            DimensionVector::MOMENT_OF_INERTIA,
-                            "inertia[{r}][{c}] must be MOMENT_OF_INERTIA-dimensioned, got {dimension:?}"
-                        );
-                        assert!(
-                            (si_value - input_inertia[r][c]).abs() < 1e-12,
-                            "inertia[{r}][{c}] si_value: expected {}, got {}",
-                            input_inertia[r][c],
-                            si_value
-                        );
-                    }
-                    other => panic!(
-                        "inertia[{r}][{c}] must be Value::Scalar{{MOMENT_OF_INERTIA}}, got {other:?}"
-                    ),
-                }
-            }
-        }
-    }
 
     /// eval_point_mass (zero inertia) must also populate inertia cells as
     /// Value::Scalar{MOMENT_OF_INERTIA} with si_value == 0.0.
@@ -4757,78 +4623,6 @@ mod tests {
                         "point_mass inertia[{r}][{c}] must be Value::Scalar{{MOMENT_OF_INERTIA}}, got {other:?}"
                     ),
                 }
-            }
-        }
-    }
-
-    // ── step-5 (task 4494): numeric-identity round-trip for RNEA extraction ──────
-    //
-    // Proves mass_properties_from_value is dimension-agnostic: a MassProperties
-    // whose inertia cells are Value::Scalar{MOMENT_OF_INERTIA} yields the same
-    // (mass, com, inertia) f64 triple as the equivalent Value::Real-celled fixture.
-    // GREEN immediately (cell_f64 already strips si_value from dimensioned scalars).
-
-    /// mass_properties_from_value returns identical f64 triples whether the
-    /// inertia cells are plain Value::Real or Value::Scalar{MOMENT_OF_INERTIA}.
-    /// This confirms the RNEA extraction path is dimension-agnostic and that
-    /// RNEA τ output is byte-identical after the step-6 populate change.
-    #[test]
-    fn mass_properties_from_value_round_trip_is_identical_for_dimensioned_inertia() {
-        let mass = 3.0_f64;
-        let com = [0.01, -0.02, 0.05];
-        let inertia = [[0.1, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3]];
-
-        // Existing fixture: Value::Real inertia cells.
-        let mp_real = mass_properties_fixture(mass, com, inertia);
-
-        // New fixture: Value::Scalar{MOMENT_OF_INERTIA} inertia cells.
-        let com_point = Value::Point(com.iter().map(|&c| Value::length(c)).collect());
-        let inertia_dimensioned = Value::Matrix(
-            inertia
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|&x| Value::Scalar {
-                            si_value: x,
-                            dimension: DimensionVector::MOMENT_OF_INERTIA,
-                        })
-                        .collect()
-                })
-                .collect(),
-        );
-        let mp_dimensioned = mint_instance(
-            "MassProperties",
-            vec![
-                (
-                    "mass".to_string(),
-                    Value::Scalar {
-                        si_value: mass,
-                        dimension: DimensionVector::MASS,
-                    },
-                ),
-                ("com".to_string(), com_point),
-                ("inertia".to_string(), inertia_dimensioned),
-                ("origin".to_string(), default_frame3_fixture()),
-            ],
-        );
-
-        let (m_real, c_real, i_real) =
-            mass_properties_from_value(&mp_real).expect("Value::Real inertia must parse");
-        let (m_dim, c_dim, i_dim) =
-            mass_properties_from_value(&mp_dimensioned).expect("MOMENT_OF_INERTIA inertia must parse");
-
-        assert!((m_real - m_dim).abs() < 1e-15, "mass must be identical");
-        for i in 0..3 {
-            assert!((c_real[i] - c_dim[i]).abs() < 1e-15, "com[{i}] must be identical");
-        }
-        for r in 0..3 {
-            for c in 0..3 {
-                assert!(
-                    (i_real[r][c] - i_dim[r][c]).abs() < 1e-15,
-                    "inertia[{r}][{c}] must be identical (got real={}, dim={})",
-                    i_real[r][c],
-                    i_dim[r][c]
-                );
             }
         }
     }

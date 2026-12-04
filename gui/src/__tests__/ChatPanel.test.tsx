@@ -3,7 +3,7 @@ import { render, screen, fireEvent } from '@solidjs/testing-library';
 import { MessageGroup } from '../panels/chat/MessageGroup';
 import { ChatPanel } from '../panels/ChatPanel';
 import { createClaudeStore } from '../stores/claudeStore';
-import type { AssistantMessage, ClaudeState, ChatMessage, UserMessage, PermissionDecision } from '../stores/claudeStore';
+import type { AssistantMessage, ClaudeState, ChatMessage, ClaudeStoreOptions, UserMessage, PermissionDecision } from '../stores/claudeStore';
 
 function makeAssistantMsg(overrides?: Partial<AssistantMessage>): AssistantMessage {
   return {
@@ -78,8 +78,33 @@ describe('MessageGroup', () => {
   });
 });
 
+type ClaudeStore = ReturnType<typeof createClaudeStore>;
+
+// The turn ids each store handed to onSend, in send order.
+const sentTurnIds = new WeakMap<ClaudeStore, string[]>();
+
+/** createClaudeStore whose onSend also records the turn id it is handed, for sendTurn. */
+function createRecordingStore(options: ClaudeStoreOptions): ClaudeStore {
+  const sent: string[] = [];
+  const store = createClaudeStore({
+    ...options,
+    onSend: (id, text, context) => {
+      sent.push(id);
+      options.onSend(id, text, context);
+    },
+  });
+  sentTurnIds.set(store, sent);
+  return store;
+}
+
+/** Send `text` and return the turn id the store handed to onSend, which that turn's events carry. */
+function sendTurn(store: ClaudeStore, text: string): string {
+  store.sendMessage(text, {});
+  return sentTurnIds.get(store)!.at(-1)!;
+}
+
 function makeStore(overrides?: { onSend?: ReturnType<typeof vi.fn>; onAbort?: ReturnType<typeof vi.fn> }) {
-  return createClaudeStore({
+  return createRecordingStore({
     onSend: overrides?.onSend ?? vi.fn(),
     onAbort: overrides?.onAbort ?? vi.fn(),
     onPermissionDecision: vi.fn(),
@@ -109,9 +134,8 @@ describe('ChatPanel', () => {
 
   it('renders assistant message via MessageGroup', () => {
     const store = makeStore();
-    store.sendMessage('Hello', {});
+    const msgId = sendTurn(store, 'Hello');
     // Feed a text delta to give the assistant some response text
-    const msgId = store.state.currentMessageId!;
     store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'Hi there!' });
     store.handleOutboundMessage({ type: 'done', id: msgId });
     render(() => <ChatPanel store={store} />);
@@ -121,8 +145,7 @@ describe('ChatPanel', () => {
 
   it('abort button visible when sessionStatus is responding', () => {
     const store = makeStore();
-    store.sendMessage('Hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = sendTurn(store, 'Hello');
     store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'Hi' });
     // sessionStatus should now be 'responding'
     render(() => <ChatPanel store={store} />);
@@ -131,8 +154,7 @@ describe('ChatPanel', () => {
 
   it('abort button visible when sessionStatus is thinking', () => {
     const store = makeStore();
-    store.sendMessage('Hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = sendTurn(store, 'Hello');
     store.handleOutboundMessage({ type: 'thinking_delta', id: msgId, content: 'hmm' });
     // sessionStatus should now be 'thinking'
     render(() => <ChatPanel store={store} />);
@@ -141,8 +163,7 @@ describe('ChatPanel', () => {
 
   it('abort button visible when sessionStatus is tool-calling', () => {
     const store = makeStore();
-    store.sendMessage('Hello', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = sendTurn(store, 'Hello');
     store.handleOutboundMessage({ type: 'tool_call', id: msgId, tool_use_id: 'tuid-1', tool_name: 'reify_get_parameters', tool_input: {} });
     // sessionStatus should now be 'tool-calling'
     render(() => <ChatPanel store={store} />);
@@ -182,8 +203,7 @@ describe('ChatPanel', () => {
 
   it('full event sequence: sendMessage, text_deltas, done → rendered output', () => {
     const store = makeStore();
-    store.sendMessage('Make a sphere', {});
-    const msgId = store.state.currentMessageId!;
+    const msgId = sendTurn(store, 'Make a sphere');
     store.handleOutboundMessage({ type: 'thinking_delta', id: msgId, content: 'Let me think...' });
     store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'Here is ' });
     store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'a sphere.' });
@@ -326,7 +346,7 @@ describe('ChatPanel', () => {
   describe('permission prompt integration', () => {
     function makePermissionStore() {
       const onPermissionDecision = vi.fn();
-      const store = createClaudeStore({
+      const store = createRecordingStore({
         onSend: vi.fn(),
         onAbort: vi.fn(),
         onPermissionDecision,
@@ -338,8 +358,7 @@ describe('ChatPanel', () => {
       store: ReturnType<typeof createClaudeStore>,
       opts: { requestId?: string; toolName?: string; toolInput?: Record<string, unknown> } = {},
     ) {
-      store.sendMessage('hello', {});
-      const msgId = store.state.currentMessageId!;
+      const msgId = sendTurn(store, 'hello');
       store.handleOutboundMessage({
         type: 'permission_request',
         id: msgId,
@@ -366,8 +385,7 @@ describe('ChatPanel', () => {
 
     it('renders multiple prompts in insertion order', () => {
       const { store } = makePermissionStore();
-      store.sendMessage('hello', {});
-      const msgId = store.state.currentMessageId!;
+      const msgId = sendTurn(store, 'hello');
       store.handleOutboundMessage({
         type: 'permission_request',
         id: msgId,
@@ -436,13 +454,11 @@ describe('ChatPanel', () => {
     it('multiple messages render in store insertion order (user → assistant alternation)', () => {
       const store = makeStore();
 
-      store.sendMessage('First user message', {});
-      const msgId1 = store.state.currentMessageId!;
+      const msgId1 = sendTurn(store, 'First user message');
       store.handleOutboundMessage({ type: 'text_delta', id: msgId1, content: 'First reply' });
       store.handleOutboundMessage({ type: 'done', id: msgId1 });
 
-      store.sendMessage('Second user message', {});
-      const msgId2 = store.state.currentMessageId!;
+      const msgId2 = sendTurn(store, 'Second user message');
       store.handleOutboundMessage({ type: 'text_delta', id: msgId2, content: 'Second reply' });
       store.handleOutboundMessage({ type: 'done', id: msgId2 });
 
@@ -461,8 +477,7 @@ describe('ChatPanel', () => {
 
     it('context-chips container appears between permission-prompts and chat-input in DOM', () => {
       const store = makeStore();
-      store.sendMessage('hello', {});
-      const msgId = store.state.currentMessageId!;
+      const msgId = sendTurn(store, 'hello');
       store.handleOutboundMessage({
         type: 'permission_request',
         id: msgId,

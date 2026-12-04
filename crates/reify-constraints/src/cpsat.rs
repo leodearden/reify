@@ -401,8 +401,8 @@ impl ScheduledCell<'_> {
 /// the skip stays sound when that order is broken.
 ///
 /// Built once per solve: the `ConstraintSolver::solve` seam cannot carry the
-/// registry's copy of the reads map — the same per-call rebuild `solver.rs`'s
-/// `DerivationCtx` makes (#7728).
+/// registry's copy of the reads map — the same per-call rebuild
+/// `solver::derive`'s `DerivationCtx` makes (#7728).
 fn schedule_dependent_cells<'p>(
     problem: &'p ResolutionProblem,
     variables: &[Variable],
@@ -516,7 +516,7 @@ fn build_search_inputs(problem: &ResolutionProblem) -> Result<SearchInputs<'_>, 
     // explicit pin, and stripping it means CP-SAT searches that auto's whole
     // domain and can answer with a value the override did not name. It is
     // stripped anyway because that is what the only production-reachable
-    // solver already does — `solver.rs`'s `build_trial_values` clones
+    // solver already does — `crate::trial`'s `build_trial_values` clones
     // `current_values` and OVERWRITES every auto id in it at every trial
     // point, so `DimensionalSolver` ignores such an override too. Honouring
     // it here and nowhere else would make the two solvers disagree about the
@@ -690,7 +690,7 @@ fn backtrack_all(
         // `EvalContext::new` for the same reason. Passing `None` keeps the fold
         // and the forward-check reading the SAME context shape, so this call
         // adds no dispatch capability cpsat did not already have.
-        crate::solver::fold_dependent_cells(
+        crate::trial::fold_dependent_cells(
             assignment,
             ctx.dependent_cells
                 .iter()
@@ -1087,7 +1087,7 @@ impl CpSatSolver {
                 // `EvalContext::new` for the same reason. Passing `None` keeps
                 // scoring and pruning reading the same context shape, so this
                 // adds no dispatch capability cpsat did not already have.
-                let full = crate::solver::build_scoring_values(
+                let full = crate::trial::build_scoring_values(
                     &problem.current_values,
                     &solution,
                     &problem.dependent_cells,
@@ -2037,11 +2037,11 @@ mod dependent_cell_forward_check_tests {
     /// Every other lock-1 fixture holds exactly ONE dependent cell, so a
     /// regression that reordered `dependent_cells` — or hoisted the
     /// `EvalContext` out of `fold_dependent_cells`' loop so a later cell no
-    /// longer sees an earlier one — would leave them all green. `solver.rs`'s
+    /// longer sees an earlier one — would leave them all green. `crate::trial`'s
     /// fold consumes the list in `build_dependent_cells`' STORED topological
     /// order with the context rebuilt against the RUNNING map each iteration
-    /// (`DimensionalSolver`'s `build_trial_values`, via the shared
-    /// `fold_dependent_cells`); this is the CP-SAT-side pin on that.
+    /// (`build_trial_values`, which `DimensionalSolver` evaluates through, via
+    /// the shared `fold_dependent_cells`); this is the CP-SAT-side pin on that.
     ///
     /// `n : Int` bounded `[0, 5]`; CHAINED cells `let f = n * 2` then
     /// `let g = f + 1`, stored in that order; `constraint g == 7` plus the
@@ -2105,7 +2105,7 @@ mod dependent_cell_forward_check_tests {
     /// That is nonetheless the RIGHT choice here, because it is the behaviour
     /// the only production-reachable solver already has: `build_auto_param_list`
     /// admits an overridden auto to `auto_params` unchanged, and
-    /// `solver.rs`'s `build_trial_values` then clones `current_values` and
+    /// `crate::trial`'s `build_trial_values` then clones `current_values` and
     /// OVERWRITES every auto id in it at every trial point — so
     /// `DimensionalSolver` ignores such an override too. Keeping the override in
     /// the CP-SAT seed would make the two solvers disagree about the same model.

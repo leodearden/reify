@@ -21,7 +21,7 @@
 //! catches the drift.
 
 use crate::common::{assert_eq_rel, assert_simple_unit, stdlib_param_si_value};
-use reify_core::{DimensionVector, Severity};
+use reify_core::{DiagnosticCode, DimensionVector, Severity};
 use reify_test_support::compile_source_with_stdlib;
 
 // ─── L — Volume, exactly 1e-3 m³, case-distinct from lowercase `l` ───────────
@@ -84,16 +84,19 @@ fn lowercase_l_stays_unknown() {
     // so the 'L' inside "Length" cannot satisfy it, and θ picks the distinctive
     // multi-char "NM"/"nM" tokens for exactly this reason.
     //
-    // Both emitters (`unit_resolve_error_to_diagnostic` and expr.rs's
-    // quantity-literal path) render this as `unknown unit: <name>`, so strip
-    // that prefix and compare the remainder EXACTLY — a hypothetical
+    // Select by `DiagnosticCode::UnknownUnit` first, then pin the rendering on
+    // that same diagnostic. Every unknown unit in a quantity literal renders
+    // through `unit_resolve_error_to_diagnostic` as `unknown unit: <name>`, so
+    // strip that prefix and compare the remainder EXACTLY — a hypothetical
     // `unknown unit: litre` must not satisfy the pin either.
     assert!(
         errors
             .iter()
-            .any(|d| d.message.strip_prefix("unknown unit: ") == Some("l")),
-        "expected an Error rendering the offending unit as `unknown unit: l`; got: {:?}",
-        errors.iter().map(|d| &d.message).collect::<Vec<_>>()
+            .any(|d| d.code == Some(DiagnosticCode::UnknownUnit)
+                && d.message.strip_prefix("unknown unit: ") == Some("l")),
+        "expected an UnknownUnit-coded Error rendering the offending unit as \
+         `unknown unit: l`; got: {:?}",
+        errors
     );
 }
 
@@ -116,8 +119,8 @@ fn lowercase_l_stays_unknown() {
 /// it.
 #[test]
 fn prd_gate_fixture_unit_curated_labels_ascii_compiles_clean() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/prd-gate/fixtures/unit_curated_labels_ascii.ri");
+    let path = reify_test_support::workspace_root::workspace_root()
+        .join("tests/prd-gate/fixtures/unit_curated_labels_ascii.ri");
     let src = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {}", path.display(), e));
 

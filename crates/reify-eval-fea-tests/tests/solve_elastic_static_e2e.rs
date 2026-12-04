@@ -1263,13 +1263,14 @@ structure FeaCantileverDeterministic {
     param height : Length = 100mm
 
     let material = Steel_AISI_1045()
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let mount = FixedSupport(target: "root")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let mount = FixedSupport(target: face(body, "root"))
 
     let result = solve_elastic_static(
         material, length, width, height, [tip_load], [mount],
         ElasticOptions(deterministic: true)
     )
+    let body = box(length, width, height)
 }
 "#;
 
@@ -1407,8 +1408,8 @@ structure FeaCantileverDivAccessor {
     param height : Length = 100mm
 
     let material = Steel_AISI_1045()
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let mount = FixedSupport(target: "root")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let mount = FixedSupport(target: face(body, "root"))
 
     let result = solve_elastic_static(
         material, length, width, height, [tip_load], [mount],
@@ -1421,6 +1422,7 @@ structure FeaCantileverDivAccessor {
 
     // Coexistence: stress accessor must survive alongside divergence.
     let stress = result.stress
+    let body = box(length, width, height)
 }
 "#;
 
@@ -1516,8 +1518,8 @@ structure FeaCantileverGradCurlAccessor {
     param height : Length = 100mm
 
     let material = Steel_AISI_1045()
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let mount = FixedSupport(target: "root")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let mount = FixedSupport(target: face(body, "root"))
 
     let result = solve_elastic_static(
         material, length, width, height, [tip_load], [mount],
@@ -1534,6 +1536,7 @@ structure FeaCantileverGradCurlAccessor {
 
     // Coexistence: stress accessor must survive alongside the new params.
     let stress = result.stress
+    let body = box(length, width, height)
 }
 "#;
 
@@ -1676,4 +1679,205 @@ fn e2e_cantilever_gradient_curl_ri_accessor() {
         ),
         other => panic!("stress cell must be Value::Field, got: {:?}", other),
     }
+}
+
+// ── task 6922 γ1: a FORCE-dimensioned PointLoad applies the bare spelling's force ──
+//
+// PRD dimension-checked-readers boundary row B1. Since γ2 (#6941) declared
+// `PointLoad.force : Force`, the source spells `force: 1000N`; the control
+// re-spells that compiled FORCE Scalar as the bare Real (newtons) the legacy
+// spelling carried, which the load reader still accepts until γ3 (#5802). The
+// two solves must come out IDENTICAL. The control is not pinned to a literal:
+// it drifts with unrelated solver changes (esc-6922-1). Both solves request
+// `deterministic: true`, so their bit-equality holds by the solver's contract,
+// not by today's mesh staying under the parallel-dispatch threshold.
+
+const GAMMA1_POINT_LOAD_SOURCE: &str = r#"module gamma1_point_load_widening
+
+structure Gamma1PointLoad {
+    param length : Length = 1000mm
+    param width  : Length = 100mm
+    param height : Length = 100mm
+
+    let material = Steel_AISI_1045()
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000N)
+    let mount    = FixedSupport(target: face(body, "root"))
+
+    let result = solve_elastic_static(
+        material, length, width, height, [tip_load], [mount],
+        ElasticOptions(deterministic: true)
+    )
+    let body = box(length, width, height)
+}
+"#;
+
+static FORCE_UNSPELLINGS: AtomicU32 = AtomicU32::new(0);
+
+/// The elastic-static solver with every FORCE-Scalar `PointLoad.force` in the
+/// loads list (input 4) re-spelled as the bare Real, in newtons, that the
+/// legacy spelling carries; each re-spelling counts on [`FORCE_UNSPELLINGS`].
+fn bare_force_wrapper(
+    value_inputs: &[Value],
+    realization_inputs: &[RealizationReadHandle],
+    options: &Value,
+    prior_warm_state: Option<&OpaqueState>,
+    cancellation: &CancellationHandle,
+) -> ComputeOutcome {
+    let mut inputs = value_inputs.to_vec();
+    if let Some(Value::List(loads)) = inputs.get_mut(4) {
+        for load in loads.iter_mut() {
+            let Value::StructureInstance(data) = load else {
+                continue;
+            };
+            if data.type_name != "PointLoad" {
+                continue;
+            }
+            if let Some(force) = data.fields.get_mut("force")
+                && let Value::Scalar {
+                    si_value,
+                    dimension,
+                } = *force
+                && dimension == DimensionVector::FORCE
+            {
+                *force = Value::Real(si_value);
+                FORCE_UNSPELLINGS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    reify_eval::compute_targets::elastic_static::solve_elastic_static_trampoline(
+        &inputs,
+        realization_inputs,
+        options,
+        prior_warm_state,
+        cancellation,
+    )
+}
+
+/// `(max_von_mises, iterations)` of `<structure>.result` once `engine` evaluates
+/// `compiled`, after asserting the eval raised no Error diagnostic.
+fn solve_result(
+    engine: &mut reify_eval::Engine,
+    compiled: &reify_compiler::CompiledModule,
+    structure: &str,
+    label: &str,
+) -> (Value, i64) {
+    let eval = engine.eval(compiled);
+    let errors: Vec<_> = eval
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{label}: no Error diagnostics expected, got {errors:?}"
+    );
+    let result = eval
+        .values
+        .get(&ValueCellId::new(structure, "result"))
+        .cloned()
+        .unwrap_or_else(|| panic!("{label}: {structure}.result not found"));
+    let max_von_mises = extract_max_von_mises(&result)
+        .unwrap_or_else(|| panic!("{label}: no max_von_mises in {result:?}"));
+    let iterations = match extract_field(&result, "iterations") {
+        Some(Value::Int(n)) => n,
+        other => panic!("{label}: iterations must be Value::Int, got {other:?}"),
+    };
+    (max_von_mises, iterations)
+}
+
+/// `(max_von_mises, iterations)` of `Gamma1PointLoad.result` on `engine`.
+fn gamma1_solve(engine: &mut reify_eval::Engine, label: &str) -> (Value, i64) {
+    let compiled = parse_and_compile_with_stdlib(GAMMA1_POINT_LOAD_SOURCE);
+    solve_result(engine, &compiled, "Gamma1PointLoad", label)
+}
+
+#[test]
+fn gamma1_force_dimensioned_point_load_solves_identically_to_the_bare_spelling() {
+    let mut dimensioned_engine = make_simple_engine();
+    reify_eval::compute_targets::register_compute_fns(&mut dimensioned_engine);
+    let (dimensioned_mvm, dimensioned_iterations) =
+        gamma1_solve(&mut dimensioned_engine, "FORCE-dimensioned");
+
+    FORCE_UNSPELLINGS.store(0, Ordering::SeqCst);
+    let mut control_engine = make_simple_engine();
+    control_engine.register_compute_fn("solver::elastic_static", bare_force_wrapper as ComputeFn);
+    let (control_mvm, control_iterations) = gamma1_solve(&mut control_engine, "bare control");
+    assert!(
+        FORCE_UNSPELLINGS.load(Ordering::SeqCst) >= 1,
+        "anti-vacuity: the control must have re-spelled at least one PointLoad.force"
+    );
+
+    let Value::Scalar {
+        si_value: control_si,
+        dimension: control_dim,
+    } = control_mvm
+    else {
+        panic!("bare control: max_von_mises must be a Scalar, got {control_mvm:?}");
+    };
+    assert_eq!(control_dim, DimensionVector::PRESSURE);
+    assert!(
+        control_si > 0.0 && control_iterations > 0,
+        "anti-vacuity: the bare control must actually solve, got \
+         max_von_mises {control_si} Pa, iterations {control_iterations}"
+    );
+
+    assert_eq!(
+        dimensioned_mvm, control_mvm,
+        "a FORCE-dimensioned PointLoad must solve to the bare control's \
+         max_von_mises (measured control: {control_si} Pa, {control_iterations} iterations)"
+    );
+    assert_eq!(
+        dimensioned_iterations, control_iterations,
+        "a FORCE-dimensioned PointLoad must take the bare control's iteration count"
+    );
+}
+
+// ── task 6941 γ2: the units-correct B1 fixture compiles and applies its force ──
+//
+// PRD dimension-checked-readers boundary row B1, end to end in `.ri`: once
+// `PointLoad.force : Force`, `tests/prd-gate/fixtures/dcr_solver_load_dropped_dimensioned.ri`
+// (`force: 1000N`) compiles with no Error and solves. The control is the SAME
+// compiled module solved through [`bare_force_wrapper`], so the force reaches
+// the solver as the bare Real the bare spelling used to carry; both must solve
+// identically. The control is never pinned to a literal (esc-6922-1 drift).
+
+#[test]
+fn gamma2_dimensioned_b1_fixture_solves_identically_to_its_bare_respelling() {
+    let compiled = parse_and_compile_with_stdlib(include_str!(
+        "../../../tests/prd-gate/fixtures/dcr_solver_load_dropped_dimensioned.ri"
+    ));
+    let structure = "DcrSolverLoadDroppedDimensioned";
+
+    let mut engine = make_simple_engine();
+    reify_eval::compute_targets::register_compute_fns(&mut engine);
+    let (dimensioned_mvm, dimensioned_iterations) =
+        solve_result(&mut engine, &compiled, structure, "FORCE-dimensioned");
+
+    FORCE_UNSPELLINGS.store(0, Ordering::SeqCst);
+    let mut control_engine = make_simple_engine();
+    control_engine.register_compute_fn("solver::elastic_static", bare_force_wrapper as ComputeFn);
+    let (control_mvm, control_iterations) = solve_result(
+        &mut control_engine,
+        &compiled,
+        structure,
+        "bare re-spelling",
+    );
+    assert!(
+        FORCE_UNSPELLINGS.load(Ordering::SeqCst) >= 1,
+        "anti-vacuity: the control must have re-spelled the FORCE-dimensioned tip load"
+    );
+    assert!(
+        control_iterations > 0,
+        "anti-vacuity: the control must actually solve, got {control_mvm:?} after \
+         {control_iterations} iterations"
+    );
+
+    assert_eq!(
+        dimensioned_mvm, control_mvm,
+        "`force: 1000N` must solve to the max_von_mises of the same load re-spelled bare"
+    );
+    assert_eq!(
+        dimensioned_iterations, control_iterations,
+        "`force: 1000N` must take the bare re-spelling's iteration count"
+    );
 }

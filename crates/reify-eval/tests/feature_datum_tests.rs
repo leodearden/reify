@@ -29,14 +29,19 @@
 //! contract via the table that genuinely holds that geometry.
 
 use reify_core::{DiagnosticCode, Severity};
-use reify_eval::SweptKind;
 use reify_eval::feature_datum::{Datum, feature_datum_bundle, feature_datum_projection};
+use reify_eval::{ExtrudeSpan, SweptKind};
 use reify_ir::{GeometryHandleId, Value};
 use reify_test_support::MockGeometryKernel;
 
-/// Build a `Value::Axis` from an origin point and a (possibly non-unit)
-/// direction, mirroring what the OCCT kernel's `EdgeAnalyticDatum` dispatch
-/// composes for a circle / line edge.
+/// A `Value::Direction` built through its only constructor.
+fn unit_dir(v: [f64; 3]) -> Value {
+    Value::Direction(reify_ir::UnitVec3::from_vector(v).expect("test direction is non-degenerate"))
+}
+
+/// Build a `Value::Axis` from an origin point and a direction, mirroring what
+/// the OCCT kernel's `EdgeAnalyticDatum` dispatch composes for a circle / line
+/// edge.
 fn axis_value(origin: [f64; 3], dir: [f64; 3]) -> Value {
     Value::Axis {
         origin: Box::new(Value::Point(vec![
@@ -44,11 +49,7 @@ fn axis_value(origin: [f64; 3], dir: [f64; 3]) -> Value {
             Value::length(origin[1]),
             Value::length(origin[2]),
         ])),
-        direction: Box::new(Value::Direction {
-            x: dir[0],
-            y: dir[1],
-            z: dir[2],
-        }),
+        direction: Box::new(unit_dir(dir)),
     }
 }
 
@@ -61,11 +62,7 @@ fn plane_value(origin: [f64; 3], normal: [f64; 3]) -> Value {
             Value::length(origin[1]),
             Value::length(origin[2]),
         ])),
-        normal: Box::new(Value::Direction {
-            x: normal[0],
-            y: normal[1],
-            z: normal[2],
-        }),
+        normal: Box::new(unit_dir(normal)),
     }
 }
 
@@ -76,6 +73,7 @@ fn assert_axis_is_z_line(d: &Datum) {
         Datum::Axis {
             origin, direction, ..
         } => {
+            let direction = direction.components();
             assert!(
                 origin[0].abs() < 1e-9 && origin[1].abs() < 1e-9,
                 "surviving axis origin must lie on the world Z line, got {origin:?}"
@@ -245,6 +243,7 @@ fn extruded_solid_bundle_includes_extrude_direction_trait() {
     let history = SweptKind::Extrude {
         axis: [0.0, 0.0, 1.0],
         length: Value::length(0.01),
+        span: ExtrudeSpan::OneSided,
         profile: GeometryHandleId(0),
     };
 
@@ -259,6 +258,7 @@ fn extruded_solid_bundle_includes_extrude_direction_trait() {
     );
     match &bundle.directions[0] {
         Datum::Direction { direction } => {
+            let direction = direction.components();
             assert!(
                 direction[0].abs() < 1e-9
                     && direction[1].abs() < 1e-9
@@ -315,7 +315,7 @@ fn assert_value_axis_is_z_line(v: &Value) {
                 other => panic!("axis origin must be a 3-component Point, got {other:?}"),
             };
             let d = match direction.as_ref() {
-                Value::Direction { x, y, z } => [*x, *y, *z],
+                Value::Direction(u) => u.components(),
                 other => panic!("axis direction must be a Direction, got {other:?}"),
             };
             assert!(
@@ -434,6 +434,55 @@ fn box_axis_projection_is_ambiguous_select_a_subfeature() {
     );
 }
 
+/// A degenerate (zero) sweep direction is no datum: it never enters the bundle,
+/// so the projection reports the missing datum as a coded `FeatureDatumAmbiguous`
+/// error rather than resolving to a silent, uncoded `Undef` (or, for an axis, an
+/// `Axis` carrier whose direction is `Undef`).
+#[test]
+fn degenerate_sweep_direction_is_no_datum_and_projects_a_coded_error() {
+    let feature = GeometryHandleId(4);
+    let histories = [
+        (
+            "axis",
+            SweptKind::Revolve {
+                axis_origin: [0.0, 0.0, 0.0],
+                axis_dir: [0.0, 0.0, 0.0],
+                angle_rad: 2.0 * std::f64::consts::PI,
+                profile: GeometryHandleId(0),
+            },
+        ),
+        (
+            "dir",
+            SweptKind::Extrude {
+                axis: [0.0, 0.0, 0.0],
+                length: Value::length(0.01),
+                span: ExtrudeSpan::OneSided,
+                profile: GeometryHandleId(0),
+            },
+        ),
+    ];
+    for (member, history) in histories {
+        let mut kernel = MockGeometryKernel::new()
+            .with_extracted_faces(feature, vec![])
+            .with_extracted_edges(feature, vec![]);
+        let bundle = feature_datum_bundle(feature, &mut kernel, Some(&history));
+        assert!(
+            bundle.axes.is_empty() && bundle.directions.is_empty(),
+            "a zero sweep direction must contribute no datum; got {bundle:?}"
+        );
+
+        let mut diagnostics = Vec::new();
+        let projected = feature_datum_projection(&bundle, member, &mut diagnostics);
+        assert_eq!(projected, Value::Undef, "feature.{member}");
+        assert!(
+            diagnostics.iter().any(|d| d.severity == Severity::Error
+                && d.code == Some(DiagnosticCode::FeatureDatumAmbiguous)),
+            "feature.{member} over a zero sweep direction must emit a coded error; \
+             got {diagnostics:?}"
+        );
+    }
+}
+
 // ─── B8 end-to-end over REAL OCCT geometry (step-17 / step-18) ────────────────
 //
 // The worked-example boundary test (PRD §7.2 / design §2.2): the
@@ -449,10 +498,10 @@ fn box_axis_projection_is_ambiguous_select_a_subfeature() {
 // (scripts/occt-touching-crates.txt); see esc-4385-134.
 
 /// Absolute path to the B8 example, resolved from this crate's manifest dir.
-const FEATURE_DATUM_AXIS_EXAMPLE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../examples/geometric_relations/feature_datum_axis.ri"
-);
+fn feature_datum_axis_example() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir()
+        .join("geometric_relations/feature_datum_axis.ri")
+}
 
 /// B8: `cyl.axis` over the realized revolved-rectangle cylinder resolves to
 /// exactly one `Value::Axis` coaxial with the example's revolution axis (the
@@ -472,7 +521,7 @@ fn feature_datum_axis_example_resolves_to_single_revolution_axis() {
         return;
     }
 
-    let source = std::fs::read_to_string(FEATURE_DATUM_AXIS_EXAMPLE).expect(
+    let source = std::fs::read_to_string(feature_datum_axis_example()).expect(
         "failed to read examples/geometric_relations/feature_datum_axis.ri — \
          created by step-18",
     );
@@ -498,7 +547,7 @@ fn feature_datum_axis_example_resolves_to_single_revolution_axis() {
     let checker = reify_constraints::SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // No select-a-subfeature ambiguity for the unambiguous cylinder.
@@ -535,7 +584,7 @@ fn feature_datum_axis_example_resolves_to_single_revolution_axis() {
                 other => panic!("axis origin must be a 3-component Point, got {other:?}"),
             };
             let d = match direction.as_ref() {
-                Value::Direction { x, y, z } => [*x, *y, *z],
+                Value::Direction(u) => u.components(),
                 other => panic!("axis direction must be a Direction, got {other:?}"),
             };
             // Direction parallel to ±Y (sign-insensitive coaxiality).

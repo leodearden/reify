@@ -67,7 +67,7 @@
 //! `builtin_slot_and_ctor_conformance_length_hints_are_deliberately_different`
 //! in `reify-compiler/tests/builtin_arg_signature_tests.rs`.
 
-use crate::DimensionVector;
+use crate::{DimensionVector, Rational};
 
 /// The migration hint appended to a rejection at a LENGTH argument slot.
 ///
@@ -193,32 +193,28 @@ pub fn unit_symbol_to_si(unit: &str) -> Option<(f64, DimensionVector)> {
 ///
 /// Returns `&[]` — meaning "not emittable as a bare unit literal" — for
 /// dimensionless values and for every dimension that would need a compound
-/// `UnitExpr` (Area `m^2`, Volume `m^3`, Pressure, Force, …). Compound unit
-/// expressions go through the compiler's `resolve_unit_expr`, which is
-/// registry-ONLY with no built-in fallback, so emitting one would make the
-/// round-trip contingent on the target module's imports. `sr` (SolidAngle)
-/// and `USD` (Money) are simply absent from [`unit_symbol_to_si`].
+/// `UnitExpr` (Area `m^2`, Volume `m^3`, Pressure, Force, …). `sr`
+/// (SolidAngle) and `USD` (Money) are simply absent from
+/// [`unit_symbol_to_si`].
 ///
-/// # Those dimensions now have a SIBLING, not a widening
+/// # Those dimensions have a SIBLING, not a widening
 ///
-/// [`ri_compound_unit_expr`] writes exactly the dimensions this function
-/// refuses (task #6400). The split is deliberate and must stay: this table
-/// answers "which BARE symbols may be written, most-preferred first" — an
-/// ORDERED ladder the caller WALKS for bit-exactness, whose factor-1.0
-/// TERMINATOR contract is meaningless for a compound expression — while that
-/// one answers "which `UnitExpr`-shaped string spells this dimension out of SI
-/// base symbols", and is unordered and total.
+/// [`ri_compound_unit_expr`] spells the dimensions this function refuses
+/// (task #6400), and [`ri_builtin_compound_unit_expr`] is that spelling
+/// restricted to built-in atoms, which is what `reify_ir::ri_literal` writes.
+/// The split is deliberate and must stay: this table answers "which BARE
+/// symbols may be written, most-preferred first" — an ORDERED ladder the
+/// caller WALKS for bit-exactness, whose factor-1.0 TERMINATOR contract is
+/// meaningless for a compound expression — while those answer "which
+/// `UnitExpr`-shaped string spells this dimension out of factor-1.0 symbols",
+/// and are unordered.
 ///
-/// The preconditions differ too, which is the half that actually matters: a
-/// bare symbol round-trips in ANY module because the built-in table is an
-/// unconditional `or_else` fallback, whereas a compound expression needs a
-/// seeded registry and is therefore gated behind an explicit
-/// `reify_ir::ri_literal::UnitScope`. Merging the two tables would silently
-/// attach the weaker precondition to every bare emission, and would force
-/// rewriting all four drift guards below — including
+/// Merging them would force rewriting all four drift guards below — including
 /// `ri_emittable_units_is_empty_for_dimensionless_and_unsupported_dimensions`,
 /// whose empty-ladder assertions are what make the compound path's containment
-/// STRUCTURAL at the `reify-ir` call site. Do not "fix" this by unifying them.
+/// STRUCTURAL at the `reify-ir` call site: a dimension with a bare ladder never
+/// reaches the compound builder, so `80mm` is never written `0.08m`. Do not
+/// "fix" this by unifying them.
 ///
 /// # Intentionally NOT [`crate::display_units::unit_ladders`]
 ///
@@ -263,68 +259,93 @@ pub fn ri_emittable_units(dim: &DimensionVector) -> &'static [&'static str] {
 /// dimension then breaks BOTH tables at compile time rather than silently
 /// mis-labelling a slot.
 ///
-/// # Why slots 3 / 5 / 6 are `None`
-///
-/// `A` (Current), `mol` (AmountOfSubstance) and `cd` (LuminousIntensity) are in
-/// [`BUILTIN_UNITS`], but they are NEVER seeded into the compiler's
-/// `UnitRegistry` — not even under the full stdlib. `stdlib/units.ri` does not
-/// declare them, and `si_units.rs` registers them only as prefix BASES (`mA`,
-/// `kA`, …) with `SI_PREFIXES` carrying no empty prefix, so no bare declaration
-/// is ever generated. A compound naming one would therefore resolve to
-/// `UnitResolveError::UnknownUnit` at parse time: a broken round-trip, which is
-/// the exact failure this table exists to prevent. Refusing is the correct
-/// behaviour, not a gap.
+/// Each compound atom resolves against the compiler's `UnitRegistry` first,
+/// then [`BUILTIN_UNITS`] (reify-compiler `lookup_unit_atom`, task #5503),
+/// subject to the position precondition in `reify_ir::ri_literal`'s
+/// qualification 3. A slot is `Some` only if its bare symbol is seeded in the
+/// stdlib registry at
+/// factor exactly `1.0` — see [`ri_compound_unit_expr`] for what that identity
+/// buys. All ten slots are today: nine bases are declared in `stdlib/units.ri`,
+/// and `sr` is generated bare by `si_units.rs`. Eight of them (all but `sr` and
+/// `USD`) are also built-ins, which is the subset
+/// [`ri_builtin_compound_unit_expr`] writes.
 ///
 /// That is an empirical fact about the stdlib, so it is not left to trust:
 /// `ri_literal_roundtrip.rs`'s
 /// `si_base_symbols_resolve_to_factor_one_in_the_stdlib_registry` cross-guards
 /// this table against the actually-seeded registry BIDIRECTIONALLY — a `Some`
 /// slot must be present at factor exactly 1.0, and a `None` slot must be
-/// absent — so a stdlib change in EITHER direction fires and names the slot to
-/// fix.
+/// absent — so a stdlib change in EITHER direction fires and names the slot.
+/// Should the stdlib ever drop a declaration, `None` is the response: the
+/// emitter then refuses every dimension touching that slot rather than writing
+/// a literal that cannot re-parse.
 ///
-/// Every `Some` symbol resolves to factor exactly `1.0`, and that is the whole
-/// point: see [`ri_compound_unit_expr`] for what the identity buys.
-///
-/// # What the guard actually measured
-///
-/// All seven `Some` slots are present in the stdlib-seeded registry at factor
-/// exactly `1.0` with no offset, and all three `None` slots are absent —
-/// observed, not inferred. `sr` in particular is worth naming: it is generated
-/// bare from `si_units.rs`'s `SI_DERIVED_UNITS` rather than declared in
-/// `stdlib/units.ri`, so its presence was a real open question when this table
-/// was written. It IS generated, so SolidAngle is emittable. Had it not been,
-/// the fix would have been slot 8 → `None`; the structured refusal is the
-/// correct behaviour in that case, not a defect.
+/// Read by `ri_compound_unit_expr`, and through it by reify-compiler's
+/// conformance migration hint, and filtered by `ri_builtin_compound_unit_expr`.
 pub const RI_COMPOUND_BASE_SYMBOLS: [Option<&'static str>; 10] = [
     Some("m"),   // 0 Length
     Some("kg"),  // 1 Mass
     Some("s"),   // 2 Time
-    None,        // 3 Current — bare `A` is never in the registry
+    Some("A"),   // 3 Current
     Some("K"),   // 4 Temperature
-    None,        // 5 AmountOfSubstance — bare `mol` is never in the registry
-    None,        // 6 LuminousIntensity — bare `cd` is never in the registry
+    Some("mol"), // 5 AmountOfSubstance
+    Some("cd"),  // 6 LuminousIntensity
     Some("rad"), // 7 Angle
     Some("sr"),  // 8 SolidAngle
     Some("USD"), // 9 Money
 ];
 
-/// Render one factor of a compound unit expression, omitting `^1`.
-fn ri_unit_factor(symbol: &str, exponent: i8) -> String {
-    if exponent == 1 {
+/// Named SI derived symbols that [`ri_compound_unit_expr`] writes for a WHOLE
+/// dimension, symbol first as in [`BUILTIN_UNITS`].
+///
+/// - These are symbols reify-compiler's `si_units.rs` generates BARE at factor
+///   exactly `1.0`, mirrored here because reify-core cannot depend on
+///   reify-compiler.
+/// - Factor 1.0 ONLY. A prefixed form (`kN`, `MPa`) would scale the magnitude
+///   and break the verbatim-SI-value identity, so it never belongs here.
+/// - Cross-guarded against the actually-seeded registry by
+///   `ri_literal_roundtrip.rs`'s
+///   `named_derived_symbols_resolve_to_factor_one_in_the_stdlib_registry`.
+/// - Matched against the whole dimension only, never used as a factor inside a
+///   larger compound (`Pa*s`, `N*m`).
+pub const RI_NAMED_DERIVED_SYMBOLS: &[(&str, DimensionVector)] = &[
+    ("N", DimensionVector::FORCE),
+    ("Pa", DimensionVector::PRESSURE),
+    ("J", DimensionVector::ENERGY),
+    ("W", DimensionVector::POWER),
+];
+
+/// THE definition of which exponents a unit expression may carry: numerator and
+/// denominator each fit `i8`.
+///
+/// Both reify-compiler's `resolve_unit_expr` (the use site) and
+/// [`ri_compound_unit_expr`] (the emitter's acceptance set) call this one
+/// predicate, so the emitter can never write an exponent the compiler answers
+/// with `ExponentOutOfRange`.
+pub fn unit_exponent_in_range(exponent: Rational) -> bool {
+    i8::try_from(exponent.num()).is_ok() && i8::try_from(exponent.den()).is_ok()
+}
+
+/// Render one factor of a compound unit expression, omitting `^1`. A rational
+/// exponent uses `Rational`'s `p/q` spelling (`m^1/2`), which the unit grammar
+/// reads back as one exponent.
+fn ri_unit_factor(symbol: &str, exponent: Rational) -> String {
+    if exponent == Rational::ONE {
         symbol.to_owned()
     } else {
         format!("{symbol}^{exponent}")
     }
 }
 
-/// A `UnitExpr`-shaped `.ri` string spelling `dim` out of SI base symbols, or
-/// `None` when it cannot be written exactly (task #6400).
+/// A `UnitExpr`-shaped `.ri` string for `dim` — a named factor-1.0 derived
+/// symbol when one exists, else SI base symbols — or `None` when it cannot be
+/// written exactly (task #6400).
 ///
-/// The COMPOUND sibling of [`ri_emittable_units`], used by
-/// `reify_ir::ri_literal` under `UnitScope::SiBaseUnitsSeeded` to write values
-/// whose dimension has no bare symbol at all: `2.5m^2`, `101325kg/m/s^2`,
-/// `7850kg/m^3`.
+/// The COMPOUND sibling of [`ri_emittable_units`], for dimensions with no bare
+/// symbol at all: `m^2`, `Pa`, `kg/m^3`. reify-compiler's conformance migration
+/// hint reads it. `reify_ir::ri_literal` reads its built-in-only restriction,
+/// [`ri_builtin_compound_unit_expr`], instead, because `Pa`, `sr` and `USD`
+/// resolve only in a module that imports them.
 ///
 /// # Why this is not a widening of [`ri_emittable_units`]
 ///
@@ -337,21 +358,21 @@ fn ri_unit_factor(symbol: &str, exponent: i8) -> String {
 /// AREA/VOLUME/PRESSURE/FORCE/SOLID_ANGLE/MONEY have EMPTY ladders. All four
 /// stay green and unmodified precisely because this is a separate function.
 ///
-/// The preconditions differ too, and that is the load-bearing half. A bare
-/// symbol resolves as `registry.lookup(..).or_else(|| unit_to_scalar(..))`, so
-/// the built-in table is an unconditional fallback and a bare literal parses in
-/// a module that imports nothing. A compound `UnitExpr` goes through
-/// `resolve_unit_expr` (reify-compiler `units.rs`), which is registry-ONLY with
-/// NO built-in fallback — `stdlib/units.ri`'s own `STANDARD_GRAVITY` comment
-/// states the asymmetry, writing `1m / (1s * 1s)` rather than `9.80665m/s^2`
-/// for exactly this reason. So this function is pure and total, and the
-/// PRECONDITION is asserted by the caller, not by it.
+/// Whether the result resolves in a given module is not this function's
+/// concern: it is pure and total over the dimensions it can spell. A compound
+/// `UnitExpr` goes through `resolve_unit_expr` (reify-compiler `units.rs`),
+/// which resolves each atom registry-first, then [`BUILTIN_UNITS`]
+/// (`lookup_unit_atom`, task #5503). So a built-in atom needs no import,
+/// while `N`/`Pa`/`J`/`W`/`sr`/`USD` resolve only where their std module is
+/// imported. Either way a compound literal carries a position precondition,
+/// stated in `reify_ir::ri_literal`'s qualification 3.
 ///
 /// # Exactness is structural, not measured
 ///
 /// Only symbols with registry factor exactly `1.0` are ever written. For ANY
 /// tree shape the compiler folds them to exactly 1.0 — `Unit → 1.0`,
-/// `Pow: 1.0.powi(n) == 1.0`, `Mul: 1.0 * 1.0 == 1.0`, `Div: 1.0 / 1.0 == 1.0`
+/// `Pow: 1.0.powi(n) == 1.0` (and `1.0.powf(p/q) == 1.0` for a rational
+/// exponent), `Mul: 1.0 * 1.0 == 1.0`, `Div: 1.0 / 1.0 == 1.0`
 /// — so `expr.rs`'s single `si_value = value * factor` multiply is the IEEE
 /// identity and the caller can write the SI value VERBATIM as the magnitude.
 /// No ladder search and no fold-order matching: the emitter is independent of
@@ -361,14 +382,22 @@ fn ri_unit_factor(symbol: &str, exponent: i8) -> String {
 /// would fold `0.001.powi(2)` and reintroduce exactly the fold-order hazard
 /// this structurally avoids.
 ///
+/// A single named atom (`Pa`) is a bare `UnitExpr::Unit`, which the compiler
+/// resolves by its bare path (`v * factor + offset.unwrap_or(0.0)`): exact for
+/// factor 1.0, no offset and a non-negative magnitude, the sign riding a unary
+/// minus — exactly as for `sr` and `USD`.
+///
 /// # Shape
 ///
-/// Factors appear in [`crate::dimension::BASE_UNIT_SYMBOLS`] index order:
-/// positive exponents first joined by `*`, then each negative exponent
-/// introduced by its own `/` carrying the ABSOLUTE exponent (`m*kg/s^2`,
-/// `kg/m/s^2`, `kg/m^3`); `^n` is omitted when `n == 1`. That is the same
-/// partition and ordering `impl Display for DimensionVector` uses, so the two
-/// renderers share one convention.
+/// Named first: a dimension equal to a [`RI_NAMED_DERIVED_SYMBOLS`] row is that
+/// one symbol (`Pa`, never `kg/m/s^2`). Otherwise factors appear in
+/// [`crate::dimension::BASE_UNIT_SYMBOLS`] index order: positive exponents
+/// first joined by `*`, then each negative exponent introduced by its own `/`
+/// carrying the ABSOLUTE exponent (`kg/m/s`, `kg/m^3`, `m^2*kg/s^3/A`,
+/// `kg/m^1/2/s^2`); `^n` is omitted when `n == 1`. That is the same partition
+/// and ordering
+/// `impl Display for DimensionVector` uses, so the two renderers share one
+/// convention.
 ///
 /// When EVERY non-zero exponent is negative the numerator would be empty, and a
 /// leading `/` is not a valid `unit_expr` at all — the rule must start with an
@@ -378,48 +407,97 @@ fn ri_unit_factor(symbol: &str, exponent: i8) -> String {
 /// # Returns `None` for
 ///
 /// - a dimensionless vector — nothing to emit;
-/// - a FRACTIONAL exponent, since `UnitExpr::Pow` is integral;
-/// - an exponent outside `i8`. [`crate::Rational::as_i8`] is deliberately the
-///   whole integrality-and-range test: it is exactly the bound
-///   `resolve_unit_expr` enforces via `i8::try_from`, so the emitter's
-///   acceptance set cannot drift from the compiler's by construction;
-/// - a negative exponent whose ABSOLUTE value is outside `i8` — a tighter bound
-///   than `as_i8` alone, because the denominator form writes `|n|`;
-/// - any non-zero exponent on a slot [`RI_COMPOUND_BASE_SYMBOLS`] marks `None`
-///   (Current / AmountOfSubstance / LuminousIntensity).
+/// - an exponent (or, in the denominator form, its negation) outside
+///   [`unit_exponent_in_range`] — the one predicate `resolve_unit_expr` also
+///   enforces, so the emitter's acceptance set cannot drift from the
+///   compiler's;
+/// - any non-zero exponent on a slot [`RI_COMPOUND_BASE_SYMBOLS`] marks `None`.
 pub fn ri_compound_unit_expr(dim: &DimensionVector) -> Option<String> {
+    named_derived_symbol(dim)
+        .map(str::to_owned)
+        .or_else(|| ri_base_symbol_unit_expr(dim, &RI_COMPOUND_BASE_SYMBOLS))
+}
+
+/// [`ri_compound_unit_expr`]'s spelling restricted to symbols that need no
+/// import: `Some(s)` implies `s == ri_compound_unit_expr(dim)`, and every atom
+/// of `s` is a factor-1.0 [`BUILTIN_UNITS`] entry (task #10778).
+///
+/// reify-compiler's `resolve_unit_expr` resolves each compound atom
+/// registry-first, then [`BUILTIN_UNITS`] (`lookup_unit_atom`, task #5503), so
+/// a literal spelled this way needs no import. It still carries the
+/// position precondition in `reify_ir::ri_literal`'s qualification 3.
+/// `reify_ir::ri_literal` writes it unconditionally, and it is exact for the
+/// reasons [`ri_compound_unit_expr`] gives.
+///
+/// Returns `None` wherever [`ri_compound_unit_expr`] does, and also for:
+///
+/// - a [`RI_NAMED_DERIVED_SYMBOLS`] dimension. It is refused, not re-spelled in
+///   base symbols (`kg/m/s^2`), which keeps task #6516's decision that the
+///   named symbol is the readable spelling;
+/// - any non-zero exponent on a slot whose [`RI_COMPOUND_BASE_SYMBOLS`] symbol
+///   is not a factor-1.0 built-in (`sr`, `USD`).
+pub fn ri_builtin_compound_unit_expr(dim: &DimensionVector) -> Option<String> {
+    if named_derived_symbol(dim).is_some() {
+        return None;
+    }
+    ri_base_symbol_unit_expr(dim, &builtin_compound_base_symbols())
+}
+
+/// The [`RI_NAMED_DERIVED_SYMBOLS`] symbol naming exactly `dim`, if any.
+fn named_derived_symbol(dim: &DimensionVector) -> Option<&'static str> {
+    RI_NAMED_DERIVED_SYMBOLS
+        .iter()
+        .find(|&&(_, named)| named == *dim)
+        .map(|&(sym, _)| sym)
+}
+
+/// [`RI_COMPOUND_BASE_SYMBOLS`] with every slot whose symbol is not a [`BUILTIN_UNITS`]
+/// entry of factor exactly `1.0` and of that slot's own base dimension set to
+/// `None`.
+fn builtin_compound_base_symbols() -> [Option<&'static str>; 10] {
+    std::array::from_fn(|i| {
+        let mut exponents = [Rational::ZERO; 10];
+        exponents[i] = Rational::ONE;
+        let slot_dimension = DimensionVector(exponents);
+        RI_COMPOUND_BASE_SYMBOLS[i].filter(|sym| {
+            matches!(
+                unit_symbol_to_si(sym),
+                Some((factor, dimension))
+                    if factor.to_bits() == 1.0f64.to_bits() && dimension == slot_dimension
+            )
+        })
+    })
+}
+
+/// `dim` spelled out of the slot symbols in `slots`; the shared shape algorithm
+/// of [`ri_compound_unit_expr`] and [`ri_builtin_compound_unit_expr`].
+fn ri_base_symbol_unit_expr(
+    dim: &DimensionVector,
+    slots: &[Option<&'static str>; 10],
+) -> Option<String> {
     // Collect first, decide the form second: whether the numerator is empty is
-    // a property of the WHOLE vector, and the two forms accept different
-    // exponents (the signed form can write `s^-128`, the denominator form
-    // cannot write `/s^128`).
-    let mut factors: Vec<(&'static str, i8)> = Vec::new();
-    for (i, r) in dim.0.iter().enumerate() {
-        // TODO(#7151): this `?` is the fracture-toughness carve-out. `Rational::as_i8`
-        // returns None on any non-integer exponent, so a rational-exponent dimension is
-        // dropped here silently — the `?` discards the reason. Today that is exactly one
-        // dimension, FRACTURE_TOUGHNESS (Length = Rational(-1, 2), see dimension.rs:262),
-        // which therefore has no unit-expression spelling and is EXCLUDED from invariant R
-        // (task #5789) rather than gated by it. The carve-out exists only because
-        // `UnitExpr::Pow` is integral; #7151 makes rational exponents round-trip end to end
-        // and retires it. Retire the sibling assertions with it: units.rs (the
-        // `no integral UnitExpr::Pow spelling` test below), reify-ir/src/ri_literal.rs,
-        // reify-syntax/src/ts_parser.rs, and the "fractional-exponent exemption" in
-        // reify-compiler/tests/struct_ctor_field_conformance_tests.rs.
-        let exponent = r.as_i8()?;
-        if exponent == 0 {
+    // a property of the WHOLE vector, and the two forms write different
+    // exponents (the signed form writes `s^-128`, the denominator form would
+    // have to write `/s^128`, which is out of range).
+    let mut factors: Vec<(&'static str, Rational)> = Vec::new();
+    for (i, &exponent) in dim.0.iter().enumerate() {
+        if exponent.is_zero() {
             continue;
         }
-        factors.push((RI_COMPOUND_BASE_SYMBOLS[i]?, exponent));
+        if !unit_exponent_in_range(exponent) {
+            return None;
+        }
+        factors.push((slots[i]?, exponent));
     }
     if factors.is_empty() {
         return None;
     }
 
-    if factors.iter().all(|&(_, n)| n < 0) {
+    if factors.iter().all(|&(_, r)| r.num() < 0) {
         return Some(
             factors
                 .iter()
-                .map(|&(sym, n)| ri_unit_factor(sym, n))
+                .map(|&(sym, r)| ri_unit_factor(sym, r))
                 .collect::<Vec<_>>()
                 .join("*"),
         );
@@ -427,16 +505,17 @@ pub fn ri_compound_unit_expr(dim: &DimensionVector) -> Option<String> {
 
     let mut out = factors
         .iter()
-        .filter(|&&(_, n)| n > 0)
-        .map(|&(sym, n)| ri_unit_factor(sym, n))
+        .filter(|&&(_, r)| r.num() > 0)
+        .map(|&(sym, r)| ri_unit_factor(sym, r))
         .collect::<Vec<_>>()
         .join("*");
-    for &(sym, n) in factors.iter().filter(|&&(_, n)| n < 0) {
-        // The denominator writes the ABSOLUTE exponent, so `|n|` must itself be
-        // an exponent `resolve_unit_expr` accepts. `checked_neg` is that test
-        // and nothing more: it returns `None` only for `i8::MIN`, which would
-        // otherwise be written `^128` and answered with `ExponentOutOfRange`.
-        let magnitude = n.checked_neg()?;
+    for &(sym, r) in factors.iter().filter(|&&(_, r)| r.num() < 0) {
+        // The denominator writes the NEGATED exponent, which must itself be in
+        // range: `-128` is, `128` is not.
+        let magnitude = -r;
+        if !unit_exponent_in_range(magnitude) {
+            return None;
+        }
         out.push('/');
         out.push_str(&ri_unit_factor(sym, magnitude));
     }
@@ -805,11 +884,11 @@ mod tests {
     // `ri_emittable_units_is_empty_for_dimensionless_and_unsupported_dimensions`,
     // which asserts AREA/VOLUME/PRESSURE/FORCE/SOLID_ANGLE/MONEY have empty
     // ladders) must stay green and unmodified. This one answers "which
-    // `UnitExpr`-shaped string spells this dimension out of SI base symbols",
-    // and it carries a STRICTLY STRONGER precondition: the compiler's
-    // `resolve_unit_expr` is registry-ONLY with no `unit_to_scalar` fallback,
-    // so the caller must assert a seeded registry. The function itself is pure
-    // — the opt-in lives at `reify_ir::ri_literal::UnitScope`.
+    // `UnitExpr`-shaped string spells this dimension out of factor-1.0
+    // symbols". Its built-in-only restriction, `ri_builtin_compound_unit_expr`
+    // (task #10778), is what `reify_ir::ri_literal` writes: the compiler
+    // resolves each compound atom registry-first, then `BUILTIN_UNITS`, so only
+    // that restriction needs no import.
 
     /// A `DimensionVector` with a single slot set — the escape hatch for
     /// exponents the named constants cannot express.
@@ -822,8 +901,10 @@ mod tests {
         DimensionVector(exps)
     }
 
-    /// (a) SHAPES — the exact string emitted, in `BASE_UNIT_SYMBOLS` index
-    /// order (0:m 1:kg 2:s 3:A 4:K 5:mol 6:cd 7:rad 8:sr 9:USD).
+    /// (a) SHAPES — the exact string emitted. A dimension with a named
+    /// factor-1.0 symbol is that one atom; any other is built in
+    /// `BASE_UNIT_SYMBOLS` index order (0:m 1:kg 2:s 3:A 4:K 5:mol 6:cd 7:rad
+    /// 8:sr 9:USD).
     ///
     /// Positive-exponent factors come first joined by `*`, then each
     /// negative-exponent factor is introduced by its own `/` carrying the
@@ -840,16 +921,38 @@ mod tests {
         let cases: &[(DimensionVector, &str)] = &[
             (DimensionVector::AREA, "m^2"),
             (DimensionVector::VOLUME, "m^3"),
-            (DimensionVector::FORCE, "m*kg/s^2"),
-            (DimensionVector::PRESSURE, "kg/m/s^2"),
+            // Named factor-1.0 derived symbols win whole-dimension matches.
+            (DimensionVector::FORCE, "N"),
+            (DimensionVector::PRESSURE, "Pa"),
+            (DimensionVector::ENERGY, "J"),
+            (DimensionVector::POWER, "W"),
+            // No named symbol: the base-symbol builder writes these.
             (DimensionVector::MASS_DENSITY, "kg/m^3"),
-            (DimensionVector::ENERGY, "m^2*kg/s^2"),
+            (DimensionVector::DYNAMIC_VISCOSITY, "kg/m/s"),
             (DimensionVector::SOLID_ANGLE, "sr"),
             (DimensionVector::MONEY, "USD"),
+            // Dimensions touching the Current / AmountOfSubstance /
+            // LuminousIntensity slots.
+            (DimensionVector::VOLTAGE, "m^2*kg/s^3/A"),
+            (DimensionVector::CHARGE, "s*A"),
+            (DimensionVector::ILLUMINANCE, "cd*sr/m^2"),
+            (
+                DimensionVector::AMOUNT_OF_SUBSTANCE.div(&DimensionVector::VOLUME),
+                "mol/m^3",
+            ),
+            (
+                DimensionVector::CURRENT.mul(&DimensionVector::CURRENT),
+                "A^2",
+            ),
             // A single atom. The bare ladder still wins at the `reify-ir`
             // policy layer (`80mm`, never `0.08m`) — this function is pure and
             // has no opinion about that; containment lives at the call site.
             (DimensionVector::LENGTH, "m"),
+            // Rational exponents (task #9236), in `Rational`'s `p/q` spelling.
+            (DimensionVector::FRACTURE_TOUGHNESS, "kg/m^1/2/s^2"),
+            (DimensionVector::LENGTH.root(2), "m^1/2"),
+            // All-negative: the signed-power form, with a rational exponent.
+            (one_slot(0, crate::Rational::new(-1, 2)), "m^-1/2"),
         ];
         for &(dim, expected) in cases {
             assert_eq!(
@@ -881,14 +984,6 @@ mod tests {
         // Nothing to emit.
         assert_eq!(ri_compound_unit_expr(&DimensionVector::DIMENSIONLESS), None);
 
-        // A fractional exponent: `UnitExpr::Pow` is integral, so `m^(1/2)` has
-        // no spelling at all.
-        assert_eq!(
-            ri_compound_unit_expr(&DimensionVector::LENGTH.root(2)),
-            None,
-            "a fractional exponent has no integral `UnitExpr::Pow` spelling"
-        );
-
         // An exponent outside `i8` — exactly the bound `resolve_unit_expr`
         // enforces via `i8::try_from`, so accepting one here would emit a
         // literal the compiler answers with `ExponentOutOfRange`.
@@ -898,38 +993,34 @@ mod tests {
             "an exponent outside i8 is what `resolve_unit_expr` rejects"
         );
 
-        // Current / AmountOfSubstance / LuminousIntensity: bare `A`/`mol`/`cd`
-        // are in BUILTIN_UNITS but are NEVER seeded into the compiler's
-        // `UnitRegistry` (stdlib/units.ri does not declare them, and
-        // si_units.rs registers them only as prefix bases `mA`/`kA`/…), so a
-        // compound naming one would fail to resolve. VOLTAGE and CHARGE are
-        // the witnesses; the raw slots pin the reason rather than the pair.
-        for dim in [DimensionVector::VOLTAGE, DimensionVector::CHARGE] {
-            assert_eq!(
-                ri_compound_unit_expr(&dim),
-                None,
-                "{:?} names a base symbol the registry never carries",
-                dim.canonical_name()
-            );
-        }
-        for slot in [3usize, 5, 6] {
-            assert_eq!(
-                ri_compound_unit_expr(&one_slot(slot, crate::Rational::ONE)),
-                None,
-                "slot {slot} ({}) has no registry-resolvable bare symbol",
-                BASE_UNIT_SYMBOLS[slot]
-            );
-        }
+        // A denominator outside `unit_exponent_in_range`.
+        assert_eq!(
+            ri_compound_unit_expr(&one_slot(0, crate::Rational::new(1, 200))),
+            None,
+            "a denominator outside i8 is what `resolve_unit_expr` rejects"
+        );
+
+        // A positive slot forces the DENOMINATOR form, which writes the negated
+        // exponent: `kg/m^128/3`, whose numerator is outside the range.
+        let mut exps = [crate::Rational::ZERO; 10];
+        exps[0] = crate::Rational::new(-128, 3);
+        exps[1] = crate::Rational::ONE;
+        assert_eq!(
+            ri_compound_unit_expr(&DimensionVector(exps)),
+            None,
+            "the denominator form must not write `/m^128/3`"
+        );
     }
 
     /// (c) STRUCTURAL guard — every alphabetic atom in an emitted string is a
-    /// member of [`BASE_UNIT_SYMBOLS`].
+    /// symbol of [`RI_COMPOUND_BASE_SYMBOLS`] or [`RI_NAMED_DERIVED_SYMBOLS`],
+    /// the two tables the compiler tier cross-guards at factor exactly 1.0.
     ///
-    /// Fires if the builder ever reaches for a symbol outside the base table
-    /// (a prefixed `mm`, a named derived `Pa`), which would abandon the
-    /// factor-1.0 identity the whole exactness argument rests on.
+    /// Fires if the emitter ever reaches for any other symbol (a prefixed `mm`,
+    /// an untabled `Hz`), which would abandon the factor-1.0 identity the whole
+    /// exactness argument rests on.
     #[test]
-    fn ri_compound_unit_expr_only_ever_names_base_unit_symbols() {
+    fn ri_compound_unit_expr_only_ever_names_cross_guarded_factor_one_symbols() {
         let dims = [
             DimensionVector::AREA,
             DimensionVector::VOLUME,
@@ -941,7 +1032,16 @@ mod tests {
             DimensionVector::MONEY,
             DimensionVector::LENGTH,
             DimensionVector::FREQUENCY,
+            DimensionVector::VOLTAGE,
+            DimensionVector::CHARGE,
+            DimensionVector::POWER,
+            DimensionVector::DYNAMIC_VISCOSITY,
+            DimensionVector::FRACTURE_TOUGHNESS,
         ];
+        let is_cross_guarded = |atom: &str| {
+            RI_COMPOUND_BASE_SYMBOLS.contains(&Some(atom))
+                || RI_NAMED_DERIVED_SYMBOLS.iter().any(|&(sym, _)| sym == atom)
+        };
         let mut checked = 0usize;
         for dim in dims {
             let expr = ri_compound_unit_expr(&dim)
@@ -951,11 +1051,12 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    BASE_UNIT_SYMBOLS.contains(&atom),
+                    is_cross_guarded(atom),
                     "emitted expression {expr:?} for {:?} names {atom:?}, which is \
-                     not an SI base symbol — only base symbols resolve to factor \
-                     exactly 1.0, and that identity is what makes the emitted \
-                     magnitude the SI value verbatim",
+                     in neither RI_COMPOUND_BASE_SYMBOLS nor RI_NAMED_DERIVED_SYMBOLS \
+                     — only those symbols are cross-guarded at factor exactly 1.0, \
+                     and that identity is what makes the emitted magnitude the SI \
+                     value verbatim",
                     dim.canonical_name()
                 );
                 checked += 1;
@@ -968,4 +1069,236 @@ mod tests {
         );
     }
 
+    /// (d) TABLE invariants of [`RI_NAMED_DERIVED_SYMBOLS`]: every row is a
+    /// compound-only dimension with one unambiguous symbol, and the emitter
+    /// actually consults it.
+    ///
+    /// The compiler tier checks the other half — that each symbol is seeded at
+    /// factor exactly 1.0 — in `ri_literal_roundtrip.rs`'s
+    /// `named_derived_symbols_resolve_to_factor_one_in_the_stdlib_registry`.
+    #[test]
+    fn ri_named_derived_symbols_are_unambiguous_and_consulted() {
+        assert!(
+            !RI_NAMED_DERIVED_SYMBOLS.is_empty(),
+            "the named-symbol table is empty, so every check below is vacuous"
+        );
+        for (i, &(sym, dim)) in RI_NAMED_DERIVED_SYMBOLS.iter().enumerate() {
+            assert!(
+                !BASE_UNIT_SYMBOLS.contains(&sym),
+                "{sym:?} is an SI base symbol; base symbols belong in \
+                 RI_COMPOUND_BASE_SYMBOLS"
+            );
+            assert!(
+                unit_symbol_to_si(sym).is_none(),
+                "{sym:?} is a bare built-in, so it already resolves without the \
+                 registry and does not belong in the compound table"
+            );
+            assert!(
+                ri_emittable_units(&dim).is_empty(),
+                "{sym:?} names {:?}, which already has a bare built-in ladder; the \
+                 named table is only for dimensions no bare built-in can write",
+                dim.canonical_name()
+            );
+            assert!(
+                !dim.is_dimensionless(),
+                "{sym:?} names the dimensionless vector"
+            );
+            for &(other_sym, other_dim) in &RI_NAMED_DERIVED_SYMBOLS[i + 1..] {
+                assert_ne!(
+                    other_dim,
+                    dim,
+                    "{sym:?} and {other_sym:?} share {:?}; a first-match lookup \
+                     would shadow the later row",
+                    dim.canonical_name()
+                );
+                assert_ne!(other_sym, sym, "{sym:?} appears twice");
+            }
+            assert_eq!(
+                ri_compound_unit_expr(&dim).as_deref(),
+                Some(sym),
+                "ri_compound_unit_expr does not write {sym:?} for {:?} — the table \
+                 is not consulted",
+                dim.canonical_name()
+            );
+        }
+    }
+
+    /// Every named dimension has a `.ri` compound spelling, so no rational
+    /// (or otherwise awkward) dimension can be silently carved out of the
+    /// emitter again.
+    #[test]
+    fn every_named_dimension_has_a_compound_spelling() {
+        let mut checked = 0;
+        for &(dim, name) in crate::NAMED_DIMENSIONS {
+            if dim.is_dimensionless() {
+                continue;
+            }
+            assert!(
+                ri_compound_unit_expr(&dim).is_some(),
+                "named dimension {name} ({dim}) has no `.ri` compound spelling"
+            );
+            checked += 1;
+        }
+        const DIMENSIONED_ROWS_FLOOR: usize = 52;
+        assert!(
+            checked >= DIMENSIONED_ROWS_FLOOR,
+            "expected to check at least {DIMENSIONED_ROWS_FLOOR} dimensioned \
+             NAMED_DIMENSIONS rows, saw {checked} — did the table lose entries?"
+        );
+    }
+
+    /// The import-free compound spellings: every atom is a factor-1.0 built-in,
+    /// so the literal needs no import.
+    #[test]
+    fn ri_builtin_compound_unit_expr_writes_builtin_only_spellings() {
+        let cases: &[(DimensionVector, &str)] = &[
+            (DimensionVector::AREA, "m^2"),
+            (DimensionVector::VOLUME, "m^3"),
+            (DimensionVector::MASS_DENSITY, "kg/m^3"),
+            (DimensionVector::DYNAMIC_VISCOSITY, "kg/m/s"),
+            (DimensionVector::VOLTAGE, "m^2*kg/s^3/A"),
+            (DimensionVector::CHARGE, "s*A"),
+            (DimensionVector::FREQUENCY, "s^-1"),
+            (DimensionVector::FRACTURE_TOUGHNESS, "kg/m^1/2/s^2"),
+            (
+                DimensionVector::AMOUNT_OF_SUBSTANCE.div(&DimensionVector::VOLUME),
+                "mol/m^3",
+            ),
+            (DimensionVector::ANGLE.div(&DimensionVector::TIME), "rad/s"),
+            (DimensionVector::LENGTH, "m"),
+        ];
+        for &(dim, expected) in cases {
+            assert_eq!(
+                ri_builtin_compound_unit_expr(&dim).as_deref(),
+                Some(expected),
+                "builtin-only compound emission for {:?} drifted",
+                dim.canonical_name()
+            );
+        }
+    }
+
+    /// Refusals: a named derived dimension is never re-spelled in base symbols,
+    /// and a slot whose symbol is not a built-in (`sr`, `USD`) is unwritable.
+    #[test]
+    fn ri_builtin_compound_unit_expr_refuses_spellings_that_need_an_import() {
+        for &(sym, dim) in RI_NAMED_DERIVED_SYMBOLS {
+            assert_eq!(
+                ri_builtin_compound_unit_expr(&dim),
+                None,
+                "{:?} is spelled {sym:?}, which needs an import; it must be refused, \
+                 not re-spelled in base symbols",
+                dim.canonical_name()
+            );
+        }
+        for dim in [
+            DimensionVector::SOLID_ANGLE,
+            DimensionVector::MONEY,
+            DimensionVector::ILLUMINANCE,
+        ] {
+            assert_eq!(
+                ri_builtin_compound_unit_expr(&dim),
+                None,
+                "{:?} needs `sr` or `USD`, neither of which is a built-in",
+                dim.canonical_name()
+            );
+        }
+        assert_eq!(
+            ri_builtin_compound_unit_expr(&DimensionVector::DIMENSIONLESS),
+            None
+        );
+        assert_eq!(
+            ri_builtin_compound_unit_expr(&one_slot(0, crate::Rational::new(200, 1))),
+            None,
+            "an exponent outside i8 is what `resolve_unit_expr` rejects"
+        );
+    }
+
+    /// The builtin-only spelling is `ri_compound_unit_expr`'s spelling, restricted
+    /// to dimensions every atom of which is a factor-1.0 built-in — so the
+    /// serializer and the conformance migration hint never disagree on a
+    /// dimension the serializer writes.
+    #[test]
+    fn ri_builtin_compound_unit_expr_is_the_compound_spelling_restricted_to_builtins() {
+        let is_named_row =
+            |dim: &DimensionVector| RI_NAMED_DERIVED_SYMBOLS.iter().any(|(_, d)| d == dim);
+        let atoms = |expr: &str| -> Vec<String> {
+            expr.split(|c: char| !c.is_alphabetic())
+                .filter(|atom| !atom.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let (mut written, mut refused) = (0usize, 0usize);
+        for &(dim, name) in crate::NAMED_DIMENSIONS {
+            if dim.is_dimensionless() {
+                continue;
+            }
+            match ri_builtin_compound_unit_expr(&dim) {
+                Some(s) => {
+                    assert_eq!(
+                        Some(s.as_str()),
+                        ri_compound_unit_expr(&dim).as_deref(),
+                        "{name}: the builtin-only spelling must equal the compound one"
+                    );
+                    for atom in atoms(&s) {
+                        let (factor, _) = unit_symbol_to_si(&atom).unwrap_or_else(|| {
+                            panic!("{name}: {s:?} names {atom:?}, which is not a built-in")
+                        });
+                        assert_eq!(
+                            factor.to_bits(),
+                            1.0f64.to_bits(),
+                            "{name}: {s:?} names {atom:?}, whose built-in factor is not 1.0"
+                        );
+                    }
+                    written += 1;
+                }
+                None => {
+                    let t = ri_compound_unit_expr(&dim)
+                        .unwrap_or_else(|| panic!("{name} has no compound spelling at all"));
+                    assert!(
+                        is_named_row(&dim)
+                            || atoms(&t).iter().any(|a| unit_symbol_to_si(a).is_none()),
+                        "{name}: refused, yet its compound spelling {t:?} is a \
+                         non-named, built-in-only expression"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        assert!(
+            written >= 10,
+            "only {written} rows written — vacuous sweep?"
+        );
+        assert!(refused >= 7, "only {refused} rows refused — vacuous sweep?");
+    }
+
+    /// The one bound on a unit-expression exponent: numerator and denominator
+    /// each fit `i8`. For an integer exponent that is exactly the
+    /// `i8::try_from` bound `resolve_unit_expr` has always enforced; a rational
+    /// exponent extends it to the denominator.
+    #[test]
+    fn unit_exponent_in_range_accepts_exactly_i8_numerators_and_denominators() {
+        let accepted = [
+            Rational::new(2, 1),
+            Rational::new(-2, 1),
+            Rational::ZERO,
+            Rational::new(1, 2),
+            Rational::new(-1, 2),
+            Rational::new(127, 1),
+            Rational::new(-128, 1),
+            Rational::new(3, 127),
+        ];
+        for r in accepted {
+            assert!(unit_exponent_in_range(r), "{r} must be in range");
+        }
+        let rejected = [
+            Rational::new(128, 1),
+            Rational::new(-129, 1),
+            Rational::new(200, 1),
+            Rational::new(1, 128),
+            Rational::new(1, 200),
+        ];
+        for r in rejected {
+            assert!(!unit_exponent_in_range(r), "{r} must be out of range");
+        }
+    }
 }

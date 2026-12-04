@@ -1,0 +1,11 @@
+// direction-typing §6 B12 (task 9651): the Direction forms of rotate,
+// rotate_around and mirror evaluate.
+module direction_b12_transforms
+
+structure def B12 {
+    let g = box(10mm, 10mm, 10mm)
+    let p = point3(0mm, 0mm, 0mm)
+    let rotated = rotate(g, dir(0, 0, 1), 90deg)
+    let rotated_around = rotate_around(g, p, dir(0, 0, 1), 90deg)
+    let mirrored = mirror(g, p, dir(0, 0, 1))
+}

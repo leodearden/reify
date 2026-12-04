@@ -13,12 +13,14 @@ use reify_test_support::*;
 // ---------------------------------------------------------------------------
 
 /// fillet() with 1 arg (missing radius) should produce diagnostics.
+/// The target is real geometry (an inline box), so the only error is the
+/// arity error, not a geometry-operand type error.
 /// Before step-2, fillet is not recognized at all and no realization is built.
 #[test]
 fn fillet_compiler_rejects_one_arg() {
     let source = r#"structure S {
     param target: Length = 5mm
-    let result = fillet(target)
+    let result = fillet(box(target, target, target))
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_fl1"));
     let compiled = reify_compiler::compile(&parsed);
@@ -50,13 +52,14 @@ fn fillet_compiler_rejects_one_arg() {
 /// realization, rather than rejecting it as a wrong arg count. The 2-arg
 /// all-edges form remains valid (see `fillet_compiler_accepts_two_args`); only
 /// arities other than 2 or 3 are arg-count errors (see
-/// `fillet_compiler_rejects_one_arg`).
+/// `fillet_compiler_rejects_one_arg`). The target is real geometry (an inline
+/// box).
 #[test]
 fn fillet_compiler_accepts_three_args_curated_edges() {
     let source = r#"structure S {
     param target: Length = 5mm
     param rad: Length = 2mm
-    let result = fillet(target, rad, rad)
+    let result = fillet(box(target, target, target), rad, rad)
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_fl3"));
     let compiled = reify_compiler::compile(&parsed);
@@ -88,13 +91,15 @@ fn fillet_compiler_accepts_three_args_curated_edges() {
 }
 
 /// fillet() with correct 2 args should produce a Modify(Fillet) realization.
+/// The target is real geometry (an inline box), so the realization ends in the
+/// Modify(Fillet) op.
 /// This test fails before step-2 because fillet is not recognized as a geometry function.
 #[test]
 fn fillet_compiler_accepts_two_args() {
     let source = r#"structure S {
     param target: Length = 5mm
     param rad: Length = 2mm
-    let result = fillet(target, rad)
+    let result = fillet(box(target, target, target), rad)
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_fl2"));
     assert!(
@@ -114,7 +119,10 @@ fn fillet_compiler_accepts_two_args() {
         !template.realizations[0].operations.is_empty(),
         "expected at least one operation in the realization"
     );
-    let op = &template.realizations[0].operations[0];
+    let op = template.realizations[0]
+        .operations
+        .last()
+        .expect("realization should end in the fillet op");
     assert!(
         matches!(
             op,
@@ -128,7 +136,7 @@ fn fillet_compiler_accepts_two_args() {
     );
     assert!(
         compiled.diagnostics.is_empty(),
-        "expected no diagnostics for fillet(target, rad), got: {:?}",
+        "expected no diagnostics for fillet(box(...), rad), got: {:?}",
         compiled.diagnostics
     );
 }

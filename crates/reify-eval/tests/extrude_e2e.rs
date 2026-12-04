@@ -13,12 +13,14 @@ use reify_test_support::*;
 // ---------------------------------------------------------------------------
 
 /// extrude() with 1 arg (missing distance) should produce diagnostics.
+/// The profile is real geometry (an inline circle), so the only error is the
+/// arity error, not a geometry-operand type error.
 /// Before step-4, extrude is not recognized at all and no realization is built.
 #[test]
 fn extrude_compiler_rejects_one_arg() {
     let source = r#"structure S {
     param profile: Length = 5mm
-    let result = extrude(profile)
+    let result = extrude(circle(profile))
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_ext1"));
     let compiled = reify_compiler::compile(&parsed);
@@ -50,12 +52,13 @@ fn extrude_compiler_rejects_one_arg() {
 }
 
 /// extrude() with 3 args should produce diagnostics (too many args).
+/// The profile is real geometry (an inline circle).
 #[test]
 fn extrude_compiler_rejects_three_args() {
     let source = r#"structure S {
     param profile: Length = 5mm
     param dist: Length = 10mm
-    let result = extrude(profile, dist, dist)
+    let result = extrude(circle(profile), dist, dist)
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_ext3"));
     let compiled = reify_compiler::compile(&parsed);
@@ -83,13 +86,15 @@ fn extrude_compiler_rejects_three_args() {
 }
 
 /// extrude() with correct 2 args should produce a Sweep(Extrude) realization.
+/// The profile is real geometry (an inline circle), so the realization ends in
+/// the Sweep(Extrude) op.
 /// This test fails before step-4 because extrude is not recognized as a geometry function.
 #[test]
 fn extrude_compiler_accepts_two_args() {
     let source = r#"structure S {
     param profile: Length = 5mm
     param dist: Length = 10mm
-    let result = extrude(profile, dist)
+    let result = extrude(circle(profile), dist)
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_ext2"));
     assert!(
@@ -105,7 +110,10 @@ fn extrude_compiler_accepts_two_args() {
         "expected 1 realization for extrude call, got {}",
         template.realizations.len()
     );
-    let op = &template.realizations[0].operations[0];
+    let op = template.realizations[0]
+        .operations
+        .last()
+        .expect("realization should end in the extrude op");
     assert!(
         matches!(
             op,
@@ -119,7 +127,7 @@ fn extrude_compiler_accepts_two_args() {
     );
     assert!(
         compiled.diagnostics.is_empty(),
-        "expected no diagnostics for extrude(profile, dist), got: {:?}",
+        "expected no diagnostics for extrude(circle(profile), dist), got: {:?}",
         compiled.diagnostics
     );
 }
@@ -165,7 +173,7 @@ fn extrude_through_full_eval_pipeline() {
     let kernel = MockGeometryKernel::new();
     let ops_ref = kernel.operations_ref();
 
-    let mut engine = reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let _result = engine.build(&module, ExportFormat::Step);
 
     let ops = ops_ref.lock().unwrap();

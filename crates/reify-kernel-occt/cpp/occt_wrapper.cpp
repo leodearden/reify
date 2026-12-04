@@ -7,6 +7,7 @@
 
 // stdlib
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <numeric>
 #include <optional>
@@ -211,6 +212,7 @@
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Tool.hxx>
 #include <Poly_Triangulation.hxx>
+#include <Poly_PolygonOnTriangulation.hxx>
 #include <TopLoc_Location.hxx>
 
 #include <sstream>
@@ -272,8 +274,7 @@ auto wrap_occt_call(const char* name, F&& fn) -> decltype(fn()) {
 }
 
 /// Canonical display name for a `TopAbs_ShapeEnum` ("Solid", "Face", …, or
-/// "Shape" for the abstract fallback). Single source for both the
-/// `shape_type_name` FFI entry point and error messages built in this file.
+/// "Shape" for the abstract fallback), for error messages built in this file.
 static const char* topabs_name(TopAbs_ShapeEnum type) {
     switch (type) {
         case TopAbs_COMPOUND:  return "Compound";
@@ -635,10 +636,10 @@ static gp_Vec face_outward_unit_normal(const TopoDS_Face& face, const char* who)
 
 // --- Primitive construction ---
 
-std::unique_ptr<OcctShape> make_box(double width, double height, double depth) {
+std::unique_ptr<OcctShape> make_box(double size_x, double size_y, double size_z) {
     return wrap_occt_call("make_box", [&]() {
-        gp_Pnt corner(-width / 2.0, -height / 2.0, -depth / 2.0);
-        BRepPrimAPI_MakeBox maker(corner, width, height, depth);
+        gp_Pnt corner(-size_x / 2.0, -size_y / 2.0, -size_z / 2.0);
+        BRepPrimAPI_MakeBox maker(corner, size_x, size_y, size_z);
         maker.Build();
         if (!maker.IsDone()) {
             throw std::runtime_error("BRepPrimAPI_MakeBox failed");
@@ -1313,17 +1314,50 @@ std::unique_ptr<OcctShape> fuse_all(const OcctShapeVec& shapes) {
     });
 }
 
-// Classify `shape` by its top-level TopAbs_ShapeEnum, returning the canonical
-// name ("Solid", "CompSolid", "Compound", "Shell", "Face", "Wire", "Edge",
-// "Vertex", or "Shape" for the abstract fallback).  Lets the Rust side stamp
-// the correct BRepKind on a fuse/pattern result instead of assuming Solid: a
-// single-pass fuse yields a SOLID (overlapping inputs), a COMPSOLID (disjoint
-// inputs, rewrapped by fuse_shape_list), or — in the 1-element identity path —
-// the sole input shape unchanged, which may be any kind (task 5213 amendment).
-rust::String shape_type_name(const OcctShape& shape) {
-    return wrap_occt_call("shape_type_name", [&]() -> rust::String {
-        // Delegates to topabs_name so the enum -> name table exists once.
-        return rust::String(topabs_name(shape.shape.ShapeType()));
+// The one TopAbs_ShapeEnum -> FfiShapeKind map. No `default:`, and -Wswitch
+// is an error for this function alone, so a TopAbs value added to OCCT is a
+// compile error here rather than a silently unclassified shape.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+static FfiShapeKind ffi_shape_kind(TopAbs_ShapeEnum type) {
+    switch (type) {
+        case TopAbs_COMPOUND:  return FfiShapeKind::Compound;
+        case TopAbs_COMPSOLID: return FfiShapeKind::CompSolid;
+        case TopAbs_SOLID:     return FfiShapeKind::Solid;
+        case TopAbs_SHELL:     return FfiShapeKind::Shell;
+        case TopAbs_FACE:      return FfiShapeKind::Face;
+        case TopAbs_WIRE:      return FfiShapeKind::Wire;
+        case TopAbs_EDGE:      return FfiShapeKind::Edge;
+        case TopAbs_VERTEX:    return FfiShapeKind::Vertex;
+        case TopAbs_SHAPE:
+            throw ContractViolation(
+                "TopAbs_SHAPE is the abstract shape type and has no concrete FfiShapeKind");
+    }
+    throw ContractViolation(
+        "TopAbs value " + std::to_string(static_cast<int>(type)) +
+        " is not a TopAbs_ShapeEnum value");
+}
+#pragma GCC diagnostic pop
+
+// The kind of `shape`'s BODY: the top-level type after
+// unwrap_boolean_compound's single-body rule, so OCCT's 1-solid COMPOUND
+// wrappers (fillet, chamfer, draft, thicken) are Solid.
+FfiShapeKind body_shape_kind(const OcctShape& shape) {
+    return wrap_occt_call("body_shape_kind", [&]() -> FfiShapeKind {
+        if (shape.shape.IsNull()) {
+            throw ContractViolation("cannot classify a null shape");
+        }
+        return ffi_shape_kind(unwrap_boolean_compound(shape.shape).ShapeType());
+    });
+}
+
+FfiShapeKind shape_kind_of_topabs_for_test(uint8_t topabs) {
+    return wrap_occt_call("shape_kind_of_topabs_for_test", [&]() -> FfiShapeKind {
+        if (topabs > TopAbs_SHAPE) {
+            throw ContractViolation(
+                "ordinal " + std::to_string(topabs) + " is not a TopAbs_ShapeEnum value");
+        }
+        return ffi_shape_kind(static_cast<TopAbs_ShapeEnum>(topabs));
     });
 }
 
@@ -2654,10 +2688,10 @@ std::unique_ptr<LocalFeatureOpHistory> make_fillet_edges_with_history(
             // A present-but-empty selection must never silently fall through to
             // the all-edges behaviour (the anti-zero-edges contract is enforced
             // in eval; this is defense-in-depth for direct kernel callers). The
-            // all-edges path is `fillet_all_edges`, not this function.
+            // all-edges path is `make_fillet_with_history`, not this function.
             throw std::runtime_error(
                 "make_fillet_edges_with_history: edge_indices must be non-empty "
-                "(the all-edges path uses fillet_all_edges)");
+                "(the all-edges path uses make_fillet_with_history)");
         }
         return make_local_feature_with_history_impl(shape, [&](const TopoDS_Shape& s) {
             // Build the canonical 1-based edge map. TopExp::MapShapes is
@@ -2721,10 +2755,10 @@ std::unique_ptr<LocalFeatureOpHistory> make_chamfer_edges_with_history(
             // A present-but-empty selection must never silently fall through to
             // the all-edges behaviour (the anti-zero-edges contract is enforced
             // in eval; this is defense-in-depth for direct kernel callers). The
-            // all-edges path is `chamfer_all_edges`, not this function.
+            // all-edges path is `make_chamfer_with_history`, not this function.
             throw std::runtime_error(
                 "make_chamfer_edges_with_history: edge_indices must be non-empty "
-                "(the all-edges path uses chamfer_all_edges)");
+                "(the all-edges path uses make_chamfer_with_history)");
         }
         return make_local_feature_with_history_impl(shape, [&](const TopoDS_Shape& s) {
             // Build the canonical 1-based edge map. TopExp::MapShapes is
@@ -2855,40 +2889,6 @@ rust::Vec<uint32_t> local_feature_op_history_edge_deleted(const LocalFeatureOpHi
 }
 uint32_t local_feature_op_history_silent_drop_count(const LocalFeatureOpHistory& history) {
     return history.silent_drop_count;
-}
-
-// --- Modifications ---
-
-std::unique_ptr<OcctShape> fillet_all_edges(const OcctShape& shape, double radius) {
-    return wrap_occt_call("fillet_all_edges", [&]() {
-        BRepFilletAPI_MakeFillet fillet(shape.shape);
-        for (TopExp_Explorer ex(shape.shape, TopAbs_EDGE); ex.More(); ex.Next()) {
-            fillet.Add(radius, TopoDS::Edge(ex.Current()));
-        }
-        fillet.Build();
-        if (!fillet.IsDone()) {
-            throw std::runtime_error("BRepFilletAPI_MakeFillet failed");
-        }
-        auto result = std::make_unique<OcctShape>();
-        result->shape = fillet.Shape();
-        return result;
-    });
-}
-
-std::unique_ptr<OcctShape> chamfer_all_edges(const OcctShape& shape, double distance) {
-    return wrap_occt_call("chamfer_all_edges", [&]() {
-        BRepFilletAPI_MakeChamfer chamfer(shape.shape);
-        for (TopExp_Explorer ex(shape.shape, TopAbs_EDGE); ex.More(); ex.Next()) {
-            chamfer.Add(distance, TopoDS::Edge(ex.Current()));
-        }
-        chamfer.Build();
-        if (!chamfer.IsDone()) {
-            throw std::runtime_error("BRepFilletAPI_MakeChamfer failed");
-        }
-        auto result = std::make_unique<OcctShape>();
-        result->shape = chamfer.Shape();
-        return result;
-    });
 }
 
 // --- Transforms ---
@@ -7466,7 +7466,8 @@ StepAngleUnitKind classify_step_angle_unit(const Handle(Standard_Transient)& ent
 /// Lists EVERY unit, not just the angular subset: when a context reaches no
 /// angular unit the diagnostic question is "then what DID it reach?", and a
 /// pre-filtered list answers that with an empty string. Same reasoning as
-/// `resolved_units_summary` on the #6184 text-level walk in src/handle.rs.
+/// `resolved_units_summary` on the #6184 text-level walk in
+/// tests/harness_occt_kernel/handle_step_export.rs.
 std::string describe_reached_units(const Handle(Interface_InterfaceModel)& model,
                                    const Handle(StepBasic_HArray1OfNamedUnit)& units) {
     std::ostringstream oss;
@@ -8671,7 +8672,8 @@ static StepExportLockedResult export_step_locked(const OcctShape& shape,
     //
     // PINS: export_step_declares_si_radians_in_every_unit_context (BRep /
     // CONICAL_SURFACE) and ..._for_wireframe_curve_parameters (wireframe /
-    // TRIMMED_CURVE), both in crates/reify-kernel-occt/src/handle.rs. They
+    // TRIMMED_CURVE), both in
+    // crates/reify-kernel-occt/tests/harness_occt_kernel/handle_step_export.rs. They
     // quantify over EVERY unit context — a compound emits one per
     // representation_context, three for a two-cone union — rather than
     // grepping for one ".RADIAN." token, so a partial flip fails.
@@ -9188,23 +9190,221 @@ std::unique_ptr<OcctShape> deserialize_brep(const std::string& data) {
 
 // --- Tessellation ---
 
+namespace {
+
+// Meshes every face of `shape` once (a no-op where a triangulation at this
+// tolerance already exists), so both tessellation readers below see the same
+// triangulations.
+void mesh_shape_once(const TopoDS_Shape& shape, double tolerance) {
+    BRepMesh_IncrementalMesh mesh(shape, tolerance);
+    mesh.Perform();
+    if (!mesh.IsDone()) {
+        throw std::runtime_error("BRepMesh_IncrementalMesh failed");
+    }
+}
+
+// Appends the triangulation's nodes in model space (location applied) as
+// float xyz triples.
+void append_model_space_nodes(const Handle(Poly_Triangulation)& tri,
+                              const TopLoc_Location& loc,
+                              rust::Vec<float>& positions) {
+    for (int i = 1; i <= tri->NbNodes(); ++i) {
+        gp_Pnt p = tri->Node(i);
+        if (!loc.IsIdentity()) {
+            p.Transform(loc.Transformation());
+        }
+        positions.push_back(static_cast<float>(p.X()));
+        positions.push_back(static_cast<float>(p.Y()));
+        positions.push_back(static_cast<float>(p.Z()));
+    }
+}
+
+// Triangle `i` (1-based) as 0-based node indices in the solid-outward sense.
+// OCCT triangulates each face in its NATURAL (FORWARD-surface) winding, so a
+// face flagged TopAbs_REVERSED contributes inward-wound triangles unless two
+// indices are swapped.
+std::array<uint32_t, 3> outward_triangle(const Handle(Poly_Triangulation)& tri,
+                                         int i,
+                                         bool reversed) {
+    int n1, n2, n3;
+    tri->Triangle(i).Get(n1, n2, n3);
+
+    // OCCT triangle node indices are 1-based and within [1, NbNodes()];
+    // cheaply enforce it here too (debug-only).
+#ifndef NDEBUG
+    const int nb_nodes = tri->NbNodes();
+    assert(n1 >= 1 && n1 <= nb_nodes);
+    assert(n2 >= 1 && n2 <= nb_nodes);
+    assert(n3 >= 1 && n3 <= nb_nodes);
+#endif
+
+    const uint32_t a = static_cast<uint32_t>(n1 - 1);
+    const uint32_t b = static_cast<uint32_t>(n2 - 1);
+    const uint32_t c = static_cast<uint32_t>(n3 - 1);
+    if (reversed) {
+        return {a, c, b};
+    }
+    return {a, b, c};
+}
+
+// INV-GEO-1 (docs/prds/kernel-seam-contracts.md §2 obligation 3, task
+// #5164): a periodic surface's pole (e.g. a full sphere) gets one
+// bit-identical raw pole node per meridian from BRepMesh_IncrementalMesh, so
+// the seam fan triangle with two duplicate pole corners has zero area. This
+// is true when the (b-a)×(c-a) cross product of the float-cast corners is
+// zero, mirroring `Mesh::check_contract`'s NonDegenerate math bit-for-bit
+// (`crates/reify-ir/src/geometry.rs`), so the producers emit exactly the
+// triangle set `validate(0.0)` accepts — keep the two forms in sync.
+// Threshold is exact zero (an epsilon could drop a real sliver and open a
+// hole), scoped to `validate(0.0)`. Swapping two corners leaves the result
+// unchanged: the coincidence test is symmetric and float products commute.
+bool triangle_is_degenerate(const float* a, const float* b, const float* c) {
+    // A plain float equality cannot be fused by -ffp-contract, so this exact
+    // coincident-corner check is FMA-immune and can only ever agree with
+    // `validate(0.0)`.
+    const bool coincident_corners =
+        (a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) ||
+        (a[0] == c[0] && a[1] == c[1] && a[2] == c[2]) ||
+        (b[0] == c[0] && b[1] == c[1] && b[2] == c[2]);
+
+    // Fallback for non-coincident degenerates. This TU is compiled with
+    // -ffp-contract=off (build.rs), so this float (b-a)×(c-a) cross product
+    // is unfused and bit-matches check_contract's unfused Rust arithmetic
+    // regardless of whether target FMA codegen is enabled — closing the
+    // residual divergence risk (task #5241, follow-up to #5164) by
+    // construction.
+    const float abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+    const float acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+    const float cross_x = aby * acz - abz * acy;
+    const float cross_y = abz * acx - abx * acz;
+    const float cross_z = abx * acy - aby * acx;
+    const float twice_area_sq = cross_x * cross_x + cross_y * cross_y + cross_z * cross_z;
+    return coincident_corners || twice_area_sq <= 0.0f;
+}
+
+// Appends the face's outward-wound, non-degenerate triangles, offsetting the
+// 0-based face-local indices by `offset`. `face_positions` are the face's
+// float node positions as `append_model_space_nodes` wrote them. Skipping a
+// degenerate triangle leaves the nodes in place: the pole/ring nodes stay
+// reachable via adjacent real triangles (validate has no orphan-vertex
+// obligation).
+void append_kept_triangles(const Handle(Poly_Triangulation)& tri,
+                           bool reversed,
+                           const float* face_positions,
+                           uint32_t offset,
+                           rust::Vec<uint32_t>& indices) {
+    for (int i = 1; i <= tri->NbTriangles(); ++i) {
+        const std::array<uint32_t, 3> t = outward_triangle(tri, i, reversed);
+        if (triangle_is_degenerate(face_positions + t[0] * 3,
+                                   face_positions + t[1] * 3,
+                                   face_positions + t[2] * 3)) {
+            continue;
+        }
+        for (const uint32_t corner : t) {
+            indices.push_back(offset + corner);
+        }
+    }
+}
+
+// 0-based ordinal of `sub` in `map`. When absent, throws naming `sub` as
+// `role` of `owner` (e.g. "a vertex of edge 3"); the message is built only then.
+uint32_t ordinal_in(const TopTools_IndexedMapOfShape& map,
+                    const TopoDS_Shape& sub,
+                    const char* role,
+                    uint32_t owner) {
+    const int index = map.FindIndex(sub);
+    if (index == 0) {
+        throw std::runtime_error(std::string(role) + " " + std::to_string(owner) +
+                                 " is not in the shape's map");
+    }
+    return static_cast<uint32_t>(index - 1);
+}
+
+// Ordinal of edge `ordinal`'s `end` ("first" or "last") vertex. An edge
+// without one (infinite or vertex-less) throws saying so, not as a map miss.
+uint32_t edge_end_vertex(const TopoDS_Vertex& vertex,
+                         const char* end,
+                         uint32_t ordinal,
+                         const TopTools_IndexedMapOfShape& vertices) {
+    if (vertex.IsNull()) {
+        throw std::runtime_error("edge " + std::to_string(ordinal) + " has no " + end +
+                                 " vertex");
+    }
+    return ordinal_in(vertices, vertex, "a vertex of edge", ordinal);
+}
+
+// The edge's kind (Seam is decided later, face by face) and vertex ordinals.
+TopologyEdgeRecord edge_record(const TopoDS_Edge& edge,
+                               uint32_t ordinal,
+                               const TopTools_IndexedMapOfShape& vertices) {
+    TopoDS_Vertex first, last;
+    TopExp::Vertices(edge, first, last, Standard_False);
+    TopologyEdgeRecord record;
+    record.kind = BRep_Tool::Degenerated(edge) ? TopologyEdgeKind::Degenerate
+                                               : TopologyEdgeKind::Regular;
+    record.first_vertex = edge_end_vertex(first, "first", ordinal, vertices);
+    record.last_vertex = edge_end_vertex(last, "last", ordinal, vertices);
+    return record;
+}
+
+FaceTriangulationBlock face_block(const Handle(Poly_Triangulation)& tri,
+                                  const TopLoc_Location& loc,
+                                  bool reversed) {
+    FaceTriangulationBlock block;
+    block.triangulated = !tri.IsNull();
+    if (block.triangulated) {
+        append_model_space_nodes(tri, loc, block.positions);
+        append_kept_triangles(tri, reversed, block.positions.data(), 0, block.triangles);
+    }
+    return block;
+}
+
+// The edge occurrence's polygon on the face triangulation `tri`, as 0-based
+// face-local nodes in ascending edge parameter (first vertex to last). For
+// the REVERSED occurrence of a seam OCCT returns the seam's second polygon.
+// A polygon of two or more nodes without parameters has no known direction
+// and is reported unoriented, never assumed ascending.
+EdgePolygonBlock edge_polygon(const TopoDS_Edge& occurrence,
+                              const Handle(Poly_Triangulation)& tri,
+                              const TopLoc_Location& loc,
+                              uint32_t face) {
+    EdgePolygonBlock block;
+    block.face = face;
+    block.present = false;
+    block.oriented = false;
+    if (tri.IsNull()) {
+        return block;
+    }
+    const Handle(Poly_PolygonOnTriangulation)& poly =
+        BRep_Tool::PolygonOnTriangulation(occurrence, tri, loc);
+    if (poly.IsNull()) {
+        return block;
+    }
+    block.present = true;
+    const int n = poly->NbNodes();
+    block.oriented = n < 2 || poly->HasParameters();
+    const bool descending =
+        n > 1 && poly->HasParameters() && poly->Parameter(1) > poly->Parameter(n);
+    for (int k = 1; k <= n; ++k) {
+        const int i = descending ? n + 1 - k : k;
+        block.nodes.push_back(static_cast<uint32_t>(poly->Node(i) - 1));
+    }
+    return block;
+}
+
+}  // namespace
+
 TessResult tessellate_shape(const OcctShape& shape, double tolerance) {
     return wrap_occt_call("tessellate_shape", [&]() {
-        BRepMesh_IncrementalMesh mesh(shape.shape, tolerance);
-        mesh.Perform();
-        if (!mesh.IsDone()) {
-            throw std::runtime_error("BRepMesh_IncrementalMesh failed");
-        }
+        mesh_shape_once(shape.shape, tolerance);
 
         TessResult result;
         uint32_t vertex_offset = 0;
 
         for (TopExp_Explorer ex(shape.shape, TopAbs_FACE); ex.More(); ex.Next()) {
             TopoDS_Face face = TopoDS::Face(ex.Current());
-            // Emit triangles in the solid-outward sense.  OCCT triangulates
-            // each face in its NATURAL (FORWARD-surface) winding, so a face
-            // flagged TopAbs_REVERSED contributes inward-wound triangles
-            // unless we swap two indices.  Idiom reused from L2716/L2990.
+            // Emit triangles in the solid-outward sense (see
+            // `outward_triangle`).
             bool reversed = (face.Orientation() == TopAbs_REVERSED);
             TopLoc_Location loc;
             Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
@@ -9213,22 +9413,13 @@ TessResult tessellate_shape(const OcctShape& shape, double tolerance) {
             int nb_nodes = tri->NbNodes();
             int nb_tris = tri->NbTriangles();
 
-            // Extract vertices
-            for (int i = 1; i <= nb_nodes; ++i) {
-                gp_Pnt p = tri->Node(i);
-                if (!loc.IsIdentity()) {
-                    p.Transform(loc.Transformation());
-                }
-                result.vertices.push_back(static_cast<float>(p.X()));
-                result.vertices.push_back(static_cast<float>(p.Y()));
-                result.vertices.push_back(static_cast<float>(p.Z()));
-            }
+            append_model_space_nodes(tri, loc, result.vertices);
 
             // Extract normals — use stored normals if available, else compute from triangles.
             // In both branches, flip the normal for REVERSED faces so that supplied normals
-            // remain consistent with the outward winding emitted above.
+            // remain consistent with the outward winding emitted below.
             // Idiom mirrors `if (face.Orientation() == TopAbs_REVERSED) { n.Reverse(); }`
-            // used elsewhere in this file (L270 surface_normal, L2990 curvature_at).
+            // used elsewhere in this file (`face_outward_unit_normal_at_uv`, `curvature_at`).
             if (tri->HasNormals()) {
                 for (int i = 1; i <= nb_nodes; ++i) {
                     gp_Dir n = tri->Normal(i);
@@ -9276,93 +9467,73 @@ TessResult tessellate_shape(const OcctShape& shape, double tolerance) {
                 }
             }
 
-            // Extract indices (1-based → 0-based + offset).
-            // For REVERSED faces, swap n2/n3 so every emitted triangle is
-            // consistently outward-wound regardless of the face orientation flag.
-            for (int i = 1; i <= nb_tris; ++i) {
-                int n1, n2, n3;
-                tri->Triangle(i).Get(n1, n2, n3);
-
-                // OCCT triangle node indices are 1-based and within
-                // [1, nb_nodes] — index emission below already relies on
-                // this; cheaply enforce it here too (debug-only).
-#ifndef NDEBUG
-                assert(n1 >= 1 && n1 <= nb_nodes);
-                assert(n2 >= 1 && n2 <= nb_nodes);
-                assert(n3 >= 1 && n3 <= nb_nodes);
-#endif
-
-                // INV-GEO-1 (docs/prds/kernel-seam-contracts.md §2
-                // obligation 3, task #5164): a periodic surface's pole (e.g.
-                // a full sphere) gets one bit-identical raw pole node per
-                // meridian from BRepMesh_IncrementalMesh, so the seam fan
-                // triangle with two duplicate pole corners has zero area.
-                // Read the corners back from `result.vertices` (the same
-                // loc-transformed float-cast values written above) and skip
-                // the triangle when its (b-a)×(c-a) cross product is zero.
-                // This mirrors `Mesh::check_contract`'s NonDegenerate math
-                // bit-for-bit (`crates/reify-ir/src/geometry.rs:2852-2861`),
-                // so the producer emits exactly the triangle set
-                // `validate(0.0)` accepts — keep the two forms in sync.
-                // Threshold is exact zero (an epsilon could drop a real
-                // sliver and open a hole), scoped to `validate(0.0)`.
-                uint32_t base_a = (vertex_offset + static_cast<uint32_t>(n1 - 1)) * 3;
-                uint32_t base_b = (vertex_offset + static_cast<uint32_t>(n2 - 1)) * 3;
-                uint32_t base_c = (vertex_offset + static_cast<uint32_t>(n3 - 1)) * 3;
-                float ax = result.vertices[base_a];
-                float ay = result.vertices[base_a + 1];
-                float az = result.vertices[base_a + 2];
-                float bx = result.vertices[base_b];
-                float by = result.vertices[base_b + 1];
-                float bz = result.vertices[base_b + 2];
-                float cx = result.vertices[base_c];
-                float cy = result.vertices[base_c + 1];
-                float cz = result.vertices[base_c + 2];
-
-                // A plain float equality cannot be fused by -ffp-contract,
-                // so this exact coincident-corner check is FMA-immune and
-                // can only ever agree with `validate(0.0)`.
-                bool coincident_corners =
-                    (ax == bx && ay == by && az == bz) ||
-                    (ax == cx && ay == cy && az == cz) ||
-                    (bx == cx && by == cy && bz == cz);
-
-                // Fallback for non-coincident degenerates. This TU is
-                // compiled with -ffp-contract=off (build.rs), so this
-                // float (b-a)×(c-a) cross product is unfused and
-                // bit-matches check_contract's unfused Rust arithmetic
-                // regardless of whether target FMA codegen is enabled —
-                // closing the residual divergence risk (task #5241,
-                // follow-up to #5164) by construction.
-                float abx = bx - ax, aby = by - ay, abz = bz - az;
-                float acx = cx - ax, acy = cy - ay, acz = cz - az;
-                float cross_x = aby * acz - abz * acy;
-                float cross_y = abz * acx - abx * acz;
-                float cross_z = abx * acy - aby * acx;
-                float twice_area_sq = cross_x * cross_x + cross_y * cross_y + cross_z * cross_z;
-                if (coincident_corners || twice_area_sq <= 0.0f) {
-                    // Degenerate — skip only this triangle's index emission.
-                    // Vertex/normal buffers and vertex_offset are untouched,
-                    // so subsequent faces' indices stay correct and the
-                    // pole/ring nodes stay reachable via adjacent real
-                    // triangles (validate has no orphan-vertex obligation).
-                    // Applies to any exactly-zero-area triangle from any
-                    // face — safe, since no consumer maps emitted indices
-                    // back to OCCT face-local triangle ordinals.
-                    continue;
-                }
-
-                result.indices.push_back(vertex_offset + static_cast<uint32_t>(n1 - 1));
-                if (reversed) {
-                    result.indices.push_back(vertex_offset + static_cast<uint32_t>(n3 - 1));
-                    result.indices.push_back(vertex_offset + static_cast<uint32_t>(n2 - 1));
-                } else {
-                    result.indices.push_back(vertex_offset + static_cast<uint32_t>(n2 - 1));
-                    result.indices.push_back(vertex_offset + static_cast<uint32_t>(n3 - 1));
-                }
-            }
+            // Indices: 0-based face-local + this face's offset into the
+            // shared buffer. Only this face's index emission skips a
+            // degenerate triangle; the vertex/normal buffers and
+            // vertex_offset are untouched, so subsequent faces' indices stay
+            // correct.
+            append_kept_triangles(tri, reversed,
+                                  result.vertices.data() + static_cast<size_t>(vertex_offset) * 3,
+                                  vertex_offset, result.indices);
 
             vertex_offset += static_cast<uint32_t>(nb_nodes);
+        }
+
+        return result;
+    });
+}
+
+TopologyTessResult tessellate_shape_with_topology(const OcctShape& shape, double tolerance) {
+    return wrap_occt_call("tessellate_shape_with_topology", [&]() {
+        mesh_shape_once(shape.shape, tolerance);
+
+        // The same cached maps get_faces/get_edges serve to
+        // extract_faces/extract_edges, so ordinals equal handle order.
+        const TopTools_IndexedMapOfShape& faces = shape.face_map();
+        const TopTools_IndexedMapOfShape& edges = shape.edge_map();
+        TopTools_IndexedMapOfShape vertices;
+        TopExp::MapShapes(shape.shape, TopAbs_VERTEX, vertices);
+
+        TopologyTessResult result;
+        result.vertex_count = static_cast<uint32_t>(vertices.Extent());
+        for (int e = 1; e <= edges.Extent(); ++e) {
+            result.edges.push_back(edge_record(
+                TopoDS::Edge(edges.FindKey(e)), static_cast<uint32_t>(e - 1), vertices));
+        }
+
+        // A null triangulation or polygon is reported, never skipped: the
+        // Rust weld names the ordinal.
+        for (int f = 1; f <= faces.Extent(); ++f) {
+            const TopoDS_Face face = TopoDS::Face(faces.FindKey(f));
+            const uint32_t face_ordinal = static_cast<uint32_t>(f - 1);
+            TopLoc_Location loc;
+            const Handle(Poly_Triangulation) tri = BRep_Tool::Triangulation(face, loc);
+            result.faces.push_back(
+                face_block(tri, loc, face.Orientation() == TopAbs_REVERSED));
+
+            // Yields both orientations of a seam, hence both its polygons.
+            for (TopExp_Explorer ex(face, TopAbs_EDGE); ex.More(); ex.Next()) {
+                const TopoDS_Edge occurrence = TopoDS::Edge(ex.Current());
+                const uint32_t e = ordinal_in(edges, occurrence, "an edge of face", face_ordinal);
+                TopologyEdgeRecord& record = result.edges[e];
+                if (!BRep_Tool::Degenerated(occurrence) && BRep_Tool::IsClosed(occurrence, face)) {
+                    record.kind = TopologyEdgeKind::Seam;
+                }
+                record.polygons.push_back(edge_polygon(occurrence, tri, loc, face_ordinal));
+            }
+        }
+
+        TopTools_IndexedMapOfShape solids;
+        TopExp::MapShapes(shape.shape, TopAbs_SOLID, solids);
+        for (int s = 1; s <= solids.Extent(); ++s) {
+            TopTools_IndexedMapOfShape solid_faces;
+            TopExp::MapShapes(solids.FindKey(s), TopAbs_FACE, solid_faces);
+            SolidFaceList list;
+            for (int i = 1; i <= solid_faces.Extent(); ++i) {
+                list.faces.push_back(ordinal_in(faces, solid_faces.FindKey(i), "a face of solid",
+                                                static_cast<uint32_t>(s - 1)));
+            }
+            result.solids.push_back(std::move(list));
         }
 
         return result;

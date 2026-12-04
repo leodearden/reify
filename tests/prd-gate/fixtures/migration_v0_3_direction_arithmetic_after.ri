@@ -1,0 +1,5 @@
+structure def Probe {
+    let up = dir(0, 0, 1)
+    let east = dir(1, 0, 0)
+    let diagonal = vector(up) + vector(east)
+}

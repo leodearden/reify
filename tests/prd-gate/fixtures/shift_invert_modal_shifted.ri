@@ -52,6 +52,12 @@
 
 module shift_invert_modal_shifted
 
+import std.fea.multi_case
+import std.materials.fea
+import std.modal.analysis
+import std.si_units
+import std.solver.elastic
+
 structure ShiftInvertModalShifted {
     param length : Length = 20mm
     param width  : Length = 10mm
@@ -59,7 +65,7 @@ structure ShiftInvertModalShifted {
 
     let material = Steel_AISI_1045()
     let mi   = FEAMaterialInput(material: material)
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
 
     let opts = ModalOptions(
         n_modes: 2,
@@ -68,11 +74,12 @@ structure ShiftInvertModalShifted {
         shift_frequency: 61640Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P1
     )
 
     let result = modal_analysis(mi.material, length, width, height, opts)
     let f1 = first_frequency(result)
     let f2 = mode_frequency(result, 1)
+    let beam = box(length, width, height)
 }

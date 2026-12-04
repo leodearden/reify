@@ -1,3 +1,8 @@
+import std.dynamics
+import std.flexures
+import std.materials.fea
+import std.modal.analysis
+
 // Printer Z-axis compliant-mount worked example (flexures task μ, #3873)
 //
 // PRD ref: docs/prds/v0_3/compliant-joints-flexures.md §11 task μ
@@ -56,7 +61,7 @@ structure def PrinterZCompliantMount {
     // Parallelogram PRB flexure: four fixed-guided blades → prismatic joint.
     // motion_axis = [0,0,1] (Z); pivot at the origin.
     let z_flexure = prb_parallelogram_flexure(
-        20mm, 5mm, 0.5mm, 10mm, steel, vec3(0, 0, 1), point3(0mm, 0mm, 0mm))
+        20mm, 5mm, 0.5mm, 10mm, steel, dir(0, 0, 1), point3(0mm, 0mm, 0mm))
 
     // ── Flexure compliance (PRD §4.2 accessor) ───────────────────────────────
     // flexure_compliance(joint) reads the cached __flexure_compliance record

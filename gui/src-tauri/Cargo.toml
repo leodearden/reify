@@ -16,8 +16,14 @@ path = "src/lib.rs"
 
 [features]
 gui = ["dep:tauri", "dep:reify-kernel-occt", "dep:tauri-plugin-dialog", "dep:tauri-plugin-shell", "dep:reify-mesh-morph"]
+# tauri's custom-protocol, not the cargo profile, picks what the window loads: with it,
+# tauri.conf.json's frontendDist (../dist) is embedded at compile time and served over
+# tauri://; without it, devUrl. gui/dist must already be built, or tauri-codegen panics.
+# Kept out of `gui`: the verify gate and scripts/run-gui-dev.sh build with no dist, on devUrl.
+embedded-frontend = ["gui", "tauri/custom-protocol"]
 
 [dependencies]
+workspace-feature-union.workspace = true
 reify-ast.workspace = true
 reify-core = { workspace = true, features = ["serde"] }
 reify-ir.workspace = true
@@ -27,6 +33,7 @@ reify-compiler.workspace = true
 reify-eval.workspace = true
 reify-config.workspace = true
 reify-constraints.workspace = true
+reify-exec-lookup.workspace = true
 reify-geometry.workspace = true
 # OCCT bundling strategy: OCCT is dynamically linked via reify-kernel-occt's
 # build.rs (dylib + rpath). For distribution, OCCT .so/.dylib/.dll files are
@@ -37,6 +44,7 @@ reify-kernel-openvdb.workspace = true
 reify-stdlib.workspace = true
 reify-lsp.workspace = true
 reify-mcp.workspace = true
+reify-version.workspace = true
 tower-lsp.workspace = true
 tauri = { workspace = true, optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
@@ -109,6 +117,7 @@ reify-test-support.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 reify-eval = { workspace = true, features = ["test-instrumentation"] }
 reify-lsp = { workspace = true, features = ["test-support"] }
-# Exposes the counter resets and the shared `diagnostics::TEST_LOCK` to
-# debug_server.rs's tests.
+# Gives the debug_server.rs tests `diagnostics::reset_for_test`,
+# `diagnostics::seed_for_test` and the shared `diagnostics::TEST_LOCK` for
+# cross-crate counter isolation and seeding.
 reify-mesh-morph = { workspace = true, features = ["testing"] }

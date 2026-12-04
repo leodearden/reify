@@ -1,0 +1,33 @@
+// Fixture: S15 T6, a String PressureLoad direction, refused at check time.
+//
+// PRD: docs/prds/v0_6/direction-typing.md (κ #9649). Since κ the field is a
+// PressureDirection enum (Normal, Fixed { dir: Direction }), so the String
+// "tangential" is a check-time ArgTypeMismatch naming Enum(PressureDirection).
+//
+// Signal: `reify check` and `reify eval` both exit 1 with that Error. No
+// solve runs.
+//
+// Pre-κ signal (S15 γ #8683, docs/prds/v0_6/trampoline-decode-and-result-build.md):
+// `reify eval` exited 1 with one eval-time ComputeInputMalformed Error, an
+// UnknownVariant naming PressureLoad.direction, the value "tangential" and
+// the supported set ("normal").
+
+module s15_pressure_direction_unknown
+
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
+structure S15PressureDirectionUnknown {
+    param length : Length = 1000mm
+    param width  : Length = 100mm
+    param height : Length = 100mm
+    let material = Steel_AISI_1045()
+    let pressure = PressureLoad(magnitude: 1.0e6Pa, face: face(body, "x_max"), direction: "tangential")
+    let mount = FixedSupport(target: face(body, "root"))
+    let result = solve_elastic_static(
+        material, length, width, height, [pressure], [mount], ElasticOptions()
+    )
+    let body = box(length, width, height)
+}

@@ -26,7 +26,7 @@ use reify_ir::{OpaqueState, Value, ValueMap};
 use reify_test_support::compile_source_with_stdlib;
 
 /// Fixture: Widget with a NAMED `body` param (Solid = box) + let-bound dir/tol
-/// + topology selector `loc = faces_by_normal(body, dir, tol)` + downstream
+/// + topology selector `loc = faces_by_normal(body, up, tol)` + downstream
 ///   consumer `n_top = loc`.
 ///
 /// Using a NAMED `body` param exercises BOTH relocations transitively:
@@ -37,9 +37,9 @@ const WIDGET_SRC: &str = r#"structure def Widget {
     param height : Length = 20mm
     param depth  : Length = 30mm
     param body   : Solid  = box(width, height, depth)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
-    let loc = faces_by_normal(body, dir, tol)
+    let loc = faces_by_normal(body, up, tol)
     let n_top = loc
 }"#;
 
@@ -67,7 +67,7 @@ fn value_eval_consumer_reads_minted_selector_finite_eval() {
     let compiled = compile_source_with_stdlib(WIDGET_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     let result = engine.eval(&compiled);
 
     let cell_id = ValueCellId::new("Widget", "n_top");
@@ -90,7 +90,7 @@ fn value_eval_consumer_reads_minted_selector_finite_eval_cached() {
     let compiled = compile_source_with_stdlib(WIDGET_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     let result = engine.eval_cached(&compiled, VersionId(1));
 
     let cell_id = ValueCellId::new("Widget", "n_top");
@@ -112,7 +112,7 @@ fn value_eval_consumer_reads_minted_selector_finite_after_edit() {
     let compiled = compile_source_with_stdlib(WIDGET_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     // Establish baseline.
     engine.eval(&compiled);
 
@@ -199,7 +199,7 @@ fn end_effector_track_fixture_peak_differs_per_location() {
     let compiled = compile_source_with_stdlib(TRACK_FIXTURE_PROBE_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     let result = engine.eval(&compiled);
 
     let peak_at = |cell: &str| {
@@ -243,12 +243,12 @@ structure def R3eWidget {
     param height : Length = 20mm
     param depth  : Length = 30mm
     param body   : Solid  = box(width, height, depth)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
     let track = r3e_track_test("#,
     end_effector_track_fixture!(),
     r#")
-    let loc = faces_by_normal(body, dir, tol)
+    let loc = faces_by_normal(body, up, tol)
     let peak = peak_deviation_at(track, loc)
 }"#
 );
@@ -313,7 +313,7 @@ fn value_eval_template_consumer_reads_minted_selector_finite_eval() {
     let compiled = compile_source_with_stdlib(R3E_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     engine.register_compute_fn("test::r3e_track", identity_track_fn as ComputeFn);
     let result = engine.eval(&compiled);
 
@@ -338,7 +338,7 @@ fn value_eval_template_consumer_reads_minted_selector_finite_eval_cached() {
     let compiled = compile_source_with_stdlib(R3E_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     engine.register_compute_fn("test::r3e_track", identity_track_fn as ComputeFn);
     let result = engine.eval_cached(&compiled, VersionId(1));
 
@@ -376,7 +376,7 @@ fn value_eval_template_consumer_reads_minted_selector_finite_after_edit() {
     let compiled = compile_source_with_stdlib(R3E_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     engine.register_compute_fn("test::r3e_track", identity_track_fn as ComputeFn);
     // Establish baseline.
     engine.eval(&compiled);
@@ -408,7 +408,7 @@ fn value_eval_template_consumer_reads_minted_selector_finite_after_edit() {
 //
 // A geometry LET (`let loc_box = box(...)`) lowers to a realization with NO
 // value cell, so the in-walk retry can never resolve it: `loc =
-// faces_by_normal(loc_box, dir, tol)` stays `Value::Undef` for the entire
+// faces_by_normal(loc_box, up, tol)` stays `Value::Undef` for the entire
 // in-walk pass and NEVER enters `minted_in_walk`. `loc_box`'s GeometryHandle
 // — and therefore `loc` itself — is resolved ONLY by the two POST-WALK mints
 // (`mint_symbolic_geometry_handles_into_values` then
@@ -441,12 +441,12 @@ structure def R3fWidget {
     param height : Length = 20mm
     param depth  : Length = 30mm
     let loc_box = box(width, height, depth)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
     let track = r3f_track_test("#,
     end_effector_track_fixture!(),
     r#")
-    let loc = faces_by_normal(loc_box, dir, tol)
+    let loc = faces_by_normal(loc_box, up, tol)
     let peak = peak_deviation_at(track, loc)
 }"#
 );
@@ -465,7 +465,7 @@ fn value_eval_geometry_let_consumer_reads_minted_selector_finite_eval() {
     let compiled = compile_source_with_stdlib(R3F_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     engine.register_compute_fn("test::r3f_track", identity_track_fn as ComputeFn);
     let result = engine.eval(&compiled);
 
@@ -490,7 +490,7 @@ fn value_eval_geometry_let_consumer_reads_minted_selector_finite_eval_cached() {
     let compiled = compile_source_with_stdlib(R3F_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     engine.register_compute_fn("test::r3f_track", identity_track_fn as ComputeFn);
     let result = engine.eval_cached(&compiled, VersionId(1));
 
@@ -545,7 +545,7 @@ fn value_eval_geometry_let_consumer_reads_minted_selector_finite_after_source_ed
     let compiled = compile_source_with_stdlib(R3F_SRC);
     assert_no_compile_errors(&compiled);
 
-    let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
     engine.register_compute_fn("test::r3f_track", identity_track_fn as ComputeFn);
     // Establish edit_source's baseline precondition against the DISTINCT
     // trivial module — see the doc comment above for why.

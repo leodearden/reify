@@ -6,7 +6,7 @@ use std::fs;
 
 use reify_compiler::module_dag::{ModuleDag, ModuleResolver};
 use reify_compiler::stdlib_loader;
-use reify_core::Severity;
+use reify_core::{DiagnosticCode, Severity};
 
 // ── Step 19: Circular import detection ────────────────────────────
 
@@ -890,7 +890,7 @@ fn compile_project_multi_import_prelude() {
 /// dep defines `pub unit myunit : Length = 0.001`.  consumer declares
 /// `#no_prelude`, imports dep, and references `5myunit` in a param.
 /// Because `#no_prelude` shadows the prelude with `&[]` (lib.rs:131), the
-/// unit lookup fails and the consumer module must carry an "unknown unit"
+/// unit lookup fails and the consumer module must carry an `UnknownUnit`-coded
 /// diagnostic for `myunit`.
 ///
 /// This exercises the lib.rs:130-131 empty-slice shadowing path through the
@@ -917,10 +917,11 @@ fn no_prelude_suppresses_import_prelude() {
     let errors = common::compile_errors(&dir, "consumer.ri");
     let unknown_unit_diag = errors
         .iter()
-        .find(|d| d.message.contains("unknown unit") && d.message.contains("myunit"));
+        .find(|d| d.code == Some(DiagnosticCode::UnknownUnit) && d.message.contains("myunit"));
     assert!(
         unknown_unit_diag.is_some(),
-        "expected 'unknown unit: myunit' error (prelude suppressed by #no_prelude), got: {:#?}",
+        "expected an UnknownUnit-coded error naming myunit (prelude suppressed by #no_prelude), \
+         got: {:#?}",
         errors
     );
 
@@ -954,7 +955,7 @@ fn no_prelude_suppresses_import_prelude() {
 /// dep defines a private `unit secret : Length = 0.005` (no pub keyword).
 /// consumer imports dep and references `3secret` in a param.
 /// Because `secret` is not pub, the is_pub filter prevents it from being
-/// seeded, and the consumer module must carry an "unknown unit" diagnostic.
+/// seeded, and the consumer module must carry an `UnknownUnit`-coded diagnostic.
 #[test]
 fn private_unit_not_exported_through_import_prelude() {
     let _tmp = tempfile::tempdir().unwrap();
@@ -977,10 +978,11 @@ fn private_unit_not_exported_through_import_prelude() {
     let errors = common::compile_errors(&dir, "consumer.ri");
     let unknown_unit_diag = errors
         .iter()
-        .find(|d| d.message.contains("unknown unit") && d.message.contains("secret"));
+        .find(|d| d.code == Some(DiagnosticCode::UnknownUnit) && d.message.contains("secret"));
     assert!(
         unknown_unit_diag.is_some(),
-        "expected 'unknown unit: secret' error (private unit not exported), got: {:#?}",
+        "expected an UnknownUnit-coded error naming secret (private unit not exported), \
+         got: {:#?}",
         errors
     );
 
@@ -1210,8 +1212,6 @@ fn std_module_fallback_adds_transitive_dependencies_to_dag() {
     let resolver = ModuleResolver::new(&dir, &stdlib_root);
     let mut dag = ModuleDag::new();
 
-    // std.materials.mechanical is preceded by std.units and std.si_units in the
-    // embedded stdlib slice (topological order); they are its transitive deps.
     let result = dag.compile_module("std.materials.mechanical", &resolver);
     assert!(
         result.is_ok(),
@@ -1226,17 +1226,36 @@ fn std_module_fallback_adds_transitive_dependencies_to_dag() {
         "dag.modules must contain \"std.materials.mechanical\" after delegation"
     );
 
-    // Transitive dependencies that std.materials.mechanical was compiled against
-    // must also appear in both modules and topo_order.
-    for dep in &["std.units", "std.si_units"] {
+    // Its declared-import closure, read from the compiled embedded stdlib, must
+    // also appear in both modules and topo_order.
+    let stdlib = stdlib_loader::load_stdlib();
+    let mut closure: Vec<String> = Vec::new();
+    let mut pending = vec!["std.materials.mechanical".to_string()];
+    while let Some(current) = pending.pop() {
+        let module = stdlib
+            .iter()
+            .find(|m| m.path.to_dotted() == current)
+            .unwrap_or_else(|| panic!("{current} is an embedded stdlib module"));
+        for import in &module.imports {
+            if !closure.contains(&import.path) {
+                closure.push(import.path.clone());
+                pending.push(import.path.clone());
+            }
+        }
+    }
+    assert!(
+        !closure.is_empty(),
+        "std.materials.mechanical declares at least one stdlib import"
+    );
+    for dep in &closure {
         assert!(
-            dag.modules.contains_key(*dep),
+            dag.modules.contains_key(dep.as_str()),
             "dag.modules must contain transitive dep \"{}\" after delegating \
              embedded stdlib for std.materials.mechanical",
             dep
         );
         assert!(
-            dag.topo_order.contains(&dep.to_string()),
+            dag.topo_order.contains(dep),
             "topo_order must contain transitive dep \"{}\"",
             dep
         );
@@ -2015,5 +2034,48 @@ fn dag_absent_module_decl_emits_warning() {
         missing[0].severity,
         Severity::Warning,
         "W_MODULE_DECL_MISSING should be Warning severity"
+    );
+}
+
+// ── task 5499 (stdlib-namespace ζ, NS-V3): std modules get the module-path check ──
+
+/// The diagnostics `compile_project` attaches to the filesystem std module
+/// `std.units`, for a stdlib dir holding only `units.ri` with `units_source`.
+fn fs_std_units_diagnostics(units_source: &str) -> Vec<reify_core::Diagnostic> {
+    let _tmp = tempfile::tempdir().unwrap();
+    let dir = _tmp.path().to_path_buf();
+    let stdlib_dir = dir.join("stdlib");
+    fs::create_dir_all(&stdlib_dir).unwrap();
+    fs::write(stdlib_dir.join("units.ri"), units_source).unwrap();
+    fs::write(dir.join("main.ri"), "module main\nimport std.units\n").unwrap();
+
+    let modules = reify_compiler::module_dag::compile_project(
+        &dir.join("main.ri"),
+        &ModuleResolver::new(&dir, &stdlib_dir),
+    )
+    .expect("compile_project returns Ok with per-module diagnostics");
+    modules
+        .into_iter()
+        .find(|m| m.path.to_dotted() == "std.units")
+        .expect("std.units is compiled from the filesystem stdlib")
+        .diagnostics
+}
+
+#[test]
+fn a_filesystem_std_module_with_the_wrong_module_path_is_diagnosed() {
+    let wrong = fs_std_units_diagnostics("module std.wrong\npub unit myunit : Length = 1.0\n");
+    assert!(
+        wrong.iter().any(|d| d.severity == Severity::Error
+            && d.message.contains("E_MODULE_PATH_MISMATCH")
+            && d.message.contains("std.units")),
+        "a std module declaring the wrong path must get E_MODULE_PATH_MISMATCH naming \
+         std.units, got: {wrong:?}"
+    );
+
+    let right = fs_std_units_diagnostics("module std.units\npub unit myunit : Length = 1.0\n");
+    assert!(
+        !right.iter().any(|d| d.message.contains("E_MODULE_PATH_MISMATCH")
+            || d.message.contains("W_MODULE_DECL_MISSING")),
+        "a std module declaring its own path gets no module-path diagnostic, got: {right:?}"
     );
 }

@@ -1,12 +1,12 @@
 //! End-to-end smoke test for the v0.2 loop-closure residual machinery (task 2584).
 //!
-//! Drives the new `reify_constraints::loop_closure::solve_loop_closure` API
+//! Drives the new `reify_stdlib::loop_closure_solver::solve_loop_closure` API
 //! against joint Maps materialised from a Reify source via the full
 //! `parse → compile_with_stdlib → eval` pipeline, exercising the integration
 //! point future task 2585's snapshot evaluator will plug into.
 //!
 //! Mirrors the structure of `kinematic_stdlib_smoke.rs` but on the
-//! `reify-constraints`-side API.  Verifies:
+//! reify-stdlib loop-closure solver API.  Verifies:
 //!   * joint Maps emitted by `prismatic(...)` flow through
 //!     `solve_loop_closure` without conversion glue;
 //!   * a single-loop problem with `StartStrategy::WarmStart(vec![0.0])` from
@@ -17,12 +17,13 @@
 //!
 //! See docs/prds/v0_2/kinematic-constraints.md, §"Decomposition plan", task 2.
 
-use reify_constraints::{
-    JointValue, NewtonConfig, NewtonOutcome, StartStrategy, solve_loop_closure,
-};
 use reify_core::ValueCellId;
 use reify_ir::{Value, ValueMap};
 use reify_stdlib::loop_closure::loop_residual_twist;
+use reify_stdlib::loop_closure_solver::{
+    NewtonConfig, NewtonOutcome, StartStrategy, solve_loop_closure,
+};
+use reify_stdlib::loop_closure_value::JointValue;
 use reify_test_support::{
     CapturingSubscriberBuilder, collect_errors, make_simple_engine, parse_and_compile_with_stdlib,
 };
@@ -35,8 +36,8 @@ use reify_test_support::{
 /// solver path with multi-DOF chain participation.
 const PLANAR_LOOP_SOURCE: &str = r#"
 structure def CounterMassBalance {
-    let joint_a = revolute(vec3(0, 0, 1), 0rad .. 6.283185307179586rad)
-    let joint_b = planar(vec3(1, 0, 0), vec3(0, 1, 0),
+    let joint_a = revolute(dir(0, 0, 1), 0rad .. 6.283185307179586rad)
+    let joint_b = planar(dir(1, 0, 0), dir(0, 1, 0),
                          -100mm .. 100mm, -100mm .. 100mm,
                          -0.7853981633974483rad .. 0.7853981633974483rad)
 }
@@ -55,8 +56,8 @@ fn get_value_from<'a>(values: &'a ValueMap, structure: &str, name: &str) -> &'a 
 /// `solve_loop_closure` to drive a single-loop closure problem.
 const SOURCE: &str = r#"
 structure def Kinematic {
-    let joint_a = prismatic(vec3(1, 0, 0), 0mm .. 1000mm)
-    let joint_b = prismatic(vec3(1, 0, 0), 0mm .. 1000mm)
+    let joint_a = prismatic(dir(1, 0, 0), 0mm .. 1000mm)
+    let joint_b = prismatic(dir(1, 0, 0), 0mm .. 1000mm)
 }
 "#;
 
@@ -268,5 +269,178 @@ fn loop_closure_machinery_solves_planar_in_loop_e2e() {
         any_planar_kind,
         "expected at least one captured event to carry kind=…planar… in its \
          fields, got fields={fields:?}"
+    );
+}
+
+// ── PRD 5 leaf δ (task #6941): a wrong-dimension joint motion value is named ──
+//
+// Boundary row B7: binding an angle to a prismatic (or a length to a revolute)
+// in a closed loop used to evaluate to undef with no diagnostic, the joint
+// silently freed to its range midpoint. It is now refused with one
+// `DimensionedArgRejected` Error naming `bindings[0].value`, and the capture
+// pass records that specific cause. A driven joint LENGTH position (a screw
+// lead, a prismatic `transform_at` displacement) that refuses a bare number is
+// named the same way.
+
+/// `examples/dynamics/closed_2prismatic_idyn.ri`'s closed loop.
+const PRISMATIC_LOOP_SOURCE: &str = r#"
+structure def PrismaticLoop {
+    let axis_z = dir(0, 0, 1)
+    let j_a = prismatic(axis_z, 0mm .. 1000mm)
+    let j_b = prismatic(axis_z, 0mm .. 2000mm)
+    let m = body(body(body(mechanism(), point_mass(2kg), j_a), point_mass(3kg), j_b), point_mass(1kg), j_b, j_a)
+    let wrong = snapshot(m, [bind(j_a, 30deg)])
+    let right = snapshot(m, [bind(j_a, 300mm)])
+}
+"#;
+
+/// A two-revolute closed loop: the closing body rides `j_s` on `j_r`.
+const REVOLUTE_LOOP_SOURCE: &str = r#"
+structure def RevoluteLoop {
+    let axis_z = dir(0, 0, 1)
+    let j_r = revolute(axis_z, 0rad .. 3.141592653589793rad)
+    let j_s = revolute(axis_z, -3.141592653589793rad .. 3.141592653589793rad)
+    let m = body(body(body(mechanism(), point_mass(2kg), j_r), point_mass(3kg), j_s), point_mass(1kg), j_s, j_r)
+    let wrong = snapshot(m, [bind(j_r, 300mm)])
+    let right = snapshot(m, [bind(j_r, 30deg)])
+}
+"#;
+
+fn assert_refused_arg_is_named(
+    source: &str,
+    structure: &str,
+    builtin: &str,
+    arg: &str,
+    wrong: Value,
+    spec: &reify_ir::arg_acceptance::ArgSpec,
+) {
+    use reify_core::{DiagnosticCode, Severity};
+    use reify_ir::UndefCause;
+    use reify_ir::arg_acceptance::{Acceptance, accept_arg};
+
+    let module = parse_and_compile_with_stdlib(source);
+    let mut engine = make_simple_engine();
+    engine.set_capture_undef_causes(true);
+    let result = engine.eval(&module);
+
+    let Acceptance::Rejected(rejection) = accept_arg(&wrong, spec) else {
+        unreachable!("{wrong:?} must be rejected at {}", spec.type_name);
+    };
+    let expected = rejection.message(builtin, arg);
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert_eq!(errors.len(), 1, "{structure}: exactly one Error, got {errors:#?}");
+    assert_eq!(errors[0].code, Some(DiagnosticCode::DimensionedArgRejected));
+    assert_eq!(errors[0].message, expected);
+
+    let wrong_id = ValueCellId::new(structure, "wrong");
+    assert!(
+        get_value_from(&result.values, structure, "wrong").is_undef(),
+        "{structure}.wrong is undef"
+    );
+    assert!(
+        matches!(
+            engine.undef_causes().get(&wrong_id),
+            Some(UndefCause::OpContractFailed {
+                code: DiagnosticCode::DimensionedArgRejected,
+                ..
+            })
+        ),
+        "{structure}.wrong: expected OpContractFailed {{ DimensionedArgRejected }}, got {:?}",
+        engine.undef_causes().get(&wrong_id)
+    );
+    assert!(
+        !get_value_from(&result.values, structure, "right").is_undef(),
+        "{structure}.right: the correctly-spelled twin snapshots"
+    );
+}
+
+#[test]
+fn an_angle_bound_to_a_closed_loop_prismatic_is_named() {
+    assert_refused_arg_is_named(
+        PRISMATIC_LOOP_SOURCE,
+        "PrismaticLoop",
+        "snapshot",
+        "bindings[0].value",
+        Value::angle(30f64.to_radians()),
+        &reify_ir::arg_acceptance::length_spec(),
+    );
+}
+
+#[test]
+fn a_length_bound_to_a_closed_loop_revolute_is_named() {
+    assert_refused_arg_is_named(
+        REVOLUTE_LOOP_SOURCE,
+        "RevoluteLoop",
+        "snapshot",
+        "bindings[0].value",
+        Value::length(0.3),
+        &reify_ir::arg_acceptance::angle_spec(),
+    );
+}
+
+#[test]
+fn a_bare_screw_lead_is_named() {
+    let source = r#"
+structure def ScrewLead {
+    let lift = prismatic(dir(1, 0, 0), 0mm .. 100mm)
+    let wrong = screw(lift, 0.005)
+    let right = screw(lift, 5mm)
+}
+"#;
+    assert_refused_arg_is_named(
+        source,
+        "ScrewLead",
+        "screw",
+        "lead",
+        Value::Real(0.005),
+        &reify_ir::arg_acceptance::length_spec(),
+    );
+}
+
+#[test]
+fn a_bare_prismatic_drive_is_named() {
+    let source = r#"
+structure def PrismaticDrive {
+    let lift = prismatic(dir(1, 0, 0), 0mm .. 100mm)
+    let wrong = transform_at(lift, 0.3)
+    let right = transform_at(lift, 300mm)
+}
+"#;
+    assert_refused_arg_is_named(
+        source,
+        "PrismaticDrive",
+        "transform_at",
+        "v",
+        Value::Real(0.3),
+        &reify_ir::arg_acceptance::length_spec(),
+    );
+}
+
+/// The dynamics boundary: `TrajectorySample.values` are bare `JointValue`s by
+/// declaration (#5412), and binding them to the loop's prismatic joints must
+/// keep reading SI metres once prismatic binds refuse a bare number.
+#[test]
+fn inverse_dynamics_on_a_closed_prismatic_loop_still_reads_bare_samples() {
+    let source = r#"
+structure def PrismaticLoopIdyn {
+    let axis_z = dir(0, 0, 1)
+    let j_a = prismatic(axis_z, 0mm .. 1000mm)
+    let j_b = prismatic(axis_z, 0mm .. 2000mm)
+    let m = body(body(body(mechanism(), point_mass(2kg), j_a), point_mass(3kg), j_b), point_mass(1kg), j_b, j_a)
+    let sample = TrajectorySample(t: 0s, values: [0.3, 0.3, 0.3], vels: [0.7, 0.7], accels: [1.5, 1.5])
+    let traj = MotionTrajectory(mechanism: 0.0, samples: [sample])
+    let forces = inverse_dynamics(m, traj)
+}
+"#;
+    let module = parse_and_compile_with_stdlib(source);
+    let result = make_simple_engine().eval(&module);
+    assert!(
+        !get_value_from(&result.values, "PrismaticLoopIdyn", "forces").is_undef(),
+        "inverse_dynamics resolves; diagnostics: {:#?}",
+        result.diagnostics
     );
 }

@@ -19,13 +19,12 @@
 
 use reify_compiler::geometry_traits_inference::{
     EmptyLetEnv, GeomDim, GeometryTrait, InferredTraits, LetBindingEnv, combine_difference,
-    combine_intersection, combine_modify, combine_pattern, combine_sweep, combine_transform,
-    combine_union, infer_primitive, infer_traits_for_expr, infer_traits_for_expr_in_env,
-    infer_traits_for_op,
+    combine_intersection, combine_modify, combine_pattern, combine_transform, combine_union,
+    infer_primitive, infer_traits_for_expr, infer_traits_for_expr_in_env, infer_traits_for_op,
 };
 use reify_compiler::{
-    BooleanOp, CompiledGeometryOp, CurveKind, GeomRef, ModifyKind, PatternKind, PrimitiveKind,
-    SweepKind, TransformKind,
+    BooleanOp, CompiledGeometryOp, CurveKind, GeomRef, InstanceMemberRef, ModifyKind, PatternKind,
+    PrimitiveKind, SweepKind, TransformKind,
 };
 use reify_core::{ContentHash, DiagnosticCode, Type, ValueCellId};
 use reify_ir::{CompiledExpr, CompiledExprKind, ResolvedFunction, Value};
@@ -565,34 +564,6 @@ fn combine_pattern_drops_connected_and_convex() {
     );
     assert_eq!(
         combine_pattern(InferredTraits::none()),
-        InferredTraits::none()
-    );
-}
-
-// ─── combine_sweep — Bounded+Connected from profile, Convex always dropped ──
-
-/// Sweep ops inherit Bounded and Connected from the profile (a bounded,
-/// connected profile swept along a finite path stays bounded and
-/// connected). Convex is always false: even a convex profile swept along
-/// a curved path produces a non-convex solid in general.
-#[test]
-fn combine_sweep_preserves_bounded_and_connected_drops_convex() {
-    assert_eq!(
-        combine_sweep(InferredTraits::all()),
-        InferredTraits::bounded_connected()
-    );
-    assert_eq!(
-        combine_sweep(InferredTraits::bounded_connected()),
-        InferredTraits::bounded_connected()
-    );
-}
-
-/// Sweep with an Unbounded profile yields an Unbounded sweep
-/// (extruding/lofting cannot bound an originally-unbounded profile).
-#[test]
-fn combine_sweep_with_unbounded_profile_is_none() {
-    assert_eq!(
-        combine_sweep(InferredTraits::none()),
         InferredTraits::none()
     );
 }
@@ -1223,6 +1194,24 @@ fn infer_traits_for_op_geom_ref_sub_defaults_to_all() {
     assert_eq!(infer_traits_for_op(&ops), InferredTraits::bounded_only());
 }
 
+/// `GeomRef::InstanceMember(_)` (task #5425) is treated like `Sub`: a
+/// let-constructed instance's geometry member is not chased at compile time,
+/// so it is the safe default `all()`. A Transform preserves its operand's
+/// traits, so the root reads the operand's verdict directly.
+#[test]
+fn infer_traits_for_op_geom_ref_instance_member_defaults_to_all() {
+    let ops = vec![CompiledGeometryOp::Transform {
+        kind: TransformKind::Translate,
+        target: GeomRef::InstanceMember(InstanceMemberRef {
+            instance_path: vec!["c".to_string()],
+            structure: "Cutter".to_string(),
+            member: "body".to_string(),
+        }),
+        args: vec![],
+    }];
+    assert_eq!(infer_traits_for_op(&ops), InferredTraits::all());
+}
+
 /// Empty op array → safe default `InferredTraits::all()`.
 #[test]
 fn infer_traits_for_op_empty_array_defaults_to_all() {
@@ -1736,7 +1725,7 @@ fn half_space_at_bounded_param_emits_geometry_unbounded_diagnostic() {
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: half_space(0mm, 0mm, 0mm, 0, 0, 1))
+            sub x = Foo(g: half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1765,7 +1754,7 @@ fn translate_of_half_space_at_bounded_param_emits_geometry_unbounded() {
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: translate(half_space(0mm, 0mm, 0mm, 0, 0, 1), 0mm, 0mm, 1mm))
+            sub x = Foo(g: translate(half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)), 0mm, 0mm, 1mm))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1814,7 +1803,7 @@ fn translate_of_box_at_bounded_param_emits_no_geometry_unbounded() {
 
 // ─── binary booleans see their direct-call operands (task #6188 / #8191) ─────
 
-const HALF_SPACE: &str = "half_space(0mm, 0mm, 0mm, 0, 0, 1)";
+const HALF_SPACE: &str = "half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))";
 const UNIT_BOX: &str = "box(1mm, 1mm, 1mm)";
 
 /// How many `GeometryUnbounded` diagnostics compiling `geometry` at a
@@ -1898,7 +1887,7 @@ fn extrude_infinite_at_bounded_slot_emits_geometry_unbounded() {
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: extrude_infinite(circle(5mm), 0, 0, 1, "positive"))
+            sub x = Foo(g: extrude_infinite(circle(5mm), dir(0, 0, 1)))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1930,7 +1919,7 @@ fn intersection_of_extrude_infinite_with_box_at_bounded_slot_emits_no_geometry_u
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: intersection(extrude_infinite(circle(5mm), 0, 0, 1, "positive"), box(20mm, 20mm, 10mm)))
+            sub x = Foo(g: intersection(extrude_infinite(circle(5mm), dir(0, 0, 1)), box(20mm, 20mm, 10mm)))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -1969,7 +1958,7 @@ fn union_all_over_a_geometry_list_literal_at_bounded_param_emits_geometry_unboun
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: union_all([box(1mm, 1mm, 1mm), half_space(0mm, 0mm, 0mm, 0, 0, 1)]))
+            sub x = Foo(g: union_all([box(1mm, 1mm, 1mm), half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))]))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -2029,7 +2018,7 @@ fn union_all_multi_arg_with_half_space_at_bounded_param_emits_geometry_unbounded
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: union_all(box(1mm, 1mm, 1mm), half_space(0mm, 0mm, 0mm, 0, 0, 1)))
+            sub x = Foo(g: union_all(box(1mm, 1mm, 1mm), half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1))))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);
@@ -2067,7 +2056,7 @@ fn union_all_over_an_inline_generate_of_half_space_at_bounded_param_emits_geomet
             param g : Bounded
         }
         structure def Top {
-            sub x = Foo(g: union_all(generate(2, |i| half_space(0mm, 0mm, 0mm, 0, 0, 1))))
+            sub x = Foo(g: union_all(generate(2, |i| half_space(point3(0mm, 0mm, 0mm), dir(0, 0, 1)))))
         }
     "#;
     let compiled = compile_source_with_stdlib(source);

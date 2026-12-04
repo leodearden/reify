@@ -19,6 +19,11 @@
 // AABB-heuristic §7a grid whose ny follows the 100 mm width (ny=6, so the
 // per-axis node count differs and the total ≠ 854).
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 structure FeaBodyCantilever {
     // Material: AISI 1045 hot-rolled medium-carbon steel — same material the
     // scalar-dims smoke fixture uses, so any grid-count difference is attributable
@@ -35,8 +40,8 @@ structure FeaBodyCantilever {
     // (String `point`/`target` placeholders — face-selector BC attribution is
     // task 4092, out of scope; the realized path clamps x_min / loads x_max by
     // coordinate.)
-    let tip_load = PointLoad(point: "tip", force: 1000.0)
-    let mount = FixedSupport(target: "root")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000.0N)
+    let mount = FixedSupport(target: face(body, "root"))
 
     // Body-arg FEA solve: the @optimized dispatcher routes this to the
     // `solver::elastic_static` trampoline, which detects the body overload
