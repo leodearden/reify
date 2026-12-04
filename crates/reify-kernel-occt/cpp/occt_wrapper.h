@@ -107,6 +107,12 @@ struct FfiBooleanOpHistoryRecords;
 struct FfiLocalFeatureOpHistoryRecords;
 struct FfiSweepOpHistoryRecords;
 struct FfiLoftOpHistoryRecords;
+/// Element types of the op-history structs' record vectors; defined by the cxx
+/// bridge (ffi.rs). A `std::vector` member of an incomplete type is legal C++17,
+/// and the only TUs that instantiate those structs' special members
+/// (occt_wrapper.cpp and the generated ffi.rs.cc) see the definitions first.
+struct FfiHistoryRecord;
+struct FfiDeletedRecord;
 struct TopologyCacheBuildCounts;
 struct InertiaTensor3x3;
 struct VolumeMeasurement;
@@ -245,10 +251,10 @@ std::unique_ptr<OcctShape> boolean_common(const OcctShape& left, const OcctShape
 // --- BRepAlgoAPI_* history (v0.2 persistent-naming-v2, task 2590) ---
 
 /// Records the per-parent face/edge correspondence emitted by a single
-/// `BRepAlgoAPI_*` boolean. Each record is a flat tuple of
-/// `(parent_index, parent_subshape_index, result_subshape_index)` for
-/// Modified/Generated, or `(parent_index, parent_subshape_index)` for
-/// Deleted — all 0-based, packed into `std::vector<uint32_t>`.
+/// `BRepAlgoAPI_*` boolean: an `FfiHistoryRecord` `{parent_index,
+/// parent_subshape_index, result_subshape_index}` per Modified/Generated
+/// correspondence and an `FfiDeletedRecord` `{parent_index,
+/// parent_subshape_index}` per Deleted parent sub-shape, all 0-based.
 ///
 /// We materialize the records EAGERLY at construction time because
 /// `BRepAlgoAPI_*::Modified()/Generated()/IsDeleted()` query maps tied
@@ -273,12 +279,12 @@ struct BooleanOpHistory {
     /// into separate face/edge or left/right counters and update
     /// `emit_history_for_parent`'s signature before adding new call sites.
     uint32_t silent_drop_count = 0;
-    std::vector<uint32_t> face_modified;
-    std::vector<uint32_t> face_generated;
-    std::vector<uint32_t> face_deleted;
-    std::vector<uint32_t> edge_modified;
-    std::vector<uint32_t> edge_generated;
-    std::vector<uint32_t> edge_deleted;
+    std::vector<FfiHistoryRecord> face_modified;
+    std::vector<FfiHistoryRecord> face_generated;
+    std::vector<FfiDeletedRecord> face_deleted;
+    std::vector<FfiHistoryRecord> edge_modified;
+    std::vector<FfiHistoryRecord> edge_generated;
+    std::vector<FfiDeletedRecord> edge_deleted;
 };
 
 /// Run `BRepAlgoAPI_Fuse` on `left` and `right`, materializing the result
@@ -362,12 +368,12 @@ struct SweepOpHistory {
     /// If a future consumer needs finer-grained diagnostics, split this field
     /// into separate face/edge counters before adding new call sites.
     uint32_t silent_drop_count = 0;
-    std::vector<uint32_t> face_modified;
-    std::vector<uint32_t> face_generated;
-    std::vector<uint32_t> face_deleted;
-    std::vector<uint32_t> edge_modified;
-    std::vector<uint32_t> edge_generated;
-    std::vector<uint32_t> edge_deleted;
+    std::vector<FfiHistoryRecord> face_modified;
+    std::vector<FfiHistoryRecord> face_generated;
+    std::vector<FfiDeletedRecord> face_deleted;
+    std::vector<FfiHistoryRecord> edge_modified;
+    std::vector<FfiHistoryRecord> edge_generated;
+    std::vector<FfiDeletedRecord> edge_deleted;
     /// 0-based result `face_map` indices of the FirstShape() cap (start of
     /// sweep). For prism this is the profile-as-placed; for partial revolve
     /// this is the profile in its starting orientation. Empty for full-2π
@@ -527,12 +533,12 @@ std::unique_ptr<OcctShape> sweep_op_history_take_result_shape(SweepOpHistory& hi
 /// hands it off to the kernel via `std::move`.
 struct LoftOpHistory {
     std::unique_ptr<OcctShape> result;
-    std::vector<uint32_t> face_modified;
-    std::vector<uint32_t> face_generated;
-    std::vector<uint32_t> face_deleted;
-    std::vector<uint32_t> edge_modified;
-    std::vector<uint32_t> edge_generated;
-    std::vector<uint32_t> edge_deleted;
+    std::vector<FfiHistoryRecord> face_modified;
+    std::vector<FfiHistoryRecord> face_generated;
+    std::vector<FfiDeletedRecord> face_deleted;
+    std::vector<FfiHistoryRecord> edge_modified;
+    std::vector<FfiHistoryRecord> edge_generated;
+    std::vector<FfiDeletedRecord> edge_deleted;
     /// 0-based result `face_map` indices of the FirstShape() cap (first
     /// profile section under `is_solid=true`). Empty when `is_solid=false`.
     std::vector<uint32_t> start_cap_face_indices;
@@ -583,11 +589,12 @@ FfiLoftOpHistoryRecords loft_op_history_records(const LoftOpHistory& history);
 /// The history's records, cap lists and counters, deep-copied at the FFI boundary.
 FfiSweepOpHistoryRecords sweep_op_history_records(const SweepOpHistory& history);
 
-/// Test fixture: run `revolve_synthesis_post_sort_and_dedup` on a synthetic flat
-/// `face_generated`-layout input (`parent_index, parent_subshape_index,
-/// result_subshape_index` triples). Returns the deduplicated records and the
-/// count of dropped duplicates. Exposed for unit-testing the dedup logic
-/// without real OCCT geometry.
+/// Test fixture: run `revolve_synthesis_post_sort_and_dedup` on synthetic flat
+/// `(parent_index, parent_subshape_index, result_subshape_index)` triples,
+/// converted to records and back at this boundary (a trailing partial triple is
+/// dropped and `parent_index` narrows to `uint8_t`, as a record carries it).
+/// Returns the deduplicated triples and the count of dropped duplicates. Exposed
+/// for unit-testing the dedup logic without real OCCT geometry.
 RevolveSynthesisPostSortResult revolve_synthesis_post_sort_for_test(
     rust::Slice<const uint32_t> input);
 
@@ -643,12 +650,12 @@ struct LocalFeatureOpHistory {
     /// zero for a well-formed fillet/chamfer; non-zero indicates a kernel
     /// correspondence loss.
     uint32_t silent_drop_count = 0;
-    std::vector<uint32_t> face_modified;
-    std::vector<uint32_t> face_generated;
-    std::vector<uint32_t> face_deleted;
-    std::vector<uint32_t> edge_modified;
-    std::vector<uint32_t> edge_generated;
-    std::vector<uint32_t> edge_deleted;
+    std::vector<FfiHistoryRecord> face_modified;
+    std::vector<FfiHistoryRecord> face_generated;
+    std::vector<FfiDeletedRecord> face_deleted;
+    std::vector<FfiHistoryRecord> edge_modified;
+    std::vector<FfiHistoryRecord> edge_generated;
+    std::vector<FfiDeletedRecord> edge_deleted;
 };
 
 /// Run `BRepFilletAPI_MakeFillet` on `shape` with the given `radius` applied
