@@ -52,7 +52,13 @@ fn make_length_scalar(metres: f64) -> Value {
 /// One `PointLoad` of `force_n` along −Z.
 fn make_point_load_list(force_n: f64) -> Value {
     let fields: PersistentMap<String, Value> = [
-        ("force".to_string(), Value::Real(force_n)),
+        (
+            "force".to_string(),
+            Value::Scalar {
+                si_value: force_n,
+                dimension: DimensionVector::FORCE,
+            },
+        ),
         (
             "direction".to_string(),
             reify_test_support::values::direction_val(0.0, 0.0, -1.0),
@@ -313,16 +319,22 @@ fn heterogeneous_field_with_gravity_load_emits_warning_absent_for_point_load() {
         E_STIFF, E_SOFT,
     );
 
-    // Gravity load: magnitude as Value::Real (handled by Real arm in extract_loads).
-    // With a Field material, extract_density returns 0.0, so body_force = 0 —
-    // but the warning fires before extract_loads is called.
+    // A Gravity load whose magnitude is the Acceleration Scalar that
+    // `Gravity.magnitude : Acceleration` declares. A heterogeneous material
+    // applies no gravity body force, and the Warning says so.
     let gravity_loads = Value::List(vec![Value::StructureInstance(Box::new(
         StructureInstanceData {
             type_id: StructureTypeId(u32::MAX),
             type_name: "Gravity".to_string(),
             version: 1,
             fields: [
-                ("magnitude".to_string(), Value::Real(9.80665)),
+                (
+                    "magnitude".to_string(),
+                    Value::Scalar {
+                        si_value: 9.80665,
+                        dimension: DimensionVector::ACCELERATION,
+                    },
+                ),
                 // A Direction, as the declared `Gravity.direction : Direction`.
                 (
                     "direction".to_string(),

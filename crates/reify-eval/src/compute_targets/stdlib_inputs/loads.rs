@@ -1,24 +1,35 @@
 //! The decode of a solver's `loads : List<Load>` input.
 //!
+//! Each magnitude reads only as a `Scalar` of the dimension its field
+//! declares (`PointLoad.force : Force`, `PressureLoad.magnitude :
+//! Pressure`, `Gravity.magnitude : Acceleration`): a bare number is
+//! refused, naming its field (PRD `dimension-checked-readers.md` row B2).
+//!
 //! Undef policy (PRD `dimension-checked-readers.md` decision 2 / row B6,
 //! deciding #7793 question 2): a load with ANY unresolved read position
 //! (the item, a magnitude, the direction, a pressure's face or direction, a
 //! point load's build-time target) is omitted, quietly. Applying it along a
 //! direction the author never fully specified would be a plausible wrong
-//! number. [`decode_loads`] states that once, as its one fold. An unresolved
+//! number. [`decode_loads`] states that once, as its one fold, and counts
+//! what it omitted, so a caller can tell an empty list from one whose loads
+//! have not resolved yet. An unresolved
 //! `loads` list has no load to omit: it is `Unresolved`, which
 //! [`InputDecodeError::into_failed`] turns into the quiet `Failed`, as an
 //! unresolved `supports` list is.
 //!
-//! An unknown load kind and a non-structure item are omitted too: those
-//! skips, and the per-solver kind sets, are γ3 #5802's.
+//! A defined item that is not a structure, or whose kind no stdlib load
+//! declares, fails the whole decode: a load is never dropped for being
+//! unrecognised. So does a kind the solver path does not honour yet:
+//! [`decode_loads`] takes the [`LoadPath`] it decodes for, and
+//! [`honoured_kind`] is the one statement of which path honours which kind,
+//! naming the live task that owns honouring each refused one.
 
 use reify_ir::{StructureInstanceData, UnitVec3, Value};
 
 use super::{
-    DecodeFailure, InputDecodeError, Target, VariantPayload, closed_set_member,
-    decode_optional_target, read_direction, required_direction, required_field_or_bare,
-    required_variant_and_payload, spellings_of,
+    DecodeFailure, HonourOwner, InputDecodeError, Target, VariantPayload, closed_set_member,
+    decode_optional_target, read_direction, required_direction, required_field,
+    required_variant_and_payload, spellings_of, structure_fields, table_member,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
 
@@ -28,6 +39,89 @@ const LOAD: &str = "Load";
 const POINT_LOAD: &str = "PointLoad";
 const PRESSURE_LOAD: &str = "PressureLoad";
 const GRAVITY: &str = "Gravity";
+
+/// Every load kind the stdlib declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadKind {
+    Point,
+    Pressure,
+    Gravity,
+    Traction,
+    BodyForce,
+}
+
+/// The `.ri` name of each [`LoadKind`]: the one statement of that set.
+const LOAD_KINDS: [(&str, LoadKind); 5] = [
+    (POINT_LOAD, LoadKind::Point),
+    (PRESSURE_LOAD, LoadKind::Pressure),
+    (GRAVITY, LoadKind::Gravity),
+    ("TractionLoad", LoadKind::Traction),
+    ("BodyForce", LoadKind::BodyForce),
+];
+
+/// The solver path a `loads` list is decoded for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoadPath {
+    /// The elastic solve on its synthetic box.
+    ElasticBox,
+    /// The elastic solve on a realized mesh.
+    ElasticRealized,
+    /// The buckling solve's column.
+    BucklingColumn,
+}
+
+impl LoadPath {
+    /// The path, as a refusal names it.
+    fn on(self) -> &'static str {
+        match self {
+            Self::ElasticBox => "the elastic synthetic box",
+            Self::ElasticRealized => "a realized mesh",
+            Self::BucklingColumn => "the buckling column",
+        }
+    }
+}
+
+/// A load kind a solver path applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppliedKind {
+    Point,
+    Pressure,
+    Gravity,
+}
+
+/// Applying TractionLoad and BodyForce on every solver path is owned by #5800.
+const TRACTION_AND_BODY_FORCE_OWNER: u32 = 5800;
+
+/// Honouring PressureLoad and Gravity on the buckling column is owned by #7081.
+const BUCKLING_PRESSURE_AND_GRAVITY_OWNER: u32 = 7081;
+
+/// Applying PressureLoad on a realized mesh is owned by #5313. The box path
+/// resolves a pressure's face by box-face name against [0,L]×[0,W]×[0,H],
+/// which no realized mesh has.
+const REALIZED_PRESSURE_OWNER: u32 = 5313;
+
+/// Which load kinds each solver path honours: a kind `path` does not honour
+/// yet is refused, naming the live task that owns honouring it there.
+fn honoured_kind(path: LoadPath, kind: LoadKind) -> Result<AppliedKind, HonourOwner> {
+    let owned_by = |task| {
+        Err(HonourOwner {
+            on: path.on(),
+            task,
+        })
+    };
+    match (kind, path) {
+        (LoadKind::Point, _) => Ok(AppliedKind::Point),
+        (LoadKind::Pressure | LoadKind::Gravity, LoadPath::BucklingColumn) => {
+            owned_by(BUCKLING_PRESSURE_AND_GRAVITY_OWNER)
+        }
+        (LoadKind::Pressure, LoadPath::ElasticRealized) => owned_by(REALIZED_PRESSURE_OWNER),
+        (LoadKind::Pressure, LoadPath::ElasticBox) => Ok(AppliedKind::Pressure),
+        (LoadKind::Gravity, LoadPath::ElasticBox | LoadPath::ElasticRealized) => {
+            Ok(AppliedKind::Gravity)
+        }
+        (LoadKind::Traction | LoadKind::BodyForce, _) => owned_by(TRACTION_AND_BODY_FORCE_OWNER),
+    }
+}
 
 /// One declared load.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,8 +178,20 @@ const PRESSURE_DIRECTIONS: [(&str, PressureDirectionDecoder); 2] =
 const PRESSURE_DIRECTION_NAMES: [&str; PRESSURE_DIRECTIONS.len()] =
     spellings_of(&PRESSURE_DIRECTIONS);
 
-/// The positional `loads` input, one [`LoadSpec`] per decoded item in order.
-pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeError> {
+/// A `loads` list as one solver path reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecodedLoads {
+    /// One per decoded item, in order.
+    pub loads: Vec<LoadSpec>,
+    /// How many items were omitted as unresolved.
+    pub omitted: usize,
+}
+
+/// The positional `loads` input as `path` reads it.
+pub(crate) fn decode_loads(
+    value: &Value,
+    path: LoadPath,
+) -> Result<DecodedLoads, InputDecodeError> {
     let items = match value {
         Value::List(items) => items,
         Value::Undef => {
@@ -104,33 +210,32 @@ pub(crate) fn decode_loads(value: &Value) -> Result<Vec<LoadSpec>, InputDecodeEr
             ));
         }
     };
-    items
-        .iter()
-        .filter_map(|item| match decode_load(item) {
-            Ok(load) => load.map(Ok),
-            Err(err) if err.is_unresolved() => None,
-            Err(err) => Some(Err(err)),
-        })
-        .collect()
+    let mut loads = Vec::with_capacity(items.len());
+    let mut omitted = 0;
+    for item in items {
+        match decode_load(item, path) {
+            Ok(load) => loads.push(load),
+            Err(err) if err.is_unresolved() => omitted += 1,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(DecodedLoads { loads, omitted })
 }
 
-/// One item: `None` for an item that is no load this decoder knows.
-fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
-    let data = match item {
-        Value::StructureInstance(data) => data,
-        Value::Undef => {
-            return Err(InputDecodeError::new(LOAD, None, DecodeFailure::Unresolved));
-        }
-        _ => return Ok(None),
-    };
-    let load = match data.type_name.as_str() {
-        POINT_LOAD => LoadSpec::Point(PointLoadSpec {
-            force: required_field_or_bare(data, POINT_LOAD, "force", &force_spec())?,
+/// One item, as `path` reads it: an `Undef` item, or one with an unresolved
+/// position, is `Unresolved`. A kind `path` refuses is refused before any of
+/// its fields is read.
+fn decode_load(item: &Value, path: LoadPath) -> Result<LoadSpec, InputDecodeError> {
+    let data = structure_fields(item, LOAD)?;
+    let kind = load_kind(&data.type_name)?;
+    Ok(match honoured_kind(path, kind) {
+        Ok(AppliedKind::Point) => LoadSpec::Point(PointLoadSpec {
+            force: required_field(data, POINT_LOAD, "force", &force_spec())?,
             direction: required_direction(data, POINT_LOAD, "direction")?,
             target: point_load_target(data)?,
         }),
-        PRESSURE_LOAD => LoadSpec::Pressure(PressureLoadSpec {
-            magnitude: required_field_or_bare(data, PRESSURE_LOAD, "magnitude", &pressure_spec())?,
+        Ok(AppliedKind::Pressure) => LoadSpec::Pressure(PressureLoadSpec {
+            magnitude: required_field(data, PRESSURE_LOAD, "magnitude", &pressure_spec())?,
             face: resolved_or_unresolved(
                 decode_optional_target(data, PRESSURE_LOAD, "face")?,
                 PRESSURE_LOAD,
@@ -138,22 +243,29 @@ fn decode_load(item: &Value) -> Result<Option<LoadSpec>, InputDecodeError> {
             )?,
             direction: pressure_direction(data)?,
         }),
-        GRAVITY => LoadSpec::Gravity(GravitySpec {
-            magnitude: required_field_or_bare(data, GRAVITY, "magnitude", &acceleration_spec())?,
+        Ok(AppliedKind::Gravity) => LoadSpec::Gravity(GravitySpec {
+            magnitude: required_field(data, GRAVITY, "magnitude", &acceleration_spec())?,
             direction: required_direction(data, GRAVITY, "direction")?,
         }),
-        kind @ ("TractionLoad" | "BodyForce") => {
-            return Err(InputDecodeError::new(
-                LOAD,
-                None,
-                DecodeFailure::UnsupportedKind {
-                    kind: kind.to_string(),
-                },
-            ));
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(load))
+        Err(owner) => return Err(unsupported_kind(&data.type_name, Some(owner))),
+    })
+}
+
+/// The kind a load's `type_name` names: a name no stdlib load declares is
+/// an `UnsupportedKind`.
+fn load_kind(type_name: &str) -> Result<LoadKind, InputDecodeError> {
+    table_member(type_name, &LOAD_KINDS).ok_or_else(|| unsupported_kind(type_name, None))
+}
+
+fn unsupported_kind(type_name: &str, owner: Option<HonourOwner>) -> InputDecodeError {
+    InputDecodeError::new(
+        LOAD,
+        None,
+        DecodeFailure::UnsupportedKind {
+            kind: type_name.to_string(),
+            owner,
+        },
+    )
 }
 
 /// A `PointLoad`'s undeclared `target`, read only as the resolved handle
@@ -238,8 +350,10 @@ mod tests {
 
     const TARGET: &str = "solve_elastic_static_trampoline";
 
+    /// `items` decoded for the elastic box, the path that honours every
+    /// kind but `TractionLoad` and `BodyForce`.
     fn decode(items: Vec<Value>) -> Result<Vec<LoadSpec>, InputDecodeError> {
-        decode_loads(&Value::List(items))
+        decode_loads(&Value::List(items), LoadPath::ElasticBox).map(|decoded| decoded.loads)
     }
 
     fn newtons(n: f64) -> Value {
@@ -381,32 +495,66 @@ mod tests {
         );
     }
 
+    /// The magnitude a decoded load carries, whatever its kind.
+    fn magnitude_of(load: &LoadSpec) -> f64 {
+        match load {
+            LoadSpec::Point(point) => point.force,
+            LoadSpec::Pressure(pressure) => pressure.magnitude,
+            LoadSpec::Gravity(gravity) => gravity.magnitude,
+        }
+    }
+
+    /// Row B2: a bare number at a dimensioned magnitude is refused, naming
+    /// its field and the dimension it needed, while the dimensioned spelling
+    /// of the same number reads its SI value.
     #[test]
-    fn a_magnitude_scalar_and_the_legacy_bare_spellings_read_alike() {
-        for force in [newtons(250.0), Value::Real(250.0), Value::Int(250)] {
+    fn a_bare_magnitude_is_rejected_naming_its_field() {
+        type LoadWithMagnitude = fn(Value) -> Value;
+        let loads: [(&str, &str, LoadWithMagnitude, Value); 3] = [
+            (
+                "PointLoad.force",
+                "Force",
+                |magnitude| point_load(magnitude, down()),
+                newtons(250.0),
+            ),
+            (
+                "PressureLoad.magnitude",
+                "Pressure",
+                |magnitude| {
+                    pressure_load(
+                        magnitude,
+                        named_target("x_min"),
+                        normal_pressure_direction(),
+                    )
+                },
+                pascals(250.0),
+            ),
+            (
+                "Gravity.magnitude",
+                "Acceleration",
+                |magnitude| gravity_load(magnitude, down()),
+                scalar(250.0, DimensionVector::ACCELERATION),
+            ),
+        ];
+        for (path, expected, load, dimensioned) in loads {
+            for bare in [Value::Real(250.0), Value::Int(250)] {
+                let err = decode_err(load(bare.clone()));
+                assert_rejected_at(&err, path);
+                let DecodeFailure::Rejected(FieldRejection { rejection, .. }) = &err.failure else {
+                    unreachable!("assert_rejected_at checked the variant");
+                };
+                assert_eq!(rejection.expected, expected, "{path}: {bare:?}");
+                assert_one_coded_error(
+                    &err.into_failed(TARGET),
+                    DiagnosticCode::DimensionedArgRejected,
+                    path,
+                );
+            }
+            let decoded = decode(vec![load(dimensioned)]).expect("a dimensioned magnitude reads");
             assert_eq!(
-                decode(vec![point_load(force.clone(), down())]),
-                Ok(vec![point(250.0, [0.0, 0.0, -1.0])]),
-                "{force:?}"
-            );
-        }
-        for magnitude in [pascals(3.0), Value::Real(3.0), Value::Int(3)] {
-            assert!(
-                matches!(
-                    decode(vec![pressure_load(magnitude.clone(), named_target("x_min"), normal_pressure_direction())])
-                        .as_deref(),
-                    Ok([LoadSpec::Pressure(PressureLoadSpec { magnitude: m, .. })]) if *m == 3.0
-                ),
-                "{magnitude:?}"
-            );
-        }
-        for magnitude in [g(), Value::Real(9.81)] {
-            assert!(
-                matches!(
-                    decode(vec![gravity_load(magnitude.clone(), down())]).as_deref(),
-                    Ok([LoadSpec::Gravity(GravitySpec { magnitude: m, .. })]) if *m == 9.81
-                ),
-                "{magnitude:?}"
+                decoded.iter().map(magnitude_of).collect::<Vec<_>>(),
+                [250.0],
+                "{path}"
             );
         }
     }
@@ -629,26 +777,152 @@ mod tests {
         );
     }
 
+    /// Row B3: no solver path honours a `TractionLoad` or a `BodyForce` yet,
+    /// so each path refuses them naming the live owner, structurally and in
+    /// the one rendered message.
     #[test]
     fn a_traction_load_or_body_force_is_an_unsupported_kind() {
-        for kind in ["TractionLoad", "BodyForce"] {
-            let err = decode_err(structure(kind, vec![]));
-            assert_eq!(
-                err.failure,
-                DecodeFailure::UnsupportedKind { kind: kind.into() },
-                "{kind}"
-            );
-            assert_one_coded_error(
-                &err.into_failed(TARGET),
-                DiagnosticCode::FeaLoadKindUnsupported,
-                kind,
-            );
+        for path in [
+            LoadPath::ElasticBox,
+            LoadPath::ElasticRealized,
+            LoadPath::BucklingColumn,
+        ] {
+            for kind in ["TractionLoad", "BodyForce"] {
+                let err = decode_loads(&Value::List(vec![structure(kind, vec![])]), path)
+                    .expect_err("the kind is refused");
+                let DecodeFailure::UnsupportedKind {
+                    kind: got,
+                    owner: Some(owner),
+                } = &err.failure
+                else {
+                    panic!("{path:?}: {kind} must be refused naming its owner, got {err:?}");
+                };
+                assert_eq!(got, kind, "{path:?}");
+                assert_eq!(owner.task, 5800, "{path:?}: {kind}");
+                let outcome = err.into_failed(TARGET);
+                let diagnostic =
+                    assert_one_coded_error(&outcome, DiagnosticCode::FeaLoadKindUnsupported, kind);
+                assert!(
+                    diagnostic.message.ends_with("#5800"),
+                    "{path:?}: {kind}: the message cites the owner: {:?}",
+                    diagnostic.message
+                );
+            }
         }
+    }
+
+    /// The whole support matrix, one row per (kind, path) cell: `None` is
+    /// applied, `Some(task)` refused naming that live owner. A row
+    /// `honoured_kind` gains or loses is a one-line change here.
+    #[test]
+    fn every_load_kind_on_every_path_is_applied_or_refused_naming_its_owner() {
+        use LoadPath::{BucklingColumn, ElasticBox, ElasticRealized};
+        const PATHS: [LoadPath; 3] = [ElasticBox, ElasticRealized, BucklingColumn];
+        let matrix: [(&str, LoadPath, Option<u32>); 15] = [
+            ("PointLoad", ElasticBox, None),
+            ("PointLoad", ElasticRealized, None),
+            ("PointLoad", BucklingColumn, None),
+            ("PressureLoad", ElasticBox, None),
+            ("PressureLoad", ElasticRealized, Some(5313)),
+            ("PressureLoad", BucklingColumn, Some(7081)),
+            ("Gravity", ElasticBox, None),
+            ("Gravity", ElasticRealized, None),
+            ("Gravity", BucklingColumn, Some(7081)),
+            ("TractionLoad", ElasticBox, Some(5800)),
+            ("TractionLoad", ElasticRealized, Some(5800)),
+            ("TractionLoad", BucklingColumn, Some(5800)),
+            ("BodyForce", ElasticBox, Some(5800)),
+            ("BodyForce", ElasticRealized, Some(5800)),
+            ("BodyForce", BucklingColumn, Some(5800)),
+        ];
+        for (kind, _) in LOAD_KINDS {
+            for path in PATHS {
+                assert_eq!(
+                    matrix
+                        .iter()
+                        .filter(|(k, p, _)| *k == kind && *p == path)
+                        .count(),
+                    1,
+                    "the matrix has exactly one {kind} on {path:?} row"
+                );
+            }
+        }
+        let well_formed = |kind: &str| match kind {
+            "PointLoad" => point_load(newtons(1.0), down()),
+            "PressureLoad" => pressure_load(
+                pascals(1.0),
+                named_target("x_max"),
+                normal_pressure_direction(),
+            ),
+            "Gravity" => gravity_load(g(), down()),
+            refused => structure(refused, vec![]),
+        };
+        let decoded_kind = |load: &LoadSpec| match load {
+            LoadSpec::Point(_) => "PointLoad",
+            LoadSpec::Pressure(_) => "PressureLoad",
+            LoadSpec::Gravity(_) => "Gravity",
+        };
+        for (kind, path, owner) in matrix {
+            let decoded = decode_loads(&Value::List(vec![well_formed(kind)]), path);
+            match owner {
+                None => {
+                    let loads = decoded
+                        .unwrap_or_else(|err| panic!("{kind} on {path:?} is applied, got {err:?}"))
+                        .loads;
+                    assert_eq!(
+                        loads.iter().map(decoded_kind).collect::<Vec<_>>(),
+                        [kind],
+                        "{kind} on {path:?}"
+                    );
+                }
+                Some(task) => assert_eq!(
+                    decoded,
+                    Err(unsupported_kind(
+                        kind,
+                        Some(HonourOwner {
+                            on: path.on(),
+                            task
+                        })
+                    )),
+                    "{kind} on {path:?} is refused naming #{task}"
+                ),
+            }
+        }
+    }
+
+    /// A realized mesh cannot apply a PressureLoad yet, so that path refuses
+    /// it naming the live owner, while the elastic box decodes it.
+    #[test]
+    fn a_pressure_load_is_refused_on_a_realized_mesh_naming_its_owner() {
+        let pressure = || {
+            pressure_load(
+                pascals(1.0e6),
+                named_target("x_max"),
+                normal_pressure_direction(),
+            )
+        };
+        let err = decode_loads(&Value::List(vec![pressure()]), LoadPath::ElasticRealized)
+            .expect_err("a realized mesh refuses the pressure");
+        assert!(
+            matches!(
+                &err.failure,
+                DecodeFailure::UnsupportedKind {
+                    kind,
+                    owner: Some(HonourOwner { task: 5313, .. }),
+                } if kind == "PressureLoad"
+            ),
+            "{err:?}"
+        );
+        assert!(
+            decode(vec![pressure()]).is_ok(),
+            "the elastic box decodes it"
+        );
     }
 
     #[test]
     fn a_non_list_loads_is_a_wrong_shape() {
-        let err = decode_loads(&point_load(newtons(1.0), down())).expect_err("not a list");
+        let err = decode_loads(&point_load(newtons(1.0), down()), LoadPath::ElasticBox)
+            .expect_err("not a list");
         assert_wrong_shape_at(&err, "loads", None);
     }
 
@@ -656,7 +930,8 @@ mod tests {
     /// exactly as an unresolved `supports` list is.
     #[test]
     fn an_undef_loads_list_is_unresolved() {
-        let err = decode_loads(&Value::Undef).expect_err("an Undef list has no loads");
+        let err = decode_loads(&Value::Undef, LoadPath::ElasticBox)
+            .expect_err("an Undef list has no loads");
         assert!(err.is_unresolved(), "{err:?}");
         assert_eq!(
             err,
@@ -691,24 +966,62 @@ mod tests {
         ];
         for load in unresolved {
             assert_eq!(
-                decode(vec![load.clone(), point_load(newtons(7.0), down())]),
-                Ok(vec![point(7.0, [0.0, 0.0, -1.0])]),
-                "{load:?} must be omitted and its neighbour kept"
+                decode_loads(
+                    &Value::List(vec![load.clone(), point_load(newtons(7.0), down())]),
+                    LoadPath::ElasticBox
+                ),
+                Ok(DecodedLoads {
+                    loads: vec![point(7.0, [0.0, 0.0, -1.0])],
+                    omitted: 1,
+                }),
+                "{load:?} must be omitted, and counted, and its neighbour kept"
             );
         }
     }
 
-    /// Kept skips, owned by γ3 #5802: an unknown load kind and a
-    /// non-structure item are omitted.
+    /// A kind no stdlib load declares, a misspelt one included, fails the
+    /// whole decode naming it: a load is never dropped for being
+    /// unrecognised.
     #[test]
-    fn an_unknown_load_kind_or_non_structure_item_is_omitted() {
+    fn an_unknown_load_kind_is_an_unsupported_kind() {
+        let err = decode(vec![
+            structure("PointLaod", vec![("force", newtons(1.0))]),
+            point_load(newtons(7.0), down()),
+        ])
+        .expect_err("an unknown kind fails the decode");
         assert_eq!(
-            decode(vec![
-                structure("PointLaod", vec![("force", newtons(1.0))]),
-                Value::Real(1.0),
-                point_load(newtons(7.0), down()),
-            ]),
-            Ok(vec![point(7.0, [0.0, 0.0, -1.0])])
+            err,
+            InputDecodeError::new(
+                "Load",
+                None,
+                DecodeFailure::UnsupportedKind {
+                    kind: "PointLaod".into(),
+                    owner: None,
+                },
+            )
+        );
+        assert_one_coded_error(
+            &err.into_failed(TARGET),
+            DiagnosticCode::FeaLoadKindUnsupported,
+            "PointLaod",
+        );
+    }
+
+    /// A defined item that is not a structure is no load: it fails the whole
+    /// decode. An `Undef` item is omitted instead, as
+    /// `a_load_with_any_unresolved_position_is_omitted_quietly` pins.
+    #[test]
+    fn a_non_structure_load_item_is_not_a_structure() {
+        let err = decode(vec![Value::Real(1.0), point_load(newtons(7.0), down())])
+            .expect_err("a non-structure item fails the decode");
+        assert_eq!(
+            err,
+            InputDecodeError::not_a_structure("Load", None, &Value::Real(1.0))
+        );
+        assert_one_coded_error(
+            &err.into_failed(TARGET),
+            DiagnosticCode::ComputeInputMalformed,
+            "Load",
         );
     }
 

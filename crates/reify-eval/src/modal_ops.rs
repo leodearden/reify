@@ -2845,6 +2845,7 @@ impl ResolvedForcing {
                     None,
                     DecodeFailure::UnsupportedKind {
                         kind: kind.to_string(),
+                        owner: None,
                     },
                 ));
             }

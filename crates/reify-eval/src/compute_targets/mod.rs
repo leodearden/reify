@@ -45,8 +45,6 @@ pub mod elastic_static;
 pub mod fdm_slice;
 // Task 2929: FEA diagnostic mapping — FeaFailure → reify_core::Diagnostic.
 pub mod fea_diagnostics;
-/// Task 6922 (γ1): the one reader of a load magnitude off an FEA load struct.
-mod fea_loads;
 pub mod form_find;
 /// Task 9219: the LoadCase sweep shared by the multi-case trampolines.
 mod load_cases;
