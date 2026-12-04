@@ -128,7 +128,7 @@ fn surface_shell_stats(source: &str, entity: &str) -> ShellStats {
     use reify_ir::ExportFormat;
     use reify_test_support::parse_and_compile_with_stdlib;
 
-    // parse_and_compile_with_stdlib (reify-test-support/src/helpers.rs)
+    // parse_and_compile_with_stdlib (reify-test-support/src/compile.rs)
     // already panics with a parse- or compile-specific message ("parse
     // errors: ..." / "compile errors: ...") on any error-severity
     // diagnostic — it never returns a module carrying one. So a malformed
