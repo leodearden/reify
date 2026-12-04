@@ -613,3 +613,55 @@ fn releasing_a_body_keeps_its_extracted_sub_shapes_and_drops_its_extraction_cach
         );
     }
 }
+
+/// A released extracted face stays listed in its body's extraction cache, so
+/// re-extraction returns the same ids, but it is refused everywhere it is
+/// named, a sub-shape selection included. The selection refusal is the one a
+/// cache-membership lookup alone would miss.
+#[test]
+fn a_released_sub_shape_is_refused_in_selections_and_re_extraction_stays_stable() {
+    let mut kernel = OcctKernel::new();
+    let b = release_box(&mut kernel, 0.01);
+    let faces = kernel.extract_faces(b).expect("extract_faces on the box");
+    let released = kernel.release(faces[0]);
+    assert!(
+        released.is_ok(),
+        "releasing the face {:?}: {released:?}",
+        faces[0]
+    );
+
+    assert_eq!(
+        kernel
+            .extract_faces(b)
+            .expect("re-extraction on the live box"),
+        faces,
+        "re-extraction returns the same ids after a child is released"
+    );
+    let area = kernel.query(&GeometryQuery::SurfaceArea(faces[0]));
+    assert!(
+        matches!(area, Err(QueryError::InvalidHandle(id)) if id == faces[0]),
+        "a query of the released face is refused; got {area:?}"
+    );
+    let owner = kernel.query(&GeometryQuery::OwnerBody(faces[0]));
+    assert!(
+        matches!(owner, Err(QueryError::QueryFailed(_))),
+        "the released face has no recorded owner; got {owner:?}"
+    );
+    let shell_open_at = |face: GeometryHandleId| GeometryOp::Shell {
+        target: b,
+        thickness: Value::length(0.001),
+        faces_to_remove: vec![],
+        open_face_handles: vec![face],
+    };
+    let shelled = kernel.execute(&shell_open_at(faces[0]));
+    assert!(
+        matches!(shelled, Err(GeometryError::InvalidReference(id)) if id == faces[0]),
+        "naming the released face in a selection is refused; got {shelled:?}"
+    );
+
+    let control = kernel.execute(&shell_open_at(faces[1]));
+    assert!(
+        control.is_ok(),
+        "the same Shell naming a live face succeeds; got {control:?}"
+    );
+}
