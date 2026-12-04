@@ -13,7 +13,7 @@ use crate::engine_activity::{
     EngineActivity, SettleRequest, SettleVerdict, WaitOutcome, probe, stamp_generation, verdict,
     wait_until_settled,
 };
-use crate::eval_queue::{EvalOutcome, EvalProgress, EvalRequest};
+use crate::eval_queue::{EvalActivity, EvalOutcome, EvalProgress, EvalRequest};
 use crate::tests::make_test_engine;
 use crate::tests::test_helpers::{ANTI_WEDGE, ManualQueue};
 
@@ -242,6 +242,57 @@ fn the_verdict_follows_busy_then_awaiting_then_not_started_then_settled() {
             "{case}: {activity:?} since {since:?}"
         );
     }
+}
+
+// ── Reading the lane as a running queued entry sees it ───────────────────────
+
+#[test]
+fn eval_activity_is_evaluating_exactly_when_the_lane_is_busy() {
+    let cases: [(&str, EngineActivity, EvalActivity); 4] = [
+        (
+            "lock held, nothing queued",
+            activity(true, None, 4, 0),
+            EvalActivity::Evaluating,
+        ),
+        (
+            "lock free, one outstanding",
+            activity(false, Some(true), 4, 1),
+            EvalActivity::Evaluating,
+        ),
+        ("idle", activity(false, Some(true), 4, 0), EvalActivity::Idle),
+        (
+            "not started",
+            activity(false, Some(false), 4, 0),
+            EvalActivity::Idle,
+        ),
+    ];
+    for (case, activity, expected) in cases {
+        assert_eq!(activity.eval_activity(), expected, "{case}: {activity:?}");
+    }
+}
+
+#[test]
+fn excluding_the_running_entry_removes_one_outstanding_and_keeps_the_rest() {
+    assert_eq!(
+        activity(false, Some(true), 7, 3).excluding_running_entry(),
+        Some(activity(false, Some(true), 7, 2))
+    );
+
+    let held = activity(true, None, 7, 1)
+        .excluding_running_entry()
+        .expect("one entry is outstanding, so one can be running");
+    assert_eq!(held, activity(true, None, 7, 0));
+    assert_eq!(
+        held.eval_activity(),
+        EvalActivity::Evaluating,
+        "a lock held outside the queue survives the exclusion"
+    );
+
+    assert_eq!(
+        activity(false, Some(true), 7, 0).excluding_running_entry(),
+        None,
+        "with nothing outstanding no entry can be running"
+    );
 }
 
 // ── wire shape ───────────────────────────────────────────────────────────────
