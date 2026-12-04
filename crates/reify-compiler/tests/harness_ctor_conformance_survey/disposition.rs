@@ -284,6 +284,14 @@ pub(crate) const CTOR_CONFORMANCE_CORPUS_RESIDUAL: &[(&str, &str, &str, &str)] =
          (docs/prds/v0_6/builtin-registry-migration-and-interception-classifier.md); \
          \"fixing\" the call site deletes η's recorded pre-state",
     ),
+    (
+        "tests/prd-gate/fixtures/s8_geometry_ctor_conformance_inline.ri",
+        "origin",
+        "#8898",
+        "S8 leaf η's §5 row 9 before-image \
+         (docs/prds/v0_6/builtin-registry-migration-and-interception-classifier.md); \
+         \"fixing\" the call site deletes η's recorded pre-state",
+    ),
 ];
 
 /// The repo-relative prefix of the `examples/` corpus.
