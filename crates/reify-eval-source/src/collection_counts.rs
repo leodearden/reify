@@ -14,7 +14,7 @@ use reify_core::{
     DefinitionName, Diagnostic, DiagnosticCode, DiagnosticLabel, PathName, SourceSpan,
 };
 
-use crate::collection_member::TableCollections;
+use crate::table_collections::TableCollections;
 use crate::unit::UnitSink;
 use crate::unit_id::UnitId;
 

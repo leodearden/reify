@@ -12,12 +12,12 @@ use reify_core::{
 };
 use reify_ir::CompiledExpr;
 
-use crate::collection_member::element_written;
 use crate::definition_scope::DefinitionNames;
 use crate::guard::{BracesGuards, Guard};
 use crate::local_scope::LocalScope;
 use crate::module_context::identifier;
 use crate::reference_table::{ElementOf, ReferenceTable};
+use crate::table_collections::element_written;
 use crate::unit_content::UnitContent;
 use crate::unit_id::UnitId;
 

@@ -10,7 +10,6 @@
 mod braces;
 mod braces_let_types;
 mod collection_counts;
-mod collection_member;
 mod count_constraint;
 mod default_roots;
 mod definition_list;
@@ -28,6 +27,7 @@ mod recursion;
 mod reference_table;
 mod refusal;
 mod stdlib_modules;
+mod table_collections;
 mod unit;
 mod unit_content;
 mod unit_id;

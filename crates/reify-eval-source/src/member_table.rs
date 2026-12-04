@@ -21,7 +21,6 @@ use reify_ir::{CompiledExpr, CompiledExprKind};
 use crate::braces::{self, WrittenLet};
 use crate::braces_let_types::{self, BracesLetTypes, LetTyping};
 use crate::collection_counts::{self, CountRules, CountSource, ListCollection};
-use crate::collection_member::{TableCollections, element_written, list_or_keyed};
 use crate::count_constraint;
 use crate::definition_scope::DefinitionNames;
 use crate::group::{self, held_branches};
@@ -32,6 +31,7 @@ use crate::member_kind::{self, MemberKind};
 use crate::module_context::{ModuleContext, ModuleSet, identifier};
 use crate::recursion::SubEdge;
 use crate::reference_table::ElementOf;
+use crate::table_collections::{TableCollections, element_written, list_or_keyed};
 use crate::unit::{
     self, Argument, PendingUnit, Reader, UnitFrame, UnitScope, UnitSink, WrittenInstance,
 };
