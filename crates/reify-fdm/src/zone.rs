@@ -166,8 +166,9 @@ impl AxisAlignedBox {
     /// **not** count as top/bottom (i.e. a "side" / perimeter face).
     /// Returns `None` if no axis-aligned face qualifies as a side.
     ///
-    /// This is the dual of [`min_top_bottom_distance`]; together the two
-    /// always cover all 6 axis-aligned faces.
+    /// This is the dual of
+    /// [`min_top_bottom_distance`](Self::min_top_bottom_distance); together
+    /// the two always cover all 6 axis-aligned faces.
     pub fn min_side_distance(
         &self,
         p: [f64; 3],
