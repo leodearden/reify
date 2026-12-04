@@ -61,7 +61,7 @@ use reify_ir::{
     ValueMap, dimension_of,
 };
 
-use super::residual::{FEASIBILITY_THRESHOLD, order_holds};
+use super::residual::{FEASIBILITY_THRESHOLD, LeafVerdict, comparison_verdict};
 use crate::dependent_reads::{CellReads, DependentCellReads};
 use crate::domain::{BoundSource, DomainTable, Endpoint, Integrality, Refuted, Sides, fits_i64};
 use crate::hc4;
@@ -700,9 +700,9 @@ impl<'p> LeafProbe<'p> {
         (derived, closure != self.op)
     }
 
-    /// Whether `left OP right` holds, by [`order_holds`], in the model's
-    /// evaluator with the auto at `value`; `false` for anything that does not
-    /// evaluate to two numbers.
+    /// Whether `left OP right` holds, by [`comparison_verdict`], in the
+    /// model's evaluator with the auto at `value`; `false` for a leaf with no
+    /// verdict there (a NaN or non-numeric side).
     fn holds_at(&mut self, op: BinOp, value: f64) -> bool {
         let trial = match self.kind {
             ProbeValue::Scalar(dimension) => Value::Scalar {
@@ -715,11 +715,11 @@ impl<'p> LeafProbe<'p> {
         let values = self.values.get_or_insert_with(|| ctx.values.clone());
         values.insert(ctx.autos[self.auto].id.clone(), trial);
         let eval = ctx_with(values, ctx.functions, ctx.dispatch);
-        let side = |expr: &CompiledExpr| reify_expr::eval_expr(expr, &eval).as_f64();
-        match (side(self.left), side(self.right)) {
-            (Some(l), Some(r)) => order_holds(op, l, r) == Some(true),
-            _ => false,
-        }
+        let side = |expr: &CompiledExpr| reify_expr::eval_expr(expr, &eval);
+        matches!(
+            comparison_verdict(op, &side(self.left), &side(self.right)),
+            LeafVerdict::Satisfied { .. }
+        )
     }
 }
 

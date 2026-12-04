@@ -200,25 +200,19 @@ impl RowResidual {
     }
 }
 
-/// `l OP r` as f64 compares it, for an order comparison (`>`, `>=`, `<`,
-/// `<=`); `None` for any other op: a derived bound's check (`LeafProbe`). A
-/// NaN operand never holds.
-pub(super) fn order_holds(op: BinOp, l: f64, r: f64) -> Option<bool> {
-    match op {
-        BinOp::Gt => Some(l > r),
-        BinOp::Ge => Some(l >= r),
-        BinOp::Lt => Some(l < r),
-        BinOp::Le => Some(l <= r),
-        _ => None,
-    }
-}
-
-/// Compute the violation magnitude for a single comparison expression.
+/// The penalty one comparison leaf adds to the Nelder-Mead cost: its
+/// [`comparison_verdict`] mapped to a cost-shaping term, with no operator
+/// semantics of its own.
 ///
-/// For comparison operators (Gt, Ge, Lt, Le), evaluates the left and right
-/// sub-expressions to get numeric values and computes a continuous violation.
-/// Returns 0.0 if satisfied. For non-decomposable boolean constraints,
-/// uses a fixed penalty when violated.
+/// - An Undecidable leaf costs a fixed 1.0, so a NaN or Undef row never
+///   poisons the simplex.
+/// - An `==` leaf with numeric operands costs `(l − r)²` (0 within 1e-15)
+///   whether satisfied or not: the squared pull is cost shaping, not a
+///   satisfaction claim, and it drives an equality tight enough for
+///   `RowResidual::is_converged`.
+/// - Any other satisfied leaf costs 0.
+/// - A violated numeric order leaf costs `(magnitude + 1e-12)²`, and any
+///   other violated leaf (`!=`, non-numeric operands) a fixed 1.0.
 fn comparison_violation(
     op: BinOp,
     left: &CompiledExpr,
@@ -230,52 +224,18 @@ fn comparison_violation(
     let ctx = ctx_with(values, functions, dispatch);
     let lv = reify_expr::eval_expr(left, &ctx);
     let rv = reify_expr::eval_expr(right, &ctx);
-
-    match (lv.as_f64(), rv.as_f64()) {
-        (Some(l), Some(r)) => match op {
-            // For l > r: violation when l <= r, magnitude = (r - l)
-            BinOp::Gt => {
-                if l > r {
-                    0.0
-                } else {
-                    (r - l + 1e-12).powi(2)
-                }
-            }
-            // For l >= r: violation when l < r
-            BinOp::Ge => {
-                if l >= r {
-                    0.0
-                } else {
-                    (r - l + 1e-12).powi(2)
-                }
-            }
-            // For l < r: violation when l >= r, magnitude = (l - r)
-            BinOp::Lt => {
-                if l < r {
-                    0.0
-                } else {
-                    (l - r + 1e-12).powi(2)
-                }
-            }
-            // For l <= r: violation when l > r
-            BinOp::Le => {
-                if l <= r {
-                    0.0
-                } else {
-                    (l - r + 1e-12).powi(2)
-                }
-            }
-            // For equality: distance squared
-            BinOp::Eq => {
-                let d = l - r;
-                if d.abs() < 1e-15 { 0.0 } else { d.powi(2) }
-            }
-            BinOp::Ne if reify_expr::eval_eq(&lv, &rv) == Value::Bool(false) => 0.0,
-            // Not a comparison
-            _ => 1.0,
-        },
-        // Can't decompose numerically; use fixed penalty
-        _ => 1.0,
+    let numeric = lv.as_f64().zip(rv.as_f64());
+    match (comparison_verdict(op, &lv, &rv), numeric) {
+        (LeafVerdict::Undecidable, _) => 1.0,
+        (_, Some((l, r))) if op == BinOp::Eq => {
+            let d = l - r;
+            if d.abs() < 1e-15 { 0.0 } else { d.powi(2) }
+        }
+        (LeafVerdict::Satisfied { .. }, _) => 0.0,
+        (LeafVerdict::Violated { magnitude }, Some(_)) if op != BinOp::Ne => {
+            (magnitude + 1e-12).powi(2)
+        }
+        (LeafVerdict::Violated { .. }, _) => 1.0,
     }
 }
 
