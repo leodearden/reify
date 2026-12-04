@@ -1,33 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! FDM (fused deposition modeling) as-printed FEA support — R-fast tier.
+//! Turns an FDM (fused deposition modeling) part's print process, or its sliced
+//! toolpath, into the anisotropic constitutive constants an FEA solve needs.
 //!
-//! See `docs/prds/v0_5/fdm-as-printed-fea.md` for the umbrella PRD. This
-//! crate hosts two pure, dependency-free pieces of the FDM as-printed model:
+//! See `docs/prds/v0_5/fdm-as-printed-fea.md` for the design.
 //!
-//! - [`zone`] (task γ): the geometric zone classifier — a pure algorithmic
-//!   mapping from per-point distance probes to a Wall / Skin / Infill zone,
-//!   parameterised by the mechanically relevant fields of the stdlib
-//!   `FDMProcess` structure.
-//! - [`correlation`] (task β): the effective-property correlation library —
-//!   turns a base filament material plus infill density/pattern into the
-//!   foundation's transverse-isotropic / orthotropic constitutive constants,
-//!   with coupon-override entry points.
-//! - [`toolpath`] (task ζ): the structured [`Toolpath`] value type + the
-//!   PrusaSlicer G-code-comment parser that builds it. This is the one module
-//!   with an intra-workspace dependency — it reuses `reify-gcode`'s low-level
-//!   `parse_marlin` for move lines (see the module doc for why the parser
-//!   walks comments itself rather than calling `parse_marlin` on the whole
-//!   source).
+//! The modules form two fidelity rungs:
 //!
-//! Apart from the `toolpath` module's intra-workspace `reify-gcode` leaf-parser
-//! dependency, the crate has **no** external dependencies: `zone`,
-//! `correlation`, and `as_printed` remain pure `f64` / `[f64; 3]` code.
-//! Real-body integration (OCCT distance queries, `Field<Point3,
-//! AnisotropicMaterial>` production, `ComputeNode` registration) is owned by
-//! the downstream δ-task, which consumes the classifier/correlation modules; γ
-//! ships the classifier in isolation with an analytic `AxisAlignedBox` helper
-//! that the integration test exercises.
+//! - **R-fast**, from the stdlib `FDMProcess` alone: [`zone`] classifies a point
+//!   as Wall / Skin / Infill, [`correlation`] maps a base filament plus infill
+//!   density and pattern to effective constants, and [`as_printed`] combines the
+//!   two per point and holds the rung-selection policy ([`select_rungs`]).
+//! - **R0**, from a real slice: [`slice`](mod@slice) runs PrusaSlicer as a
+//!   subprocess, [`toolpath`] parses its G-code into a [`Toolpath`], and [`r0`]
+//!   maps that toolpath to per-zone orthotropic constants.
+//!
+//! The crate depends on no evaluator crate (the compute targets that wire it
+//! into evaluation live in the crates that depend on it); its dependencies, and
+//! the reason for each, are listed in its `Cargo.toml`.
 
 pub mod zone;
 
