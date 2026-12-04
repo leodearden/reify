@@ -291,10 +291,10 @@ mod tests {
     };
 
     use super::{
-        arguments, braces_constraint, braces_constraint_index, braces_guard, braces_guard_index,
-        braces_member, braces_member_name, constraint, constraint_index, core_steps, count,
-        count_name, definition, definition_name, defs, element, element_of, guard, guard_index,
-        member, member_name, root, summary,
+        arguments, as_value, braces_constraint, braces_constraint_index, braces_guard,
+        braces_guard_index, braces_member, braces_member_name, constraint, constraint_index,
+        core_steps, count, count_name, definition, definition_name, defs, element, element_of,
+        guard, guard_index, member, member_name, root, summary,
     };
 
     fn name(text: &str) -> PathName {
@@ -446,7 +446,7 @@ mod tests {
                 assert_eq!(braces_member_name(&other), None, "{other:?}");
             }
         }
-        for fixed in [defs(), summary(), arguments()] {
+        for fixed in [defs(), summary(), arguments(), as_value()] {
             assert_eq!(member_name(&fixed), None, "{fixed:?}");
             assert_eq!(definition_name(&fixed), None, "{fixed:?}");
             assert_eq!(constraint_index(&fixed), None, "{fixed:?}");
@@ -455,7 +455,9 @@ mod tests {
             }
         }
         assert_ne!(summary(), arguments());
-        let mut others = vec![defs(), summary(), arguments()];
+        assert_ne!(as_value(), summary());
+        assert_ne!(as_value(), arguments());
+        let mut others = vec![defs(), summary(), arguments(), as_value()];
         others.extend(member_names().iter().map(member));
         others.extend(member_names().iter().map(braces_member));
         others.extend(definitions().iter().map(definition));
@@ -507,6 +509,8 @@ mod tests {
         }
         assert_eq!(core_steps(&[PathStep::Summary]), Ok(vec![summary()]));
         assert_eq!(core_steps(&[PathStep::Arguments]), Ok(vec![arguments()]));
+        assert_eq!(core_steps(&[PathStep::AsValue]), Ok(vec![as_value()]));
+        assert_ne!(as_value(), member(&name("as_value")));
 
         let vents = name("vents");
         assert_eq!(

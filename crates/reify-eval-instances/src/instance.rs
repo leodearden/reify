@@ -1016,7 +1016,7 @@ mod tests {
     use reify_eval_source::{DefinitionList, MemberKind};
 
     use super::{InstanceKind, PresentInstance, Written};
-    use crate::declarations::{self, CellSource};
+    use crate::declarations::{self, AsValueReads, CellSource};
     use crate::kind_ids;
     use crate::member_kinds::MemberKinds;
     use crate::step_map;
@@ -1121,7 +1121,8 @@ mod tests {
                 step_map::constraint(0),
                 step_map::guard(0),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value()
             ]
         );
         assert!(InstanceKind::declares(&root, &member("nothing")).is_none());
@@ -1141,7 +1142,8 @@ mod tests {
                 step_map::constraint(0),
                 step_map::guard(0),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value()
             ]
         );
         assert!(InstanceKind::declares(&below, &step_map::defs()).is_none());
@@ -1162,7 +1164,8 @@ mod tests {
                 step_map::braces_guard(0),
                 step_map::braces_guard(1),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value()
             ]
         );
         assert!(InstanceKind::declares(&p, &member("u")).is_none());
@@ -1194,7 +1197,8 @@ mod tests {
                 step_map::constraint(1),
                 step_map::count(&vents),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value()
             ]
         );
         let count_unit = definitions
@@ -1221,5 +1225,29 @@ mod tests {
             kind_at(&root, &step_map::constraint(1)),
             kind_ids::CONSTRAINT
         );
+    }
+
+    /// Parameters, one inside a guarded group with a sub, a sub, a `let`
+    /// and a `pub let`.
+    const VALUE_SOURCE: &str = "structure def Fan { param d : Length = 40mm }\nstructure def C { \
+                                param a : Bool = true  param t : Length = 1mm  where a { param \
+                                rpm : Int = 1  sub g : Fan }  sub f : Fan  let n = 2  pub let m \
+                                = 3 }\n";
+
+    #[test]
+    fn an_instance_declares_its_value_handed_its_definition_and_its_parameters_only() {
+        let definitions = compiled(VALUE_SOURCE);
+        let expected = declarations::as_value(&AsValueReads {
+            definition: in_entry("C"),
+            parameters: vec![name("a"), name("t"), name("rpm")],
+        });
+        for at_root in [true, false] {
+            let c = instance_of(&definitions, "C", at_root);
+            assert_eq!(
+                InstanceKind::declares(&c, &step_map::as_value()),
+                Some(expected.clone()),
+                "at_root {at_root}"
+            );
+        }
     }
 }
