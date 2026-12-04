@@ -685,19 +685,15 @@ fn apply_solver_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
 }
 
 /// Process the first well-formed module-level `#kernel(<ident>)` pragma: store
-/// the user-declared kernel name on `module.kernel_pragma`. See
-/// `docs/prds/pragmas.md` §4 and `docs/reify-implementation-architecture.md`
-/// §10.8.
+/// the named kernel on `module.kernel_pragma`. See `docs/prds/pragmas.md` §4
+/// and `docs/reify-implementation-architecture.md` §10.8.
 ///
 /// v0.2 accepts any ident in `known_v02_kernels()` (`{fidget, manifold, occt,
 /// openvdb}`); any other ident emits an error-level diagnostic ("unknown
 /// kernel '<name>'; v0.2 supports {fidget, manifold, occt, openvdb}") so an
-/// unknown-kernel typo is discoverable. Per the storage-reflects-declared
-/// design decision, `kernel_pragma` mirrors the user's verbatim ident
-/// regardless of validation outcome — downstream tooling (doc generator,
-/// future kernel-registry lookup) needs the verbatim name. Only malformed
-/// shapes (zero args, key=value-first, non-Ident bare values) leave the
-/// field as None.
+/// unknown-kernel typo is discoverable, and stores nothing. Malformed shapes
+/// (zero args, key=value-first, non-Ident bare values) warn and store
+/// nothing.
 fn apply_kernel_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
     let mut first_seen = false;
     for pragma in &parsed.pragmas {
@@ -718,14 +714,10 @@ fn apply_kernel_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
             [PragmaArg::Bare(PragmaValue::Ident(name))] => {
                 match known_v02_kernels().find(|k| k.as_registry_name() == name) {
                     Some(kernel) => {
-                        module.kernel_pragma = Some(kernel.as_registry_name().to_string());
+                        module.kernel_pragma = Some(kernel);
                     }
                     // Unknown ident: error-level (not warning) so an
-                    // unknown-kernel typo is discoverable. Storage still
-                    // mirrors the user's verbatim ident, mirroring
-                    // `apply_version_pragma`'s policy of writing
-                    // `module.declared_version` even when emitting an error
-                    // for a too-new version.
+                    // unknown-kernel typo is discoverable.
                     None => {
                         let supported = known_v02_kernels()
                             .map(KernelId::as_registry_name)
@@ -737,7 +729,6 @@ fn apply_kernel_pragma(parsed: &ParsedModule, module: &mut CompiledModule) {
                             ))
                             .with_label(DiagnosticLabel::new(pragma.span, "unknown kernel")),
                         );
-                        module.kernel_pragma = Some(name.clone());
                     }
                 }
             }
