@@ -195,7 +195,7 @@ mod tests {
         let entries = vec![entry("intake", &["w"]), entry("exhaust", &[])];
         let elements = Elements {
             definition: in_entry("Vent"),
-            by: ElementsBy::Keys(entries),
+            by: ElementsBy::keys(entries),
         };
         assert_eq!(
             declared_steps::<CollectionKind>(&elements),

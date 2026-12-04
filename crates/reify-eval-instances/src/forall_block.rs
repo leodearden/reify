@@ -139,7 +139,7 @@ mod tests {
             arguments: WrittenArguments::new(in_entry("Manifold"), Vec::new()),
             braces: None,
         };
-        let block = over(ElementsBy::Keys(vec![entry("intake"), entry("exhaust")]));
+        let block = over(ElementsBy::keys(vec![entry("intake"), entry("exhaust")]));
         assert_eq!(
             declared_steps::<ForallBlockKind>(&block),
             [keyed("intake"), keyed("exhaust"), step_map::summary()]

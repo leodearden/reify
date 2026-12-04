@@ -26,9 +26,13 @@ pub(crate) struct Elements {
 pub(crate) enum ElementsBy {
     /// The positions from 0 up to this count.
     Positions(u64),
-    /// One per entry, in source order.
-    Keys(Vec<WrittenEntry>),
+    /// One per entry, in source order; built by [`ElementsBy::keys`] alone.
+    Keys(KeyedEntries),
 }
+
+/// A keyed collection's entries, in source order, no two with one key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct KeyedEntries(Vec<WrittenEntry>);
 
 impl ElementsBy {
     /// The elements of a keyed collection whose entries are `entries`.
@@ -45,7 +49,7 @@ impl ElementsBy {
                 entry.key
             );
         }
-        ElementsBy::Keys(entries)
+        ElementsBy::Keys(KeyedEntries(entries))
     }
 }
 
@@ -57,7 +61,7 @@ impl Elements {
             ElementsBy::Positions(count) => Box::new(
                 (0..*count).map(|position| step_map::element(&PathElement::Index(position))),
             ),
-            ElementsBy::Keys(entries) => Box::new(
+            ElementsBy::Keys(KeyedEntries(entries)) => Box::new(
                 entries
                     .iter()
                     .map(|entry| step_map::element(&PathElement::Key(entry.key.clone()))),
@@ -72,11 +76,49 @@ impl Elements {
             (ElementsBy::Positions(count), PathElement::Index(position)) if position < *count => {
                 Some(declarations::element(&self.definition, None))
             }
-            (ElementsBy::Keys(entries), PathElement::Key(key)) => entries
+            (ElementsBy::Keys(KeyedEntries(entries)), PathElement::Key(key)) => entries
                 .iter()
                 .find(|entry| entry.key == key)
                 .map(|entry| declarations::element(&self.definition, Some(entry))),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reify_core::{PathElement, PathKey};
+
+    use super::{Elements, ElementsBy};
+    use crate::declarations::WrittenEntry;
+    use crate::step_map;
+    use crate::test_support::in_entry;
+    use crate::written_arguments::WrittenArguments;
+
+    fn entry(key: &str) -> WrittenEntry {
+        WrittenEntry {
+            key: PathKey::new(key),
+            arguments: WrittenArguments::new(in_entry("Manifold"), Vec::new()),
+            braces: None,
+        }
+    }
+
+    #[test]
+    fn a_keyed_collections_elements_are_its_keys_in_source_order() {
+        let elements = Elements {
+            definition: in_entry("Vent"),
+            by: ElementsBy::keys(vec![entry("exhaust"), entry("intake")]),
+        };
+        let keyed = |key: &str| step_map::element(&PathElement::Key(PathKey::new(key)));
+        assert_eq!(
+            elements.steps().collect::<Vec<_>>(),
+            [keyed("exhaust"), keyed("intake")]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "keyed collection has two entries with key PathKey(\"intake\")")]
+    fn two_entries_with_one_key_are_refused_naming_the_key() {
+        ElementsBy::keys(vec![entry("intake"), entry("exhaust"), entry("intake")]);
     }
 }
