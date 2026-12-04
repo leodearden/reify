@@ -119,7 +119,7 @@ pub(crate) fn recorded(parent: PathId, step: &Step, answer: &Entry) -> Option<De
         read: Content::of_declaration(declaration),
         declaration: Arc::clone(declaration),
         dependence: answer.dependence,
-        run_declarers: answer.run_declarers.and(parent),
+        run_declarers: answer.run_declarers.with_declarer(parent),
     })
 }
 

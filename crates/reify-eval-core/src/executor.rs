@@ -684,7 +684,7 @@ impl Executor {
             read: Content::of_declaration(&declaration),
             declaration,
             dependence: self.dependence_so_far(reader),
-            run_declarers: self.run_declarers_of(reader).and(reader.path),
+            run_declarers: self.run_declarers_of(reader).with_declarer(reader.path),
         };
         self.indexes
             .file_declared_by_run(key.state, key.path, &declared);

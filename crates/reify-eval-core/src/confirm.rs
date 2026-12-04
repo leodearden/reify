@@ -165,14 +165,18 @@ impl Walk {
         }
     }
 
+    /// Makes dirty each kept entry that back-reads `read`.
+    fn dirty_back_readers(&mut self, read: &Read, index: &Index) {
+        for reader in index.back_readers(read) {
+            self.dirty(reader, index);
+        }
+    }
+
     /// Makes dirty each kept entry that back-reads the node at `path` or
     /// its declaration.
-    fn dirty_back_readers(&mut self, path: PathId, index: &Index) {
-        for read in [Read::Node(path), Read::Declaration(path)] {
-            for reader in index.back_readers(&read) {
-                self.dirty(reader, index);
-            }
-        }
+    fn dirty_back_readers_of(&mut self, path: PathId, index: &Index) {
+        self.dirty_back_readers(&Read::Node(path), index);
+        self.dirty_back_readers(&Read::Declaration(path), index);
     }
 
     /// The dirty entry being re-checked or answered again, if any.
@@ -203,7 +207,7 @@ impl Walk {
             let Some(entry) = index.unconfirmed(path) else {
                 self.dirty.remove(&path);
                 if index.entry(path).is_none() {
-                    self.dirty_back_readers(path, index);
+                    self.dirty_back_readers_of(path, index);
                 }
                 continue;
             };
@@ -340,7 +344,7 @@ impl Walk {
         }
         self.dirty_readers(&Read::Node(path), index);
         self.dirty_readers(&Read::Declaration(path), index);
-        self.dirty_back_readers(path, index);
+        self.dirty_back_readers_of(path, index);
     }
 
     /// Notes that the entry at `path` counts as answered, as `change` says
@@ -361,9 +365,7 @@ impl Walk {
         if change.declaration {
             self.altered.insert(path);
             self.dirty_readers(&Read::Declaration(path), index);
-            for reader in index.back_readers(&Read::Declaration(path)) {
-                self.dirty(reader, index);
-            }
+            self.dirty_back_readers(&Read::Declaration(path), index);
         }
         for child in children {
             self.dirty(*child, index);

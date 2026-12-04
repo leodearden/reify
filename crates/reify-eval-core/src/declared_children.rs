@@ -98,7 +98,7 @@ pub(crate) struct RunDeclarers(Arc<[PathId]>);
 impl RunDeclarers {
     /// Those of a child declared by the run of `declarer`, whose own these
     /// are.
-    pub fn and(&self, declarer: PathId) -> Self {
+    pub fn with_declarer(&self, declarer: PathId) -> Self {
         RunDeclarers(self.0.iter().copied().chain([declarer]).collect())
     }
 
