@@ -11,12 +11,15 @@
 use reify_audit::pdoccover_baseline::{
     BASELINE_HEADER, BASELINE_PATH, BaselineRow, parse_baseline, render_baseline,
 };
-use reify_audit::{AuditContext, GitOps, MockJCodemunchOps, RealGitOps, TrackedFiles};
+use reify_audit::{AuditContext, Finding, GitOps, MockJCodemunchOps, RealGitOps, TrackedFiles};
 use reify_test_support::test_package;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+#[path = "common/remedy_command.rs"]
+mod remedy_command;
 
 /// `git` on PATH. `false` means "skipped", with the reason already on stderr.
 fn git_available(check: &str) -> bool {
@@ -269,6 +272,52 @@ fn admit_new_ledgers_all_live_debt_and_the_ratchet_accepts_it() {
     assert!(
         findings.is_empty(),
         "a freshly admitted ledger must satisfy its own ratchet; got {findings:?}"
+    );
+}
+
+fn stale_entries(root: &Path) -> Vec<Finding> {
+    with_ctx(root, reify_audit::pdoccover::check)
+        .into_iter()
+        .filter(|f| f.kind().token() == "stale-baseline-entry")
+        .collect()
+}
+
+/// The stale-baseline-entry remedy, typed exactly as the findings quote it
+/// from the repo root, must rewrite the ledger to the kept rows in place.
+#[test]
+fn the_stale_entry_remedy_run_verbatim_clears_the_stale_rows() {
+    if !git_available("the_stale_entry_remedy_run_verbatim_clears_the_stale_rows") {
+        return;
+    }
+    let dir = ledger_fixture();
+    let stale = stale_entries(dir.path());
+    assert_eq!(
+        stale.len(),
+        2,
+        "the fixture holds two stale rows; got {stale:#?}"
+    );
+    let commands: BTreeSet<&str> = stale
+        .iter()
+        .map(|f| remedy_command::quoted_cargo_run(f.detail()))
+        .collect();
+    let [command] = commands.into_iter().collect::<Vec<_>>()[..] else {
+        panic!("every stale-baseline-entry must quote the same remedy; got {stale:#?}");
+    };
+
+    let out = remedy_command::run_cargo_run(command, dir.path());
+
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr_of(&out));
+    let written =
+        std::fs::read_to_string(dir.path().join(BASELINE_PATH)).expect("the ledger is readable");
+    assert_eq!(
+        written,
+        render_baseline(&[undocumented("kept_op")].into()),
+        "the remedy `{command}` must rewrite the ledger in place"
+    );
+    let still_stale = stale_entries(dir.path());
+    assert!(
+        still_stale.is_empty(),
+        "after `{command}` no row may be stale; got {still_stale:#?}"
     );
 }
 

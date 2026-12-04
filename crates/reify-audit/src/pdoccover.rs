@@ -237,7 +237,7 @@
 //! exists to prevent.
 
 use crate::comment_lex::{BlockDepth, lex_line, literal_len};
-use crate::pdoccover_baseline::{BASELINE_PATH, BaselineRow, parse_baseline};
+use crate::pdoccover_baseline::{BASELINE_PATH, BaselineRow, REGENERATE_COMMAND, parse_baseline};
 use crate::ratchet_ledger::{Ledger, committed_rows};
 use crate::scan_util::{
     allow_marker_body, contains_word, find_word_boundary_token, is_identifier_shaped, is_word_byte,
@@ -1733,8 +1733,7 @@ fn stale_baseline_entry(row: &BaselineRow) -> Keyed {
         BASELINE_PATH,
         format!(
             "— listed in {BASELINE_PATH} but matches no live debt, so it absorbs \
-             nothing; delete the line, or regenerate with \
-             `cargo run -p reify-audit --bin pdoccover-baseline-gen`",
+             nothing; delete the line, or regenerate with `{REGENERATE_COMMAND}`",
         ),
     )
 }
