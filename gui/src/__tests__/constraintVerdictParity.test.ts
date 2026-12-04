@@ -191,6 +191,7 @@ describe('constraint verdict wire contract — ChatPanel gates on the engine’s
         onSend: vi.fn(),
         onAbort: vi.fn(),
         onPermissionDecision: vi.fn(),
+        onClearSession: vi.fn(),
       });
       const { container } = render(() => ChatPanel({ store, engineConstraints, diagnostics: [] }));
       fireEvent.click(container.querySelector<HTMLElement>('[data-testid="context-picker-btn"]')!);

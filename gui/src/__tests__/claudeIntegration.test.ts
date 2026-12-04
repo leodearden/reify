@@ -37,13 +37,14 @@ import { createClaudeStore, type AssistantMessage } from '../stores/claudeStore'
 import {
   claudeSendMessage,
   claudeAbort,
+  claudeClearSession,
   subscribeToClaudeEvents,
 } from '../bridge';
 
 const mockInvoke = vi.mocked(invoke);
 const mockListen = vi.mocked(listen);
 
-/** A claude store wired the way App wires it: sends and aborts go through the real bridge. */
+/** A claude store wired the way App wires it: sends, aborts and session clears go through the real bridge. */
 function createAppWiredStore() {
   return createClaudeStore({
     onSend: (id, text, context) => {
@@ -53,6 +54,9 @@ function createAppWiredStore() {
       claudeAbort().catch(console.error);
     },
     onPermissionDecision: () => {},
+    onClearSession: () => {
+      claudeClearSession().catch(console.error);
+    },
   });
 }
 
@@ -114,12 +118,25 @@ describe('claude bridge integration', () => {
         claudeAbort().catch(console.error);
       },
       onPermissionDecision: () => {},
+      onClearSession: () => {},
     });
 
     store.claudeAbort();
 
     await vi.waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith('claude_abort');
+    });
+  });
+
+  it('store.clearSession triggers invoke("claude_clear_session")', async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    const store = createAppWiredStore();
+
+    store.clearSession();
+
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith('claude_clear_session');
     });
   });
 
