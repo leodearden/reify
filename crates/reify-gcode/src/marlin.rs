@@ -283,7 +283,8 @@ fn set_position(line_no: usize, params: &[&str]) -> Result<SetPosition, ParseErr
 /// Shared `<letter><number>` parameter walker.
 ///
 /// For each token, splits the leading letter from the numeric body,
-/// parses the body as `f64`, then invokes `assign(letter, value)`.
+/// parses the body via `parse_value` (a finite `f64`), then invokes
+/// `assign(letter, value)`.
 /// `assign` returns `Err(letter)` to reject a letter it does not handle
 /// for this command; the walker maps that into an `InvalidParameter`
 /// error preserving the original raw value.
