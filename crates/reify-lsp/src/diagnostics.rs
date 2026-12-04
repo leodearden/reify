@@ -171,7 +171,7 @@ impl DiagnosticsResult {
 /// `register_compute_fns` / `register_compute_trampolines` call, so no
 /// keystroke-time FEA/buckling/form-find solve ever runs — the Leo-ratified
 /// subtraction described in the next section stands unchanged. Locked by one
-/// executable contract, below in `mod tests`:
+/// executable contract, in `mod tests` (`diagnostics/tests.rs`):
 /// `fea_bearing_constraint_produces_no_false_violation_or_false_pass`, which
 /// also serves as the BT8-reverse lock for this compile-time change.
 ///
@@ -232,7 +232,7 @@ impl DiagnosticsResult {
 /// was consequently not evaluated.
 ///
 /// This trampoline-free posture is an executable contract locked by one
-/// test (below, in `mod tests`):
+/// test, in `mod tests` (`diagnostics/tests.rs`):
 /// `fea_bearing_constraint_produces_no_false_violation_or_false_pass` — also
 /// the lock that task #6798's compile-time checker injection (see the section
 /// above) does not disturb this posture, by observing that every
@@ -594,7 +594,7 @@ fn eval_time_diagnostics(
 /// resulting message is `"constraint violated: forall@v[<idx>]"`.  No parsing or
 /// reformatting of the label is required; the index is the per-element provenance carrier.
 /// Regression-lock: `forall_per_element_constraint_violation_surfaces_element_index`
-/// (this file) pins this contract end-to-end.
+/// (`diagnostics/tests.rs`) pins this contract end-to-end.
 fn violation_diagnostics(
     check_result: &reify_eval::CheckResult,
     document: &CompiledDocument,
@@ -716,7 +716,7 @@ fn freshness_diagnostics(
 /// Extracted to a shared helper (rather than inlined at the call site) so
 /// that the posture-lock test
 /// `fea_bearing_constraint_produces_no_false_violation_or_false_pass` (in
-/// `mod tests`, below) can assert the *exact* text a false violation would
+/// `diagnostics/tests.rs`) can assert the *exact* text a false violation would
 /// produce — driven from this same function — instead of a substring that
 /// could silently drift out of sync with the wording here.
 fn constraint_violated_message(entry: &reify_eval::ConstraintCheckEntry) -> String {
