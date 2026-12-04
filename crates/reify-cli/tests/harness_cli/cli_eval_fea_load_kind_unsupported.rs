@@ -75,8 +75,13 @@ fn eval_scene(stem: &str, source: &str) -> (ExitStatus, String, String) {
 }
 
 /// Exit 1, stderr naming `named`, and the `<entity>.result = ` line printed
-/// with no `displacement:` field: no solve produced it.
-fn assert_refused_unsolved(entity: &str, named: &[&str], outcome: (ExitStatus, String, String)) {
+/// without `solved_field`, a field only a solve fills: no solve produced it.
+fn assert_refused_unsolved(
+    entity: &str,
+    named: &[&str],
+    solved_field: &str,
+    outcome: (ExitStatus, String, String),
+) {
     let (status, stdout, stderr) = outcome;
     assert_eq!(
         status.code(),
@@ -95,8 +100,8 @@ fn assert_refused_unsolved(entity: &str, named: &[&str], outcome: (ExitStatus, S
         .find(|line| line.starts_with(&cell))
         .unwrap_or_else(|| panic!("the scene must evaluate to {cell}\nstdout: {stdout}"));
     assert!(
-        !result.contains("displacement:"),
-        "a refused solve prints no solved result: {result}"
+        !result.contains(&format!("{solved_field}:")),
+        "a refused solve prints no solved {solved_field}: {result}"
     );
 }
 
@@ -105,22 +110,19 @@ fn eval_refuses_a_traction_load_naming_its_owner() {
     assert_refused_unsolved(
         "ElasticTractionRefused",
         &["TractionLoad", "#5800"],
+        "displacement",
         eval_scene("elastic_traction_refused", ELASTIC_TRACTION),
     );
 }
 
+/// No buckling mode is printed: the refusal replaces the solve the deleted
+/// 1 N sentinel used to run against a phantom load.
 #[test]
 fn eval_refuses_a_gravity_load_on_buckling_naming_its_owner() {
-    let (status, stdout, stderr) = eval_scene("buckling_gravity_refused", BUCKLING_GRAVITY);
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "reify eval must exit 1\nstdout: {stdout}\nstderr: {stderr}"
+    assert_refused_unsolved(
+        "BucklingGravityRefused",
+        &["Gravity", "#7081"],
+        "eigenvalue",
+        eval_scene("buckling_gravity_refused", BUCKLING_GRAVITY),
     );
-    for name in ["Gravity", "#7081"] {
-        assert!(
-            stderr.contains(name),
-            "stderr must name {name}\nstderr: {stderr}"
-        );
-    }
 }
