@@ -7,6 +7,8 @@ use super::{
 use crate::convert;
 use crate::decl_oracle::test_fixtures::{FEA_BEARING_SRC, FEA_WITH_AUTO_PARAM_SRC, test_uri};
 use reify_constraints::SimpleConstraintChecker;
+use reify_core::{Diagnostic, DiagnosticCode, ModulePath, Severity, ValueCellId, VersionId};
+use reify_ir::Satisfaction;
 use tower_lsp::lsp_types::{self, DiagnosticSeverity};
 
 // Shared `auto:` fixtures + anti-vacuity guards, also imported by
@@ -22,13 +24,12 @@ use super::auto_type_param_fixtures::{
     assert_guarded_group_fixture_is_newly_reachable,
 };
 
-// Additional imports for the eval-diagnostics regression-lock cluster.
+// Used only by the eval-diagnostics regression-lock cluster
+// (`eval_diagnostics_never_use_constraint_violation_format` and the
+// `eval_diag_format_*` tests).
+use reify_core::{ConstraintNodeId, DimensionVector};
+use reify_ir::Value;
 use reify_test_support::MockConstraintSolver;
-use reify_core::{
-    ConstraintNodeId, Diagnostic, DiagnosticCode, DimensionVector, ModulePath, Severity,
-    ValueCellId, VersionId,
-};
-use reify_ir::{Satisfaction, Value};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
