@@ -6,8 +6,6 @@
 //! reify-ir's overlay exclusion names only its own two keys; it is left out
 //! when nothing is decided, so such a value is its name and fields alone.
 
-use std::collections::BTreeMap;
-
 use reify_core::{DefinitionName, InstancePath, PathName};
 use reify_ir::{PersistentMap, StructureInstanceData, Value};
 
@@ -54,12 +52,13 @@ impl StructureValue {
             .map(|(name, value)| (name.as_str().to_owned(), value))
             .collect();
         if !self.decided.is_empty() {
-            let decided: BTreeMap<Value, Value> = self
-                .decided
-                .into_iter()
-                .map(|(path, value)| (Value::String(path), value))
-                .collect();
-            fields.insert(DECIDED_VALUES_FIELD.to_owned(), Value::Map(decided));
+            let decided = Value::Map(
+                self.decided
+                    .into_iter()
+                    .map(|(path, value)| (Value::String(path), value))
+                    .collect(),
+            );
+            fields.insert(DECIDED_VALUES_FIELD.to_owned(), decided);
         }
         Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
             type_name, fields,
