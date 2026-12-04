@@ -74,18 +74,21 @@ pub enum Unbuilt {
     StateTest,
     /// A selector, or a node typed geometry, feature or selector (#10611).
     SelectorOrGeometry,
-    /// A purpose's reflective query on its subject (#10657).
+    /// A purpose's reflective query on its subject, or the reflective list
+    /// of cells the old engine expands one to (#10657).
     PurposeReflection,
-    /// A reflective list of cells (#10650).
-    ReflectiveList,
     /// A meta access, which the evaluator cannot answer without the meta
     /// blocks no cell is given (#10865).
     MetaAccess,
-    /// An instance read as a value (#10650).
+    /// An instance read as a value where no `as-value` is read: a read the
+    /// second output's walk did not type as an instance, such as one of a
+    /// match arm's cluster (#10648); or an argument the arguments verdict
+    /// judges whose member is an instance.
     InstanceAsValue,
     /// A read through a binder (#10652).
     ReadThroughBinder,
-    /// A step that opens a cell's value as an instance (#10652).
+    /// A step that opens a cell's value as an instance, or a member read on
+    /// a structure value that is not itself a read (#10652).
     OpeningAValue,
     /// The unknown an `auto` argument stands for (#10655, #10656).
     ArgumentUnknown,

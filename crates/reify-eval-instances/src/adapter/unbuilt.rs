@@ -11,7 +11,7 @@
 use std::ops::ControlFlow;
 
 use reify_core::Type;
-use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind};
+use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind, Value};
 
 use crate::failure::Unbuilt;
 
@@ -41,6 +41,9 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
     {
         return Some(Unbuilt::SelectorOrGeometry);
     }
+    if opens_a_structure_value(node) {
+        return Some(Unbuilt::OpeningAValue);
+    }
     match &node.kind {
         CompiledExprKind::StructureInstanceCtor { .. } => Some(Unbuilt::MakingAnInstance),
         CompiledExprKind::UserFunctionCall { .. } => Some(Unbuilt::UserFunction),
@@ -53,8 +56,8 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
         CompiledExprKind::AdHocSelector { .. }
         | CompiledExprKind::ResolveSelector { .. }
         | CompiledExprKind::CrossSubGeometryRef(_) => Some(Unbuilt::SelectorOrGeometry),
-        CompiledExprKind::PurposeReflectiveAggregation { .. } => Some(Unbuilt::PurposeReflection),
-        CompiledExprKind::ReflectiveCellList(_) => Some(Unbuilt::ReflectiveList),
+        CompiledExprKind::PurposeReflectiveAggregation { .. }
+        | CompiledExprKind::ReflectiveCellList(_) => Some(Unbuilt::PurposeReflection),
         CompiledExprKind::MetaAccess { .. } => Some(Unbuilt::MetaAccess),
         CompiledExprKind::Literal(_)
         | CompiledExprKind::ValueRef(_)
@@ -75,6 +78,22 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
         | CompiledExprKind::RangeConstructor { .. }
         | CompiledExprKind::VariantCtor { .. } => None,
     }
+}
+
+/// A member read on a structure value that is not itself a read: the
+/// compiler lowers `<receiver>.<member>` on a structure-typed receiver to an
+/// index by the member's name. Opening a value in mid-expression is κ₃'s
+/// (#10652); a read whose index is computed from data is #10886's. A
+/// binder's member read stays built: its receiver is a read.
+fn opens_a_structure_value(node: &CompiledExpr) -> bool {
+    let CompiledExprKind::IndexAccess { object, index } = &node.kind else {
+        return false;
+    };
+    matches!(
+        object.result_type,
+        Type::StructureRef(_) | Type::TraitObject(_)
+    ) && matches!(index.kind, CompiledExprKind::Literal(Value::String(_)))
+        && !matches!(object.kind, CompiledExprKind::ValueRef(_))
 }
 
 #[cfg(test)]
