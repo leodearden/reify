@@ -1,6 +1,6 @@
 //! The structured pin-pin column mesh solver::buckling solves and its axial end load.
 
-use reify_solver_elastic::apply_point_load;
+use reify_solver_elastic::apply_patch_resultant;
 
 /// Six-tet long-diagonal brick decomposition (same as euler_column_pin_pin.rs).
 const TET_SPLITS: [[usize; 4]; 6] = [
@@ -100,15 +100,22 @@ impl ColumnMesh {
     }
 
     /// The load vector (`3 * nodes.len()` entries) of a compressive axial
-    /// resultant `total_load` acting on the `z = lz` face, split equally over
-    /// that face's nodes.
+    /// resultant `total_load` acting on the `z = lz` face.
+    ///
+    /// The total acts as the uniform traction over that face's free faces,
+    /// assembled as the consistent P1 nodal load, so the resultant and its line
+    /// of action are exact (task #7861, following #7448). This replaces the
+    /// equal per-node split, which over-weights the rim nodes.
     pub(super) fn end_load(&self, total_load: f64) -> Vec<f64> {
         let [_, _, nz] = self.counts;
-        let top_face = self.end_face_nodes(nz);
         let mut f = vec![0.0; 3 * self.nodes.len()];
-        for &n in &top_face {
-            apply_point_load(&mut f, n, [0.0, 0.0, -total_load / top_face.len() as f64]);
-        }
+        apply_patch_resultant(
+            &mut f,
+            &self.nodes,
+            &self.tets,
+            &self.end_face_nodes(nz),
+            [0.0, 0.0, -total_load],
+        );
         f
     }
 }

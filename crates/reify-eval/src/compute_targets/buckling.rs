@@ -208,21 +208,21 @@ pub fn solve_buckling_trampoline(
 
     // ── (6/7/8) BCs + load + kernel — branched on element_order ──────────────
     //
-    // P1 branch: node_id-based BCs + load + solve_buckling_kernel (bit-identical
-    //   to the pre-dispatch code path — zero regression on P1 results).
+    // P1 branch: end-face BCs + end-face traction load + solve_buckling_kernel.
     //
     // P2 branch: promote P1 mesh to P2 via promote_tets_to_p2, then build
     //   coordinate-based BCs over nodes_p2 (catches corner + edge-midpoint nodes
-    //   on end faces — DD-4), load on top-face corner nodes, call
-    //   solve_buckling_kernel_p2. pre_stress resampling reuses the P1 corner
-    //   mesh (DD-5): corners are the first n_p1 entries of nodes_p2.
+    //   on end faces — DD-4), load the top-face corner nodes with the corner
+    //   mesh's traction shares, call solve_buckling_kernel_p2. pre_stress
+    //   resampling reuses the P1 corner mesh (DD-5): corners are the first
+    //   n_p1 entries of nodes_p2.
     let kernel_result;
     let nodes_p2_storage: Vec<[f64; 3]>; // populated only in P2 branch; uninit in P1 path
     let active_nodes: &[[f64; 3]]; // borrows nodes (P1) or nodes_p2_storage (P2)
 
     match element_order {
         ElementOrder::P1 => {
-            // ── P1: BCs via node_id (unchanged) ──────────────────────────────
+            // ── P1: lateral clamp on both end faces + one axial anchor ───────
             let mut bcs: Vec<DirichletBc> = Vec::new();
             for k_face in [0usize, nz] {
                 for n in column.end_face_nodes(k_face) {
@@ -242,7 +242,7 @@ pub fn solve_buckling_trampoline(
                 value: 0.0,
             }); // u_z
 
-            // ── P1: load — the column's axial end load ────────────────────────
+            // ── P1: load — the end-face traction of the total load ────────────
             let f = column.end_load(total_load);
 
             kernel_result =
@@ -276,10 +276,9 @@ pub fn solve_buckling_trampoline(
             // Axial anchor at node 0 (= P1 corner (0,0,0), preserved in P2 mesh).
             bcs.push(DirichletBc { dof: 2, value: 0.0 }); // u_z at node 0
 
-            // ── P2: load on top-face CORNER nodes (via node_id over nx=2 grid) ─
-            // These are P1 indices (first n_p1 entries of nodes_p2_storage), still
-            // valid in the promoted mesh.  Loading corners only matches the validated
-            // fixed_guided P2 fixture; the eigenvalue normalises by total load.
+            // ── P2: load on top-face CORNER nodes only ───────────────────────
+            // The corner mesh's traction shares, zero-extended over the midside
+            // nodes: corner ids are the first n_p1 entries of nodes_p2_storage.
             let mut f = column.end_load(total_load);
             f.resize(3 * n_nodes_p2, 0.0);
 
