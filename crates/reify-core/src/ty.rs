@@ -247,16 +247,15 @@
 //! which together pin order independence.  Each has a HOMOGENEOUS twin — same
 //! route, same param.
 //!
-//! **What V2 keeps of the unknown-ness fence.**  `is_numeric_scalar_leaf`
-//! (`type_acceptance.rs`) admits a scalar-family arg — `Int`, any `Scalar`, a
-//! `ScalarParam` — only at a rank-0 `Tensor`, where the scalar is compared AS
-//! that tensor's quantity slot, so there the quantity rule does run.  A
-//! `ScalarParam` quantity still names nothing on either side (D4-5), and
-//! `arg_type_is_unverifiable` is NOT widened to carry this rule.  Elsewhere the
-//! quantity check runs only AFTER an arm's family/arity check has passed and
-//! only on args that carry a quantity slot, so a scalar at a `Point` slot, like
-//! a `String`, is rejected by the Point arm's family check before any quantity
-//! check runs.
+//! **Scalar-family args at shaped slots.**  Where a scalar-family arg (`Int`,
+//! any `Scalar`, a `ScalarParam`) is admitted at a shaped slot is listed once,
+//! in the doc of `is_numeric_scalar_leaf` in
+//! `crates/reify-compiler/src/type_acceptance.rs`.  A `ScalarParam` quantity
+//! names nothing on either side (D4-5), and `arg_type_is_unverifiable` is NOT
+//! widened to carry this rule.  The quantity check runs only AFTER an arm's
+//! family/arity check has passed, and only on args that carry a quantity slot,
+//! so a scalar at a `Point` slot, like a `String`, is rejected by the Point
+//! arm's family check before any quantity check runs.
 //!
 //! ## Direction: unit is not the same property as dimensionless
 //!
