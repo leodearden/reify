@@ -104,9 +104,11 @@ pub(crate) fn is_forward_compatible(
 /// **connector type is forward-declared** (parent structure compiled before
 /// the connector's structure).
 ///
-/// During `compile_connection`, `ctx.scope.template_registry` only contains
-/// structures compiled so far — `phase_entities` walks declarations in source
-/// order and populates the registry incrementally. When the connector type is
+/// During `compile_connection`, `ctx.scope.template_registry` holds the
+/// prelude ctor view overlaid with only the local templates declared above (via
+/// `name_env::overlay_local_templates`): the local templates of every kind
+/// compiled so far. `phase_entities` walks declarations in source order, so a connector
+/// type declared later is not there yet. When the connector type is
 /// forward-declared, the lookup returns `None` — but this is NOT a "no such
 /// param" error: the connector structure may well have that param once
 /// compiled. Deferring via this struct lets the post-pass
@@ -142,8 +144,14 @@ pub(crate) struct ConnectAccumulator<'a> {
     pub(crate) connections: &'a mut Vec<CompiledConnection>,
     pub(crate) sub_components: &'a mut Vec<SubComponentDecl>,
     pub(crate) connector_index: &'a mut u32,
-    /// Sink for scoped `Auto` value cells emitted when a connect param is `auto`/`auto(free)`.
-    /// Unused by `compile_connection` until task ε wires the connect-param producer (step-6).
+    /// The parent structure's value cells. For each connect param bound to
+    /// `auto`/`auto(free)` whose connector type is already in the template
+    /// registry and declares that param, `compile_connection` pushes one scoped
+    /// `ValueCellKind::Auto { free }` cell with id
+    /// `ValueCellId("<entity>.__connector_N", "<param>")` (a duplicate param warns
+    /// and the first assignment wins; a param the connector type does not declare
+    /// is an error and pushes nothing). A forward-declared connector type goes to
+    /// `pending_connect_auto_params` instead.
     pub(crate) value_cells: &'a mut Vec<ValueCellDecl>,
     /// Sink for deferred connect-param `auto` registrations raised when the
     /// connector type is forward-declared. Drained by the post-pass
@@ -768,19 +776,23 @@ pub(crate) fn compile_connection(
         // look up the param's declared type from the connector template's value_cells
         // and push a scoped ValueCellDecl into the parent's value_cells under
         // `ValueCellId("<entity>.__connector_N", "<param>")`.
-        // The 3806/γ generic eval precedence guards (graph.rs ~429, unfold.rs ~308)
+        // The 3806/γ generic eval precedence guards (reify-eval's
+        // `InsertPolicy::KeepExisting` in `graph/cell_contributions.rs`, and the
+        // `DeterminacyState::Auto` skip in `unfold::elaborate_child_params_only`)
         // fire for ANY parent-owned scoped Auto cell, so no eval changes are needed.
         //
-        // Duplicate-id guard (amend, task 3810): mirrors the sub paren-form Case-3
-        // guard at entity.rs (~2145) and the body-form spec_param_overrides guard
-        // (entity.rs ~2249): if the same param appears twice in the connect block
+        // Duplicate-id guard (amend, task 3810): mirrors the duplicate-auto guards
+        // of the sub paren-form auto-args loop and the body-form
+        // `spec_param_overrides` loop in `entity::compile_entity`: if the same
+        // param appears twice in the connect block
         // (e.g. `gain = auto\n gain = auto`), emit a warning and first-wins.
         for (param_name, param_expr) in params {
             let Some(free) = extract_auto_free(param_expr) else {
                 continue;
             };
-            // Three-case lookup (task 4903), mirroring the sub paren-form auto
-            // args lookup in entity.rs (~2726-2790):
+            // Three-case lookup (task 4903), mirroring the sub paren-form
+            // auto-args lookup in `entity::compile_entity`, which defers its
+            // Case 1 through `PendingSubOverrideAuto`:
             //
             // Case 1 — connector type not yet in the (incremental)
             //   template_registry: forward-declared. Defer to the post-pass
