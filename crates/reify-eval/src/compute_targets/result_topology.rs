@@ -449,7 +449,7 @@ mod tests {
     };
 
     /// Build a representative `CarriedTopology` fixture with fully-finite data,
-    /// covering all three `NodeAttachment` variants.
+    /// covering the `OnFace` and `OnEdge` `NodeAttachment` variants.
     fn make_fixture() -> CarriedTopology {
         let part = GeometryHandleRef {
             realization_ref: RealizationNodeId::new("body", 0),
@@ -471,7 +471,7 @@ mod tests {
             (GeometryHandleId(2), [1.0_f64, 0.0, 0.0]),
         ];
 
-        // BoundaryAssociation covering all 3 attachment variants
+        // BoundaryAssociation covering the OnFace and OnEdge attachment variants
         let mut boundary = BoundaryAssociation::default();
         boundary.associate(4, NodeAttachment::OnFace(GeometryHandleId(1)));
         boundary.associate(8, NodeAttachment::OnFace(GeometryHandleId(2)));
@@ -567,8 +567,9 @@ mod tests {
         assert!(CarriedTopology::from_value(&missing_fields).is_none());
     }
 
-    /// Tests the shared builder against an FEA-style realized VolumeMesh
-    /// fixture (proves the builder path is shared, not modal-only).
+    /// `from_realized_mesh` copies the vertices and boundary of an FEA-style
+    /// realized VolumeMesh, plus the supplied normals and part, into a
+    /// `CarriedTopology` that round-trips through `Value`.
     #[test]
     fn from_realized_mesh_builder() {
         use reify_ir::geometry::{ElementOrderTag, VolumeConnectivity, VolumeMesh};
@@ -676,11 +677,11 @@ mod tests {
             "from_value must return None for a BoundaryNode with out-of-range kind=3"
         );
 
-        // Sanity-check: kind=0/1/2 are accepted (the fixture round-trips fine).
+        // Sanity-check: kind=0/1 are accepted (the fixture round-trips fine).
         let encoded = topo.to_value();
         assert!(
             CarriedTopology::from_value(&encoded).is_some(),
-            "valid boundary kinds 0/1/2 must be accepted by from_value"
+            "valid boundary kinds 0/1 must be accepted by from_value"
         );
     }
 
