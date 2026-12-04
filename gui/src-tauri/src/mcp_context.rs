@@ -405,10 +405,10 @@ pub fn mcp_tool_call_impl(
 /// wait on a nested submission to itself.
 fn mcp_tool_call_evaluation(
     ctx: TauriToolContext,
-    engine: Arc<Mutex<EngineSession>>,
     name: String,
     params: serde_json::Value,
 ) -> EvalRequest<serde_json::Value> {
+    let engine = Arc::clone(&ctx.engine);
     EvalRequest::evaluation(move || {
         let reply = mcp_tool_call_impl(&name, params, &ctx);
         let publish = match crate::commands::get_initial_state_impl(&engine) {
@@ -429,13 +429,13 @@ fn mcp_tool_call_evaluation(
 /// This is the one way a context can read evaluation status: it gives `ctx`
 /// the same queue it submits it to, so the tool runs as one of the entries of
 /// the queue it reads, and `get_eval_status` may leave its own entry out.
+/// The engine the tool reads is the one the call publishes from: `ctx`'s own.
 pub fn submit_mcp_tool_call(
     queue: &Arc<EvalQueue>,
     mut ctx: TauriToolContext,
-    engine: Arc<Mutex<EngineSession>>,
     name: String,
     params: serde_json::Value,
 ) -> EvalTicket<serde_json::Value> {
     ctx.eval_queue = Some(Arc::clone(queue));
-    queue.submit(mcp_tool_call_evaluation(ctx, engine, name, params))
+    queue.submit(mcp_tool_call_evaluation(ctx, name, params))
 }

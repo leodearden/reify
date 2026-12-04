@@ -56,13 +56,16 @@ fn make_tauri_context_on_disk() -> (tempfile::TempDir, std::path::PathBuf, Tauri
 }
 
 /// A context that was never submitted to an evaluation queue has no queue to
-/// read, so the status tool refuses rather than guess.
+/// read, so the status tool refuses rather than guess, and the dispatch carries
+/// the context's own refusal rather than some other error.
 #[test]
 fn a_direct_dispatch_of_eval_status_outside_the_queue_is_refused() {
     let ctx = make_tauri_context();
     let error = mcp_tool_call_impl("reify_get_eval_status", serde_json::json!({}), &ctx)
         .expect_err("a context outside the queue must refuse");
-    assert!(!error.is_empty());
+    let refusal = reify_mcp::ReifyToolContext::get_eval_status(&ctx)
+        .expect_err("a context outside the queue must refuse");
+    assert_eq!(error, refusal.to_string());
 }
 
 #[test]
@@ -728,13 +731,7 @@ mod queued_tool_call {
         params: serde_json::Value,
     ) -> EvalTicket<serde_json::Value> {
         let ctx = TauriToolContext::builder(Arc::clone(engine)).build();
-        submit_mcp_tool_call(
-            &rig.queue,
-            ctx,
-            Arc::clone(engine),
-            name.to_string(),
-            params,
-        )
+        submit_mcp_tool_call(&rig.queue, ctx, name.to_string(), params)
     }
 
     fn queued_call(
@@ -903,8 +900,7 @@ mod queued_tool_call {
         use crate::large_stack::WORKER_THREAD_NAME;
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
-        let engine = make_engine();
-        let ctx = TauriToolContext::builder(Arc::clone(&engine))
+        let ctx = TauriToolContext::builder(make_engine())
             .with_event_emitter(move |_name, _payload| {
                 let _ = tx.send(std::thread::current().name().map(str::to_owned));
             })
@@ -917,7 +913,6 @@ mod queued_tool_call {
         submit_mcp_tool_call(
             &queue,
             ctx,
-            engine,
             "reify_focus_entity".to_string(),
             serde_json::json!({"entity_path": "Bracket"}),
         )
