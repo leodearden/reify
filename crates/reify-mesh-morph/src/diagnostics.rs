@@ -346,7 +346,7 @@ pub fn seed_for_test(outcome: MorphOutcome) {
     counter(outcome).fetch_add(1, Ordering::Relaxed);
 }
 
-/// THE lock for this crate's process-global [`COUNTERS`]. Every test that
+/// THE lock for this crate's process-global `COUNTERS`. Every test that
 /// resets, seeds, records to, or asserts on them holds it for its whole body,
 /// whether the test lives in this crate or in any crate that enables the
 /// `testing` feature. That includes any test that drives a design through
