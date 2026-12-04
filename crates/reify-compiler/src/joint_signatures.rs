@@ -44,13 +44,14 @@ use reify_ir::CompiledExpr;
 /// by the compiler. Single source of truth — imported into the `units.rs` test
 /// module to pin disjointness from all sibling families.
 ///
-/// **17 names** grouped by target nominal type:
+/// **18 names** grouped by target nominal type:
 /// - **Driving joint kinds** (5): `prismatic`, `revolute`, `cylindrical`,
 ///   `planar`, `spherical` → `Prismatic`/`Revolute`/`Cylindrical`/`Planar`/
 ///   `Spherical`.
 /// - **Coupling** (4): `couple`, `gear`, `screw`, `rack_and_pinion` → `Coupling`.
 /// - **Fixed** (1): `fixed` → `Fixed`.
 /// - **Mechanism/body** (2): `mechanism`, `body` → `Mechanism`.
+/// - **World sentinel** (1): `world` → `World`.
 /// - **Snapshot** (1): `snapshot` → `Snapshot`.
 /// - **BodyId** (1): `body_id_of` → `BodyId`.
 /// - **SweepDim** (1): `dim` → `SweepDim`.
@@ -82,6 +83,8 @@ pub const JOINT_TYPED_FN_NAMES: &[&str] = &[
     // Mechanism/body constructors (2): mechanism/body → Mechanism
     "mechanism",
     "body",
+    // World sentinel (1): → World
+    "world",
     // Snapshot constructor (1): → Snapshot
     "snapshot",
     // Body-ID accessor (1): → BodyId
@@ -117,7 +120,7 @@ pub(crate) fn is_joint_typed_fn(name: &str) -> bool {
 /// The nominal tags match the PascalCase structure definitions in
 /// `crates/reify-compiler/stdlib/kinematic.ri` (task 3845 + task 4310/γ):
 /// `Prismatic`/`Revolute`/`Cylindrical`/`Planar`/`Spherical`/`Coupling`/
-/// `Fixed`/`Mechanism`/`Snapshot`/`BodyId`/`SweepDim`/`JointBinding`/
+/// `Fixed`/`Mechanism`/`World`/`Snapshot`/`BodyId`/`SweepDim`/`JointBinding`/
 /// `JacobianColumn`.
 ///
 /// Note: runtime values stay `Value::Map`/`Int`/`List` (esc-3845-91); the
@@ -168,6 +171,13 @@ pub(crate) fn joint_ctor_result_type(name: &str, args: &[CompiledExpr]) -> Type 
         // Both `mechanism` (the top-level builder) and `body` (the body-within-
         // mechanism builder) produce a Mechanism value.
         "mechanism" | "body" => Type::StructureRef("Mechanism".to_string()),
+
+        // ── World sentinel (1) ───────────────────────────────────────────────
+        // The ground frame: the implicit root of every Mechanism DAG and
+        // `body`'s parent for a body mounted on ground. Evaluates to the
+        // `{kind: "world"}` Map at runtime (esc-3845-91); the cell TYPE is
+        // the nominal World tag, a Joint but not a DrivingJoint.
+        "world" => Type::StructureRef("World".to_string()),
 
         // ── Snapshot constructor (1) ──────────────────────────────────────────
         "snapshot" => Type::StructureRef("Snapshot".to_string()),
