@@ -425,14 +425,12 @@ pub fn resolve_appearance_opt(body: &Value) -> Option<Value> {
         _ => return None,
     };
 
-    // Layer 1: coating (highest precedence).
-    // Uncoated coating_appearance returns None → falls through; non-Uncoated → Some.
+    // Layer 1: coating (highest precedence); fires only when `coating_appearance` is Some.
     if let Some(coating_val) = data.fields.get("coating")
         && let Some(app) = coating_appearance(coating_val)
     {
         return Some(app);
     }
-    // Uncoated (or malformed coating): fall through to material/finish layers.
 
     // Navigate body.material.appearance → material_app (Option<Value>).
     let material_app: Option<Value> =
@@ -1507,8 +1505,8 @@ mod tests {
     /// `coating_appearance` returns `None`; `resolve_appearance_opt` falls through to
     /// the material layer and returns the material's appearance.
     ///
-    /// Guards the "Uncoated (or malformed coating): fall through" comment in
-    /// `resolve_appearance_opt` — a regression that swallows a malformed coating
+    /// Guards the "unusable coatings fall through" contract in the
+    /// `resolve_appearance_opt` doc — a regression that swallows a malformed coating
     /// into None-without-fallthrough would return None here instead of the material app.
     #[test]
     fn resolve_appearance_opt_malformed_coating_falls_through_to_material() {
@@ -1660,10 +1658,11 @@ mod tests {
         let finish_names = stdlib_enum_variants("std/materials/appearance", "Finish");
 
         let mut base = appearance_val(0.4, 0.4, 0.42);
-        if let Value::StructureInstance(data) = &mut base {
-            data.fields
-                .insert("roughness".to_string(), Value::Real(2.0));
-        }
+        let Value::StructureInstance(data) = &mut base else {
+            panic!("appearance_val must build a StructureInstance");
+        };
+        data.fields
+            .insert("roughness".to_string(), Value::Real(2.0));
 
         for v in variants {
             let result = finish_modulation(&Value::enum_unit("FinishProcess", v), &base);
