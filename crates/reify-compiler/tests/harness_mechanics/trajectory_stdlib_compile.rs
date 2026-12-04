@@ -1127,9 +1127,9 @@ fn per_joint_kind_dimension_vectors_are_distinct() {
 // ─── task 6096: the actuator-limit duality — one table, two halves ───────────
 //
 // `JointLimit` (prismatic) and `RevoluteJointLimit` (revolute) are the two
-// halves of the per-joint-kind actuator-limit duality: same trait, same param
-// NAMES, same canonical order, same positivity constraint — differing ONLY in
-// the declared dimension of `max_force`. That is the `spring_rate` precedent
+// halves of the per-joint-kind actuator-limit duality: same param NAMES, same
+// canonical order, same positivity constraint — differing ONLY in the declared
+// dimension of `max_force`. That is the `spring_rate` precedent
 // this task extends (`Prismatic.spring_rate : Option<TranslationalStiffness>`
 // vs `Revolute.spring_rate : Option<RotationalStiffness>`, kinematic.ri
 // 147/165).
@@ -1596,8 +1596,7 @@ fn revolute_tots_half() -> TotsShaperHalf {
 ///
 /// Asserts, for `half.struct_name`:
 ///   (a) it refines EXACTLY `["Shaper"]` — the shaper half of the duality
-///       needs no new marker (contrast the limit half, which gained
-///       `trait ActuatorLimit`);
+///       needs no new marker;
 ///   (b) exactly 7 params, in canonical order;
 ///   (c) the four SHARED cells — `modes : List<Mode>` (cross-module: Mode from
 ///       std.modal.analysis), `vibration_tolerance : Real` (a genuinely
@@ -1637,8 +1636,7 @@ fn assert_tots_shaper_param_shape(half: TotsShaperHalf) {
     let template = find_structure(struct_name);
 
     // (a) refines exactly the Shaper marker trait — both halves of the
-    //     duality share it, so no per-kind marker exists (contrast the limit
-    //     half, which gained `trait ActuatorLimit`).
+    //     duality share it, so no per-kind marker exists.
     assert_eq!(
         template.trait_bounds,
         vec!["Shaper".to_string()],
@@ -1976,8 +1974,7 @@ fn tots_shaper_constrains_design_param_invariants() {
 ///   - `acceleration_limit : Rate<AngularVelocity>`    (rad·s⁻², vs m·s⁻²)
 ///
 /// It refines the PRE-EXISTING `Shaper` marker — the shaper half of the
-/// duality needs no new marker (contrast the limit half, which gains
-/// `trait ActuatorLimit`).
+/// duality needs no new marker.
 #[test]
 fn revolute_tots_shaper_struct_has_correct_param_shape() {
     assert_tots_shaper_param_shape(revolute_tots_half());

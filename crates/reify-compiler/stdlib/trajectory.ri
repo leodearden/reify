@@ -522,63 +522,15 @@ pub fn simulate_trajectory(p: Profile, mech: Real, modal: ModalResult) -> EndEff
 // `trait BoundaryCondition { }` (both declared above in this file).
 trait Shaper { }
 
-// ── ActuatorLimit marker trait (task 6096) ────────────────────────────────────
-
-// ActuatorLimit — marker trait rooting the per-joint-kind actuator-limit
-// family (task 6096).
-//
-// Two structures refine it, one per joint kind, sharing every param NAME and
-// differing ONLY in the declared dimension of `max_force`:
-//
-//   - JointLimit         : Scalar<Force>   — prismatic / translational
-//   - RevoluteJointLimit : Scalar<Torque>  — revolute / rotational
-//
-// The trait exists so that duality is pinned in the TYPE SYSTEM rather than in
-// prose. The shaper half of the same duality gets this for free from the
-// pre-existing `trait Shaper { }` above (TOTSShaper / RevoluteTOTSShaper);
-// without this marker the limit half would be the asymmetric one.
-//
-// CONSUMERS — be honest about the asymmetry with `trait Shaper`: Shaper is
-// LOAD-BEARING (it is the declared param type of `pub fn input_shape(profile:
-// Profile, shaper: Shaper)` below), whereas NO signature, param or alias is
-// declared `ActuatorLimit` today, and the shaper halves deliberately declare
-// the CONCRETE element type (`List<JointLimit>` / `List<RevoluteJointLimit>`)
-// — they must, since the element type is exactly what follows the joint kind.
-// So this marker is currently a declaration of family membership, not a
-// dispatch surface, and it is pinned only by the two `trait_bounds ==
-// ["ActuatorLimit"]` assertions in trajectory_stdlib_compile.rs.
-//
-// The named candidate first consumer is task #6240 — the wrong-kind PAIRING
-// diagnostic descoped from #6096 (dep-gated on strictness leaf #5627). Its
-// brief is to answer "is this limit the wrong KIND for this joint?", and a
-// family root is where that question is answerable without hard-coding the
-// member list at the asking site. If #6240 lands without needing it, delete
-// this trait and let the per-half param-shape tests carry the duality — an
-// empty marker with no consumer is not worth keeping on its own.
-//
-// That disposition is not left to whoever next reads this comment: #6096
-// filed it as a follow-up, and it now lives INSIDE #6240's own scope as an
-// explicit "DISPOSITION CHECK" bullet carrying the exact deletion recipe
-// (this decl, both `: ActuatorLimit` refinements, and step (a) of
-// `assert_actuator_limit_param_shape` in trajectory_stdlib_compile.rs). So
-// there is no separate dep-gated task to chase — the SAME implementer who
-// answers the pairing question answers this one, in the same pass, with the
-// evidence in front of them. Deleting the trait early, before #6240 has
-// answered, is the one thing that would waste that gating.
-//
-// Kept empty by design, same marker-trait discipline as `trait Shaper { }`,
-// `trait Profile { }` and `trait BoundaryCondition { }`.
-trait ActuatorLimit { }
-
 // ── JointLimit (PRD §5.2) ─────────────────────────────────────────────────────
 
 // JointLimit — per-joint actuator constraint consumed by TOTSShaper (PRD §5.2).
 //
 // This is the PRISMATIC / translational half of the per-joint-kind
 // actuator-limit duality (task 6096); `RevoluteJointLimit` below is the
-// rotational half. Both refine `trait ActuatorLimit` and are identical apart
-// from the dimension of `max_force` (Force here, Torque there) — the same
-// shape as the `spring_rate` precedent in kinematic.ri
+// rotational half. The two are identical apart from the dimension of
+// `max_force` (Force here, Torque there) — the same shape as the
+// `spring_rate` precedent in kinematic.ri
 // (`Prismatic.spring_rate : Option<TranslationalStiffness>` vs
 // `Revolute.spring_rate : Option<RotationalStiffness>`).
 //
@@ -617,10 +569,8 @@ trait ActuatorLimit { }
 // `joint : Real` — placeholder for an entity-handle type; no meaningful scalar
 // predicate on a handle.
 //
-// Refines exactly `trait ActuatorLimit` (task 6096) — the family marker, not a
-// Shaper variant and not a BoundaryCondition. It previously refined NO trait;
-// that contract changed deliberately when 6096 introduced the duality.
-structure def JointLimit : ActuatorLimit {
+// Refines no trait.
+structure def JointLimit {
     param joint : Real
     param max_force : Scalar<Force>
 
@@ -675,7 +625,7 @@ structure def JointLimit : ActuatorLimit {
 //                                  (m²·kg·s⁻²·rad⁻¹); the per-joint-kind
 //                                  counterpart of `JointLimit.max_force :
 //                                  Scalar<Force>`.
-structure def RevoluteJointLimit : ActuatorLimit {
+structure def RevoluteJointLimit {
     param joint : Real
     param max_force : Scalar<Torque>
 
