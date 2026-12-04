@@ -303,6 +303,13 @@ pub const GEOMETRY_TOPOLOGY_SELECTOR_NAMES: &[&str] = &[
     // FeatureId equality / mod_history membership (PRD §3 D2).
     "created_by_feature",
     "split_by_feature",
+    // Task 5202 — edge-class sugar `NAME(solid[, tol]) -> Selector(Edge)`,
+    // kernel-free leaf ctors like edges_perpendicular_to.
+    "top_edges",
+    "bottom_edges",
+    "vertical_edges",
+    "concave_edges",
+    "convex_edges",
 ];
 
 pub(crate) fn is_geometry_topology_selector(name: &str) -> bool {
@@ -408,6 +415,10 @@ pub fn topology_selector_result_type(name: &str) -> Option<reify_core::Type> {
         // List<Geometry> via the same ResolveSelector coercion node.
         "created_by_feature" => Type::Selector(reify_core::ty::SelectorKind::Face),
         "split_by_feature" => Type::Selector(reify_core::ty::SelectorKind::Face),
+        // Task 5202 — the edge-class sugar ctors are Edge-kind leaf selectors.
+        "top_edges" | "bottom_edges" | "vertical_edges" | "concave_edges" | "convex_edges" => {
+            Type::Selector(reify_core::ty::SelectorKind::Edge)
+        }
         "center_of_mass" => Type::point3(Type::length()),
         "moment_of_inertia" => Type::tensor(
             2,
@@ -4528,6 +4539,25 @@ mod tests {
                 topology_selector_result_type(name),
                 Some(Type::Selector(reify_core::ty::SelectorKind::Face)),
                 "topology_selector_result_type({name:?}) must return Some(Selector(Face)) (D2)"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_class_sugar_registers_as_topology_selectors_with_edge_result_type() {
+        use reify_core::Type;
+        for name in [
+            "top_edges",
+            "bottom_edges",
+            "vertical_edges",
+            "concave_edges",
+            "convex_edges",
+        ] {
+            assert!(is_geometry_topology_selector(name), "{name} (task 5202)");
+            assert_eq!(
+                topology_selector_result_type(name),
+                Some(Type::Selector(reify_core::ty::SelectorKind::Edge)),
+                "{name} (task 5202)"
             );
         }
     }

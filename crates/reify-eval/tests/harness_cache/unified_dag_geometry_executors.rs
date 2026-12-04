@@ -1689,10 +1689,10 @@ fn unified_dag_chained_curated_chamfers_resolve_every_stage() {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // task #7270: a curated fillet whose edges come from a `flat_map`-over-lambda
-// topology walk — the shape of examples/topology_selectors/fillet_top_edges.ri.
+// topology walk — the walk `top_edges(b)` packages as one selector.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The shipped example's walk on a box: the `+Z` face, its four side
+/// The walk on a box: the `+Z` face, its four side
 /// neighbours, and the edge each neighbour shares with it.
 const FLAT_MAP_FILLET_SOURCE: &str = r#"pub structure S {
     let b = box(10mm, 10mm, 10mm)

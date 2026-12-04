@@ -28595,12 +28595,12 @@
     fn topology_selector_helper_created_by_split_by_feature_arity_is_two() {
         assert_eq!(
             TopologySelectorHelper::CreatedByFeature.expected_arity(),
-            2,
+            2..=2,
             "created_by_feature(solid, f) is arity 2"
         );
         assert_eq!(
             TopologySelectorHelper::SplitByFeature.expected_arity(),
-            2,
+            2..=2,
             "split_by_feature(solid, f) is arity 2"
         );
     }
@@ -30624,13 +30624,12 @@
     }
 
     /// Arity guard (review amendment, task #5120 R2c): `difference` is gated
-    /// to EXACTLY 2 operands via the `_ => args.len() != helper.expected_arity()`
-    /// branch — a distinct rejection path from union/intersect's `< 2`
-    /// variadic gate above. Both a 1-arg and a 3-arg `difference(...)` must
-    /// yield `None` before ever reaching `selector_value_difference_pair`
-    /// (whose `debug_assert_eq!` assumes exactly 2 children); pinning this
-    /// guards against a future refactor accidentally routing `difference`
-    /// through the variadic `>= 2` gate instead of the exact-arity one.
+    /// to EXACTLY 2 operands (`expected_arity() == 2..=2`), unlike
+    /// union/intersect's variadic `2..` above. Both a 1-arg and a 3-arg
+    /// `difference(...)` must yield `None` before ever reaching
+    /// `selector_value_difference_pair` (whose `debug_assert_eq!` assumes
+    /// exactly 2 children); pinning this guards against a future refactor
+    /// accidentally giving `difference` the variadic range.
     #[test]
     fn try_eval_symbolic_topology_selector_difference_arity_not_two_returns_none() {
         let entity = "R2cDifferenceArity";

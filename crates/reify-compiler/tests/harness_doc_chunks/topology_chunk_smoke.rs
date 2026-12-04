@@ -53,7 +53,7 @@ const TOPOLOGY_SECTION_TITLE: &str = "# Topology Selectors";
 /// Minimum CATALOGUE ROWS the TOPOLOGY-SELECTOR table must carry.
 ///
 /// The EXACT live length of `reify_compiler::GEOMETRY_TOPOLOGY_SELECTOR_NAMES`
-/// (31 today), not a round number under it. The coverage half of
+/// (36 today), not a round number under it. The coverage half of
 /// [`topology_selector_family_documented_in_topology_chunk`] cannot catch a
 /// gutted table on its own — reformatting the table into prose bullets empties
 /// [`catalogue_table_rows`] and the coverage loop then compares against an empty
@@ -67,7 +67,7 @@ const TOPOLOGY_SECTION_TITLE: &str = "# Topology Selectors";
 /// independent, which is the point of having both.
 ///
 /// Raise this WITH the table; never lower it to go green.
-const MINIMUM_TOPOLOGY_CATALOGUE_ROWS: usize = 31;
+const MINIMUM_TOPOLOGY_CATALOGUE_ROWS: usize = 36;
 
 /// Every member of the topology-selector registry must have a CATALOGUE ROW, and
 /// every catalogue row must name a real selector.
@@ -85,11 +85,11 @@ const MINIMUM_TOPOLOGY_CATALOGUE_ROWS: usize = 31;
 /// A TABLE rather than the measurement chunk's call-form prose, and that is a
 /// scanner decision rather than a style one: [`catalogue_table_rows`] already
 /// exists to read exactly this shape (it backs geometry.md's length-argument
-/// catalogue), and a 31-entry family rendered as prose is unreadable for the
+/// catalogue), and a 36-entry family rendered as prose is unreadable for the
 /// human as well as unscannable for the test. The registry is iterated DIRECTLY
 /// here for the same reason `measurement_chunk_smoke.rs`'s
 /// `measurement_query_family_documented_in_measurement_chunk` iterates its own:
-/// at 31 names a hand-copied mirror is a bigger drift surface than the thing it
+/// at 36 names a hand-copied mirror is a bigger drift surface than the thing it
 /// guards.
 #[test]
 fn topology_selector_family_documented_in_topology_chunk() {
