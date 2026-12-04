@@ -500,6 +500,7 @@ pub fn acceleration_spec() -> ArgSpec {
 /// PRD §3 Leg B routes `BodyForce.force_density` here.
 ///
 /// `migration_hint` is intentionally `None` — see the section banner above.
+// G-allow: consumer is the BodyForce.force_density reader in the shared FEA load reader (reify-eval stdlib_inputs/loads.rs), owned by #5800
 pub fn force_density_spec() -> ArgSpec {
     ArgSpec {
         type_name: "ForceDensity",
