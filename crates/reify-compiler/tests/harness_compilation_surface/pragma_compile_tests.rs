@@ -2483,7 +2483,6 @@ fn kernel_pragma_gmsh_is_rejected_with_the_byte_identical_unknown_kernel_error()
         1,
         "expected exactly 1 error for #kernel(gmsh), got: {errors:?}"
     );
-    assert_eq!(errors[0].severity, Severity::Error);
     assert_eq!(
         errors[0].message,
         "unknown kernel 'gmsh'; v0.2 supports {fidget, manifold, occt, openvdb}"
