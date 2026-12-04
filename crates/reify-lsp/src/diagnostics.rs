@@ -67,6 +67,15 @@ impl EvalState {
         }
     }
 
+    /// Compile later documents under `cfg`. A cfg other than the one held
+    /// starts a fresh state, since the eval-cache key does not cover the cfg;
+    /// the cfg already held keeps the warm engine and eval-cache key.
+    pub(crate) fn adopt_session_cfg(&mut self, cfg: CfgSet) {
+        if self.cfg != cfg {
+            *self = Self::with_session_cfg(cfg);
+        }
+    }
+
     /// The last evaluated document's eval-cache key, if any: its module's
     /// content hash, combined with every imported module's source for a
     /// document compiled as a program.

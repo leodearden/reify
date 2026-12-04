@@ -435,7 +435,7 @@ impl LanguageServer for ReifyLanguageServer {
             });
             CfgSet::host_default()
         });
-        *self.lock_eval_state() = EvalState::with_session_cfg(cfg);
+        self.lock_eval_state().adopt_session_cfg(cfg);
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
@@ -2908,6 +2908,48 @@ mod tests {
         assert!(
             state.stdlib_path.is_none(),
             "stdlib_path should be None when initialization_options are absent"
+        );
+    }
+
+    /// The GUI re-sends `initialize` to its one long-lived in-process server
+    /// on every editor mount, so resetting the eval state there would turn
+    /// every remount into a cold eval. A different cfg must still reset it:
+    /// the eval-cache key does not cover the cfg (see [`EvalState`]).
+    #[tokio::test]
+    async fn re_initialize_keeps_the_warm_eval_state_only_for_an_unchanged_cfg() {
+        let (service, _socket) = test_service();
+        let server = service.inner();
+        let warm = || server.eval_state().lock().unwrap().last_content_hash().is_some();
+
+        server.initialize(InitializeParams::default()).await.unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: test_uri(),
+                    language_id: "reify".to_string(),
+                    version: 1,
+                    text: reify_test_support::bracket_source().to_string(),
+                },
+            })
+            .await;
+        assert!(warm(), "did_open must leave an eval-cache key behind");
+
+        server.initialize(InitializeParams::default()).await.unwrap();
+        assert!(
+            warm(),
+            "re-initialize under the cfg already in force must keep the warm eval state"
+        );
+
+        server
+            .initialize(InitializeParams {
+                initialization_options: Some(serde_json::json!({"cfg": ["feature=pulleys"]})),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !warm(),
+            "re-initialize under a different cfg must start a fresh eval state"
         );
     }
 
