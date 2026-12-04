@@ -70,5 +70,7 @@ mod tensegrity_stdlib_tests;
 mod tots_optimal_ptp_example_tests;
 #[path = "harness_mechanics/trajectory_stdlib_compile.rs"]
 mod trajectory_stdlib_compile;
+#[path = "harness_mechanics/world_sentinel_typing_tests.rs"]
+mod world_sentinel_typing_tests;
 #[path = "harness_mechanics/zv_shaped_ramp_example_tests.rs"]
 mod zv_shaped_ramp_example_tests;

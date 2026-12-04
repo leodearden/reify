@@ -202,11 +202,11 @@ pub(crate) fn joint_ctor_result_type(name: &str, args: &[CompiledExpr]) -> Type 
 mod tests {
     use super::*;
 
-    /// Independent fixture — list of all 17 expected names in the family.
+    /// Independent fixture — list of all 18 expected names in the family.
     /// Deliberately does NOT reference `JOINT_TYPED_FN_NAMES` so a drift in
     /// that slice is caught against this independent list (mirrors
     /// `math_signatures::tests::EXPECTED_NAMES`).
-    const EXPECTED_NAMES: [&str; 17] = [
+    const EXPECTED_NAMES: [&str; 18] = [
         // Driving joint kinds (5)
         "prismatic",
         "revolute",
@@ -223,7 +223,9 @@ mod tests {
         // Mechanism/body (2)
         "mechanism",
         "body",
-        // Other constructors (4)
+        // World sentinel (1)
+        "world",
+        // Other constructors (5)
         "snapshot",
         "body_id_of",
         "dim",
@@ -285,11 +287,11 @@ mod tests {
         assert!(!is_joint_typed_fn("Mechanism"), "PascalCase must not match");
     }
 
-    /// `JOINT_TYPED_FN_NAMES` is exactly the 17 expected names: correct count,
+    /// `JOINT_TYPED_FN_NAMES` is exactly the 18 expected names: correct count,
     /// every expected name present, and no extra entry. Mirrors
     /// `math_construction_names_are_exactly_the_eight`.
     #[test]
-    fn joint_typed_fn_names_are_exactly_the_17() {
+    fn joint_typed_fn_names_are_exactly_the_18() {
         assert_eq!(
             JOINT_TYPED_FN_NAMES.len(),
             EXPECTED_NAMES.len(),
@@ -372,6 +374,13 @@ mod tests {
             joint_ctor_result_type("body", &[]),
             Type::StructureRef("Mechanism".to_string()),
             "body must map to StructureRef(Mechanism)"
+        );
+
+        // world → World (the ground-frame sentinel's nominal type).
+        assert_eq!(
+            joint_ctor_result_type("world", &[]),
+            Type::StructureRef("World".to_string()),
+            "world must map to StructureRef(World)"
         );
 
         // Snapshot → Snapshot.
