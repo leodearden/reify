@@ -4,14 +4,15 @@
 //! of the family as a core on an empty store does (contract 4.2, 5.1, 6);
 //! and where the host leaves each request live until the next, so that an
 //! edited snapshot inherits (contract 4.4), every answer it is told is one
-//! too.
+//! too. The gate walks sessions of two asks; `store_validity_wider`, in
+//! the offline deep-test lane, walks three.
 //! What it covers, its bounds and how to read a failure:
 //! .claude/skills/eval-core-store-validity/SKILL.md.
 
-mod families;
+pub(crate) mod families;
 mod family;
 mod fresh;
-mod gate;
+pub(crate) mod gate;
 mod inheriting;
 mod probe;
 mod reached;
