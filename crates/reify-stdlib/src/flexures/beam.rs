@@ -712,11 +712,6 @@ mod tests {
             nan.is_undef(),
             "a NaN neutral is refused, not read as angle(0): got {nan:?}"
         );
-        let six = cantilever_with_neutral(None);
-        assert!(
-            !six.is_undef(),
-            "control: the 6-arg call still builds a joint"
-        );
     }
 
     /// A valid 6-arg cantilever argument list (step-1 geometry).

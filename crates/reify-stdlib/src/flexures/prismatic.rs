@@ -31,7 +31,7 @@ use super::common::{
 /// Single-cantilever-blade PRB transverse stiffness coefficient (Howell §6.2).
 ///
 /// `k_trans = γ_pb · E · I / L³` with `γ_pb = 3.0`. Intentionally distinct
-/// from `common::FIXED_GUIDED_GAMMA = 12.0` (fixed-guided boundary condition,
+/// from `common::FIXED_GUIDED_GAMMA` (fixed-guided boundary condition,
 /// where both ends are oriented). The cantilever has one free end that both
 /// translates and rotates, yielding the smaller coefficient.
 const PRISMATIC_BLADE_GAMMA: f64 = 3.0;
