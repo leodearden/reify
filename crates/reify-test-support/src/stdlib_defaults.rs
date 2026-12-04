@@ -17,8 +17,9 @@ use std::collections::HashMap;
 
 use reify_ir::Value;
 
+use crate::compile::parse_and_compile_with_stdlib;
 use crate::diagnostics::collect_errors;
-use crate::helpers::{cell_value, make_engine, parse_and_compile_with_stdlib};
+use crate::helpers::{cell_value, make_engine};
 
 /// The stdlib modules a probe source imports: the options structures' homes
 /// and what their fields' values are built from (supports, damping, units).

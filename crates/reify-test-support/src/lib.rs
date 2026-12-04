@@ -71,6 +71,7 @@ pub mod workspace_sweep;
 // - `test_package`
 // - `workspace_root`
 pub use builders::*;
+pub use compile::*;
 pub use ctor_conformance::*;
 pub use declaration_diagnostics::*;
 pub use diagnostics::*;

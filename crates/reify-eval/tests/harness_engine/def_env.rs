@@ -1126,8 +1126,7 @@ fn stdlib_template(name: &str) -> &'static TopologyTemplate {
 
 #[test]
 fn a_lone_modules_environment_binds_its_own_templates_then_the_prelude() {
-    let module =
-        reify_test_support::helpers::parse_and_compile_with_stdlib("structure def Local { }");
+    let module = reify_test_support::parse_and_compile_with_stdlib("structure def Local { }");
     let env = DefEnv::of_module(&module, load_stdlib());
 
     assert!(same(
@@ -1193,8 +1192,7 @@ fn an_import_free_programs_environment_equals_its_entrys_lone_environment() {
 
 #[test]
 fn a_lone_modules_own_template_shadows_the_stdlibs() {
-    let module =
-        reify_test_support::helpers::parse_and_compile_with_stdlib("structure def ZeroForce { }");
+    let module = reify_test_support::parse_and_compile_with_stdlib("structure def ZeroForce { }");
     let env = DefEnv::of_module(&module, load_stdlib());
 
     let own = template_in(&module.templates, "ZeroForce");
