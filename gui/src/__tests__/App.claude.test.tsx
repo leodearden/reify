@@ -175,6 +175,7 @@ describe('App new conversation', () => {
       expect(toast).toBeTruthy();
       expect(toast!.dataset.type).toBe('error');
     });
+    expect(within(screen.getByTestId('chat-panel')).queryAllByTestId('user-message')).toHaveLength(0);
   });
 });
 

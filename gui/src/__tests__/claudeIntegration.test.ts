@@ -128,6 +128,18 @@ describe('claude bridge integration', () => {
     });
   });
 
+  it('store.clearSession triggers invoke("claude_clear_session")', async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    const store = createAppWiredStore();
+
+    store.clearSession();
+
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith('claude_clear_session');
+    });
+  });
+
   it('claude events flow through subscribeToClaudeEvents into store state', async () => {
     // Capture event handlers by event name
     const capturedHandlers: Record<string, (event: { payload: unknown }) => void> = {};
