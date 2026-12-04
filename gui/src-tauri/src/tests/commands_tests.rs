@@ -3791,8 +3791,7 @@ fn multi_realization_partial_hide_retains_at_entity_granularity() {
 /// (`fail_after_n_dispatches`, `crates/reify-test-support/src/mocks.rs`,
 /// task #6471), so the failure is guaranteed by construction and the test no
 /// longer needs a downstream precondition block inspecting the mock's
-/// operation log to confirm it took effect. Implemented under ticket
-/// `tkt_0RSRP1HKTPG0E9XB0YWQVC0RT0`.
+/// operation log to confirm it took effect.
 ///
 /// Pre-amendment this test FAILS: the edited rebuild's `Undef` was read as a
 /// delta gap and the pre-edit mass was re-surfaced `determined` / `final` /
@@ -4125,8 +4124,7 @@ structure Asm {
 /// The residual is that #5338's retention never applies to contained bodies, which
 /// costs nothing while their selective demand resolves to an empty scene anyway.
 /// Both halves live upstream of this crate (reify-eval's realization-node keying
-/// vs. the composed mesh path), so closing them is filed under ticket
-/// `tkt_0RSRP0RVHF2SMG12S7QB1F9VHT` rather than smuggled into an amendment pass.
+/// vs. the composed mesh path); closing them is owned by #6470.
 #[test]
 fn contained_rigid_sub_part_is_not_served_as_final_under_the_composed_key() {
     let mut session = rigid_mass_props_session();
