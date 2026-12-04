@@ -20,14 +20,16 @@
 //! through `execute_realization_ops`). Lex-min picks "manifold" for the union,
 //! so the pragma-assert fires (assertion: last op routed to "occt").
 //!
-//! GREEN after S4: `build()` reads `module.kernel_pragma.as_deref()` and
-//! passes it as `prefer_kernel` down to `execute_realization_ops` → "occt" is
-//! preferred over lex-min "manifold" for the union.
+//! GREEN after S4: `build()` reads `module.kernel_pragma` (an
+//! `Option<KernelId>`), passes its registry name as `prefer_kernel` down to
+//! `execute_realization_ops` → "occt" is preferred over lex-min "manifold" for
+//! the union.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use reify_constraints::SimpleConstraintChecker;
+use reify_core::KernelId;
 use reify_eval::Engine;
 use reify_ir::{CapabilityDescriptor, ExportFormat, Operation, ReprKind};
 use reify_test_support::{errors_only, manufacturing_purpose, parse_and_compile_with_stdlib};
@@ -144,9 +146,9 @@ fn build_step_routes_union_to_pragma_kernel_occt() {
         errors_only(&compiled)
     );
     assert_eq!(
-        compiled.kernel_pragma.as_deref(),
-        Some("occt"),
-        "pragma_override.ri must produce kernel_pragma = Some(\"occt\"); \
+        compiled.kernel_pragma,
+        Some(KernelId::Occt),
+        "pragma_override.ri must produce kernel_pragma = Some(KernelId::Occt); \
          got {:?} — check that #kernel(occt) is present and parseable",
         &compiled.kernel_pragma,
     );
@@ -221,8 +223,7 @@ structure PragmaOverrideUnion {
         errors_only(&compiled)
     );
     assert_eq!(
-        compiled.kernel_pragma.as_deref(),
-        None,
+        compiled.kernel_pragma, None,
         "control source must have kernel_pragma = None (no #kernel pragma)"
     );
 
