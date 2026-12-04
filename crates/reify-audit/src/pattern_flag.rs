@@ -18,7 +18,6 @@ pub const P2: &str = "P2";
 pub const P5: &str = "P5";
 pub const PDEAD: &str = "PDEAD";
 pub const PUNTESTED: &str = "PUNTESTED";
-pub const PLAYER: &str = "PLAYER";
 pub const PTODO: &str = "PTODO";
 pub const PDSSENTINEL: &str = "PDSSENTINEL";
 pub const PDIAG: &str = "PDIAG";
@@ -35,7 +34,6 @@ pub const TOKENS: &[&str] = &[
     P5,
     PDEAD,
     PUNTESTED,
-    PLAYER,
     PTODO,
     PDSSENTINEL,
     PDIAG,

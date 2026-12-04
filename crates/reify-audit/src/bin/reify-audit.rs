@@ -75,7 +75,7 @@ use reify_audit::{
     jcodemunch_seam::{Seam, SeamUnavailable},
     kind::{Kind, Pattern},
     p1_producer_orphan, p2_consumer_stub, p5_phantom_done, pattern_flag, pcite, pdcheck,
-    pdead_dead_code, pdiag, pdoccover, pdssentinel, player, plinecite, poldcore, pprdstatus, ptodo,
+    pdead_dead_code, pdiag, pdoccover, pdssentinel, plinecite, poldcore, pprdstatus, ptodo,
     puntested,
 };
 
@@ -792,7 +792,6 @@ const DETECTORS: &[Detector] = &[
     Detector { token: pattern_flag::P5,          in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| p5_phantom_done::check(ctx).into()),                            jcodemunch: JcodemunchUse::InSomePasses { unexamined: p5_phantom_done::live_path_run_unexamined } },
     Detector { token: pattern_flag::PDEAD,       in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| pdead_dead_code::check(ctx).into()),                            jcodemunch: JcodemunchUse::Required { unexamined: None } },
     Detector { token: pattern_flag::PUNTESTED,   in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| puntested::check(ctx).into()),                                  jcodemunch: JcodemunchUse::Required { unexamined: None } },
-    Detector { token: pattern_flag::PLAYER,      in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Corpus(|ctx| player::check(ctx).into()),                                     jcodemunch: JcodemunchUse::Required { unexamined: None } },
     Detector { token: pattern_flag::PTODO,       in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: true,  check: Check::Tree(Pattern::PTodo, |ctx, tracked| ptodo::check_with_stats(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PDSSENTINEL, in_default_sweep: true,  refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDsSentinel, |ctx, tracked| pdssentinel::check(ctx, tracked).into()), jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::PDIAG,       in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PDiag, |ctx, tracked| pdiag::check(ctx, tracked).into()),           jcodemunch: JcodemunchUse::Never },
@@ -1554,44 +1553,6 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // PLAYER CLI-wiring tests (step-3 RED / step-4 GREEN)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn parse_args_accepts_player_pattern() {
-        let args = parse_args(&["--pattern".to_string(), "PLAYER".to_string()])
-            .unwrap_or_else(|e| panic!("--pattern PLAYER must parse successfully; got: {e}"));
-        assert_eq!(
-            args.pattern.as_deref(),
-            Some("PLAYER"),
-            "parsed pattern must be Some(\"PLAYER\")"
-        );
-    }
-
-    #[test]
-    fn needs_jcodemunch_player_routes_true() {
-        // PLAYER explicitly → true (needs live jcodemunch server)
-        assert!(
-            needs_jcodemunch(&make_args(false, Some("PLAYER"))),
-            "PLAYER must require jcodemunch (needs live server)"
-        );
-    }
-
-    /// Guard: PLAYER is opt-in only — must not run in the default (no --pattern)
-    /// all-detector sweep.
-    #[test]
-    fn player_not_in_default_sweep() {
-        assert!(
-            !selects(pattern_flag::PLAYER, None),
-            "PLAYER must be opt-in only (not part of the default sweep)"
-        );
-        assert!(
-            selects(pattern_flag::PLAYER, Some("PLAYER")),
-            "PLAYER must activate when --pattern PLAYER is given"
-        );
-    }
-
-    // -------------------------------------------------------------------
     // comma-separated --pattern tests (step-1 RED, step-2 GREEN)
     // -------------------------------------------------------------------
 
@@ -1850,7 +1811,7 @@ mod tests {
     // PTODO CLI-wiring tests (step-13 RED / step-14 GREEN)
     //
     // PTODO is the structural TODO-tracking lane (PRD task α). Unlike
-    // PDEAD/PUNTESTED/PLAYER it is *structural* — it reads the working tree
+    // PDEAD/PUNTESTED it is *structural* — it reads the working tree
     // via ls_files + fs and never contacts jcodemunch — so needs_jcodemunch
     // must stay false for it. Like the other non-default detectors it is
     // opt-in only (excluded from the default all-detector sweep; ε owns
@@ -1912,7 +1873,7 @@ mod tests {
     //
     // PDSSENTINEL is the ds-sentinel reintroduction guard (task #4650).
     // Like PTODO it is *structural* — reads the working tree via ls_files + fs,
-    // never contacts jcodemunch. Unlike opt-in PDEAD/PUNTESTED/PLAYER, it
+    // never contacts jcodemunch. Unlike opt-in PDEAD/PUNTESTED, it
     // is part of the default all-detector sweep, like PTODO.
     // -------------------------------------------------------------------
 
@@ -2072,7 +2033,7 @@ mod tests {
     //
     // PDIAG is the INV-SF-6 codes-mandatory ratchet. Like PTODO/PDSSENTINEL/
     // PDOCCOVER it is *structural* — `ls_files` enumeration plus working-tree
-    // reads, no jcodemunch and no task DB. Like PDEAD/PUNTESTED/PLAYER/
+    // reads, no jcodemunch and no task DB. Like PDEAD/PUNTESTED/
     // PDOCCOVER it is opt-in (its verdicts are High and feed the exit code);
     // that half is covered end-to-end by `tests/cli.rs::
     // pdiag_does_not_join_the_default_all_detector_sweep`. What is pinned HERE

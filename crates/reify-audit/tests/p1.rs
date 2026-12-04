@@ -1376,7 +1376,6 @@ mod tests {
         // Pattern: reference each new variant.
         let _: Pattern = Pattern::PDeadCode;
         let _: Pattern = Pattern::PUntested;
-        let _: Pattern = Pattern::PLayerViolation;
 
         // New mock methods: default-empty mock must return empty Vecs.
         let dead = jc.get_dead_code(0.5).expect("the mock answers get_dead_code");

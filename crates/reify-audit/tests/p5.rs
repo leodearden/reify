@@ -18,7 +18,7 @@ mod common;
 mod p5 {
 
 use crate::common::schema::{seed_db, insert_event, insert_task_completed_event};
-use reify_audit::kind::{Kind, PtodoKind, UnexaminedScope};
+use reify_audit::kind::{Kind, PdiagKind, PtodoKind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding, GitCommit,
     GitMethod, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata,
@@ -114,8 +114,6 @@ mod tests {
             Pattern::PDeadCodeUnexamined,
             Pattern::PUntested,
             Pattern::PUntestedUnexamined,
-            Pattern::PLayerViolation,
-            Pattern::PLayerViolationUnexamined,
             Pattern::P5TestsAssertEmpty,
             Pattern::P5LivePathStranded,
             Pattern::P5LivePathUnexamined,
@@ -139,8 +137,6 @@ mod tests {
                 Pattern::PDeadCodeUnexamined => {}
                 Pattern::PUntested => {}
                 Pattern::PUntestedUnexamined => {}
-                Pattern::PLayerViolation => {}
-                Pattern::PLayerViolationUnexamined => {}
                 Pattern::P5TestsAssertEmpty => {}
                 Pattern::P5LivePathStranded => {}
                 Pattern::P5LivePathUnexamined => {}
@@ -204,7 +200,7 @@ mod tests {
             "// TODO: x",
         );
         let at_path = Finding::at_path(
-            Kind::PLayerViolation,
+            Kind::PDiag(PdiagKind::Ratchet),
             Severity::Low,
             "crates/x",
             "crates/x imports crates/y",
@@ -260,15 +256,15 @@ mod tests {
         assert_eq!(
             read(&at_path),
             (
-                Pattern::PLayerViolation,
-                Kind::PLayerViolation,
+                Pattern::PDiag,
+                Kind::PDiag(PdiagKind::Ratchet),
                 Severity::Low,
                 Subject::Path("crates/x".to_string()),
                 "crates/x".to_string(),
                 "crates/x imports crates/y".to_string(),
                 vec![file("crates/x")],
                 None,
-                "crates/x imports crates/y".to_string(),
+                "pdiag-ratchet: crates/x imports crates/y".to_string(),
             ),
         );
         assert_eq!(

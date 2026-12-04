@@ -165,6 +165,25 @@ fn stderr_has_parseable_findings_array(stderr: &str) -> bool {
     }
 }
 
+const CANNED_UNTESTED_FILE: &str = "src/lib.rs";
+const CANNED_UNTESTED_NAME: &str = "seed";
+
+/// A `get_untested_symbols` payload in the plain-JSON shape
+/// `decode_tool_result` passes through from `structuredContent`: one
+/// unreached, non-test symbol that PUNTESTED reports as one Low finding.
+fn canned_untested_symbol() -> serde_json::Value {
+    serde_json::json!({
+        "symbols": [{
+            "symbol_id": format!("{CANNED_UNTESTED_FILE}::{CANNED_UNTESTED_NAME}#function"),
+            "name": CANNED_UNTESTED_NAME,
+            "file": CANNED_UNTESTED_FILE,
+            "line": 1,
+            "confidence": 1.0,
+            "reason": "unreached"
+        }]
+    })
+}
+
 /// Recursively copy the directory tree at `src` into `dst` (creating `dst`).
 /// Used to lift the committed `tests/fixtures/ptodo/` tree into a throwaway
 /// git repo so its root-relative paths escape the live `crates/reify-audit/`
@@ -2024,32 +2043,14 @@ mod cli {
         );
     }
 
-    /// `--pattern PLAYER` with a live mock jcodemunch that returns one layer
-    /// violation produces exactly one `PLayerViolation/Low` finding.
-    ///
-    /// This is the first end-to-end test proving the `if run_player { player::check }`
-    /// dispatch arm (the `run_player` predicate in the binary) forwards through the
-    /// real jcodemunch seam. The noop smoke test above cannot cover this gap (see
-    /// `player_no_jcodemunch_exits_0_with_empty_findings` above): with `--no-jcodemunch`,
-    /// a dropped dispatch arm also yields zero findings and exit 0. Here the decisive
-    /// assertion is that exactly one `PLayerViolation/Low` finding surfaces with the
-    /// from/to files threaded through `player::check`'s summary and evidence.
-    ///
-    /// Canned violation flow: mock → `RealJCodemunchOps::get_layer_violations` →
-    /// `layer_violations_from_wire` → `player::check` → `Finding{pattern:PLayerViolation, ...}`.
-    #[test]
-    fn player_dispatch_forwards_canned_layer_violation() {
-        assert_one_canned_layer_violation(&run_player_with_canned_violation(Framing::Json));
-    }
-
-    /// SSE sibling of `player_dispatch_forwards_canned_layer_violation`: the
-    /// same canned violation and the same assertions, with the mock answering
-    /// `initialize` and `tools/call` as `text/event-stream` frames. Proves the
+    /// `--pattern PUNTESTED` against a mock jcodemunch answering `initialize`
+    /// and `tools/call` as `text/event-stream` frames surfaces the canned
+    /// untested symbol as exactly one `PUntested/Low` finding. Proves the
     /// jcodemunch client decodes SSE-framed replies end-to-end, not just the
     /// fused-memory client the `http_loader` SSE tests cover.
     #[test]
-    fn player_dispatch_via_sse_forwards_canned_layer_violation() {
-        assert_one_canned_layer_violation(&run_player_with_canned_violation(Framing::Sse));
+    fn puntested_dispatch_via_sse_forwards_canned_untested_symbol() {
+        assert_one_canned_untested_symbol(&run_puntested_with_canned_symbol(Framing::Sse));
     }
 
     /// A jcodemunch `initialize` reply whose SSE `data:` payload is not JSON
@@ -2060,10 +2061,10 @@ mod cli {
     /// reply prints the same prefix. "SSE data parse" is what proves the
     /// malformed payload was refused rather than skipped. The empty findings
     /// array doubles as the never-reached-`tools/call` guard: had the canned
-    /// responder been reached, its violation would surface as a finding.
+    /// responder been reached, its symbol would surface as a finding.
     #[test]
-    fn player_via_sse_malformed_data_fails_soft_with_the_data_parse_breadcrumb() {
-        let out = run_player_with_canned_violation(Framing::SseMalformedData);
+    fn puntested_via_sse_malformed_data_fails_soft_with_the_data_parse_breadcrumb() {
+        let out = run_puntested_with_canned_symbol(Framing::SseMalformedData);
         let stderr = String::from_utf8_lossy(&out.stderr);
 
         assert_eq!(
@@ -2089,19 +2090,17 @@ mod cli {
         );
     }
 
-    /// Run `--pattern PLAYER` against a mock jcodemunch speaking `framing`,
-    /// whose `get_layer_violations` answers one canned
-    /// `crates/reify-cli` → `crates/reify-kernel` violation.
-    fn run_player_with_canned_violation(framing: Framing) -> std::process::Output {
+    /// Run `--pattern PUNTESTED` against a mock jcodemunch speaking `framing`,
+    /// whose `get_untested_symbols` answers [`canned_untested_symbol`].
+    fn run_puntested_with_canned_symbol(framing: Framing) -> std::process::Output {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
 
-        // PLAYER is jcodemunch-backed, so this run now passes through the §4.3
+        // PUNTESTED is jcodemunch-backed, so this run passes through the §4.3
         // freshness gate. Give it a real one-commit repo and a fresh index so
         // the precondition holds and the dispatch path under test is actually
         // reached — a bare non-git tempdir leaves `live_head` unverifiable,
-        // which the gate refuses. Making the project root real is a strict
-        // improvement to this test rather than an accommodation.
+        // which the gate refuses.
         let live_head = common::index_fixture::init_git_repo_with_one_commit(dir);
         let index_dir = tmp.path().join("code-index");
         common::index_fixture::write_index_db(
@@ -2115,23 +2114,14 @@ mod cli {
         let runs_db = write_empty_runs_db(dir);
 
         let mock = spawn_mock_mcp_shaped(framing, ResultShape::StructuredContent, |_args| {
-            Some(serde_json::json!({
-                "violations": [{
-                    "from": "crates/reify-cli",
-                    "to": "crates/reify-kernel",
-                    "from_symbol": "reify_cli::main",
-                    "to_symbol": "reify_kernel::solver::Solver::solve",
-                    "allowed": false,
-                    "rule_index": 0
-                }]
-            }))
+            Some(canned_untested_symbol())
         });
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
             .args([
                 "--pattern",
-                "PLAYER",
+                "PUNTESTED",
                 "--jcodemunch-url",
                 mock.url(),
                 "--tasks-file",
@@ -2144,54 +2134,43 @@ mod cli {
                 index_dir.to_str().unwrap(),
             ])
             .output()
-            .expect("invoke reify-audit --pattern PLAYER with mock jcodemunch");
+            .expect("invoke reify-audit --pattern PUNTESTED with mock jcodemunch");
 
         mock.stop();
         out
     }
 
-    /// Exactly one `PLayerViolation/Low` finding, carrying the canned
-    /// violation of [`run_player_with_canned_violation`] directionally.
-    fn assert_one_canned_layer_violation(out: &std::process::Output) {
-        // PLayerViolation is Severity::Low → high_severity_exit_code == 0.
+    /// Exactly one `PUntested/Low` finding, carrying the canned symbol of
+    /// [`run_puntested_with_canned_symbol`].
+    fn assert_one_canned_untested_symbol(out: &std::process::Output) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
             Some(0),
-            "--pattern PLAYER with one Low finding must exit 0; got {:?}\nstderr: {}",
+            "--pattern PUNTESTED with one Low finding must exit 0; got {:?}\nstderr: {stderr}",
             out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
         );
 
-        let stderr = String::from_utf8_lossy(&out.stderr);
         let findings = parse_findings_from_stderr(&stderr);
         assert_eq!(
             findings.len(),
             1,
-            "expected exactly one PLayerViolation finding; got:\n{:#}",
+            "expected exactly one PUntested finding; got:\n{:#}",
             serde_json::Value::Array(findings.clone())
         );
         let f = &findings[0];
+        assert_eq!(f["pattern"].as_str(), Some("PUntested"), "got:\n{f:#}");
+        assert_eq!(f["severity"].as_str(), Some("Low"), "got:\n{f:#}");
         assert_eq!(
-            f["pattern"].as_str(),
-            Some("PLayerViolation"),
-            "finding pattern must be PLayerViolation; got:\n{f:#}"
-        );
-        assert_eq!(
-            f["severity"].as_str(),
-            Some("Low"),
-            "finding severity must be Low; got:\n{f:#}"
+            f["subject_key"].as_str(),
+            Some(CANNED_UNTESTED_FILE),
+            "the finding must sit on the canned symbol's file; got:\n{f:#}"
         );
         let summary = f["summary"].as_str().unwrap_or("");
         assert!(
-            summary.starts_with("crates/reify-cli imports crates/reify-kernel"),
-            "finding summary must begin 'crates/reify-cli imports crates/reify-kernel' \
-             (directional from→to); got: {summary:?}"
-        );
-        assert_eq!(
-            f["evidence"][0]["File"]["path"].as_str(),
-            Some("crates/reify-cli"),
-            "finding evidence[0] must point at from_file; got:\n{:#}",
-            f["evidence"]
+            summary.contains(&format!("`{CANNED_UNTESTED_NAME}`")),
+            "the summary must name the canned symbol, or the row did not reach \
+             the detector; got: {summary:?}"
         );
     }
 
@@ -3113,7 +3092,7 @@ mod cli {
     /// the /audit skill, `test_reify_audit_predone_wrapper.sh`, anything else
     /// that omits `--pattern` — start exiting nonzero the moment this
     /// ratchet drifted, coupling unrelated infra to it. So the predicate is
-    /// `is_some_and`, mirroring PDEAD/PUNTESTED/PLAYER.
+    /// `is_some_and`, mirroring PDEAD/PUNTESTED.
     #[test]
     fn pdiag_does_not_join_the_default_all_detector_sweep() {
         let repo = tempfile::tempdir().expect("create repo tempdir");
@@ -4784,7 +4763,7 @@ mod freshness_gate {
         };
         let mock = spawn_mock_mcp_configured(listener, config, |_args| None);
         let mock_url = mock.url().to_string();
-        let out = s.run("PLAYER", &["--jcodemunch-url", &mock_url]);
+        let out = s.run("PUNTESTED", &["--jcodemunch-url", &mock_url]);
         mock.stop();
         let stderr = String::from_utf8_lossy(&out.stderr);
 
@@ -4820,7 +4799,7 @@ mod freshness_gate {
         let findings = parse_findings_from_stderr(&stderr);
         assert!(
             findings.is_empty(),
-            "the degraded seam answers nothing, so PLAYER has nothing to \
+            "the degraded seam answers nothing, so PUNTESTED has nothing to \
              report; got {findings:?}\nstderr:\n{stderr}"
         );
     }
@@ -4922,8 +4901,7 @@ mod freshness_gate {
     /// pins the CONSTRUCTION layer; this pins the PER-CALL layer. They are
     /// independent: a per-call failure happens AFTER a successful handshake.
     /// The contract itself — one Low `PDeadCodeUnexamined` in place of the
-    /// sweep — is `assert_per_call_fail_soft`'s, shared with PUNTESTED and
-    /// PLAYER.
+    /// sweep — is `assert_per_call_fail_soft`'s, shared with PUNTESTED.
     ///
     /// HERMETIC and gate-resident, like the rest of this module: no serve, no
     /// network, no `uvx`, no `#[ignore]`.
@@ -5122,14 +5100,13 @@ mod freshness_gate {
         );
     }
 
-    /// The `Err`-arm breadcrumbs of `RealJCodemunchOps::get_untested_symbols`
-    /// and `::get_layer_violations`. Each has one consumer, the lock below it,
-    /// so they live here rather than in `breadcrumbs.rs`, which holds only
-    /// literals the live capstone also reads (its `P1_CALL` doc excludes these).
+    /// The `Err`-arm breadcrumb of `RealJCodemunchOps::get_untested_symbols`.
+    /// Its one consumer is the lock below it, so it lives here rather than in
+    /// `breadcrumbs.rs`, which holds only literals the live capstone also reads
+    /// (its `P1_CALL` doc excludes this one).
     const PUNTESTED_GET_UNTESTED_SYMBOLS: &str = "jcodemunch get_untested_symbols:";
-    const PLAYER_GET_LAYER_VIOLATIONS: &str = "jcodemunch get_layer_violations:";
 
-    /// The corpus-level PER-CALL contract PDEAD, PUNTESTED and PLAYER share,
+    /// The corpus-level PER-CALL contract PDEAD and PUNTESTED share,
     /// stated once. Runs one jcodemunch-only `pattern` after a successful
     /// handshake against a responder that errors every `tools/call`, and
     /// asserts: admitted; a findings array holding exactly one Low,
@@ -5208,20 +5185,6 @@ mod freshness_gate {
             "PUntestedUnexamined",
             "get_untested_symbols",
             PUNTESTED_GET_UNTESTED_SYMBOLS,
-        );
-    }
-
-    /// PER-CALL FAIL-SOFT, PLAYER — locks the breadcrumb
-    /// `RealJCodemunchOps::call_or_fail` renders for `get_layer_violations`
-    /// against the real binary.
-    /// HERMETIC and gate-resident.
-    #[test]
-    fn per_call_fail_soft_on_player() {
-        assert_per_call_fail_soft(
-            "PLAYER",
-            "PLayerViolationUnexamined",
-            "get_layer_violations",
-            PLAYER_GET_LAYER_VIOLATIONS,
         );
     }
 
@@ -5459,18 +5422,9 @@ mod wire_identity {
         let sink = Arc::clone(&calls);
         let mock = spawn_mock_mcp(move |args| {
             sink.lock().expect("record call args").push(args.clone());
-            // A canned layer violation keeps PLAYER's dispatch path alive, so
-            // the wire call this test observes is a real detector query.
-            Some(serde_json::json!({
-                "violations": [{
-                    "from": "crates/reify-cli",
-                    "to": "crates/reify-kernel",
-                    "from_symbol": "reify_cli::main",
-                    "to_symbol": "reify_kernel::solver::Solver::solve",
-                    "allowed": false,
-                    "rule_index": 0
-                }]
-            }))
+            // A canned untested symbol keeps PUNTESTED's dispatch path alive,
+            // so the wire call this test observes is a real detector query.
+            Some(canned_untested_symbol())
         });
         (mock, calls)
     }
@@ -5511,7 +5465,7 @@ mod wire_identity {
             let bin = test_package::bin_exe("reify-audit");
             let mut cmd = Command::new(&bin);
             cmd.args([
-                "--pattern", "PLAYER",
+                "--pattern", "PUNTESTED",
                 "--jcodemunch-url", url,
                 "--tasks-file", self.tasks_file.to_str().unwrap(),
                 "--runs-db", self.runs_db.to_str().unwrap(),
