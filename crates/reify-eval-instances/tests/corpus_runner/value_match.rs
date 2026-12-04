@@ -146,7 +146,8 @@ fn notation(expected: &ExpectedValue) -> String {
 #[cfg(test)]
 mod tests {
     use reify_core::DimensionVector;
-    use reify_ir::Value;
+    use reify_eval_instances::DECIDED_VALUES_FIELD;
+    use reify_ir::{PersistentMap, StructureInstanceData, Value};
 
     use super::value_mismatch;
     use crate::expected_value::{ExpectedValue, parse};
@@ -256,12 +257,103 @@ mod tests {
         missed("[1 mm]", &scalar(0.001, DimensionVector::LENGTH));
     }
 
+    fn structure(type_name: &str, fields: &[(&str, Value)]) -> Value {
+        let fields: PersistentMap<String, Value> = fields
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), value.clone()))
+            .collect();
+        Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+            type_name, fields,
+        )))
+    }
+
+    fn length(millimetres: f64) -> Value {
+        scalar(millimetres / 1000.0, DimensionVector::LENGTH)
+    }
+
     #[test]
-    fn a_structure_is_not_compared_until_as_value() {
-        let mismatch = missed("Plate{t: 3 mm}", &Value::Undef);
-        assert!(
-            mismatch.contains("#10650"),
-            "the mismatch must name the leaf that compares structures: {mismatch}"
+    fn a_structure_meets_a_value_of_that_name_and_exactly_those_fields() {
+        met(
+            "Plate{thick: false}",
+            &structure("Plate", &[("thick", Value::Bool(false))]),
         );
+    }
+
+    #[test]
+    fn a_structure_misses_an_extra_field_another_name_or_another_field_value() {
+        let extra = missed(
+            "Plate{thick: false}",
+            &structure("Plate", &[("thick", Value::Bool(false)), ("t", length(3.0))]),
+        );
+        assert!(extra.contains("`t`"), "the mismatch must name the field: {extra}");
+        let renamed = missed(
+            "Plate{thick: false}",
+            &structure("Pate", &[("thick", Value::Bool(false))]),
+        );
+        assert!(
+            renamed.contains("`Pate`"),
+            "the mismatch must name the type name: {renamed}"
+        );
+        let other = missed(
+            "Plate{thick: false}",
+            &structure("Plate", &[("thick", Value::Bool(true))]),
+        );
+        assert!(
+            other.contains("`thick`"),
+            "the mismatch must name the field: {other}"
+        );
+    }
+
+    #[test]
+    fn a_structure_compares_undefined_and_number_fields_in_any_order() {
+        met(
+            "Case{u: undef, w: 2 mm, rpm: undef}",
+            &structure(
+                "Case",
+                &[
+                    ("rpm", Value::Undef),
+                    ("w", scalar(0.002, DimensionVector::LENGTH)),
+                    ("u", Value::Undef),
+                ],
+            ),
+        );
+    }
+
+    #[test]
+    fn a_list_of_structures_compares_element_wise() {
+        let vent = structure("Vent", &[("w", length(2.0))]);
+        met(
+            "[Vent{w: 2 mm}, Vent{w: 2 mm}]",
+            &Value::List(vec![vent.clone(), vent]),
+        );
+    }
+
+    #[test]
+    fn a_structure_carrying_decided_values_is_not_met() {
+        let decided = Value::Map(
+            [(Value::String("a.len".to_string()), length(1.0))]
+                .into_iter()
+                .collect(),
+        );
+        let mismatch = missed(
+            "Plate{thick: false}",
+            &structure(
+                "Plate",
+                &[
+                    ("thick", Value::Bool(false)),
+                    (DECIDED_VALUES_FIELD, decided),
+                ],
+            ),
+        );
+        assert!(
+            mismatch.contains("decided values"),
+            "the mismatch must say the notation cannot state decided values: {mismatch}"
+        );
+    }
+
+    #[test]
+    fn a_structure_misses_an_answer_that_is_not_a_structure() {
+        missed("Plate{thick: false}", &Value::Bool(false));
+        missed("Plate{thick: false}", &Value::Undef);
     }
 }
