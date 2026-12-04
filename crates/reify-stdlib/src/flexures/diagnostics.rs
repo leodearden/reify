@@ -24,10 +24,6 @@ use reify_ir::{PersistentMap, Value};
 use super::common::{InputFault, PRB_ANGLE_LIMIT_RAD};
 use super::input_fault;
 
-/// PRB rotational small-deflection bound in degrees — the human-facing spelling
-/// of [`PRB_ANGLE_LIMIT_RAD`] cited by the `W_FlexurePrbOutOfRange` advisory.
-const PRB_ANGLE_LIMIT_DEG: f64 = 5.0;
-
 /// Classify the diagnostics a PRB flexure constructor call should surface
 /// (PRD `docs/prds/v0_3/compliant-joints.md` §1 / §5.3).
 ///
@@ -280,7 +276,7 @@ fn prb_out_of_range_diagnostic(endpoint_rad: f64) -> Diagnostic {
          fidelity — validate the joint with a nonlinear FEA sweep \
          (see docs/prds/v0_3/compliant-joints.md §5)",
         endpoint_rad.to_degrees(),
-        PRB_ANGLE_LIMIT_DEG,
+        PRB_ANGLE_LIMIT_RAD.to_degrees(),
     ))
     .with_code(DiagnosticCode::FlexurePrbOutOfRange)
 }
@@ -439,14 +435,20 @@ mod tests {
         );
 
         // (b) W_FlexurePrbOutOfRange (Warning). Beyond code + severity, assert
-        // only the single genuinely contractual substring: the bookmarked PRD
-        // escalation path the user must follow next. The ±5°-bound / "nonlinear
-        // FEA" narrative wording is deliberately left unasserted (brittle prose).
+        // only the two genuinely contractual substrings: the cited ±5° PRB
+        // bound, and the bookmarked PRD escalation path the user must follow
+        // next. The "nonlinear FEA" narrative wording is deliberately left
+        // unasserted (brittle prose).
         let oor = find(&diags, DiagnosticCode::FlexurePrbOutOfRange);
         assert_eq!(
             oor.severity,
             Severity::Warning,
             "FlexurePrbOutOfRange is a Warning"
+        );
+        assert!(
+            oor.message.contains("±5°"),
+            "out-of-range message cites the ±5° PRB bound: {}",
+            oor.message
         );
         assert!(
             oor.message.contains("compliant-joints"),
