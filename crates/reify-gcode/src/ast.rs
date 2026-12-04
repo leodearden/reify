@@ -107,9 +107,10 @@ pub struct Feedrate {
     pub value: f64,
 }
 
-/// Trajectory-irrelevant M-code retained for round-trip fidelity.
-/// `params_raw` is the trimmed post-code source-line remainder (empty
-/// when the M-code has no parameters).
+/// M-code that emits no motion, retained for round-trip fidelity; M82/M83
+/// additionally select the extrusion mode. `params_raw` is the trimmed
+/// post-code source-line remainder (empty when the M-code has no
+/// parameters).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IgnoredMCode {
     pub code: u16,
