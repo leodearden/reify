@@ -94,15 +94,7 @@ fn main() -> ExitCode {
         Command::Doc => cmd::doc::cmd_doc(subcommand_args),
         Command::Lsp => cmd::lsp::cmd_lsp(),
         Command::Gui => cmd::gui::cmd_gui(subcommand_args),
-        Command::GuiDebug => {
-            // `gui-debug` is sugar for `gui --debug`: prepend the flag and
-            // route through the same code path as `cmd_gui` so the two entry
-            // points share argument parsing and binary-launch logic.
-            let mut forwarded: Vec<String> = Vec::with_capacity(subcommand_args.len() + 1);
-            forwarded.push("--debug".to_string());
-            forwarded.extend(subcommand_args.iter().cloned());
-            cmd::gui::cmd_gui(&forwarded)
-        }
+        Command::GuiDebug => cmd::gui::cmd_gui_debug(subcommand_args),
         Command::Explain => cmd::explain::cmd_explain(subcommand_args),
         Command::Fix => cmd::fix::cmd_fix(subcommand_args),
         Command::Dev => dev::cmd_dev(subcommand_args),

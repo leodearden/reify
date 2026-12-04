@@ -121,6 +121,17 @@ pub(crate) fn cmd_gui(args: &[String]) -> ExitCode {
     }
 }
 
+/// `reify gui-debug <args>` is `reify gui --debug <args>`.
+pub(crate) fn cmd_gui_debug(args: &[String]) -> ExitCode {
+    cmd_gui(&gui_debug_argv(args))
+}
+
+fn gui_debug_argv(args: &[String]) -> Vec<String> {
+    std::iter::once("--debug".to_string())
+        .chain(args.iter().cloned())
+        .collect()
+}
+
 /// Build a [`std::process::Command`] for launching `reify-gui` with the given
 /// file argument and (optionally) `REIFY_DEBUG=1` set in the child's
 /// environment when `debug` is true.
