@@ -13,13 +13,15 @@
 //!
 //! # Public non-trait methods
 //!
-//! `realize_voxel_from_mesh`, `active_voxel_count`, `sample_sdf_at`,
-//! `write_vdb_grid`, `open_vdb_grid_for_test`, and `densify_grid_to_sampled`
-//! are additional public surface area exposed for the v0.4 shells use-case
-//! (direct callers) and for integration tests. They are NOT part of the
-//! `GeometryKernel` trait — trait dispatch routes through `execute()` / `query()`.
+//! `realize_voxel_from_mesh`, `realize_voxel_from_mesh_with_options` and
+//! `realize_mesh_from_voxel_with_options` are public surface beyond the
+//! `GeometryKernel` trait, whose dispatch routes through `execute()` /
+//! `query()`. The integration-test probes (`active_voxel_count`,
+//! `sample_sdf_at`, `write_vdb_grid` and the `*_for_test` methods) sit in a
+//! separate impl block gated behind the `test-fixtures` feature.
 
 use std::collections::HashMap;
+#[cfg(feature = "test-fixtures")]
 use std::path::Path;
 
 use reify_core::Type;
@@ -72,7 +74,7 @@ impl OpenVdbKernel {
     }
 
     // -----------------------------------------------------------------------
-    // Public non-trait methods (direct callers / v0.4 shells use-case)
+    // Public non-trait methods (direct callers)
     // -----------------------------------------------------------------------
 
     /// Convert a triangle-soup mesh to a narrow-band signed-distance-field
@@ -155,182 +157,6 @@ impl OpenVdbKernel {
         self.realize_voxel_from_mesh(&verts, &tris, opts.voxel_size, opts.narrow_band)
     }
 
-    /// Return the number of active voxels in the grid registered under
-    /// `handle`.
-    ///
-    /// Returns `Err(QueryError::InvalidHandle)` if the handle is not
-    /// registered.
-    pub fn active_voxel_count(&self, handle: GeometryHandleId) -> Result<usize, QueryError> {
-        let grid = self
-            .handles
-            .get(&handle)
-            .ok_or(QueryError::InvalidHandle(handle))?;
-        Ok(openvdb_ffi::grid_active_voxel_count(grid))
-    }
-
-    /// Sample the signed-distance field at world-space point `(x, y, z)` using
-    /// trilinear (BoxSampler) interpolation.
-    ///
-    /// - Negative: interior.
-    /// - Positive: exterior.
-    /// - Near-zero: at the surface.
-    /// - Saturated `±(half_width × voxel_size)` outside the narrow band.
-    ///
-    /// Returns `Err(QueryError::InvalidHandle)` if the handle is not registered.
-    pub fn sample_sdf_at(
-        &self,
-        handle: GeometryHandleId,
-        x: f64,
-        y: f64,
-        z: f64,
-    ) -> Result<f64, QueryError> {
-        let grid = self
-            .handles
-            .get(&handle)
-            .ok_or(QueryError::InvalidHandle(handle))?;
-        Ok(openvdb_ffi::grid_sample_sdf(grid, x, y, z))
-    }
-
-    /// Write the grid registered under `handle` to a `.vdb` file at `path`
-    /// under the given `grid_name`.
-    ///
-    /// Returns `Err(ExportError::IoError)` if the path is not writable or the
-    /// underlying `openvdb::io::File::write` throws.
-    ///
-    /// # `&self` no-mutation invariant
-    ///
-    /// Takes `&self` and is registered on the [`Sync`] audit list at the
-    /// bottom of this file. The C++ side (`cpp/openvdb_wrapper.cpp::
-    /// write_vdb_grid_ffi`) `deepCopy()`s the registered FloatGrid before
-    /// applying `setName(grid_name)` to the copy — the registered grid is
-    /// NEVER mutated by a write call. This is regression-guarded by
-    /// `tests/grid_io_tests.rs::write_vdb_grid_does_not_mutate_registered_handle_grid_name`.
-    /// Any future revision that introduces an in-place mutation of the
-    /// registered grid (e.g. lifting the `setName` out of the deep-copy
-    /// arm) MUST flip the signature back to `&mut self` AND update the
-    /// Sync audit list — otherwise concurrent readers from
-    /// `sample_sdf_at` / `active_voxel_count` could race.
-    ///
-    /// # Metadata round-trip gap (units)
-    ///
-    /// This function writes only the grid name and the active-voxel data;
-    /// it does NOT propagate a caller-supplied `units` string into the
-    /// `StringMetadata("units")` slot that [`crate::ingest::read_vdb_file`]
-    /// reads via `grid_units`. Consequently, a grid that was loaded with
-    /// declared units, written via `write_vdb_grid`, and re-read will lose
-    /// the units metadata — `OpenVdbGridSource.units` will be `None` on the
-    /// second read and unit-validated workflows must re-supply the units
-    /// out-of-band.
-    ///
-    /// A follow-up extension can either accept an `Option<&str>` `units`
-    /// parameter and call `grid->insertMeta("units", openvdb::StringMetadata)`
-    /// before writing, or expose a separate `write_vdb_grid_with_metadata`
-    /// API that takes a richer metadata struct. The current signature
-    /// matches the v0.4 shells use-case (in-process realize → write → read
-    /// where the codomain dimension is the contract) and is preserved for
-    /// stability.
-    pub fn write_vdb_grid(
-        &self,
-        handle: GeometryHandleId,
-        path: &Path,
-        grid_name: &str,
-    ) -> Result<(), ExportError> {
-        let grid = self
-            .handles
-            .get(&handle)
-            .ok_or(ExportError::InvalidHandle(handle))?;
-        let path_str = path.to_str().ok_or_else(|| {
-            ExportError::IoError(format!(
-                "path is not valid UTF-8: {} (cxx requires &str; lossy display shown)",
-                path.display()
-            ))
-        })?;
-        openvdb_ffi::write_vdb_grid_ffi(grid, path_str, grid_name)
-            .map_err(|e| ExportError::IoError(format!("write_vdb_grid_ffi: {e}")))?;
-        Ok(())
-    }
-
-    /// Open a `.vdb` file and register the named `FloatGrid` as a new handle.
-    ///
-    /// Intended for use by integration tests that need to round-trip a grid
-    /// written by [`Self::write_vdb_grid`] back into a handle they can pass
-    /// to `active_voxel_count` / `sample_sdf_at`.
-    ///
-    /// Gated behind the `test-fixtures` Cargo feature so the test-only API
-    /// surface does not leak into production builds. The integration tests
-    /// in `tests/*.rs` activate the feature via the self-dev-dep in
-    /// `Cargo.toml`. Mirrors the pattern at
-    /// `crates/reify-kernel-occt/src/lib.rs`'s `store_*_for_test` family.
-    ///
-    /// Returns `Err(GeometryError::OperationFailed)` if the file can't be
-    /// opened, the grid is absent, or the grid isn't a `FloatGrid`.
-    #[cfg(feature = "test-fixtures")]
-    pub fn open_vdb_grid_for_test(
-        &mut self,
-        path: &Path,
-        grid_name: &str,
-    ) -> Result<GeometryHandleId, GeometryError> {
-        let path_str = path.to_str().ok_or_else(|| {
-            GeometryError::OperationFailed(format!(
-                "path is not valid UTF-8: {} (cxx requires &str; lossy display shown)",
-                path.display()
-            ))
-        })?;
-        let grid_ptr = openvdb_ffi::read_vdb_grid_ffi(path_str, grid_name)
-            .map_err(|e| GeometryError::OperationFailed(format!("read_vdb_grid_ffi: {e}")))?;
-        let id = self.alloc_id();
-        self.handles.insert(id, grid_ptr);
-        Ok(id)
-    }
-
-    /// Read the registered grid's `MetaMap`-backed name.
-    ///
-    /// Used by integration tests to pin the `&self` no-mutation invariant
-    /// for [`Self::write_vdb_grid`] — capture the name pre-write, write
-    /// the grid under a different name, then re-read and assert
-    /// equality. The fix in `cpp/openvdb_wrapper.cpp::write_vdb_grid_ffi`
-    /// (deep-copy before `setName`) preserves the registered grid's
-    /// name across the export.
-    ///
-    /// Gated behind the `test-fixtures` Cargo feature so the test-only
-    /// API surface does not leak into production builds. Mirrors
-    /// [`Self::open_vdb_grid_for_test`].
-    ///
-    /// Sound under the [`Sync`] audit list at the bottom of this file:
-    /// `Grid::getName()` is a pure read of the cached `MetaMap` entry
-    /// — no lazy init, no tree walk.
-    #[cfg(feature = "test-fixtures")]
-    pub fn grid_name_for_test(&self, handle: GeometryHandleId) -> Result<String, QueryError> {
-        let grid = self
-            .handles
-            .get(&handle)
-            .ok_or(QueryError::InvalidHandle(handle))?;
-        Ok(openvdb_ffi::grid_name(grid))
-    }
-
-    /// Register a fog-volume copy of the registered level set `level_set`
-    /// (`tools::sdfToFogVolume`) as a new handle, leaving `level_set` intact.
-    ///
-    /// Lets integration tests hold a registered non-level-set grid, the
-    /// shape an imported density field takes. Gated behind the
-    /// `test-fixtures` Cargo feature like [`Self::open_vdb_grid_for_test`].
-    #[cfg(feature = "test-fixtures")]
-    pub fn register_fog_volume_for_test(
-        &mut self,
-        level_set: GeometryHandleId,
-    ) -> Result<GeometryHandleId, GeometryError> {
-        let grid = self
-            .handles
-            .get(&level_set)
-            .ok_or(GeometryError::InvalidReference(level_set))?;
-        let fog = openvdb_ffi::level_set_to_fog_volume_ffi(grid).map_err(|e| {
-            GeometryError::OperationFailed(format!("level_set_to_fog_volume_ffi: {e}"))
-        })?;
-        let id = self.alloc_id();
-        self.handles.insert(id, fog);
-        Ok(id)
-    }
-
     /// Run marching cubes (`openvdb::tools::volumeToMesh`) on the registered
     /// grid and return the result as a [`Mesh`] (triangle soup).
     ///
@@ -407,6 +233,188 @@ impl OpenVdbKernel {
 
 }
 
+// Integration-test probes: compiled only under the `test-fixtures` feature.
+#[cfg(feature = "test-fixtures")]
+impl OpenVdbKernel {
+    /// Return the number of active voxels in the grid registered under
+    /// `handle`.
+    ///
+    /// Returns `Err(QueryError::InvalidHandle)` if the handle is not
+    /// registered.
+    // G-allow: test-fixtures probe (feature = "test-fixtures"); called only by integration tests, absent from production builds
+    pub fn active_voxel_count(&self, handle: GeometryHandleId) -> Result<usize, QueryError> {
+        let grid = self
+            .handles
+            .get(&handle)
+            .ok_or(QueryError::InvalidHandle(handle))?;
+        Ok(openvdb_ffi::grid_active_voxel_count(grid))
+    }
+
+    /// Sample the signed-distance field at world-space point `(x, y, z)` using
+    /// trilinear (BoxSampler) interpolation.
+    ///
+    /// - Negative: interior.
+    /// - Positive: exterior.
+    /// - Near-zero: at the surface.
+    /// - Saturated `±(half_width × voxel_size)` outside the narrow band.
+    ///
+    /// Returns `Err(QueryError::InvalidHandle)` if the handle is not registered.
+    // G-allow: test-fixtures probe (feature = "test-fixtures"); called only by integration tests, absent from production builds
+    pub fn sample_sdf_at(
+        &self,
+        handle: GeometryHandleId,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> Result<f64, QueryError> {
+        let grid = self
+            .handles
+            .get(&handle)
+            .ok_or(QueryError::InvalidHandle(handle))?;
+        Ok(openvdb_ffi::grid_sample_sdf(grid, x, y, z))
+    }
+
+    /// Write the grid registered under `handle` to a `.vdb` file at `path`
+    /// under the given `grid_name`.
+    ///
+    /// Returns `Err(ExportError::IoError)` if the path is not writable or the
+    /// underlying `openvdb::io::File::write` throws.
+    ///
+    /// # `&self` no-mutation invariant
+    ///
+    /// Takes `&self` and is registered on the [`Sync`] audit list at the
+    /// bottom of this file. The C++ side (`cpp/openvdb_wrapper.cpp::
+    /// write_vdb_grid_ffi`) `deepCopy()`s the registered FloatGrid before
+    /// applying `setName(grid_name)` to the copy — the registered grid is
+    /// NEVER mutated by a write call. This is regression-guarded by
+    /// `tests/grid_io_tests.rs::write_vdb_grid_does_not_mutate_registered_handle_grid_name`.
+    /// Any future revision that introduces an in-place mutation of the
+    /// registered grid (e.g. lifting the `setName` out of the deep-copy
+    /// arm) MUST flip the signature back to `&mut self` AND update the
+    /// Sync audit list — otherwise concurrent readers from
+    /// `sample_sdf_at` / `active_voxel_count` could race.
+    ///
+    /// # Metadata round-trip gap (units)
+    ///
+    /// This function writes only the grid name and the active-voxel data;
+    /// it does NOT propagate a caller-supplied `units` string into the
+    /// `StringMetadata("units")` slot that [`crate::ingest::read_vdb_file`]
+    /// reads via `grid_units`. Consequently, a grid that was loaded with
+    /// declared units, written via `write_vdb_grid`, and re-read will lose
+    /// the units metadata — `OpenVdbGridSource.units` will be `None` on the
+    /// second read and unit-validated workflows must re-supply the units
+    /// out-of-band.
+    ///
+    /// A follow-up extension can either accept an `Option<&str>` `units`
+    /// parameter and call `grid->insertMeta("units", openvdb::StringMetadata)`
+    /// before writing, or expose a separate `write_vdb_grid_with_metadata`
+    /// API that takes a richer metadata struct. The current signature
+    /// serves the fixture-writer use (in-process realize → write → read,
+    /// where the codomain dimension is the contract).
+    // G-allow: test-fixtures probe (feature = "test-fixtures"); called only by integration tests, absent from production builds
+    pub fn write_vdb_grid(
+        &self,
+        handle: GeometryHandleId,
+        path: &Path,
+        grid_name: &str,
+    ) -> Result<(), ExportError> {
+        let grid = self
+            .handles
+            .get(&handle)
+            .ok_or(ExportError::InvalidHandle(handle))?;
+        let path_str = path.to_str().ok_or_else(|| {
+            ExportError::IoError(format!(
+                "path is not valid UTF-8: {} (cxx requires &str; lossy display shown)",
+                path.display()
+            ))
+        })?;
+        openvdb_ffi::write_vdb_grid_ffi(grid, path_str, grid_name)
+            .map_err(|e| ExportError::IoError(format!("write_vdb_grid_ffi: {e}")))?;
+        Ok(())
+    }
+
+    /// Open a `.vdb` file and register the named `FloatGrid` as a new handle.
+    ///
+    /// Intended for use by integration tests that need to round-trip a grid
+    /// written by [`Self::write_vdb_grid`] back into a handle they can pass
+    /// to `active_voxel_count` / `sample_sdf_at`.
+    ///
+    /// Gated behind the `test-fixtures` Cargo feature so the test-only API
+    /// surface does not leak into production builds. The integration tests
+    /// in `tests/*.rs` activate the feature via the self-dev-dep in
+    /// `Cargo.toml`. Mirrors the pattern at
+    /// `crates/reify-kernel-occt/src/lib.rs`'s `store_*_for_test` family.
+    ///
+    /// Returns `Err(GeometryError::OperationFailed)` if the file can't be
+    /// opened, the grid is absent, or the grid isn't a `FloatGrid`.
+    // G-allow: test-fixtures probe (feature = "test-fixtures"); called only by integration tests, absent from production builds
+    pub fn open_vdb_grid_for_test(
+        &mut self,
+        path: &Path,
+        grid_name: &str,
+    ) -> Result<GeometryHandleId, GeometryError> {
+        let path_str = path.to_str().ok_or_else(|| {
+            GeometryError::OperationFailed(format!(
+                "path is not valid UTF-8: {} (cxx requires &str; lossy display shown)",
+                path.display()
+            ))
+        })?;
+        let grid_ptr = openvdb_ffi::read_vdb_grid_ffi(path_str, grid_name)
+            .map_err(|e| GeometryError::OperationFailed(format!("read_vdb_grid_ffi: {e}")))?;
+        let id = self.alloc_id();
+        self.handles.insert(id, grid_ptr);
+        Ok(id)
+    }
+
+    /// Read the registered grid's `MetaMap`-backed name.
+    ///
+    /// Used by integration tests to pin the `&self` no-mutation invariant
+    /// for [`Self::write_vdb_grid`] — capture the name pre-write, write
+    /// the grid under a different name, then re-read and assert
+    /// equality. The fix in `cpp/openvdb_wrapper.cpp::write_vdb_grid_ffi`
+    /// (deep-copy before `setName`) preserves the registered grid's
+    /// name across the export.
+    ///
+    /// Gated behind the `test-fixtures` Cargo feature so the test-only
+    /// API surface does not leak into production builds. Mirrors
+    /// [`Self::open_vdb_grid_for_test`].
+    ///
+    /// Sound under the [`Sync`] audit list at the bottom of this file:
+    /// `Grid::getName()` is a pure read of the cached `MetaMap` entry
+    /// — no lazy init, no tree walk.
+    // G-allow: test-fixtures probe (feature = "test-fixtures"); called only by integration tests, absent from production builds
+    pub fn grid_name_for_test(&self, handle: GeometryHandleId) -> Result<String, QueryError> {
+        let grid = self
+            .handles
+            .get(&handle)
+            .ok_or(QueryError::InvalidHandle(handle))?;
+        Ok(openvdb_ffi::grid_name(grid))
+    }
+
+    /// Register a fog-volume copy of the registered level set `level_set`
+    /// (`tools::sdfToFogVolume`) as a new handle, leaving `level_set` intact.
+    ///
+    /// Lets integration tests hold a registered non-level-set grid, the
+    /// shape an imported density field takes. Gated behind the
+    /// `test-fixtures` Cargo feature like [`Self::open_vdb_grid_for_test`].
+    // G-allow: test-fixtures probe (feature = "test-fixtures"); called only by integration tests, absent from production builds
+    pub fn register_fog_volume_for_test(
+        &mut self,
+        level_set: GeometryHandleId,
+    ) -> Result<GeometryHandleId, GeometryError> {
+        let grid = self
+            .handles
+            .get(&level_set)
+            .ok_or(GeometryError::InvalidReference(level_set))?;
+        let fog = openvdb_ffi::level_set_to_fog_volume_ffi(grid).map_err(|e| {
+            GeometryError::OperationFailed(format!("level_set_to_fog_volume_ffi: {e}"))
+        })?;
+        let id = self.alloc_id();
+        self.handles.insert(id, fog);
+        Ok(id)
+    }
+}
+
 /// Fixed field name used by `densify_grid_to_sampled`.
 ///
 /// The name feeds the `W_FIELD_OUT_OF_BOUNDS` diagnostic message only —
@@ -455,6 +463,11 @@ impl Default for OpenVdbKernel {
 //     `GenericMesher::run()` iterates leaf nodes via `tree::LeafManager`
 //     with `getConstAccessor()` accessors only — no tree-topology write,
 //     no bbox-cache call, no LUT lazy-init path touched.
+//
+// The `&self` probes above (`active_voxel_count`, `sample_sdf_at`,
+// `write_vdb_grid`, `grid_name_for_test`) are compiled only under the
+// `test-fixtures` feature, but stay on this list because `Sync` must hold in
+// those builds too.
 //
 // Mutating methods (`realize_voxel_from_mesh`, `open_vdb_grid_for_test`,
 // `register_fog_volume_for_test`, `densify_grid_to_sampled`,
