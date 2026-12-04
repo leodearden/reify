@@ -183,4 +183,31 @@ mod tests {
             );
         }
     }
+
+    // (f) `#kernel(...)` targets are ALL minus the meshers, in ALL order
+    //     (the unknown-kernel diagnostic lists them in this order).
+    #[test]
+    fn pragma_targets_are_kernel_id_all_minus_meshers() {
+        const MESHERS: [KernelId; 1] = [KernelId::Gmsh];
+
+        let targets: Vec<KernelId> = KernelId::ALL
+            .into_iter()
+            .filter(|k| k.is_pragma_target())
+            .collect();
+        let expected: Vec<KernelId> = KernelId::ALL
+            .into_iter()
+            .filter(|k| !MESHERS.contains(k))
+            .collect();
+        assert_eq!(targets, expected);
+        assert_eq!(
+            targets,
+            vec![
+                KernelId::Fidget,
+                KernelId::Manifold,
+                KernelId::Occt,
+                KernelId::OpenVdb,
+            ],
+            "pragma targets must stay in KernelId::ALL order"
+        );
+    }
 }
