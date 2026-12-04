@@ -119,13 +119,20 @@ mod tests {
     }
 
     /// Member reads on a collection's element value: through a computed
-    /// index, through a conditional, and through a quantifier's binder.
-    const VALUES: &str = "structure def Vent { param w : Length = 2mm }\n\
+    /// index, through a conditional, through a quantifier's binder, through
+    /// a binder over `self.children`, which the walk types as the wildcard
+    /// structure, and through a binder typed as a trait object.
+    const VALUES: &str = "trait Tr { param d : Length = 1mm }\n\
+                          structure def Vent { param w : Length = 2mm  pub let r = w / 2 }\n\
                           structure def B { sub vs : List<Vent>  constraint vs.count == 2  \
+                          param ts : List<Tr>  \
                           param i : Int = 0  \
                           let wi = vs[i].w  \
                           let pick = (if i > 0 then vs[0] else vs[1]).w  \
-                          let q = forall v in vs: v.w > 1mm }\n";
+                          let q = forall v in vs: v.w > 1mm  \
+                          let qc = forall c in self.children: c.r == c.r  \
+                          let qw = forall c in self.children: c.w == c.w  \
+                          let qt = forall t in ts: t.d > 0mm }\n";
 
     fn census_of_value_read(member: &str) -> Option<Unbuilt> {
         let definitions = compiled(VALUES);
@@ -162,7 +169,14 @@ mod tests {
     }
 
     #[test]
-    fn a_binders_member_read_is_built() {
+    fn a_concretely_typed_binders_parameter_read_is_built() {
         assert_eq!(census_of_value_read("q"), None);
+    }
+
+    #[test]
+    fn a_member_read_through_a_binder_the_walk_cannot_type_opens_a_value() {
+        assert_eq!(census_of_value_read("qc"), Some(Unbuilt::OpeningAValue));
+        assert_eq!(census_of_value_read("qw"), Some(Unbuilt::OpeningAValue));
+        assert_eq!(census_of_value_read("qt"), Some(Unbuilt::OpeningAValue));
     }
 }
