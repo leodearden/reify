@@ -1,15 +1,17 @@
 //! The `ElasticMaterial` input: the isotropic pair `youngs_modulus` /
-//! `poisson_ratio` every FEA trampoline reads.
+//! `poisson_ratio` every FEA trampoline reads, and the `density` a `Gravity`
+//! load scales.
 
 use reify_ir::StructureInstanceData;
 use reify_solver_elastic::IsotropicElastic;
 
 use super::{DecodeStdlibInput, InputDecodeError, required_field};
-use crate::arg_acceptance::{dimensionless_spec, pressure_spec};
+use crate::arg_acceptance::{density_spec, dimensionless_spec, pressure_spec};
 
 /// `ElasticMaterial`'s isotropic pair, decoded off any conformer by shape:
-/// `youngs_modulus` a Pressure, `poisson_ratio` dimensionless. `density` and
-/// `yield_stress` stay with the trampolines that read them.
+/// `youngs_modulus` a Pressure, `poisson_ratio` dimensionless. `density` is
+/// [`MaterialDensity`]'s, and `yield_stress` stays with the trampolines that
+/// read it.
 impl DecodeStdlibInput for IsotropicElastic {
     const STRUCTURE: &'static str = "ElasticMaterial";
 
@@ -28,6 +30,19 @@ impl DecodeStdlibInput for IsotropicElastic {
                 &dimensionless_spec(),
             )?,
         })
+    }
+}
+
+/// `ElasticMaterial.density`, in kg·m⁻³: a `Scalar<Density>` only, read by
+/// a trampoline whose `Gravity` load scales it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MaterialDensity(pub f64);
+
+impl DecodeStdlibInput for MaterialDensity {
+    const STRUCTURE: &'static str = "ElasticMaterial";
+
+    fn decode_fields(data: &StructureInstanceData) -> Result<Self, InputDecodeError> {
+        required_field(data, Self::STRUCTURE, "density", &density_spec()).map(Self)
     }
 }
 

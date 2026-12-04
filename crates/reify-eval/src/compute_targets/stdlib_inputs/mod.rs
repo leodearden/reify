@@ -30,6 +30,7 @@ pub(crate) mod test_support;
 pub(crate) use eigen_options::{
     BucklingMode, BucklingOptions, DampingKind, MechanismModalOptions, ModalOptions,
 };
+pub(crate) use elastic_material::MaterialDensity;
 pub(crate) use elastic_options::{
     AdaptiveParams, ElasticOptions, ExecutionParams, ShellExtractOptions, ShellRouteParams,
 };
@@ -165,12 +166,6 @@ impl InputDecodeError {
         got: String,
     ) -> Self {
         Self::new(input, field, DecodeFailure::WrongShape { expected, got })
-    }
-
-    /// Lift a legacy reader's bare `FieldRejection`, which names its own path,
-    /// read inside `input`.
-    pub(crate) fn refused(input: &'static str, rejection: FieldRejection) -> Self {
-        Self::new(input, None, DecodeFailure::Rejected(rejection))
     }
 
     pub(crate) fn is_unresolved(&self) -> bool {

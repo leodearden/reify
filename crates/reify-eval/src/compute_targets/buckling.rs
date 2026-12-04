@@ -1316,7 +1316,7 @@ mod tests {
         );
     }
 
-    // ── task 6922 γ1: loads read through fea_loads; malformed inputs fail ─────
+    // ── task 6922 γ1: loads read through stdlib_inputs::loads; malformed inputs fail
 
     use crate::arg_acceptance::FieldRejection;
     use crate::compute_targets::stdlib_inputs::test_support::{

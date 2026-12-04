@@ -228,12 +228,12 @@ use super::shell_solve::{
 
 // Task 2929: FEA diagnostic mapping glue.
 use super::fea_diagnostics::fea_diagnostic_to_core;
-use super::fea_loads::material_density;
 use super::stdlib_inputs::{
     AdaptiveParams, ComponentRead, DecodeFailure, DecodeStdlibInput, ElasticOptions,
-    ExecutionParams, GravitySpec, InputDecodeError, LoadPath, LoadSpec, PointLoadSpec,
-    PressureDirection, PressureLoadSpec, ShellRouteParams, SupportSpec, Target, decode_loads,
-    decode_supports, read_component, read_positional, required_field, support_structure_name,
+    ExecutionParams, GravitySpec, InputDecodeError, LoadPath, LoadSpec, MaterialDensity,
+    PointLoadSpec, PressureDirection, PressureLoadSpec, ShellRouteParams, SupportSpec, Target,
+    decode_loads, decode_supports, read_component, read_positional, required_field,
+    support_structure_name,
 };
 use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
@@ -585,13 +585,13 @@ pub fn solve_elastic_static_trampoline(
     //                  realized mesh the decoder refuses a PressureLoad
     //                  (`LoadPath::ElasticRealized`; its owner is named in
     //                  `stdlib_inputs::loads`), so that solve never receives one.
-    //   Gravity      — ρ · magnitude · direction → body_force.
+    //   Gravity      — ρ · magnitude · direction → body_force, ρ the
+    //                  material's `density`, read only when a Gravity load
+    //                  needs it. A heterogeneous material has no uniform ρ:
+    //                  its Gravity loads apply no body force, and the
+    //                  advisory below says so.
     //
     // All three compose: a scene may mix them in the same LoadCase.
-    let density = gate_or_fail!(
-        material_density(&value_inputs[0])
-            .map_err(|r| InputDecodeError::refused("ElasticMaterial", r))
-    );
     // The realized tet mesh, and the handle that carries it, are selected
     // here so the decode knows which path it reads the loads for (task
     // 4091/4092): the per-node boundary used for selector-resolved BCs rides
@@ -608,6 +608,12 @@ pub fn solve_elastic_static_trampoline(
         LoadPath::ElasticBox
     };
     let loads: &[LoadSpec] = &gate_or_fail!(decode_loads(&value_inputs[4], load_path));
+    let has_gravity = loads.iter().any(|load| matches!(load, LoadSpec::Gravity(_)));
+    let density = if has_gravity && !matches!(model, MaterialModel::Heterogeneous(_)) {
+        Some(gate_or_fail!(MaterialDensity::decode(&value_inputs[0])).0)
+    } else {
+        None
+    };
     let ExtractedLoads {
         tip_force,
         pressures,
@@ -724,11 +730,9 @@ pub fn solve_elastic_static_trampoline(
 
     // Heterogeneous-material + Gravity advisory (task ε/#4757).
     //
-    // `material_density` returns 0.0 for any non-StructureInstance material value,
-    // so a Gravity load combined with an AsPrintedZones field silently produces
-    // zero body-force (ρ=0 ⟹ ρ·g·V=0 for every element).  Emit a visible Warning
-    // so the caller is not surprised by the zero body-force.
-    // Per-zone density averaging is a natural extension deferred to a future task.
+    // An AsPrintedZones field has no uniform density, so step (3) reads none
+    // and its Gravity loads apply no body force. Emit a visible Warning so the
+    // caller is not surprised by the missing body force.
     if matches!(&value_inputs[0], Value::Field { source: FieldSourceKind::AsPrintedZones, .. }) {
         let has_gravity = loads.iter().any(|load| matches!(load, LoadSpec::Gravity(_)));
         if has_gravity {
@@ -4818,7 +4822,7 @@ pub(crate) struct ExtractedLoads {
     /// One per pressure load on a box face.
     pub(crate) pressures: Vec<PressureSpec>,
     /// `Σ ρ · magnitude · direction` over the gravity loads (N·m⁻³), `ρ` the
-    /// material density.
+    /// uniform material density; zero when no density applies.
     pub(crate) body_force: [f64; 3],
     /// One `FeaPressureFaceUnresolved` Warning per pressure load whose face
     /// the box does not have.
@@ -4826,7 +4830,9 @@ pub(crate) struct ExtractedLoads {
 }
 
 /// Collect `loads` into what the synthetic-box solve applies, in one pass.
-fn collect_loads(loads: &[LoadSpec], density: f64) -> ExtractedLoads {
+/// `density` is the uniform material density a Gravity load scales; `None`
+/// means none applies, and a Gravity load then adds no body force.
+fn collect_loads(loads: &[LoadSpec], density: Option<f64>) -> ExtractedLoads {
     let mut extracted = ExtractedLoads {
         tip_force: [0.0; 3],
         pressures: Vec::new(),
@@ -4846,7 +4852,11 @@ fn collect_loads(loads: &[LoadSpec], density: f64) -> ExtractedLoads {
             LoadSpec::Gravity(GravitySpec {
                 magnitude,
                 direction,
-            }) => add_along(&mut extracted.body_force, density * magnitude, direction),
+            }) => {
+                if let Some(density) = density {
+                    add_along(&mut extracted.body_force, density * magnitude, direction);
+                }
+            }
         }
     }
     extracted
@@ -5242,7 +5252,10 @@ mod tests {
     /// then the collection pass. What the decode accepts or refuses is
     /// `stdlib_inputs::loads`' contract, pinned there; the tests here pin what
     /// the collection does with the decoded loads.
-    fn decode_and_collect_loads(loads: &Value, density: f64) -> Result<ExtractedLoads, InputDecodeError> {
+    fn decode_and_collect_loads(
+        loads: &Value,
+        density: Option<f64>,
+    ) -> Result<ExtractedLoads, InputDecodeError> {
         Ok(collect_loads(&decode_loads(loads, LoadPath::ElasticBox)?, density))
     }
 
@@ -7179,7 +7192,7 @@ mod tests {
 
         let loads = Value::List(vec![pressure_load, point_load]);
 
-        let specs = decode_and_collect_loads(&loads, 0.0)
+        let specs = decode_and_collect_loads(&loads, None)
             .map(|loads| loads.pressures)
             .expect("a dimensioned magnitude reads");
 
@@ -7195,7 +7208,7 @@ mod tests {
 
         // Also assert that a bare empty list → empty Vec.
         let empty_specs =
-            decode_and_collect_loads(&Value::List(vec![]), 0.0).map(|loads| loads.pressures).expect("an empty list reads");
+            decode_and_collect_loads(&Value::List(vec![]), None).map(|loads| loads.pressures).expect("an empty list reads");
         assert!(empty_specs.is_empty(), "empty list should return empty Vec");
     }
 
@@ -7230,7 +7243,7 @@ mod tests {
             named_face("nonexistent"),
         ];
         for face in faces {
-            let extracted = decode_and_collect_loads(&one_pressure_on(face.clone()), 0.0)
+            let extracted = decode_and_collect_loads(&one_pressure_on(face.clone()), None)
                 .unwrap_or_else(|err| panic!("{face:?} must not fail the solve, got {err:?}"));
             assert!(
                 extracted.pressures.is_empty(),
@@ -7258,11 +7271,11 @@ mod tests {
     /// nothing and says nothing. A box face applies, and says nothing too.
     #[test]
     fn collect_loads_is_silent_for_a_faceless_pressure_and_applies_a_box_face() {
-        let faceless = decode_and_collect_loads(&one_pressure_on(Value::Option(None)), 0.0).unwrap();
+        let faceless = decode_and_collect_loads(&one_pressure_on(Value::Option(None)), None).unwrap();
         assert!(faceless.pressures.is_empty(), "{:?}", faceless.pressures);
         assert!(faceless.diagnostics.is_empty(), "{:?}", faceless.diagnostics);
 
-        let on_box = decode_and_collect_loads(&one_pressure_on(named_face("x_max")), 0.0).unwrap();
+        let on_box = decode_and_collect_loads(&one_pressure_on(named_face("x_max")), None).unwrap();
         assert!(on_box.diagnostics.is_empty(), "{:?}", on_box.diagnostics);
         assert_eq!(
             on_box.pressures,
@@ -7286,7 +7299,7 @@ mod tests {
             named_face("x_max"),
             fixed_pressure_direction(reify_test_support::values::direction_val(0.0, 0.0, -1.0)),
         )]);
-        let extracted = decode_and_collect_loads(&loads, 0.0).expect("a Fixed pressure reads");
+        let extracted = decode_and_collect_loads(&loads, None).expect("a Fixed pressure reads");
         assert!(
             extracted.diagnostics.is_empty(),
             "{:?}",
@@ -8898,7 +8911,7 @@ mod tests {
 
         // (a) explicit direction [0,-1,0] with force 1000 → [0,-1000,0]
         let loads_a = Value::List(vec![make_point_load_with_dir(1000.0, [0.0, -1.0, 0.0])]);
-        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_a, 0.0).unwrap();
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_a, None).unwrap();
         assert_eq!(
             bits(tip_force),
             bits([0.0, -1000.0, 0.0]),
@@ -8910,7 +8923,7 @@ mod tests {
             make_point_load_with_dir(1000.0, [0.0, 0.0, -1.0]),
             make_point_load_with_dir(500.0, [0.0, -1.0, 0.0]),
         ]);
-        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_c, 0.0).unwrap();
+        let ExtractedLoads { tip_force, .. } = decode_and_collect_loads(&loads_c, None).unwrap();
         assert_eq!(
             bits(tip_force),
             bits([0.0, -500.0, -1000.0]),
@@ -8993,7 +9006,7 @@ mod tests {
             pressures: pressures_a,
             body_force: [bfx, bfy, bfz],
             ..
-        } = decode_and_collect_loads(&loads_a, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_a, Some(DENSITY)).unwrap();
         assert!(pressures_a.is_empty(), "(a) no pressures expected");
         assert!((tfx).abs() < 1e-9, "(a) tip_force x must be 0, got {tfx}");
         assert!((tfy).abs() < 1e-9, "(a) tip_force y must be 0, got {tfy}");
@@ -9010,7 +9023,7 @@ mod tests {
         let ExtractedLoads {
             body_force: [bfx, bfy, bfz],
             ..
-        } = decode_and_collect_loads(&loads_b, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_b, Some(DENSITY)).unwrap();
         assert!((bfx).abs() < 1e-9, "(b) body_force x must be 0, got {bfx}");
         assert!((bfy).abs() < 1e-9, "(b) body_force y must be 0, got {bfy}");
         assert!((bfz).abs() < 1e-9, "(b) body_force z must be 0, got {bfz}");
@@ -9020,7 +9033,7 @@ mod tests {
         let ExtractedLoads {
             body_force: [bfx, bfy, bfz],
             ..
-        } = decode_and_collect_loads(&loads_c, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_c, Some(DENSITY)).unwrap();
         assert!(
             (bfx - (DENSITY * GRAV)).abs() < TOL,
             "(c) body_force x must be ≈{:.1}, got {bfx}",
@@ -9038,7 +9051,7 @@ mod tests {
             tip_force: [tfx, tfy, tfz],
             body_force: [bfx, bfy, bfz],
             ..
-        } = decode_and_collect_loads(&loads_d, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_d, Some(DENSITY)).unwrap();
         // PointLoad along -Z → tip_force = [0, 0, -500]
         assert!((tfx).abs() < 1e-9, "(d) tip_force x must be 0, got {tfx}");
         assert!((tfy).abs() < 1e-9, "(d) tip_force y must be 0, got {tfy}");
@@ -9062,7 +9075,7 @@ mod tests {
         let ExtractedLoads {
             body_force: [_, _, bfz],
             ..
-        } = decode_and_collect_loads(&loads_e, DENSITY).unwrap();
+        } = decode_and_collect_loads(&loads_e, Some(DENSITY)).unwrap();
         let expected_double = 2.0 * expected_bfz;
         assert!(
             (bfz - expected_double).abs() < TOL,
@@ -9070,14 +9083,8 @@ mod tests {
         );
     }
 
-    /// Pins the density=0 + Gravity-present fallback: when `density` resolves to
-    /// `0.0`, the collection silently returns a zero body-force vector.
-    ///
-    /// Combined with the all-zero guard in `assemble_body_force`, a scene with a
-    /// `Gravity` load whose material density is missing/malformed produces
-    /// zero gravitational displacement — indistinguishable from a gravity-free
-    /// solve.  This behavior is intentional; it is covered here so the
-    /// fallback is documented rather than a hidden side-effect.
+    /// A real zero density (not a default: an absent one is refused before
+    /// collection) scales a Gravity load to a zero body-force vector.
     #[test]
     fn collect_loads_gravity_zero_density_produces_zero_body_force() {
         use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
@@ -9105,12 +9112,12 @@ mod tests {
         }));
         let loads = Value::List(vec![gravity]);
 
-        // density=0.0 → body_force = ρ·magnitude·direction = 0·anything = [0,0,0]
-        let ExtractedLoads { body_force, .. } = decode_and_collect_loads(&loads, 0.0).unwrap();
+        let ExtractedLoads { body_force, .. } =
+            decode_and_collect_loads(&loads, Some(0.0)).unwrap();
         assert_eq!(
             body_force,
             [0.0, 0.0, 0.0],
-            "density=0 + Gravity → body_force must be [0,0,0] (intentional silent fallback)"
+            "density=0 + Gravity → body_force must be [0,0,0]"
         );
     }
 
@@ -13449,12 +13456,7 @@ mod tests {
     /// The `(tip_force, pressures, body_force)` the trampoline extracts from
     /// [`run_adaptive_trampoline_outcome_on`]'s load and material inputs.
     fn adaptive_test_loads() -> ExtractedLoads {
-        let material = shell9_make_isotropic_material(
-            ADAPTIVE_STEEL.youngs_modulus,
-            ADAPTIVE_STEEL.poisson_ratio,
-        );
-        let density = material_density(&material).expect("the steel density is dimensioned");
-        decode_and_collect_loads(&shell9_make_point_loads(1000.0), density)
+        decode_and_collect_loads(&shell9_make_point_loads(1000.0), None)
             .expect("a PointLoad list is a well-formed load list")
     }
 
