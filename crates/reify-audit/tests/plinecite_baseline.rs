@@ -313,6 +313,13 @@ fn admit_new_ledgers_all_live_debt_and_the_ratchet_accepts_it() {
     );
 }
 
+fn stale_entries(root: &Path) -> Vec<Finding> {
+    check_real(root)
+        .into_iter()
+        .filter(|f| f.kind().token() == "stale-baseline-entry")
+        .collect()
+}
+
 /// The stale-baseline-entry remedy, typed exactly as the finding quotes it
 /// from the repo root, must rewrite the ledger to the kept rows in place.
 #[test]
@@ -321,10 +328,7 @@ fn the_stale_entry_remedy_run_verbatim_clears_the_stale_row() {
         return;
     }
     let dir = ledger_fixture();
-    let stale: Vec<Finding> = check_real(dir.path())
-        .into_iter()
-        .filter(|f| f.kind().token() == "stale-baseline-entry")
-        .collect();
+    let stale = stale_entries(dir.path());
     let [finding] = stale.as_slice() else {
         panic!("the fixture holds exactly one stale row; got {stale:#?}");
     };
@@ -340,10 +344,7 @@ fn the_stale_entry_remedy_run_verbatim_clears_the_stale_row() {
         render_baseline(&[row("kept.rs:1")].into()),
         "the remedy `{command}` must rewrite the ledger in place"
     );
-    let still_stale: Vec<Finding> = check_real(dir.path())
-        .into_iter()
-        .filter(|f| f.kind().token() == "stale-baseline-entry")
-        .collect();
+    let still_stale = stale_entries(dir.path());
     assert!(
         still_stale.is_empty(),
         "after `{command}` no row may be stale; got {still_stale:#?}"
