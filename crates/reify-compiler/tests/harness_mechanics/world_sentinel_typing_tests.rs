@@ -7,15 +7,12 @@
 //! call site types as the nominal `World` structure declared in
 //! `std.kinematic`, beside the rest of the §13 mechanism family
 //! (`reify_compiler::joint_signatures`).
-//!
-//! Before task 8885 the call fell through `expr.rs`'s `NoUserFunctions` ladder
-//! to the terminal first-arg fallback, which typed it `Real` and warned
-//! "cannot infer return type of zero-arg function 'world', defaulting to Real"
-//! at every call site.
 
 use reify_compiler::CompiledModule;
 use reify_core::{DiagnosticCode, Severity, Type};
-use reify_test_support::{compile_source_with_stdlib, errors_only, get_let_expr_in, warnings_only};
+use reify_test_support::{
+    compile_source_with_stdlib, diags_with_code, errors_only, get_let_expr_in, warnings_only,
+};
 
 /// Every diagnostic of `module` as `[severity] message (code)`, for failure
 /// messages.
@@ -90,10 +87,11 @@ fn world_is_accepted_where_a_joint_is_required() {
     "#,
     );
     assert!(
-        !module
-            .diagnostics
-            .iter()
-            .any(|d| d.code == Some(DiagnosticCode::TypeNotConformingToTrait)),
+        diags_with_code(
+            &module.diagnostics,
+            DiagnosticCode::TypeNotConformingToTrait
+        )
+        .is_empty(),
         "world() must satisfy a `Joint` parameter; diagnostics: {:#?}",
         all_diagnostics(&module)
     );
@@ -118,11 +116,10 @@ fn binding_world_as_a_driven_joint_is_rejected_at_compile_time() {
         }
     "#,
     );
-    let non_driving: Vec<_> = module
-        .diagnostics
-        .iter()
-        .filter(|d| d.code == Some(DiagnosticCode::MechanismNonDrivingJoint))
-        .collect();
+    let non_driving = diags_with_code(
+        &module.diagnostics,
+        DiagnosticCode::MechanismNonDrivingJoint,
+    );
     assert_eq!(
         non_driving.len(),
         1,

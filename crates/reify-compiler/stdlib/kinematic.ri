@@ -80,9 +80,10 @@ pub type JointValue = Real
 // Joint — root marker trait for all joint kinds in the kinematic hierarchy.
 // Every joint structure (Prismatic, Revolute, Cylindrical, Planar, Spherical,
 // Coupling, Fixed) conforms to this trait, and so does World, the world()
-// ground-frame sentinel, which is not a joint kind. It carries no required members —
-// its sole purpose is to let `param j : Joint` typed slots accept any joint
-// kind, and to make the conformance lattice explicit in the trait registry.
+// ground-frame sentinel, which is not a joint kind. It carries no required
+// members — its sole purpose is to let `param j : Joint` typed slots accept
+// any joint kind or the world() ground frame, and to make the conformance
+// lattice explicit in the trait registry.
 //
 // DrivingJoint refines Joint (` : Joint`) so that `satisfies_trait_bound`
 // correctly propagates: a DrivingJoint argument satisfies a `Joint` param.
