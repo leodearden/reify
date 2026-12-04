@@ -1565,6 +1565,126 @@ mod tests {
         );
     }
 
+    // ── Exhaustiveness against the stdlib enums ───────────────────────────────
+
+    /// Variant names of `enum_name` as declared in the production stdlib module at
+    /// `module_path` (e.g. `"std/surface_finish"`). Panics naming the available modules
+    /// or enums when either is absent.
+    fn stdlib_enum_variants(module_path: &str, enum_name: &str) -> Vec<&'static str> {
+        let modules = reify_compiler::stdlib_loader::load_stdlib();
+        let module = modules
+            .iter()
+            .find(|m| m.path.to_string() == module_path)
+            .unwrap_or_else(|| {
+                panic!(
+                    "stdlib should contain module {module_path}; available paths: {:?}",
+                    modules.iter().map(|m| m.path.to_string()).collect::<Vec<_>>()
+                )
+            });
+        let enum_def = module
+            .enum_defs
+            .iter()
+            .find(|e| e.name == enum_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected `enum {enum_name}` in {module_path}, got enum_defs: {:?}",
+                    module.enum_defs.iter().map(|e| &e.name).collect::<Vec<_>>()
+                )
+            });
+        enum_def.variants.iter().map(|v| v.name.as_str()).collect()
+    }
+
+    /// Assert that `appearance.finish` is a `Finish` enum value declared by the stdlib.
+    fn assert_finish_is_declared(appearance: &Value, finish_names: &[&str], context: &str) {
+        match struct_field_unit(appearance, "finish") {
+            Some(Value::Enum { variant, .. }) => assert!(
+                finish_names.contains(&variant.as_str()),
+                "{context}: projected finish `{variant}` is not a declared stdlib Finish \
+                 variant {finish_names:?}"
+            ),
+            other => panic!("{context}: expected a Finish enum in `finish`, got {other:?}"),
+        }
+    }
+
+    /// Every `CoatingProcess` variant declared in `surface_finish.ri` is either the
+    /// inert `Uncoated` sentinel or has an arm in `coating_appearance` projecting a
+    /// declared `Finish`.
+    #[test]
+    fn every_stdlib_coating_process_projects_or_is_uncoated() {
+        let variants = stdlib_enum_variants("std/surface_finish", "CoatingProcess");
+        assert!(
+            variants.contains(&"Uncoated") && variants.len() > 1,
+            "anti-vacuity: CoatingProcess must declare Uncoated and at least one other \
+             variant, got {variants:?}"
+        );
+        let finish_names = stdlib_enum_variants("std/materials/appearance", "Finish");
+
+        for v in variants {
+            let result = coating_appearance(&coating(v, color("", 0.0, 0.0, 0.0)));
+            if v == "Uncoated" {
+                assert!(result.is_none(), "Uncoated is the inert sentinel, got {result:?}");
+                continue;
+            }
+            let appearance = result.unwrap_or_else(|| {
+                panic!(
+                    "CoatingProcess.{v} has no arm in coating_appearance \
+                     (INV-SF-3: declared coating intent would be dropped)"
+                )
+            });
+            assert_finish_is_declared(&appearance, &finish_names, v);
+        }
+    }
+
+    /// Every `FinishProcess` variant declared in `surface_finish.ri` is either the
+    /// inert `AsMachined` sentinel or has an arm in `finish_modulation`.
+    ///
+    /// The base carries an out-of-range roughness marker (2.0) that no arm produces, so
+    /// an in-range roughness proves an arm fired rather than the identity fallback.
+    #[test]
+    fn every_stdlib_finish_process_modulates_or_is_as_machined() {
+        let variants = stdlib_enum_variants("std/surface_finish", "FinishProcess");
+        assert!(
+            variants.contains(&"AsMachined") && variants.len() > 1,
+            "anti-vacuity: FinishProcess must declare AsMachined and at least one other \
+             variant, got {variants:?}"
+        );
+        let finish_names = stdlib_enum_variants("std/materials/appearance", "Finish");
+
+        let mut base = appearance_val(0.4, 0.4, 0.42);
+        if let Value::StructureInstance(data) = &mut base {
+            data.fields.insert("roughness".to_string(), Value::Real(2.0));
+        }
+
+        for v in variants {
+            let result = finish_modulation(&Value::enum_unit("FinishProcess", v), &base);
+            if v == "AsMachined" {
+                assert_eq!(result, base, "AsMachined is the inert sentinel");
+                continue;
+            }
+            match struct_field_unit(&result, "roughness") {
+                Some(Value::Real(r)) => assert!(
+                    (0.0..=1.0).contains(&r),
+                    "FinishProcess.{v} has no arm in finish_modulation: roughness {r} is \
+                     still the out-of-range marker"
+                ),
+                other => panic!("FinishProcess.{v}: expected Real roughness, got {other:?}"),
+            }
+            assert_finish_is_declared(&result, &finish_names, v);
+        }
+    }
+
+    /// An undeclared `FinishProcess` variant leaves the base appearance unchanged.
+    ///
+    /// Pins the identity fallback that `every_stdlib_finish_process_modulates_or_is_as_machined`
+    /// relies on to tell "an arm fired" from "fell through".
+    #[test]
+    fn finish_modulation_unknown_variant_is_identity() {
+        let base = appearance_val(0.4, 0.4, 0.42);
+        let result =
+            finish_modulation(&Value::enum_unit("FinishProcess", "Electropolished"), &base);
+        assert_eq!(result, base, "an undeclared FinishProcess variant must be identity");
+    }
+
     /// `finish_modulation` with a non-StructureInstance base → returns the value unchanged.
     ///
     /// Guards the `other => return other` arm in `finish_modulation` — a regression
