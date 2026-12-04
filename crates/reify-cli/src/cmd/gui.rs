@@ -76,18 +76,6 @@ pub(crate) fn cmd_gui(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Check if launch is suppressed (for testing / CI). The user-facing error
-    // is kept clean (no internal flag state). Tests that need to assert on the
-    // parsed debug-mode set `REIFY_GUI_DEBUG_PROBE=1` to enable a structured
-    // probe line — keeping the test seam off the default error path.
-    if std::env::var("REIFY_GUI_SKIP_LAUNCH").is_ok() {
-        if std::env::var("REIFY_GUI_DEBUG_PROBE").is_ok() {
-            eprintln!("REIFY_GUI_DEBUG_PROBE: debug={}", gui_args.debug);
-        }
-        eprintln!("Error: could not launch reify-gui (launch skipped via REIFY_GUI_SKIP_LAUNCH)");
-        return ExitCode::FAILURE;
-    }
-
     // Locate the reify-gui binary: same directory as this binary, then PATH
     let gui_binary_name = if cfg!(target_os = "windows") {
         "reify-gui.exe"
@@ -132,12 +120,9 @@ fn gui_debug_argv(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Build a [`std::process::Command`] for launching `reify-gui` with the given
-/// file argument and (optionally) `REIFY_DEBUG=1` set in the child's
-/// environment when `debug` is true.
-///
-/// Extracted as a pure helper so it can be unit-tested via `Command::get_envs()`
-/// without spawning a subprocess.
+/// The `reify-gui` launch command: the file as its sole argument, plus
+/// `REIFY_DEBUG=1` in its environment when debug is requested. Built without
+/// spawning, so tests can inspect it.
 fn build_gui_command(gui_path: &Path, args: &GuiArgs) -> std::process::Command {
     let mut cmd = std::process::Command::new(gui_path);
     cmd.arg(&args.file);
