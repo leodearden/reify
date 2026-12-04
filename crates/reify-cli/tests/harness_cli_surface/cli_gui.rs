@@ -307,6 +307,24 @@ fn gui_unknown_flag_is_rejected() {
     );
 }
 
+#[test]
+fn gui_debug_without_file_shows_gui_usage() {
+    let output = reify_cmd()
+        .arg("gui-debug")
+        .output()
+        .expect("failed to execute reify binary");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "reify gui-debug with no file should exit non-zero"
+    );
+    assert!(
+        stderr.contains("Usage: reify gui"),
+        "gui-debug should reach the gui argv grammar and show its usage, got: {stderr}"
+    );
+}
+
 fn read_tauri_config() -> Value {
     let config_path = workspace_root().join("gui/src-tauri/tauri.conf.json");
     let content = std::fs::read_to_string(&config_path).unwrap_or_else(|e| {

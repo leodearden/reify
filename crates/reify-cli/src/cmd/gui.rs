@@ -244,6 +244,22 @@ mod tests {
     }
 
     #[test]
+    fn gui_debug_argv_turns_debug_on() {
+        assert_eq!(
+            parse_gui_args(&gui_debug_argv(&argv(&["x.ri"]))),
+            Ok(gui_args("x.ri", true))
+        );
+    }
+
+    #[test]
+    fn gui_debug_argv_keeps_user_args() {
+        assert_eq!(
+            parse_gui_args(&gui_debug_argv(&argv(&["--debugg", "x.ri"]))),
+            Err(GuiArgsError::UnknownFlag("--debugg".to_string()))
+        );
+    }
+
+    #[test]
     fn build_gui_command_sets_reify_debug_when_debug_true() {
         let path = std::path::Path::new("/tmp/fake-reify-gui");
         let cmd = build_gui_command(path, &gui_args("x.ri", true));
