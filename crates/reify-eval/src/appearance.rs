@@ -355,7 +355,10 @@ pub fn coating_appearance(coating: &Value) -> Option<Value> {
 /// - Polished / Lapped → Gloss, roughness ~0.1 (high sheen = low roughness)
 /// - Ground / Brushed → Satin, roughness ~0.35
 /// - BeadBlasted / AsCast → Matte, roughness ~0.8
-/// - Unknown future variants → identity (conservative; back-compat)
+///
+/// Every declared `FinishProcess` variant has an arm below, pinned against
+/// `stdlib/surface_finish.ri` by `every_stdlib_finish_process_modulates_or_is_as_machined`.
+/// The identity fallback covers only out-of-contract values.
 ///
 /// `pub`: consumed by the functional layer of `resolve_appearance_opt` (§7.3 precedence).
 pub fn finish_modulation(finish_process: &Value, base_appearance: &Value) -> Value {
@@ -373,7 +376,7 @@ pub fn finish_modulation(finish_process: &Value, base_appearance: &Value) -> Val
         "Polished" | "Lapped" => ("Gloss", 0.1),
         "Ground" | "Brushed" => ("Satin", 0.35),
         "BeadBlasted" | "AsCast" => ("Matte", 0.8),
-        // Unknown future variants → identity (conservative; forward-compat).
+        // Not a declared `FinishProcess` variant: out-of-contract → identity.
         _ => return base_appearance.clone(),
     };
 
@@ -401,10 +404,11 @@ pub fn finish_modulation(finish_process: &Value, base_appearance: &Value) -> Val
 ///    (producer even without a material, overrides material color/finish).  Uncoated,
 ///    malformed and unrecognised coatings yield `None` and fall through to the next
 ///    layer.
-/// 2. **Finish-process modulation** (`body.finish_process`): if non-AsMachined AND a
-///    material appearance was found → `Some(finish_modulation(fp, material_app))`.
-///    AsMachined is the inert sentinel (falls through).  No material → no modulation
-///    (finish_modulation is defined as modulating the material's appearance).
+/// 2. **Finish-process modulation** (`body.finish_process`): if the field is present
+///    AND a material appearance was found → `Some(finish_modulation(fp, material_app))`.
+///    The AsMachined inert sentinel is `finish_modulation`'s identity, so it yields the
+///    material appearance unchanged.  No material → no modulation (finish_modulation
+///    is defined as modulating the material's appearance).
 /// 3. **Material** (`body.material.appearance`): existing pre-β navigation.
 ///
 /// Returns `None` when none of the three layers resolves (honest-hash fallback).
@@ -440,16 +444,15 @@ pub fn resolve_appearance_opt(body: &Value) -> Option<Value> {
             None
         };
 
-    // Layer 2: finish-process modulation (non-AsMachined + material required).
-    if let Some(fp @ Value::Enum { variant, .. }) = data.fields.get("finish_process")
-        && variant != "AsMachined"
-        && let Some(ref mat_app) = material_app
-    {
-        return Some(finish_modulation(fp, mat_app));
-    }
-
+    // Layer 2: finish-process modulation (requires a material appearance; the
+    // AsMachined identity lives in `finish_modulation`).
     // Layer 3: plain material appearance (unchanged pre-β behavior).
-    material_app
+    match (data.fields.get("finish_process"), material_app) {
+        (Some(finish_process), Some(material_app)) => {
+            Some(finish_modulation(finish_process, &material_app))
+        }
+        (_, material_app) => material_app,
+    }
 }
 
 /// Resolve the `Appearance` for a body, navigating `body.material.appearance`.
@@ -1578,7 +1581,10 @@ mod tests {
             .unwrap_or_else(|| {
                 panic!(
                     "stdlib should contain module {module_path}; available paths: {:?}",
-                    modules.iter().map(|m| m.path.to_string()).collect::<Vec<_>>()
+                    modules
+                        .iter()
+                        .map(|m| m.path.to_string())
+                        .collect::<Vec<_>>()
                 )
             });
         let enum_def = module
@@ -1622,7 +1628,10 @@ mod tests {
         for v in variants {
             let result = coating_appearance(&coating(v, color("", 0.0, 0.0, 0.0)));
             if v == "Uncoated" {
-                assert!(result.is_none(), "Uncoated is the inert sentinel, got {result:?}");
+                assert!(
+                    result.is_none(),
+                    "Uncoated is the inert sentinel, got {result:?}"
+                );
                 continue;
             }
             let appearance = result.unwrap_or_else(|| {
@@ -1652,7 +1661,8 @@ mod tests {
 
         let mut base = appearance_val(0.4, 0.4, 0.42);
         if let Value::StructureInstance(data) = &mut base {
-            data.fields.insert("roughness".to_string(), Value::Real(2.0));
+            data.fields
+                .insert("roughness".to_string(), Value::Real(2.0));
         }
 
         for v in variants {
@@ -1682,7 +1692,10 @@ mod tests {
         let base = appearance_val(0.4, 0.4, 0.42);
         let result =
             finish_modulation(&Value::enum_unit("FinishProcess", "Electropolished"), &base);
-        assert_eq!(result, base, "an undeclared FinishProcess variant must be identity");
+        assert_eq!(
+            result, base,
+            "an undeclared FinishProcess variant must be identity"
+        );
     }
 
     /// `finish_modulation` with a non-StructureInstance base → returns the value unchanged.
