@@ -42,6 +42,7 @@ mod tests {
         steel_density, steel_youngs_modulus,
     };
     use super::super::{DecodeFailure, DecodeStdlibInput, InputDecodeError};
+    use super::MaterialDensity;
     use crate::arg_acceptance::FieldRejection;
     use crate::compute_targets::{scalar, structure};
 
@@ -176,6 +177,73 @@ mod tests {
                 "poisson_ratio {poisson_ratio:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_mass_density_scalar_reads_its_si_value() {
+        assert_eq!(
+            MaterialDensity::decode(&hand_built_material(vec![("density", steel_density())])),
+            Ok(MaterialDensity(7850.0))
+        );
+    }
+
+    /// A bare number, or a `Scalar` of another dimension, is refused at the
+    /// trait path, never read as kg·m⁻³.
+    #[test]
+    fn a_bare_or_wrong_dimension_density_is_rejected_at_the_trait_path() {
+        for density in [
+            Value::Real(7850.0),
+            Value::Int(7850),
+            scalar(7850.0, DimensionVector::PRESSURE),
+        ] {
+            let material = hand_built_material(vec![("density", density.clone())]);
+            match MaterialDensity::decode(&material) {
+                Err(InputDecodeError {
+                    failure: DecodeFailure::Rejected(FieldRejection { path, rejection }),
+                    ..
+                }) => {
+                    assert_eq!(path, "ElasticMaterial.density", "{density:?}");
+                    assert_eq!(rejection.expected, "Density", "{density:?}");
+                }
+                other => panic!("a {density:?} density must be Rejected, got {other:?}"),
+            }
+        }
+    }
+
+    /// PRD decision 3: an absent density is `Missing`, never a 0.0 default.
+    #[test]
+    fn an_absent_density_is_missing() {
+        assert_eq!(
+            MaterialDensity::decode(&hand_built_material(vec![(
+                "youngs_modulus",
+                steel_youngs_modulus()
+            )])),
+            Err(InputDecodeError::missing("ElasticMaterial", "density"))
+        );
+    }
+
+    /// PRD decision 2: an unresolved density, or material, fails quietly.
+    #[test]
+    fn an_undef_density_or_material_is_unresolved() {
+        for material in [
+            hand_built_material(vec![("density", Value::Undef)]),
+            Value::Undef,
+        ] {
+            let err = MaterialDensity::decode(&material).expect_err("nothing to read yet");
+            assert!(err.is_unresolved(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_structure_material_has_no_density() {
+        assert!(matches!(
+            MaterialDensity::decode(&Value::Real(42.0)),
+            Err(InputDecodeError {
+                input: "ElasticMaterial",
+                field: None,
+                failure: DecodeFailure::NotAStructure { .. },
+            })
+        ));
     }
 
     /// `decode_fields` reads an already-destructured instance the same way.

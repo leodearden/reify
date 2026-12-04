@@ -9143,9 +9143,7 @@ mod tests {
 
     // ── task 6922 γ1: a wrong-dimension input fails the trampoline, coded ─────
 
-    use crate::arg_acceptance::{
-        Acceptance, FieldRejection, accept_arg, density_spec, force_spec, read_field_or_bare,
-    };
+    use crate::arg_acceptance::{FieldRejection, force_spec, read_field};
     use crate::compute_targets::{scalar, structure};
 
     #[test]
@@ -9171,7 +9169,7 @@ mod tests {
         ) else {
             unreachable!("`structure` builds a StructureInstance");
         };
-        let expected = read_field_or_bare(&load, "force", &force_spec())
+        let expected = read_field(&load, "force", &force_spec())
             .unwrap_err()
             .to_error("solve_elastic_static_trampoline")
             .message;
@@ -9313,59 +9311,64 @@ mod tests {
         }
     }
 
-    /// A refused `density` fails the solve even when no `Gravity` load would
-    /// read it: a present value the reader refuses is never read as absent.
+    /// The density is read only when a Gravity load needs it, and then as a
+    /// required, dimension-checked field: never a 0.0 default.
     #[test]
-    fn trampoline_fails_a_wrong_dimension_density_without_a_gravity_load() {
-        let mut value_inputs = shell9_valid_inputs();
-        let Value::StructureInstance(material) = &mut value_inputs[0] else {
-            unreachable!("shell9_valid_inputs builds a StructureInstance material");
+    fn trampoline_reads_density_only_for_a_gravity_load() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, down, gravity_load, point_load, with_field, without_field,
         };
-        material.fields.insert(
-            "density".to_string(),
+        let solve = |material: Value, loads: Vec<Value>| {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[0] = material;
+            value_inputs[4] = Value::List(loads);
+            solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            )
+        };
+        let tip = || point_load(scalar(1000.0, DimensionVector::FORCE), down());
+        let gravity = || gravity_load(scalar(9.81, DimensionVector::ACCELERATION), down());
+        let no_density = without_field(shell9_valid_inputs()[0].clone(), "density");
+
+        let outcome = solve(no_density.clone(), vec![tip()]);
+        assert!(
+            matches!(outcome, ComputeOutcome::Completed { .. }),
+            "no Gravity load reads the density, got {outcome:?}"
+        );
+        assert_one_coded_error(
+            &solve(no_density.clone(), vec![tip(), gravity()]),
+            DiagnosticCode::ComputeInputMalformed,
+            "ElasticMaterial.density",
+        );
+
+        for density in [
+            Value::Real(7850.0),
             scalar(7850.0, DimensionVector::PRESSURE),
-        );
-        let Value::List(loads) = &value_inputs[4] else {
-            unreachable!("shell9_valid_inputs builds a load list");
-        };
-        assert!(
-            loads.iter().all(|load| !matches!(
-                load,
-                Value::StructureInstance(d) if d.type_name == "Gravity"
-            )),
-            "anti-vacuity: the load list must carry no Gravity load"
-        );
-        let outcome = solve_elastic_static_trampoline(
-            &value_inputs,
-            &[],
-            &Value::Undef,
-            None,
-            &CancellationHandle::new(),
-        );
-        let ComputeOutcome::Failed { diagnostics, .. } = &outcome else {
-            unreachable!("a PRESSURE density must fail the input gate, got {outcome:?}");
-        };
-        let Acceptance::Rejected(rejection) =
-            accept_arg(&scalar(7850.0, DimensionVector::PRESSURE), &density_spec())
-        else {
-            unreachable!("the strict density spec refuses a PRESSURE Scalar");
-        };
-        let expected = rejection.message(
-            "solve_elastic_static_trampoline",
-            "IsotropicElastic.density",
-        );
-        assert!(
-            expected.contains(reify_core::units::DENSITY_MIGRATION_HINT),
-            "anti-vacuity: the shared wording carries the density migration hint"
-        );
-        assert!(
-            diagnostics.iter().any(|d| {
-                d.severity == reify_core::Severity::Error
-                    && d.code == Some(DiagnosticCode::DimensionedArgRejected)
-                    && d.message == expected
-            }),
-            "expected a DimensionedArgRejected Error {expected:?}, got {diagnostics:?}"
-        );
+        ] {
+            let material = with_field(no_density.clone(), "density", density.clone());
+            let refused = solve(material.clone(), vec![tip(), gravity()]);
+            let diagnostic = assert_one_coded_error(
+                &refused,
+                DiagnosticCode::DimensionedArgRejected,
+                "ElasticMaterial.density",
+            );
+            assert!(
+                diagnostic
+                    .message
+                    .contains(reify_core::units::DENSITY_MIGRATION_HINT),
+                "{density:?}: the shared wording carries the density migration hint: {:?}",
+                diagnostic.message
+            );
+            let outcome = solve(material, vec![tip()]);
+            assert!(
+                matches!(outcome, ComputeOutcome::Completed { .. }),
+                "{density:?}: a density no Gravity load reads is never read, got {outcome:?}"
+            );
+        }
     }
 
     // ── task 4366: cancel short-circuit + cadence ─────────────────────────────
