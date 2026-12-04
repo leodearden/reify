@@ -1109,9 +1109,9 @@ left to file locks. Subsumed and cancelled at filing (reason names the leaf): #8
 1. ο: whether the stamped kind is a `stamped_evaluation` sibling of `EvalRequest::evaluation` or
    `evaluation` itself replying `Stamped<T>` with the Tauri `set_active_fea_case` command mapping
    to `()` — the command's reply type must not change (S26 generates it).
-2. ν: `reify_get_eval_status` on the GUI host stays a constant `Idle` with no surface serving it
-   after ο; deleting the tool touches the "16 tools" docs and the chunk tests (#8763). ν may
-   propose it in its task record; not done here.
+2. ν: `reify_get_eval_status` on the GUI host reads `EvalQueue::progress()` less its own call's
+   entry (backed by #9177) and has no surface serving it after ο; deleting the tool touches the
+   "16 tools" docs and the chunk tests (#8763). ν may propose it in its task record; not done here.
 3. ε: whether the residual `engine_tests.rs` needs a session-core split (measure at ε).
 4. τ: the export's pretty-printer key order (serialize structs, not `Value` maps).
 5. κ: whether `MechanismTree` exposes per-joint axis and range; if not, the read-only accessor
@@ -1144,7 +1144,7 @@ left to file locks. Subsumed and cancelled at filing (reason names the leaf): #8
   `QueuedEngine`'s SCC, the absent deny attribute); the weakened finding is re-scoped (§1); OQ1's
   Money residue is named (§4.10); the delivered checks this PRD would flip are corrected (§8).
 - **G7 design invariants.** *nothing-vacuous-and-unowned*: the eleven undelegated tools, the event
-  emitter and the constant `reify_get_eval_status` are stated with owners (§4.10, §12).
+  emitter and the unserved `reify_get_eval_status` are stated with owners (§4.10, §12).
   *INV-SF-6 diagnostics-carry-codes*: no new Diagnostic is introduced. *INV-ARCH-1*: `QueuedEngine`
   homed to avoid an SCC (§4.7). INV-GUI-1 keeps its compile-time classification (μ adds an arm,
   not an escape). INV-GUI-2 moves from a lexer to a type (§4.9).
