@@ -30,11 +30,9 @@ fn is_all_discrete(problem: &ResolutionProblem) -> bool {
     let Ok(table) = crate::solver::derive_domains(problem, None) else {
         return false;
     };
-    problem
-        .auto_params
-        .iter()
-        .zip(table.domains())
-        .all(|(ap, domain)| crate::cpsat::can_enumerate(ap, &problem.constraints, domain))
+    table
+        .for_autos(&problem.auto_params)
+        .all(|(ap, domain)| crate::cpsat::can_enumerate(ap, &problem.constraints, || Some(domain)))
 }
 
 impl ConstraintSolver for DiscreteFirstFallback {

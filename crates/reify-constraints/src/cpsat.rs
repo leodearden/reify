@@ -104,8 +104,9 @@ fn collect_constraint_refs(expr: &CompiledExpr) -> HashSet<ValueCellId> {
 /// throwaway `format!` String. It no longer materialises the integer domain —
 /// see [`DomainSpec`] — so the `Type::Int` arm costs a few comparisons
 /// rather than up to `MAX_INT_DOMAIN` (1000) `Value::Int`s built and dropped
-/// on the spot. The `domain` itself is the caller's to derive, and deriving it
-/// is the larger cost.
+/// on the spot. Deriving the auto's feasible domain is the larger cost, so
+/// `domain` is taken lazily and only the `Type::Int` arm forces it; `None`
+/// means the constraints are refuted, which no enumeration survives.
 ///
 /// `decompose_into_components_with_reads` therefore caches the verdict PER AUTO
 /// PARAM INDEX in its component-assembly loop, over that component's
@@ -114,10 +115,10 @@ fn collect_constraint_refs(expr: &CompiledExpr) -> HashSet<ValueCellId> {
 /// probes only autos the classifier cannot see — reached through a derived
 /// cell, or coupled in by the objective alone — so a model whose constraints
 /// read every auto directly never probes at all.
-pub(crate) fn can_enumerate(
+pub(crate) fn can_enumerate<'d>(
     param: &AutoParam,
     constraints: &[(ConstraintNodeId, CompiledExpr)],
-    domain: &ParamDomain,
+    domain: impl FnOnce() -> Option<&'d ParamDomain>,
 ) -> bool {
     domain_spec(param, constraints, domain).is_ok()
 }
@@ -158,7 +159,7 @@ fn build_variable_domain(
     constraints: &[(ConstraintNodeId, CompiledExpr)],
     domain: &ParamDomain,
 ) -> Result<Vec<Value>, String> {
-    Ok(match domain_spec(param, constraints, domain)? {
+    Ok(match domain_spec(param, constraints, || Some(domain))? {
         DomainSpec::Bool => vec![Value::Bool(true), Value::Bool(false)],
         DomainSpec::IntRange(lo, hi) => (lo..=hi).map(Value::Int).collect(),
         DomainSpec::EnumVariants(variants) => variants,
@@ -172,14 +173,23 @@ fn build_variable_domain(
 /// [`can_enumerate`], which is this function's `is_ok()` and is what
 /// `decompose::domain_of_auto` consults. Adding or removing a rejection here
 /// changes component routing too, deliberately and in the same edit.
-fn domain_spec(
+///
+/// `domain` yields the auto's feasible domain, or `None` when the constraints
+/// are refuted. Only the `Type::Int` arm reads it.
+fn domain_spec<'d>(
     param: &AutoParam,
     constraints: &[(ConstraintNodeId, CompiledExpr)],
-    domain: &ParamDomain,
+    domain: impl FnOnce() -> Option<&'d ParamDomain>,
 ) -> Result<DomainSpec, String> {
     match &param.param_type {
         Type::Bool => Ok(DomainSpec::Bool),
         Type::Int => {
+            let Some(domain) = domain() else {
+                return Err(format!(
+                    "integer auto param {} has no feasible domain: its constraints are refuted",
+                    param.id
+                ));
+            };
             let (lo, hi) = domain
                 .int_range()
                 .map_err(|refusal| int_range_refusal_reason(param, domain, refusal))?;
@@ -502,7 +512,7 @@ enum SearchRefusal {
 fn build_search_inputs(problem: &ResolutionProblem) -> Result<SearchInputs<'_>, SearchRefusal> {
     let table = crate::solver::derive_domains(problem, None).map_err(SearchRefusal::Refuted)?;
     let mut variables = Vec::with_capacity(problem.auto_params.len());
-    for (param, domain) in problem.auto_params.iter().zip(table.domains()) {
+    for (param, domain) in table.for_autos(&problem.auto_params) {
         variables.push(Variable {
             id: param.id.clone(),
             domain: build_variable_domain(param, &problem.constraints, domain)
@@ -1204,9 +1214,7 @@ impl CpSatSolver {
                 return RankedSolveResult::NoProgress { reason };
             }
             // The same `Infeasible` `solve()` reports for a refuted problem.
-            Err(SearchRefusal::Refuted(refuted)) => {
-                return lift_feasibility(refuted.into_solve_result());
-            }
+            Err(SearchRefusal::Refuted(refuted)) => return refuted.into_ranked_result(),
             Ok(complete) => complete,
         };
 

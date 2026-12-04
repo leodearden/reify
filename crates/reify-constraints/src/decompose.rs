@@ -10,8 +10,9 @@ use crate::dependent_reads::{
     DependentCellReads, collect_value_refs, dependent_cell_auto_reads, reach_of,
 };
 use crate::domain::{DomainTable, ParamDomain};
+use crate::solver::ProblemParts;
 use reify_core::{ConstraintNodeId, ValueCellId};
-use reify_ir::{AutoParam, CompiledExpr, ConstraintDomain, ResolutionProblem, ValueMap};
+use reify_ir::{AutoParam, CompiledExpr, ConstraintDomain, ValueMap};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
@@ -198,7 +199,9 @@ impl ExpandedObjectiveRefs {
 /// over the component's own constraints (see
 /// [`decompose_into_components_with_reads`]); `None` means the component is
 /// refuted, which answers "not enumerable" — the solver the component then
-/// routes to refutes it again. Only the `Enum` and `Int` arms call it.
+/// routes to refutes it again. It is handed to `can_enumerate` uncalled, and
+/// only an `Int` auto's enumerability reads a domain, so no other arm pays
+/// for a derivation.
 ///
 /// `Type::Int` is the only type left for the capability probe, and it is the
 /// only one where the two questions coincide — an enumerable `Int` is both
@@ -256,8 +259,7 @@ fn domain_of_auto<'d>(
     constraints: &[(ConstraintNodeId, CompiledExpr)],
     domain: impl Fn() -> Option<&'d ParamDomain>,
 ) -> Option<ConstraintDomain> {
-    let enumerable =
-        || domain().is_some_and(|d| crate::cpsat::can_enumerate(param, constraints, d));
+    let enumerable = || crate::cpsat::can_enumerate(param, constraints, &domain);
     match &param.param_type {
         // Answers the DOMAIN question, so it precedes the capability probe.
         reify_core::Type::Bool => Some(ConstraintDomain::Logical),
@@ -461,26 +463,26 @@ pub fn decompose_into_components(
     let auto_reads = dependent_cell_auto_reads(dependent_cells, auto_params);
     let objective =
         objective_refs.map(|refs| ExpandedObjectiveRefs::expand(refs.clone(), &auto_reads));
-    let problem = ResolutionProblem {
-        auto_params: auto_params.to_vec(),
-        constraints: constraints.to_vec(),
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: Vec::new().into(),
-        dependent_cells: dependent_cells.to_vec(),
+    let no_values = ValueMap::new();
+    let parts = ProblemParts {
+        autos: auto_params,
+        constraints,
+        dependent_cells,
+        values: &no_values,
+        functions: &[],
     };
-    decompose_into_components_with_reads(&problem, objective.as_ref(), &auto_reads)
+    decompose_into_components_with_reads(parts, objective.as_ref(), &auto_reads)
 }
 
 /// [`decompose_into_components`] over an ALREADY-BUILT dependent-cell reads
-/// map (see [`dependent_cell_auto_reads`]), for `problem`'s auto params and
-/// constraints. Its objective is not read: `objective` carries it, expanded.
+/// map (see [`dependent_cell_auto_reads`]), for `parts`' auto params and
+/// constraints. The objective is `objective`, expanded.
 ///
-/// `problem`'s values, functions and dependent cells feed only the routing
+/// `parts`' values, functions and dependent cells feed only the routing
 /// probe's domain derivation, which runs per component, lazily, over the
 /// component's autos and constraints with no dispatch (the stance
 /// `objective_consumption` takes), and only when [`domain_of_auto`] reaches an
-/// `Enum` or `Int` auto the classifier cannot see.
+/// `Int` auto the classifier cannot see.
 ///
 /// A constraint that reads an UNFOLDABLE cell (on or downstream of a cycle) is
 /// coupled to every auto that cell reaches and classified `CrossDomain`: no
@@ -499,12 +501,12 @@ pub fn decompose_into_components(
 /// auto-reading constraint is index 0, and each component keeps its
 /// constraints in declaration order.
 pub(crate) fn decompose_into_components_with_reads(
-    problem: &ResolutionProblem,
+    parts: ProblemParts<'_>,
     objective: Option<&ExpandedObjectiveRefs>,
     auto_reads: &DependentCellReads,
 ) -> Vec<SubProblem> {
-    let auto_params = &problem.auto_params;
-    let constraints = &problem.constraints;
+    let auto_params = parts.autos;
+    let constraints = parts.constraints;
     if constraints.is_empty() {
         return vec![];
     }
@@ -680,7 +682,7 @@ pub(crate) fn decompose_into_components_with_reads(
         let component_table = OnceCell::new();
         let domain_in_component = |pi: usize| {
             component_table
-                .get_or_init(|| component_domains(problem, &members, &sub_constraints))
+                .get_or_init(|| component_domains(parts, &members, &sub_constraints))
                 .as_ref()
                 .and_then(|table: &DomainTable| table.get(members.binary_search(&pi).ok()?))
         };
@@ -704,25 +706,20 @@ pub(crate) fn decompose_into_components_with_reads(
 }
 
 /// The feasible domains of one component's autos (`members`, indices into
-/// `problem.auto_params`, ascending), derived over the component's own
-/// `constraints`; `None` when they are refuted.
+/// `parts.autos`, ascending), derived over the component's own `constraints`;
+/// `None` when they are refuted.
 fn component_domains(
-    problem: &ResolutionProblem,
+    parts: ProblemParts<'_>,
     members: &[usize],
     constraints: &[(ConstraintNodeId, CompiledExpr)],
 ) -> Option<DomainTable> {
-    let component = ResolutionProblem {
-        auto_params: members
-            .iter()
-            .map(|&pi| problem.auto_params[pi].clone())
-            .collect(),
-        constraints: constraints.to_vec(),
-        current_values: problem.current_values.clone(),
-        objective: None,
-        functions: problem.functions.clone(),
-        dependent_cells: problem.dependent_cells.clone(),
+    let autos: Vec<AutoParam> = members.iter().map(|&pi| parts.autos[pi].clone()).collect();
+    let component = ProblemParts {
+        autos: &autos,
+        constraints,
+        ..parts
     };
-    crate::solver::derive_domains(&component, None).ok()
+    crate::solver::derive_domains(component, None).ok()
 }
 
 #[cfg(test)]
@@ -1351,6 +1348,37 @@ mod tests {
              `widen_domain` absorbs into an already-`Dimensional` base — \
              leaving a String auto routed at `DimensionalSolver`, which writes \
              a `Value::Scalar` back for it",
+        );
+    }
+
+    /// Only an `Int` auto's enumerability reads a domain, so routing an `Enum`
+    /// auto never derives one: the probe answers from the constraints' variant
+    /// literals alone, and a component whose only invisible auto is an `Enum`
+    /// pays no derivation.
+    #[test]
+    fn an_enum_autos_routing_never_derives_a_domain() {
+        let fit = ValueCellId::new("S", "fit");
+        let fit_ty = || Type::Enum("Fit".to_string());
+        let auto = AutoParam {
+            id: fit.clone(),
+            param_type: fit_ty(),
+            free: true,
+        };
+        let constraints = vec![(
+            ConstraintNodeId::new("S", 0),
+            CompiledExpr::binop(
+                BinOp::Eq,
+                CompiledExpr::value_ref(fit, fit_ty()),
+                CompiledExpr::literal(Value::enum_unit("Fit", "Tight"), fit_ty()),
+                Type::Bool,
+            ),
+        )];
+        let no_derivation =
+            || -> Option<&ParamDomain> { panic!("routing an Enum auto must not derive a domain") };
+
+        assert_eq!(
+            domain_of_auto(&auto, &constraints, no_derivation),
+            Some(ConstraintDomain::Logical),
         );
     }
 

@@ -8,8 +8,9 @@
 //! re-mining the constraints: the seed point ([`extract_initial_point`]), the
 //! seed and clamp boxes, CP-SAT's integer ranges, and the determinedness
 //! evidence ([`default_bounded_strict`]). The one walk over a different
-//! constraint set is [`floor_sides`], over the synthesised robustness floor,
-//! which a solve merges into its table ([`DomainTable::narrowed_by`]).
+//! constraint set is [`sides_over`], over the synthesised robustness-floor
+//! rows, whose sides a solve merges into its table
+//! ([`DomainTable::narrowed_by`]).
 //!
 //! The derivation exists because a dimension's default box is useless as a
 //! seed source, as a Nelder-Mead step scale and as a clamp target: for a
@@ -62,7 +63,7 @@ use reify_ir::{
 
 use super::residual::{FEASIBILITY_THRESHOLD, order_holds};
 use crate::dependent_reads::{CellReads, DependentCellReads};
-use crate::domain::{BoundSource, DomainTable, Endpoint, Refuted, Sides};
+use crate::domain::{BoundSource, DomainTable, Endpoint, Integrality, Refuted, Sides, fits_i64};
 use crate::hc4;
 use crate::inequality::for_each_leaf_conjunct;
 use crate::interval::Interval;
@@ -105,10 +106,8 @@ const SEED_NUDGE_ABS: f64 = 1e-6;
 /// `table` is derived from the ORIGINAL constraints: the synthesised robustness
 /// floor does not exist yet at seed time.
 pub(super) fn extract_initial_point(problem: &ResolutionProblem, table: &DomainTable) -> Vec<f64> {
-    problem
-        .auto_params
-        .iter()
-        .zip(table.domains())
+    table
+        .for_autos(&problem.auto_params)
         .map(|(param, domain)| {
             if let Some(val) = problem.current_values.get(&param.id)
                 && let Some(f) = val.as_f64()
@@ -133,16 +132,41 @@ pub(super) fn extract_initial_point(problem: &ResolutionProblem, table: &DomainT
         .collect()
 }
 
+/// The parts of a resolution the domain derivation reads, borrowed: everything
+/// but the objective. A caller deriving over part of a problem (one
+/// component's autos and constraints, or the synthesised floor rows) names
+/// that part here instead of building an owned [`ResolutionProblem`].
+#[derive(Clone, Copy)]
+pub(crate) struct ProblemParts<'a> {
+    pub(crate) autos: &'a [AutoParam],
+    pub(crate) constraints: &'a [(ConstraintNodeId, CompiledExpr)],
+    pub(crate) dependent_cells: &'a [(ValueCellId, CompiledExpr)],
+    pub(crate) values: &'a ValueMap,
+    pub(crate) functions: &'a [CompiledFunction],
+}
+
+impl<'a> From<&'a ResolutionProblem> for ProblemParts<'a> {
+    fn from(problem: &'a ResolutionProblem) -> Self {
+        Self {
+            autos: &problem.auto_params,
+            constraints: &problem.constraints,
+            dependent_cells: &problem.dependent_cells,
+            values: &problem.current_values,
+            functions: &problem.functions,
+        }
+    }
+}
+
 /// Everything the bound-derivation family reads and nothing it mutates:
-/// [`derive_domains`], [`derive_param_intervals`] and the per-leaf worker they
-/// share ([`derive_from_leaf`]), to which it is also the
-/// [`hc4::OperandClassifier`]. A lookup the whole family needs is a new MEMBER
-/// here rather than a parameter on every signature.
+/// [`derive_domains`], [`sides_over`] and the walk they share
+/// ([`walk_leaves`]), to which it is also the [`hc4::OperandClassifier`]. A
+/// lookup the whole family needs is a new MEMBER here rather than a parameter
+/// on every signature.
 ///
 /// Built once per walk by the derivation's entry points; every inner member
 /// takes `&DerivationCtx`. Over one resolution that is one [`derive_domains`]
-/// per solve entry, plus one [`floor_sides`] per floored solve (each
-/// multistart start, and the floor-infeasible diagnostic).
+/// per solve entry, plus one [`sides_over`] (over the floor rows) per floored
+/// solve (each multistart start, and the floor-infeasible diagnostic).
 ///
 /// COST: `auto_reads` is a pure function of `(dependent_cells, auto_params)`,
 /// neither of which changes across a resolution, yet each walk above rebuilds
@@ -168,26 +192,21 @@ struct DerivationCtx<'a> {
 }
 
 impl<'a> DerivationCtx<'a> {
-    fn new(
-        auto_params: &'a [AutoParam],
-        dependent_cells: &[(ValueCellId, CompiledExpr)],
-        values: &'a ValueMap,
-        functions: &'a [CompiledFunction],
-        dispatch: Option<&'a dyn reify_ir::ComputeDispatch>,
-    ) -> Self {
+    fn new(parts: ProblemParts<'a>, dispatch: Option<&'a dyn reify_ir::ComputeDispatch>) -> Self {
         Self {
-            autos: auto_params,
-            auto_index: auto_params
+            autos: parts.autos,
+            auto_index: parts
+                .autos
                 .iter()
                 .enumerate()
                 .map(|(i, p)| (p.id.clone(), i))
                 .collect(),
             auto_reads: crate::dependent_reads::dependent_cell_auto_reads(
-                dependent_cells,
-                auto_params,
+                parts.dependent_cells,
+                parts.autos,
             ),
-            values,
-            functions,
+            values: parts.values,
+            functions: parts.functions,
             dispatch,
         }
     }
@@ -307,9 +326,10 @@ fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Optio
 /// auto's feasible domain reads the table this returns rather than re-mining
 /// the constraints.
 ///
-/// Two phases over ONE [`DerivationCtx`] and the ORIGINAL constraints (the
-/// robustness floor does not exist yet, so a floor-infeasible but feasible
-/// model keeps its `RobustnessFloorInfeasible` diagnosis):
+/// One walk over the ORIGINAL constraints ([`walk_leaves`]) compiles each leaf
+/// conjunct once, over ONE [`DerivationCtx`] (the robustness floor does not
+/// exist yet, so a floor-infeasible but feasible model keeps its
+/// `RobustnessFloorInfeasible` diagnosis), and two readings of it follow:
 ///
 /// 1. the pre-solve interval refutation (task #6655): contract EVERY leaf
 ///    conjunct, auto-free ones included, from the whole real line, relaxed by
@@ -317,58 +337,43 @@ fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Optio
 ///    #6653 policy for `==`). An empty box is a PROOF that no point is
 ///    accepted, reported as [`Refuted`] naming the constraint whose narrowing
 ///    emptied it — before any solver evaluation;
-/// 2. one per-leaf walk recording each auto's sides, sourced by constraint,
-///    and its blind spots ([`derive_sides`]).
+/// 2. each auto's sides, sourced by constraint, and its blind spots, which the
+///    walk records leaf by leaf.
 ///
-/// Phase 1 is the ONLY refutation. Per-leaf sides that still cross after it
+/// Reading 1 is the ONLY refutation. Per-leaf sides that still cross after it
 /// cross inside the solver's acceptance — a crossing beyond it empties the
 /// contraction — so they make a degenerate domain, not a proof
 /// (`x >= 1mm ∧ x <= 1mm − 1e-13` is solved, and must not be refuted).
 ///
 /// The dimension-default box (`default_bounds_for`) is not part of either
 /// proof: a box it empties has no constraint to name.
-pub(crate) fn derive_domains(
-    problem: &ResolutionProblem,
+pub(crate) fn derive_domains<'a>(
+    parts: impl Into<ProblemParts<'a>>,
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> Result<DomainTable, Refuted> {
-    let ctx = DerivationCtx::new(
-        &problem.auto_params,
-        &problem.dependent_cells,
-        &problem.current_values,
-        &problem.functions,
-        dispatch,
-    );
-    refute_by_contraction(&problem.constraints, &ctx)?;
-    let Derivation { sides, blind_spots } = derive_sides(&problem.constraints, &ctx);
-    Ok(DomainTable::new(&problem.auto_params, sides, blind_spots))
+    let parts = parts.into();
+    let ctx = DerivationCtx::new(parts, dispatch);
+    let walk = walk_leaves(parts.constraints, &ctx);
+    walk.refute_by_contraction(parts.autos.len())?;
+    let Derivation { sides, blind_spots } = walk.derivation;
+    Ok(DomainTable::new(parts.autos, sides, blind_spots))
 }
 
-/// Phase 1 of [`derive_domains`]: the #6655 HC4 contraction over every leaf.
-fn refute_by_contraction(
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
-    ctx: &DerivationCtx<'_>,
-) -> Result<(), Refuted> {
-    let mut sources = Vec::new();
-    let mut relations = Vec::new();
-    for (id, expr) in constraints {
-        for_each_leaf_conjunct(expr, &mut |leaf| {
-            if let Some(relation) = hc4::Relation::compile(leaf, ctx) {
-                relations.push(relation);
-                sources.push(id);
-            }
-        });
-    }
-    let mut bx = vec![Interval::ENTIRE; ctx.autos.len()];
-    let slack = hc4::Slack::Acceptance {
-        inequality: FEASIBILITY_THRESHOLD,
-    };
-    match hc4::contract(&relations, &mut bx, slack) {
-        hc4::Contraction::Empty { relation } => Err(Refuted::new(sources[relation].clone())),
-        _ => Ok(()),
-    }
+/// The per-leaf sides of `parts.constraints` alone, one [`Sides`] per auto in
+/// `parts.autos` order, without the refutation: what a solve narrows its
+/// domain table by ([`DomainTable::narrowed_by`]). The synthesised
+/// robustness-floor rows are its one production input.
+///
+/// Pure function of its inputs — no RNG, clock or mutation.
+pub(super) fn sides_over(
+    parts: ProblemParts<'_>,
+    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
+) -> Vec<Sides> {
+    let ctx = DerivationCtx::new(parts, dispatch);
+    walk_leaves(parts.constraints, &ctx).derivation.sides
 }
 
-/// What one per-leaf walk over a constraint set yields: each auto's merged
+/// What one walk over a constraint set yields: each auto's merged
 /// [`Sides`], in auto order, and its blind spots.
 struct Derivation {
     sides: Vec<Sides>,
@@ -377,10 +382,36 @@ struct Derivation {
     blind_spots: HashSet<usize>,
 }
 
-/// The per-leaf walk: every leaf conjunct, split on `And` by
-/// [`for_each_leaf_conjunct`], is read on its own by [`derive_from_leaf`],
-/// which tightens the sides of each auto it bounds; an auto the leaf mentions
-/// but bounds on neither side is a blind spot.
+/// One [`walk_leaves`]: the [`Derivation`], plus every leaf's compiled
+/// relation and its source constraint, kept for the contraction.
+struct Walk<'c> {
+    derivation: Derivation,
+    relations: Vec<hc4::Relation>,
+    sources: Vec<&'c ConstraintNodeId>,
+}
+
+impl Walk<'_> {
+    /// Reading 1 of [`derive_domains`]: the #6655 HC4 contraction over every
+    /// compiled leaf, `autos` variables wide.
+    fn refute_by_contraction(&self, autos: usize) -> Result<(), Refuted> {
+        let mut bx = vec![Interval::ENTIRE; autos];
+        let slack = hc4::Slack::Acceptance {
+            inequality: FEASIBILITY_THRESHOLD,
+        };
+        match hc4::contract(&self.relations, &mut bx, slack) {
+            hc4::Contraction::Empty { relation } => {
+                Err(Refuted::new(self.sources[relation].clone()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The walk: every leaf conjunct, split on `And` by
+/// [`for_each_leaf_conjunct`], is compiled ONCE to its HC4 relation and kept
+/// for the contraction; an ORDER relation is read on its own by
+/// [`derive_from_leaf`], which tightens the sides of each auto it bounds; an
+/// auto the leaf mentions but bounds on neither side is a blind spot.
 ///
 /// **The blind-spot rule is GENERAL, and its reach is wide.** It is
 /// deliberately not a list of enumerated shapes: [`derive_from_leaf`] reads
@@ -440,81 +471,53 @@ struct Derivation {
 /// its own regression sweep. Tracked as task #7727.
 ///
 /// Pure function of its inputs — no RNG, clock, solve or mutation.
-fn derive_sides(
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
+fn walk_leaves<'c>(
+    constraints: &'c [(ConstraintNodeId, CompiledExpr)],
     ctx: &DerivationCtx<'_>,
-) -> Derivation {
-    let mut derivation = Derivation {
-        sides: vec![Sides::default(); ctx.autos.len()],
-        blind_spots: HashSet::new(),
+) -> Walk<'c> {
+    let mut walk = Walk {
+        derivation: Derivation {
+            sides: vec![Sides::default(); ctx.autos.len()],
+            blind_spots: HashSet::new(),
+        },
+        relations: Vec::new(),
+        sources: Vec::new(),
     };
-    if ctx.autos.is_empty() {
-        return derivation;
-    }
     for (id, expr) in constraints {
         for_each_leaf_conjunct(expr, &mut |leaf| {
-            let bounded = derive_from_leaf(leaf, id, ctx, &mut derivation.sides);
+            let relation = hc4::Relation::compile(leaf, ctx);
+            let bounded = match &relation {
+                Some(relation) if relation.is_order() => {
+                    derive_from_leaf(leaf, relation, id, ctx, &mut walk.derivation.sides)
+                }
+                _ => Vec::new(),
+            };
             for mentioned in leaf.collect_value_refs() {
                 if let Some(&i) = ctx.auto_index.get(&mentioned)
                     && !bounded.contains(&i)
                 {
-                    derivation.blind_spots.insert(i);
+                    walk.derivation.blind_spots.insert(i);
                 }
+            }
+            if let Some(relation) = relation {
+                walk.relations.push(relation);
+                walk.sources.push(id);
             }
         });
     }
-    derivation
+    walk
 }
 
-/// The per-leaf walk over `constraints` alone, without the refutation phase:
-/// one [`Sides`] per auto param, in `auto_params` order: the sides of a
-/// constraint set the domain table does not already hold — the synthesised
-/// floor rows ([`floor_sides`]) — and the raw sides `verify_uniqueness`'
-/// determinedness detectors read.
+/// Per-leaf worker for [`walk_leaves`]: HC4-revise ONE leaf conjunct alone,
+/// through its compiled `relation`, every auto starting at the whole real
+/// line, tighten each finite side it narrows into `out` as an [`Endpoint`]
+/// sourced by `source`, and return the autos it bounded on at least one side.
 ///
-/// Pure function of its inputs — no RNG, clock or mutation of `problem`.
-pub(super) fn derive_param_intervals(
-    auto_params: &[AutoParam],
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
-    dependent_cells: &[(ValueCellId, CompiledExpr)],
-    values: &ValueMap,
-    functions: &[CompiledFunction],
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<Sides> {
-    let ctx = DerivationCtx::new(auto_params, dependent_cells, values, functions, dispatch);
-    derive_sides(constraints, &ctx).sides
-}
-
-/// The per-leaf sides of the synthesised robustness-floor rows ALONE, over
-/// `problem`'s autos, with constant operands read from `values` — what a solve
-/// narrows its domain table by ([`DomainTable::narrowed_by`]) once the floor
-/// exists.
-pub(super) fn floor_sides(
-    floor: &[(ConstraintNodeId, CompiledExpr)],
-    problem: &ResolutionProblem,
-    values: &ValueMap,
-    dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> Vec<Sides> {
-    derive_param_intervals(
-        &problem.auto_params,
-        floor,
-        &problem.dependent_cells,
-        values,
-        &problem.functions,
-        dispatch,
-    )
-}
-
-/// Per-leaf worker for [`derive_sides`]: HC4-revise ONE leaf conjunct alone,
-/// every auto starting at the whole real line, tighten each finite side it
-/// narrows into `out` as an [`Endpoint`] sourced by `source`, and return the
-/// autos it bounded on at least one side.
-///
-/// Reads ORDER relations only (`Ge`/`Gt`/`Le`/`Lt`). An `Eq` pin contracts to
-/// a point, and a point box makes a composed seed or clamp box discard the
-/// sibling inequality sides wholesale, so `==` is read by the refutation phase
-/// alone. A leaf that is empty on its own records nothing; the refutation
-/// reports it.
+/// `relation` is an ORDER relation (`Ge`/`Gt`/`Le`/`Lt`); the walk reads no
+/// other kind for sides. An `Eq` pin contracts to a point, and a point box
+/// makes a composed seed or clamp box discard the sibling inequality sides
+/// wholesale, so `==` is read by the refutation alone. A leaf that is empty on
+/// its own records nothing; the refutation reports it.
 ///
 /// Per leaf, not to a cross-constraint fixpoint, so each side has ONE source
 /// leaf and is open only if that leaf is strict. A side the leaf's operator
@@ -533,26 +536,21 @@ pub(super) fn floor_sides(
 /// floor collectors use, so every `l − r >= m` floor slack
 /// `synthesise_floor_constraints` emits is a compilable order relation by
 /// construction, for any compilable `l` and `r`.
-///
-/// Takes ONE leaf and does not recurse: an `A AND B` node is not a relation
-/// and derives NOTHING; go through [`for_each_leaf_conjunct`].
 fn derive_from_leaf(
     leaf: &CompiledExpr,
+    relation: &hc4::Relation,
     source: &ConstraintNodeId,
     ctx: &DerivationCtx<'_>,
     out: &mut [Sides],
 ) -> Vec<usize> {
-    let Some(relation) = hc4::Relation::compile(leaf, ctx).filter(hc4::Relation::is_order) else {
-        return Vec::new();
-    };
     let mut bx = vec![Interval::ENTIRE; out.len()];
     if relation.revise(&mut bx, hc4::Slack::Exact) == hc4::Revision::Empty {
         return Vec::new();
     }
-    let mut probe = LeafProbe::of(leaf, &relation, ctx);
+    let mut probe = LeafProbe::of(leaf, relation, ctx);
     let mut bounded = Vec::new();
     for (auto, (side, sides)) in bx.iter().zip(out.iter_mut()).enumerate() {
-        let integer = ctx.autos[auto].param_type == Type::Int;
+        let integer = Integrality::of(&ctx.autos[auto].param_type) == Integrality::Integer;
         let mut edge = |value: f64, inward: fn(f64) -> f64| {
             let own_probe = probe.as_mut().filter(|probe| probe.auto == auto);
             let (value, open) = if integer {
@@ -599,9 +597,8 @@ fn integer_side_is_open(value: f64, strict: bool, probe: Option<&mut LeafProbe<'
     if value.fract() != 0.0 {
         return true;
     }
-    let in_i64 = (i64::MIN as f64..i64::MAX as f64).contains(&value);
     match probe {
-        Some(probe) if in_i64 => !probe.holds_at(probe.op, value),
+        Some(probe) if fits_i64(value) => !probe.holds_at(probe.op, value),
         _ => false,
     }
 }
@@ -612,8 +609,8 @@ const SETTLE_MAX_STEPS: usize = 4;
 /// A fully compiled order leaf over ONE Scalar or Int auto and no other moving
 /// quantity, evaluated by the model's own evaluator with that auto set to a
 /// trial value: what a derived side of the auto is settled onto and judged
-/// strict against. Owns one copy of the value map, in which each probe
-/// overwrites only the auto's slot.
+/// strict against. Copies the value map on its first evaluation; each
+/// evaluation overwrites only the auto's slot.
 struct LeafProbe<'p> {
     ctx: &'p DerivationCtx<'p>,
     op: BinOp,
@@ -621,7 +618,7 @@ struct LeafProbe<'p> {
     right: &'p CompiledExpr,
     auto: usize,
     kind: ProbeValue,
-    values: ValueMap,
+    values: Option<ValueMap>,
 }
 
 /// The kind of value a [`LeafProbe`] writes into its auto's slot.
@@ -645,10 +642,11 @@ impl<'p> LeafProbe<'p> {
             return None;
         }
         let auto = Self::single_auto(leaf, ctx)?;
-        let kind = match &ctx.autos[auto].param_type {
-            Type::Scalar { dimension } => ProbeValue::Scalar(*dimension),
-            Type::Int => ProbeValue::Int,
-            _ => return None,
+        let ty = &ctx.autos[auto].param_type;
+        let kind = match (Integrality::of(ty), ty) {
+            (Integrality::Integer, _) => ProbeValue::Int,
+            (Integrality::Real, Type::Scalar { dimension }) => ProbeValue::Scalar(*dimension),
+            (Integrality::Real, _) => return None,
         };
         Some(Self {
             ctx,
@@ -657,7 +655,7 @@ impl<'p> LeafProbe<'p> {
             right,
             auto,
             kind,
-            values: ctx.values.clone(),
+            values: None,
         })
     }
 
@@ -713,9 +711,10 @@ impl<'p> LeafProbe<'p> {
             },
             ProbeValue::Int => Value::Int(value as i64),
         };
-        self.values
-            .insert(self.ctx.autos[self.auto].id.clone(), trial);
-        let eval = ctx_with(&self.values, self.ctx.functions, self.ctx.dispatch);
+        let ctx = self.ctx;
+        let values = self.values.get_or_insert_with(|| ctx.values.clone());
+        values.insert(ctx.autos[self.auto].id.clone(), trial);
+        let eval = ctx_with(values, ctx.functions, ctx.dispatch);
         let side = |expr: &CompiledExpr| reify_expr::eval_expr(expr, &eval).as_f64();
         match (side(self.left), side(self.right)) {
             (Some(l), Some(r)) => order_holds(op, l, r) == Some(true),
@@ -891,7 +890,7 @@ pub(super) enum Determinedness {
 ///   BLIND SPOT, not evidence about the user's model. Whatever a leaf's
 ///   per-leaf HC4 revise cannot read is invisible to the derivation — `Eq`, coupled,
 ///   sum, `Or` and dispatch-backed predicates among them, as EXAMPLES rather
-///   than a taxonomy (see [`derive_sides`] for the general
+///   than a taxonomy (see [`walk_leaves`] for the general
 ///   rule). Letting one
 ///   masquerade as "the user did not bound this side" converts a valid, bounded
 ///   γ model into a user-facing `error: strict auto parameter resolution is not
@@ -1364,7 +1363,7 @@ mod tests {
         assert!(
             blind_spots_of(&params, &as_constraints(vec![both_readable])).is_empty(),
             "`And` must be split by `for_each_leaf_conjunct` — the same walk \
-             `derive_param_intervals` drives — not treated as one opaque leaf"
+             `sides_over` drives — not treated as one opaque leaf"
         );
 
         let mixed = CompiledExpr::binop(
@@ -1647,8 +1646,8 @@ mod tests {
     // ---- end default_bounded_strict tests ----
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Constraint-derived bounds (task #5618) — `derive_param_intervals` /
-    // clamp-box unit tests.
+    // Constraint-derived bounds (task #5618) — `sides_over` / clamp-box unit
+    // tests.
     //
     // An auto's base box is `default_bounds_for` — `(-1e6, 1e6)` for a
     // dimensionless Real. These helpers recover a usable box from the
@@ -1668,13 +1667,31 @@ mod tests {
         reify_ir::CompiledExpr::binop(op, slack, real_lit(v), Type::Bool)
     }
 
-    /// Convenience: derive intervals for a single dimensionless auto param with
+    /// [`super::sides_over`] `constraints`, over `params`, `cells` and
+    /// `values`, with no user functions and no dispatch.
+    fn sides_of(
+        params: &[reify_ir::AutoParam],
+        constraints: &[(reify_core::ConstraintNodeId, reify_ir::CompiledExpr)],
+        cells: &[(reify_core::ValueCellId, reify_ir::CompiledExpr)],
+        values: &ValueMap,
+    ) -> Vec<Sides> {
+        let parts = super::ProblemParts {
+            autos: params,
+            constraints,
+            dependent_cells: cells,
+            values,
+            functions: &[],
+        };
+        super::sides_over(parts, None)
+    }
+
+    /// Convenience: derive the sides of a single dimensionless auto param with
     /// an empty `current_values` map and no user functions.
     fn derive_one(id: &reify_core::ValueCellId, exprs: Vec<reify_ir::CompiledExpr>) -> Sides {
         let params = vec![real_auto_param(id.clone())];
         let constraints = as_constraints(exprs);
         let values = ValueMap::new();
-        super::derive_param_intervals(&params, &constraints, &[], &values, &[], None)
+        sides_of(&params, &constraints, &[], &values)
             .into_iter()
             .next()
             .expect("one interval per auto param")
@@ -1717,7 +1734,7 @@ mod tests {
             );
         }
         let values = crate::trial::build_trial_values(&trial_model(&prior, &params, cells), &trial);
-        super::derive_param_intervals(&params, &as_constraints(exprs), cells, &values, &[], None)
+        sides_of(&params, &as_constraints(exprs), cells, &values)
     }
 
     /// `<a> OP <b>` between two cell refs — the derived-cell far-operand shape
@@ -1887,7 +1904,7 @@ mod tests {
     /// as "not a cell" (an absent entry), the bogus bound would be mined.
     ///
     /// `p = q + c` and `q = p` are both cycle-tainted AND transitively read auto
-    /// `c`. Reaching `derive_param_intervals` directly is what makes this
+    /// `c`. Reaching `sides_over` directly is what makes this
     /// testable: reify-eval's `build_dependent_cells` pre-drops cycles, which is
     /// the only reason the shape is unreachable in production. That is a
     /// property of the CALLER, not of anything enforced here, so a producer
@@ -2034,7 +2051,7 @@ mod tests {
         let (default_lo, default_hi) = crate::domain::default_bounds_for(&params[0].param_type);
 
         let lower = as_constraints(vec![cmp_ref_lit(BinOp::Gt, &q, 1.0)]);
-        let intervals = super::derive_param_intervals(&params, &lower, &[], &values, &[], None);
+        let intervals = sides_of(&params, &lower, &[], &values);
         assert_eq!(
             intervals[0].lo(),
             Some(&open(1.0, 0)),
@@ -2065,7 +2082,7 @@ mod tests {
         }
 
         let upper = as_constraints(vec![cmp_ref_lit(BinOp::Lt, &q, 5.0)]);
-        let intervals = super::derive_param_intervals(&params, &upper, &[], &values, &[], None);
+        let intervals = sides_of(&params, &upper, &[], &values);
         assert_eq!(
             intervals[0].hi(),
             Some(&open(5.0, 0)),
@@ -2186,7 +2203,7 @@ mod tests {
         let q_le_inf = cmp_ref_lit(BinOp::Le, &q, f64::INFINITY);
 
         let constraints = as_constraints(vec![q_ge_p, sum_ge, q_eq, q_ne, q_ge_undef, q_le_inf]);
-        let intervals = super::derive_param_intervals(&params, &constraints, &[], &values, &[], None);
+        let intervals = sides_of(&params, &constraints, &[], &values);
 
         assert_eq!(
             intervals[0],
@@ -2345,7 +2362,7 @@ mod tests {
 
         // Lower only.
         let lower_only = as_constraints(vec![cmp_ref_lit(BinOp::Ge, &q, 1.0)]);
-        let iv = super::derive_param_intervals(&params, &lower_only, &[], &values, &[], None);
+        let iv = sides_of(&params, &lower_only, &[], &values);
         assert_eq!(
             table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (1.0, default_hi),
@@ -2354,7 +2371,7 @@ mod tests {
 
         // Upper only.
         let upper_only = as_constraints(vec![cmp_ref_lit(BinOp::Le, &q, 100.0)]);
-        let iv = super::derive_param_intervals(&params, &upper_only, &[], &values, &[], None);
+        let iv = sides_of(&params, &upper_only, &[], &values);
         assert_eq!(
             table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, 100.0),
@@ -2362,7 +2379,7 @@ mod tests {
         );
 
         // Neither.
-        let iv = super::derive_param_intervals(&params, &[], &[], &values, &[], None);
+        let iv = sides_of(&params, &[], &[], &values);
         assert_eq!(
             table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, default_hi),
@@ -2388,7 +2405,7 @@ mod tests {
             cmp_ref_lit(BinOp::Ge, &q, 50.0),
             cmp_ref_lit(BinOp::Le, &q, 10.0),
         ]);
-        let iv = super::derive_param_intervals(&params, &inverted, &[], &values, &[], None);
+        let iv = sides_of(&params, &inverted, &[], &values);
         assert_eq!(
             table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, default_hi),
@@ -2400,7 +2417,7 @@ mod tests {
             cmp_ref_lit(BinOp::Ge, &q, 5.0),
             cmp_ref_lit(BinOp::Le, &q, 5.0),
         ]);
-        let iv = super::derive_param_intervals(&params, &degenerate, &[], &values, &[], None);
+        let iv = sides_of(&params, &degenerate, &[], &values);
         assert_eq!(
             table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Dropped)[0],
             (default_lo, default_hi),
@@ -2413,7 +2430,7 @@ mod tests {
             cmp_ref_lit(BinOp::Gt, &q, 1.0),
             cmp_ref_lit(BinOp::Lt, &q, 1.0_f64.next_up()),
         ]);
-        let iv = super::derive_param_intervals(&params, &one_ulp_wide, &[], &values, &[], None);
+        let iv = sides_of(&params, &one_ulp_wide, &[], &values);
         assert_eq!(
             table_from(&params, &iv).clamp_boxes(crate::domain::StrictBound::Kept)[0],
             (1.0, 1.0_f64.next_up()),
@@ -2466,8 +2483,11 @@ mod tests {
         let table = super::derive_domains(problem, None)
             .expect("fixture integrity: the original constraints are not refuted");
         let floor = as_constraints(floor);
-        let floor_sides = super::floor_sides(&floor, problem, &problem.current_values, None);
-        table.narrowed_by(&floor_sides)
+        let parts = super::ProblemParts {
+            constraints: &floor,
+            ..super::ProblemParts::from(problem)
+        };
+        table.narrowed_by(&super::sides_over(parts, None))
     }
 
     /// (a) `q >= 1 ∧ q <= 100` floored by `q − 1 >= 0.02` and `100 − q >= 2`
@@ -2634,8 +2654,8 @@ mod tests {
     /// (f) SEED-PATH CONSEQUENCE of the #6146 derivation guard — pinned here
     /// rather than left to be inferred from the interval assertions.
     ///
-    /// `extract_initial_point` is one of the three SEED consumers of
-    /// `derive_param_intervals`, and unlike the CLAMP box it does not need an
+    /// `extract_initial_point` is one of the three SEED consumers of the
+    /// domain derivation, and unlike the CLAMP box it does not need an
     /// invariant bound — any plausible start point will do. The guard is
     /// nevertheless applied UNIFORMLY, so for an auto floored ONLY by a derived
     /// cell the derivation now yields `(None, None)` and the seed falls all the

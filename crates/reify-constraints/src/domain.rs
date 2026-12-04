@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use reify_core::{ConstraintNodeId, Diagnostic, DiagnosticCode, DimensionVector, Type};
-use reify_ir::{AutoParam, Completeness, SolveResult, Value, dimension_of};
+use reify_ir::{AutoParam, Completeness, RankedSolveResult, SolveResult, Value, dimension_of};
 
 /// What a composed box does with a side that is OPEN (`>`/`<`). One variant
 /// per consumer; a closed side is used at its own value under every variant.
@@ -103,12 +103,19 @@ pub(crate) enum Integrality {
 }
 
 impl Integrality {
-    fn of(ty: &Type) -> Self {
+    pub(crate) fn of(ty: &Type) -> Self {
         match ty {
             Type::Int => Integrality::Integer,
             _ => Integrality::Real,
         }
     }
+}
+
+/// Whether the integral `value` converts to an `i64` exactly:
+/// `-2^63 <= value < 2^63`. `i64::MAX as f64` rounds up to `2^63`, which no
+/// `i64` holds, so the range is half-open.
+pub(crate) fn fits_i64(value: f64) -> bool {
+    (i64::MIN as f64..i64::MAX as f64).contains(&value)
 }
 
 /// An explicit set of the values an auto may take: non-empty, free of
@@ -225,6 +232,13 @@ impl Refuted {
                     .with_code(DiagnosticCode::ConstraintRefuted),
             ],
         }
+    }
+
+    /// [`Refuted::into_solve_result`] on the ranked carrier.
+    pub(crate) fn into_ranked_result(self) -> RankedSolveResult {
+        self.into_solve_result()
+            .into_ranked_pass_through()
+            .expect("a refutation is reported as Infeasible, never Solved")
     }
 }
 
@@ -343,8 +357,7 @@ impl ParamDomain {
         if !lo.is_finite() || !hi.is_finite() {
             return Err(IntRangeRefusal::NonFinite);
         }
-        let i64_range = (i64::MIN as f64)..=(i64::MAX as f64);
-        if !i64_range.contains(&lo) || !i64_range.contains(&hi) {
+        if !fits_i64(lo) || !fits_i64(hi) {
             return Err(IntRangeRefusal::OutOfI64);
         }
         if lo > hi {
@@ -405,9 +418,25 @@ impl DomainTable {
         self.domains.get(i)
     }
 
-    /// Every auto's domain, in auto order.
-    pub(crate) fn domains(&self) -> impl Iterator<Item = &ParamDomain> {
-        self.domains.iter()
+    /// Each of `autos` paired with its domain, in auto order.
+    ///
+    /// # Panics
+    ///
+    /// When `autos` does not hold one entry per domain: `autos` must be the
+    /// auto list this table was derived for, and pairing any other list would
+    /// silently truncate to the shorter of the two.
+    pub(crate) fn for_autos<'t>(
+        &'t self,
+        autos: &'t [AutoParam],
+    ) -> impl Iterator<Item = (&'t AutoParam, &'t ParamDomain)> {
+        assert_eq!(
+            autos.len(),
+            self.domains.len(),
+            "a domain table holds one entry per auto param: {} autos paired with {} domains",
+            autos.len(),
+            self.domains.len(),
+        );
+        autos.iter().zip(&self.domains)
     }
 
     /// The autos the derivation could not read a bound from (abstention).
@@ -894,6 +923,27 @@ mod tests {
             int_domain(Some(closed(f64::NEG_INFINITY, 0)), Some(closed(6.0, 1))).int_range(),
             Err(IntRangeRefusal::NonFinite)
         );
+        let two_to_the_63 = i64::MAX as f64;
+        assert_eq!(
+            int_domain(
+                Some(closed(two_to_the_63, 0)),
+                Some(closed(two_to_the_63, 1))
+            )
+            .int_range(),
+            Err(IntRangeRefusal::OutOfI64),
+            "2^63 is no i64 (`i64::MAX as f64` rounds up to it), so it must not \
+             saturate to i64::MAX"
+        );
+        let minus_two_to_the_63 = i64::MIN as f64;
+        assert_eq!(
+            int_domain(
+                Some(closed(minus_two_to_the_63, 0)),
+                Some(closed(minus_two_to_the_63, 1))
+            )
+            .int_range(),
+            Ok((i64::MIN, i64::MIN)),
+            "-2^63 is i64::MIN exactly"
+        );
     }
 
     // ---- FiniteDomain ----
@@ -937,6 +987,26 @@ mod tests {
             Some(&open(0.001, 0))
         );
         assert!(table.get(2).is_none(), "one entry per auto");
+        let paired: Vec<_> = table
+            .for_autos(&autos)
+            .map(|(param, domain)| (&param.id, domain.lo()))
+            .collect();
+        assert_eq!(
+            paired,
+            vec![(&autos[0].id, Some(&open(0.001, 0))), (&autos[1].id, None)]
+        );
+    }
+
+    /// A table pairs only with the auto list it was derived for: any other
+    /// length would silently truncate the pairing, so it panics instead.
+    #[test]
+    #[should_panic(
+        expected = "a domain table holds one entry per auto param: 1 autos paired with 2 domains"
+    )]
+    fn pairing_a_table_with_another_auto_list_panics() {
+        let autos = [named_auto("a"), named_auto("b")];
+        let table = DomainTable::new(&autos, vec![Sides::default(); 2], HashSet::new());
+        let _ = table.for_autos(&autos[..1]).count();
     }
 
     /// The γ / #6692 determinedness evidence: a side no constraint bounded

@@ -11,9 +11,9 @@ use crate::predicates::{centrality_gate, robustness_floor_applies, signed_term_c
 use crate::trial::{TrialModel, build_scoring_values, build_trial_values, ctx_with};
 use argmin::core::{CostFunction, Error as ArgminError, Executor, State, TerminationReason};
 use argmin::solver::neldermead::NelderMead;
-pub(crate) use derive::derive_domains;
+pub(crate) use derive::{ProblemParts, derive_domains};
 use derive::{
-    DefaultBoundedParam, Determinedness, default_bounded_strict, extract_initial_point, floor_sides,
+    DefaultBoundedParam, Determinedness, default_bounded_strict, extract_initial_point, sides_over,
 };
 use reify_core::{
     ConstraintNodeId, DiagnosticCode, DimensionVector, Type, ValueCellId, hash::ContentHash,
@@ -340,8 +340,9 @@ fn worst_unmet_floor_term(
 ///
 /// The return is deliberately a WITNESS — a concrete point re-checked against
 /// `target` — never an inference from a derived box.
-/// `derive_param_intervals` SKIPs nonlinear and multi-auto shapes, so a
-/// non-degenerate derived box is not evidence of satisfiability: measured,
+/// The domain derivation (`derive_domains`) SKIPs nonlinear and multi-auto
+/// shapes, so a non-degenerate derived box is not evidence of satisfiability:
+/// measured,
 /// `2·x > 60mm ∧ 2·x < 20mm` derives no side for `x` (`Sides::default()`)
 /// and hence the non-degenerate `default_bounds_for(Length) = (1e-6, 10.0)` for
 /// a region that is genuinely EMPTY.  A box-emptiness shortcut would over-claim
@@ -500,12 +501,11 @@ fn floor_infeasible_diagnostic(
     // originals (the ORDERING INVARIANT at the `synthesise_floor_constraints`
     // call site), so the floored search seeds from the table narrowed by that
     // tail's sides.
-    let floored_table = table.narrowed_by(&floor_sides(
-        &effective_constraints[problem.constraints.len()..],
-        problem,
-        &problem.current_values,
-        dispatch,
-    ));
+    let floor_rows = ProblemParts {
+        constraints: &effective_constraints[problem.constraints.len()..],
+        ..ProblemParts::from(problem)
+    };
+    let floored_table = table.narrowed_by(&sides_over(floor_rows, dispatch));
     let floored_witness = constraints_witness(
         problem,
         &floored_table,
@@ -1210,14 +1210,16 @@ fn solve_core_with_sd_tolerance(
     // apart.
     let bounds = match regime {
         // Unchanged from #5618: the FLOORED window, strict bounds excluded.
-        SolveRegime::RobustnessFloor if floor_applied => table
-            .narrowed_by(&floor_sides(
-                &effective_constraints[problem.constraints.len()..],
-                problem,
-                &trial_values,
-                dispatch,
-            ))
-            .clamp_boxes(StrictBound::Dropped),
+        SolveRegime::RobustnessFloor if floor_applied => {
+            let floor_rows = ProblemParts {
+                constraints: &effective_constraints[problem.constraints.len()..],
+                values: &trial_values,
+                ..ProblemParts::from(problem)
+            };
+            table
+                .narrowed_by(&sides_over(floor_rows, dispatch))
+                .clamp_boxes(StrictBound::Dropped)
+        }
 
         // γ: the constraint-derived box, strict bounds stepped one value inside.
         //
@@ -2836,12 +2838,7 @@ impl DimensionalSolver {
 
         let table = match derive_domains(problem, dispatch) {
             Ok(table) => table,
-            Err(refuted) => {
-                return refuted
-                    .into_solve_result()
-                    .into_ranked_pass_through()
-                    .expect("a refutation is reported as Infeasible, never Solved");
-            }
+            Err(refuted) => return refuted.into_ranked_result(),
         };
 
         // ---- best-of-K multistart (dim>=2 + objective, §5.3/§11 Q4) ----
