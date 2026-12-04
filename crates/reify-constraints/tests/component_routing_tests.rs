@@ -274,7 +274,6 @@ fn typed_auto(member: &str, param_type: Type) -> AutoParam {
     AutoParam {
         id: id(member),
         param_type,
-        bounds: None,
         free: true,
     }
 }

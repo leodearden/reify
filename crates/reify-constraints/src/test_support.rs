@@ -25,15 +25,14 @@ pub(crate) fn trial_model<'a>(
     }
 }
 
-/// Dimensionless (`Real`) auto param with `bounds: None` — the production
-/// shape, where `effective_bounds` degrades to `(-1e6, 1e6)`.
+/// Dimensionless (`Real`) auto param, whose base box is the dimensionless
+/// default `(-1e6, 1e6)`.
 #[cfg(test)]
 pub(crate) fn real_auto_param(id: reify_core::ValueCellId) -> reify_ir::AutoParam {
     use reify_core::Type;
     reify_ir::AutoParam {
         id,
         param_type: Type::dimensionless_scalar(),
-        bounds: None,
         free: true,
     }
 }
@@ -136,7 +135,6 @@ pub(crate) fn joint_drive_dependent_cell_fixture() -> (
     let auto_params = vec![AutoParam {
         id: q_id.clone(),
         param_type: Type::dimensionless_scalar(),
-        bounds: Some((1.0, 100.0)),
         free: true,
     }];
 
@@ -217,9 +215,9 @@ impl reify_ir::ComputeDispatch for CountingDispatch {
 
 /// Builds the shared `stress(t) < LIMIT`, `minimize t` fixture. `K` / `LIMIT` are
 /// chosen so the binding point `t* = K / LIMIT = 0.25` sits strictly inside the
-/// declared bounds `(0.001, 1.0)` (and away from their `0.5005` midpoint, so a
-/// pass that actually reaches the optimum is distinguishable from one that
-/// merely reports the unmoved initial guess).
+/// box `1mm <= t <= 1m` its two box constraints declare (and away from the box's
+/// `0.5005` midpoint, the seed, so a pass that actually reaches the optimum is
+/// distinguishable from one that merely reports the unmoved initial guess).
 #[cfg(test)]
 pub(crate) fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProblem) {
     use reify_core::{ConstraintNodeId, Type, ValueCellId, hash::ContentHash};
@@ -261,16 +259,26 @@ pub(crate) fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProbl
         Type::dimensionless_scalar(),
     );
     let lt_expr = CompiledExpr::binop(BinOp::Lt, stress_call, limit_lit, Type::Bool);
-    let objective = ObjectiveSet::single(ObjectiveSense::Minimize, t_ref);
+    let objective = ObjectiveSet::single(ObjectiveSense::Minimize, t_ref.clone());
+    let box_row = |op: BinOp, metres: f64| {
+        let bound = CompiledExpr::literal(Value::length(metres), Type::length());
+        CompiledExpr::binop(op, t_ref.clone(), bound, Type::Bool)
+    };
 
     let problem = ResolutionProblem {
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 1.0)),
             free: false,
         }],
-        constraints: vec![(ConstraintNodeId::new("Bracket", 0), lt_expr)],
+        constraints: vec![
+            (ConstraintNodeId::new("Bracket", 0), lt_expr),
+            (
+                ConstraintNodeId::new("Bracket", 1),
+                box_row(BinOp::Ge, 0.001),
+            ),
+            (ConstraintNodeId::new("Bracket", 2), box_row(BinOp::Le, 1.0)),
+        ],
         current_values: ValueMap::new(),
         objective: Some(objective),
         functions: vec![stress_fn].into(),

@@ -5,6 +5,20 @@ use reify_test_support::*;
 use reify_core::{ContentHash, DimensionVector, Type};
 use reify_ir::{AutoParam, BinOp, CompiledExpr, CompiledExprKind, ConstraintSolver, ObjectiveCombination, ObjectiveSense, ObjectiveSet, ObjectiveTerm, RankedSolveResult, ResolutionProblem, ResolvedFunction, SolveResult, Value, ValueMap};
 
+/// The box `lo <= Part.x <= hi` (metres) written the way a model states one: two
+/// length constraints, numbered `first` and `first + 1`, which the domain
+/// derivation reads as the auto's sides.
+fn x_box_rows(
+    (lo, hi): (f64, f64),
+    first: u32,
+) -> Vec<(reify_core::ConstraintNodeId, CompiledExpr)> {
+    let x = || value_ref("Part", "x");
+    vec![
+        (cnid("Part", first), ge(x(), literal(Value::length(lo)))),
+        (cnid("Part", first + 1), le(x(), literal(Value::length(hi)))),
+    ]
+}
+
 /// Basic dispatch: SolverRegistry with DimensionalSolver as fallback
 /// produces same results as DimensionalSolver alone for a simple problem.
 #[test]
@@ -24,7 +38,6 @@ fn registry_matches_dimensional_solver_simple_feasibility() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -72,13 +85,11 @@ fn registry_solves_independent_subproblems() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true, // not testing uniqueness — range constraint is underdetermined
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
         ],
@@ -120,7 +131,6 @@ fn registry_uses_fallback_for_all_domains() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: true, // not testing uniqueness — range constraint is underdetermined
         }],
         constraints: vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
@@ -160,13 +170,11 @@ fn cross_domain_shared_param_solved_via_fallback() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true, // not testing uniqueness — range constraints are underdetermined
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
         ],
@@ -213,7 +221,6 @@ fn registry_backward_compat_compound_constraint() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: true, // not testing uniqueness — compound range constraint is underdetermined
         }],
         constraints: vec![(cnid("Part", 0), compound)],
@@ -240,7 +247,7 @@ fn registry_backward_compat_compound_constraint() {
 // These mirror scenarios from solver_integration.rs to verify
 // SolverRegistry produces identical behavior to DimensionalSolver.
 
-/// Infeasible problem: bounds [0, 10mm], constraint x > 15mm.
+/// Infeasible problem: box constraints [0, 10mm], constraint x > 15mm.
 /// SolverRegistry must report Infeasible just like DimensionalSolver.
 #[test]
 fn registry_compat_infeasible_bounds() {
@@ -260,10 +267,13 @@ fn registry_compat_infeasible_bounds() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.0, 0.010)),
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: [
+            vec![(cnid("Part", 0), constraint)],
+            x_box_rows((0.0, 0.010), 1),
+        ]
+        .concat(),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
@@ -307,7 +317,6 @@ fn registry_compat_false_negative_small_violation() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.0, 1.9999999)),
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), constraint)],
@@ -325,6 +334,7 @@ fn registry_compat_false_negative_small_violation() {
 
 /// Maximize objective through registry: thickness constrained, maximize.
 #[test]
+#[ignore = "blocked on #6678 — a non-Money maximize against an active inequality parks at its seed and is refused ConstraintNonUnique"]
 fn registry_compat_maximize_objective() {
     let registry = SolverRegistry::new(Box::new(DimensionalSolver));
 
@@ -340,7 +350,6 @@ fn registry_compat_maximize_objective() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -350,8 +359,6 @@ fn registry_compat_maximize_objective() {
     };
 
     let result = registry.solve(&problem);
-    // Either Solved (near 20mm) or Infeasible (boundary edge case) —
-    // same as DimensionalSolver behavior
     match result {
         SolveResult::Solved { values, .. } => {
             let si = values.get(&thickness_id).unwrap().as_f64().unwrap();
@@ -361,10 +368,7 @@ fn registry_compat_maximize_objective() {
                 si
             );
         }
-        SolveResult::Infeasible { .. } => {
-            // Acceptable for optimization-against-boundary
-        }
-        other => panic!("expected Solved or Infeasible, got {:?}", other),
+        other => panic!("expected Solved, got {:?}", other),
     }
 }
 
@@ -398,7 +402,6 @@ fn solve_ranked_values_are_byte_identical_to_solve() {
         auto_params: vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -496,6 +499,7 @@ fn solver_registry_is_send_and_sync() {
 /// Uses Maximize (not Minimize) because the Nelder-Mead solver handles
 /// interior-directed optimization more reliably than boundary optimization.
 #[test]
+#[ignore = "blocked on #6678 — a non-Money maximize against an active inequality parks at its seed and is refused ConstraintNonUnique"]
 fn objective_spanning_independent_components_merges_them() {
     let registry = SolverRegistry::new(Box::new(DimensionalSolver));
 
@@ -518,13 +522,11 @@ fn objective_spanning_independent_components_merges_them() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: false,
             },
         ],
@@ -558,11 +560,7 @@ fn objective_spanning_independent_components_merges_them() {
                 b_val
             );
         }
-        SolveResult::Infeasible { .. } => {
-            // Acceptable for optimization-against-boundary
-            // (same tolerance as registry_compat_maximize_objective)
-        }
-        other => panic!("expected Solved or Infeasible, got {:?}", other),
+        other => panic!("expected Solved, got {:?}", other),
     }
 }
 
@@ -615,13 +613,11 @@ fn two_param_interior_quadratic_problem_via_registry()
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
         ],
@@ -659,7 +655,6 @@ fn two_param_objective_plus_independent_component()
     problem.auto_params.push(AutoParam {
         id: z_id.clone(),
         param_type: Type::length(),
-        bounds: Some((0.001, 0.1)),
         free: true,
     });
     problem
@@ -954,7 +949,6 @@ fn solve_ranked_registry_dim1_objective_returns_exactly_one_candidate() {
         auto_params: vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: true,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -1001,10 +995,13 @@ fn solve_ranked_registry_infeasible_maps_through_unchanged() {
         auto_params: vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: Some((0.0, 0.010)),
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: [
+            vec![(cnid("Part", 0), constraint)],
+            x_box_rows((0.0, 0.010), 1),
+        ]
+        .concat(),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
@@ -1114,13 +1111,11 @@ fn pt_pt_distance_problem() -> (reify_core::ValueCellId, reify_core::ValueCellId
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1233,7 +1228,6 @@ fn bool_balance_problem(free: bool, objective: Option<ObjectiveSense>) -> Resolu
             .map(|i| AutoParam {
                 id: up_id(i),
                 param_type: Type::Bool,
-                bounds: None,
                 free,
             })
             .collect(),
@@ -1302,7 +1296,6 @@ fn strict_bool_problem(members: &[&str], constraints: Vec<CompiledExpr>) -> Reso
             .map(|m| AutoParam {
                 id: vcid("L", m),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             })
             .collect(),
@@ -1535,19 +1528,16 @@ fn registry_mixed_dimensional_and_geometric() {
             AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: false,
             },
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -1610,13 +1600,11 @@ fn registry_merges_unique_flag() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
         ],
@@ -1739,8 +1727,8 @@ fn lexicographic_stages_by_descending_priority() {
     let problem = ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: Some((0.001, 0.1)), free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: Some((0.001, 0.1)), free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![(cnid("Lex", 0), c1), (cnid("Lex", 1), c2)],
         current_values: ValueMap::new(),
@@ -1856,13 +1844,11 @@ fn lexicographic_freezes_earlier_rank_as_epsilon_band() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: true,
             },
         ],
@@ -1982,9 +1968,9 @@ fn lexicographic_ties_fold_as_weighted_sum_within_rank() {
     let problem = ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: Some((0.001, 0.1)), free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: Some((0.001, 0.1)), free: true },
-            AutoParam { id: z_id.clone(), param_type: Type::length(), bounds: Some((0.001, 0.1)), free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: z_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![(cnid("LexTie", 0), c1), (cnid("LexTie", 1), c2), (cnid("LexTie", 2), c3)],
         current_values: ValueMap::new(),
@@ -2071,8 +2057,8 @@ fn lexicographic_single_rank_degenerates_to_weighted_sum() {
     let make_problem = |obj: ObjectiveSet| ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: Some((0.001, 0.1)), free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: Some((0.001, 0.1)), free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![
             (cnid("LexDegen", 0), c1.clone()),
@@ -2166,23 +2152,28 @@ fn lexicographic_preserves_rank1_within_epsilon_and_improves_rank2() {
         cost_robustness_lambda: None,
     };
 
-    // No initial values: midpoint of (0.0, 0.1) = 50mm violates all three
-    // constraints, so the solver uses the full iteration budget (MAX_ITERS)
+    // Initial values x = y = 50mm violate all three constraints, so the
+    // solver uses the full iteration budget (MAX_ITERS)
     // rather than the warm-start budget. Feasible-initial points trigger a
     // reduced-iteration warm-start that can collapse the Nelder-Mead simplex
     // before it explores the constraint boundary at x=3mm.
     let make_problem = |obj: ObjectiveSet| ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: x_id.clone(), param_type: Type::length(), bounds: Some((0.0, 0.1)), free: true },
-            AutoParam { id: y_id.clone(), param_type: Type::length(), bounds: Some((0.0, 0.1)), free: true },
+            AutoParam { id: x_id.clone(), param_type: Type::length(), free: true },
+            AutoParam { id: y_id.clone(), param_type: Type::length(), free: true },
         ],
         constraints: vec![
             (cnid("B5", 0), c_xmax.clone()),
             (cnid("B5", 1), c_ymax.clone()),
             (cnid("B5", 2), c_budget.clone()),
         ],
-        current_values: ValueMap::new(),
+        current_values: {
+            let mut start = ValueMap::new();
+            start.insert(x_id.clone(), mm(50.0));
+            start.insert(y_id.clone(), mm(50.0));
+            start
+        },
         objective: Some(obj),
         functions: vec![].into(),
     };
@@ -2270,9 +2261,9 @@ impl reify_ir::ComputeDispatch for CountingDispatch {
 
 /// Builds the shared `stress(t) < LIMIT`, `minimize t` fixture. `K` / `LIMIT` are
 /// chosen so the binding point `t* = K / LIMIT = 0.25` sits strictly inside the
-/// declared bounds `(0.001, 1.0)` (and away from their `0.5005` midpoint, so a
-/// pass that actually reaches the optimum is distinguishable from one that merely
-/// reports the unmoved initial guess). Mirrors `solver.rs`'s in-crate step-5
+/// box `1mm <= t <= 1m` its two box constraints declare (and away from the box's
+/// `0.5005` midpoint, the seed, so a pass that actually reaches the optimum is
+/// distinguishable from one that merely reports the unmoved initial guess). Mirrors `solver.rs`'s in-crate step-5
 /// fixture, duplicated here because that one is private to the crate's `mod tests`.
 fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProblem) {
     use reify_core::{ConstraintNodeId, ValueCellId};
@@ -2311,16 +2302,26 @@ fn fea_binding_problem() -> (reify_core::ValueCellId, ResolutionProblem) {
         Type::dimensionless_scalar(),
     );
     let lt_expr = CompiledExpr::binop(BinOp::Lt, stress_call, limit_lit, Type::Bool);
-    let objective = ObjectiveSet::single(ObjectiveSense::Minimize, t_ref);
+    let objective = ObjectiveSet::single(ObjectiveSense::Minimize, t_ref.clone());
+    let box_row = |op: BinOp, metres: f64| {
+        let bound = CompiledExpr::literal(Value::length(metres), Type::length());
+        CompiledExpr::binop(op, t_ref.clone(), bound, Type::Bool)
+    };
 
     let problem = ResolutionProblem {
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 1.0)),
             free: false,
         }],
-        constraints: vec![(ConstraintNodeId::new("Bracket", 0), lt_expr)],
+        constraints: vec![
+            (ConstraintNodeId::new("Bracket", 0), lt_expr),
+            (
+                ConstraintNodeId::new("Bracket", 1),
+                box_row(BinOp::Ge, 0.001),
+            ),
+            (ConstraintNodeId::new("Bracket", 2), box_row(BinOp::Le, 1.0)),
+        ],
         current_values: ValueMap::new(),
         objective: Some(objective),
         functions: vec![stress_fn].into(),

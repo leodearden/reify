@@ -404,7 +404,7 @@ mod tests {
     }
 
     fn auto(name: &str) -> AutoParam {
-        AutoParam { id: cell(name), param_type: ty(), bounds: None, free: false }
+        AutoParam { id: cell(name), param_type: ty(), free: false }
     }
 
     fn dref(name: &str) -> CompiledExpr {

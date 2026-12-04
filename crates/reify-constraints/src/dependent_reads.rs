@@ -386,7 +386,6 @@ mod tests {
         AutoParam {
             id: ValueCellId::new("P", name),
             param_type: Type::length(),
-            bounds: Some((0.0, 1.0)),
             free: true,
         }
     }

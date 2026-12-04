@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use reify_constraints::DimensionalSolver;
 use reify_test_support::*;
-use reify_core::{DimensionVector, Type};
-use reify_ir::{AutoParam, BinOp, ConstraintSolver, ObjectiveSense, ObjectiveSet, ResolutionProblem, SolveResult, Value, ValueMap};
+use reify_core::Type;
+use reify_ir::{AutoParam, BinOp, ConstraintSolver, ObjectiveSense, ObjectiveSet, ResolutionProblem, SolveResult, ValueMap};
 
 /// Build a tracing subscriber that counts DEBUG and WARN level events from
 /// `reify_constraints` targets.
@@ -98,7 +98,6 @@ fn consolidated_debug_event_on_max_iters_reached() {
             .map(|id| AutoParam {
                 id: id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: false,
             })
             .collect(),
@@ -142,7 +141,6 @@ fn normal_solve_emits_zero_warns() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: false,
         }],
         constraints: vec![(cnid("Bracket", 0), gt_expr), (cnid("Bracket", 1), lt_expr)],
@@ -167,59 +165,6 @@ fn normal_solve_emits_zero_warns() {
         "expected Solved, got {:?}",
         result
     );
-}
-
-/// Verify the reason string format for the get_best_param()==None path.
-/// This path is defensive — argmin's NelderMead nearly always produces a best
-/// parameter. We attempt to trigger it with collapsed bounds (lo == hi) which
-/// creates a degenerate zero-volume simplex. If NoProgress is returned with
-/// "solver returned no solution", we also verify a warn-level event was emitted.
-#[test]
-fn no_best_param_returns_no_progress_with_reason() {
-    let (subscriber, _debug_count, warn_count) = event_counting_subscriber();
-
-    let solver = DimensionalSolver;
-
-    let x_id = vcid("Plate", "width");
-    let x_ref = value_ref("Plate", "width");
-
-    let gt_expr = gt(x_ref, literal(mm(1.0)));
-
-    // Collapsed bounds: lo == hi → zero-volume simplex.
-    // The initial point is extracted as lo (0.05), and the simplex perturbation
-    // delta = (hi - lo) * 0.1 = 0, so all vertices are identical.
-    let mut current = ValueMap::new();
-    current.insert(x_id.clone(), mm(0.05));
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![AutoParam {
-            id: x_id.clone(),
-            param_type: Type::length(),
-            bounds: Some((0.05, 0.05)),
-            free: false,
-        }],
-        constraints: vec![(cnid("Plate", 0), gt_expr)],
-        current_values: current,
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    let result = tracing::subscriber::with_default(subscriber, || solver.solve(&problem));
-
-    // If the get_best_param()==None path is triggered, verify the reason string
-    // and check that a warn was emitted. This is a conditional assertion because
-    // argmin may handle the degenerate simplex gracefully (converging immediately
-    // with the single-point simplex).
-    if let SolveResult::NoProgress { reason } = &result
-        && reason == "solver returned no solution"
-    {
-        let warns = warn_count.load(Ordering::Relaxed);
-        assert!(
-            warns > 0,
-            "get_best_param()==None path should emit a warn, got 0 warns"
-        );
-    }
 }
 
 /// Regression check: verify that `event_counting_subscriber()` (backed by
@@ -252,53 +197,4 @@ fn event_counter_ignores_foreign_targets() {
         "EventCounter should ignore warn events from foreign targets, got {}",
         warns
     );
-}
-
-/// Verify the reason string format for the executor.run() error path.
-/// Uses NaN bounds to create a degenerate simplex that causes argmin to error.
-/// If the executor error path is triggered, the reason must match "solver error: ...".
-#[test]
-fn executor_error_returns_no_progress_with_reason() {
-    let solver = DimensionalSolver;
-
-    let x_id = vcid("Part", "x");
-    let x_ref = value_ref("Part", "x");
-
-    let gt_expr = gt(x_ref, literal(mm(1.0)));
-
-    // NaN bounds → degenerate simplex → argmin executor error
-    let mut current = ValueMap::new();
-    current.insert(
-        x_id.clone(),
-        Value::Scalar {
-            si_value: f64::NAN,
-            dimension: DimensionVector::LENGTH,
-        },
-    );
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![AutoParam {
-            id: x_id.clone(),
-            param_type: Type::length(),
-            bounds: Some((f64::NAN, f64::NAN)),
-            free: false,
-        }],
-        constraints: vec![(cnid("Part", 0), gt_expr)],
-        current_values: current,
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    let result = solver.solve(&problem);
-    // The NaN simplex should cause executor.run() to error, yielding NoProgress.
-    // If it doesn't error (argmin handles NaN gracefully), the test still passes
-    // because we only assert the format when NoProgress is returned.
-    if let SolveResult::NoProgress { reason } = result {
-        assert!(
-            reason.starts_with("solver error: "),
-            "executor error reason should start with 'solver error: ', got: {}",
-            reason
-        );
-    }
 }

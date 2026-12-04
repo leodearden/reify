@@ -20,13 +20,19 @@ fn route(problem: &ResolutionProblem) -> &'static dyn ConstraintSolver {
 }
 
 /// Discreteness is CP-SAT's enumeration CAPABILITY, judged against this
-/// component's own constraints — the same authority decompose routes on.
+/// component's own constraints and the feasible domains they bound its autos
+/// to — the same authority decompose routes on. A refuted component is not
+/// all-discrete: `DimensionalSolver` refutes it in turn.
 fn is_all_discrete(problem: &ResolutionProblem) -> bool {
-    !problem.auto_params.is_empty()
-        && problem
-            .auto_params
-            .iter()
-            .all(|ap| crate::cpsat::can_enumerate(ap, &problem.constraints))
+    if problem.auto_params.is_empty() {
+        return false;
+    }
+    let Ok(table) = crate::solver::derive_domains(problem, None) else {
+        return false;
+    };
+    table
+        .for_autos(&problem.auto_params)
+        .all(|(ap, domain)| crate::cpsat::can_enumerate(ap, &problem.constraints, || Some(domain)))
 }
 
 impl ConstraintSolver for DiscreteFirstFallback {
@@ -72,27 +78,27 @@ mod tests {
 
     const ENTITY: &str = "S";
 
-    fn auto(member: &str, param_type: Type, bounds: Option<(f64, f64)>) -> AutoParam {
+    fn auto(member: &str, param_type: Type) -> AutoParam {
         AutoParam {
             id: vcid(ENTITY, member),
             param_type,
-            bounds,
             free: true,
         }
     }
 
     fn bool_auto(member: &str) -> AutoParam {
-        auto(member, Type::Bool, None)
+        auto(member, Type::Bool)
     }
 
     fn real_auto(member: &str) -> AutoParam {
-        auto(member, Type::dimensionless_scalar(), Some((-100.0, 100.0)))
+        auto(member, Type::dimensionless_scalar())
     }
 
     /// An `Int` auto exactly as the engine's `build_auto_param_list` emits
-    /// every one today: with no bounds, which CP-SAT cannot enumerate.
+    /// every one today: with no explicit box, so CP-SAT enumerates it only
+    /// where the constraints bound it on both sides.
     fn engine_int_auto(member: &str) -> AutoParam {
-        auto(member, Type::Int, None)
+        auto(member, Type::Int)
     }
 
     fn bool_ref(member: &str) -> CompiledExpr {
@@ -334,10 +340,33 @@ mod tests {
     }
 
     /// A type-list predicate ("Bool and Int are discrete") would send this
-    /// component to CP-SAT, which cannot enumerate an unbounded Int and would
-    /// turn today's DimensionalSolver answer into a new failure.
+    /// component to CP-SAT, which cannot enumerate an Int bounded on one side
+    /// only and would turn today's DimensionalSolver answer into a new failure.
     #[test]
     fn a_bool_beside_an_unenumerable_int_falls_through_rather_than_failing_in_cpsat() {
+        let int_ref = || value_ref_typed(ENTITY, "n", Type::Int);
+        let p = problem(
+            vec![bool_auto("flag"), engine_int_auto("n")],
+            vec![
+                eq(bool_ref("flag"), literal(Value::Bool(true))),
+                ge(int_ref(), literal(Value::Int(2))),
+            ],
+            None,
+        );
+
+        assert_cpsat_cannot_answer(&p);
+        assert_same_outcome(DiscreteFirstFallback.solve(&p), DimensionalSolver.solve(&p));
+        assert_same_outcome(
+            DiscreteFirstFallback.solve_with_dispatch(&p, None),
+            DimensionalSolver.solve(&p),
+        );
+    }
+
+    /// An engine-shaped Int auto that the component's constraints bound on
+    /// both sides is enumerable, so a Bool beside it leaves the component
+    /// all-discrete and CP-SAT answers it with an exact `Value::Int`.
+    #[test]
+    fn a_bool_beside_a_constraint_bounded_int_is_answered_by_cpsat() {
         let int_ref = || value_ref_typed(ENTITY, "n", Type::Int);
         let p = problem(
             vec![bool_auto("flag"), engine_int_auto("n")],
@@ -349,11 +378,18 @@ mod tests {
             None,
         );
 
-        assert_cpsat_cannot_answer(&p);
-        assert_same_outcome(DiscreteFirstFallback.solve(&p), DimensionalSolver.solve(&p));
+        let solved = DiscreteFirstFallback.solve(&p);
+        match &solved {
+            SolveResult::Solved { values, .. } => match values.get(&vcid(ENTITY, "n")) {
+                Some(Value::Int(n)) => assert!((2..=4).contains(n), "n = {n}"),
+                other => panic!("expected an exact Int for n; got {other:?}"),
+            },
+            other => panic!("expected Solved; got {other:?}"),
+        }
+        assert_same_outcome(solved, CpSatSolver.solve(&p));
         assert_same_outcome(
             DiscreteFirstFallback.solve_with_dispatch(&p, None),
-            DimensionalSolver.solve(&p),
+            CpSatSolver.solve(&p),
         );
     }
 }

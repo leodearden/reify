@@ -1014,7 +1014,7 @@ fn joint_drive_halves() -> &'static (EvalResult, EvalResult) {
 /// the constraint-derived midpoint `50.0`, task #5618's arm — nowhere near
 /// the observed `1e-9`. Mechanism and constants: the robustness-floor block
 /// (`synthesise_floor_constraints` / `robustness_margin_for`) and the
-/// `effective_constraints` clamp (`derive_param_intervals` / `resolve_bounds`)
+/// floored clamp (the domain table narrowed by the floor's sides)
 /// in `crates/reify-constraints/src/solver.rs`.
 ///
 /// Nor is there a live seed return anywhere else to appeal to. The one

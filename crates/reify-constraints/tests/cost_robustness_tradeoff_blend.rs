@@ -139,25 +139,28 @@ fn constraint_id(entity: &str, index: u32) -> reify_core::ConstraintNodeId {
 }
 
 /// Shared two-sided-inequality problem skeleton: `1mm < t < 4mm` (Chebyshev
-/// centre = 2.5mm), with `AutoParam` bounds `[1mm, 5mm]` deliberately wider /
-/// asymmetric relative to the constraint interval. The bounds-midpoint seed
-/// (3mm) therefore coincides with NEITHER the λ=1 target (1mm) NOR the λ=0
-/// target (2.5mm) — a passing assertion can only come from the solver
-/// actually reaching the target, never from a seed/target coincidence.
+/// centre = 2.5mm), seeded through `current_values` at 3mm, deliberately off
+/// the constraint interval's centre. The seed therefore coincides with NEITHER
+/// the λ=1 target (1mm) NOR the λ=0 target (2.5mm) — a passing assertion can
+/// only come from the solver actually reaching the target, never from a
+/// seed/target coincidence.
 fn base_problem(t_id: &ValueCellId, objective: Option<ObjectiveSet>) -> ResolutionProblem {
     ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: Some((0.001, 0.005)),
             free: true,
         }],
         constraints: vec![
             (constraint_id("CostRobustnessTradeoff", 0), gt_expr(t_id, 0.001)),
             (constraint_id("CostRobustnessTradeoff", 1), lt_expr(t_id, 0.004)),
         ],
-        current_values: ValueMap::new(),
+        current_values: {
+            let mut seed = ValueMap::new();
+            seed.insert(t_id.clone(), Value::length(0.003));
+            seed
+        },
         objective,
         functions: vec![].into(),
     }
@@ -271,16 +274,14 @@ fn lambda_half_strictly_between_anchors() {
 // ── γ seed-invariance at a BOUNDARY optimum (task #6465 item 1) ───────────
 //
 // A blend whose argmin sits AT a constraint boundary was MEASURED to return
-// the SEED rather than the boundary, on the PRODUCTION `AutoParam` shape
-// (`bounds: None`). The three anchor tests above miss this because
-// `base_problem` hands the solver explicit `bounds: Some((1mm, 5mm))`, which
-// makes `effective_bounds` a mm-scale box; production autos get
+// the SEED rather than the boundary, on the PRODUCTION `AutoParam` shape. The three anchor tests above missed it while `base_problem`
+// handed the solver an explicit mm-scale box; production autos get
 // `default_bounds_for(Length) = [1µm, 10m]` instead, and a floor-free
 // penalty solve whose optimum sits infinitesimally past a strict bound drifts
 // outside it, trips `solve_core_with_sd_tolerance`'s initially-feasible
 // fallback, and reports the initial point verbatim.
 
-/// `base_problem`'s constraints on the PRODUCTION auto shape (`bounds: None`),
+/// `base_problem`'s constraints on the PRODUCTION auto shape,
 /// minimising `cost_robustness_tradeoff(cost, lambda)`, with the Nelder-Mead
 /// SEED under the caller's control.
 ///
@@ -315,7 +316,6 @@ fn seeded_free_problem(
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: None,
             free: true,
         }],
         constraints: vec![
@@ -329,7 +329,7 @@ fn seeded_free_problem(
 }
 
 /// Both ANCHOR λ values resolve the same point from every seed, on the
-/// production `bounds: None` shape — and at λ=1 that point is the TRUE lower
+/// production shape — and at λ=1 that point is the TRUE lower
 /// constraint boundary (1mm), PRD §8.1's floor-free λ=1 contract.
 ///
 /// Assertion (b) is what stops (a) being satisfiable by a solver that is merely
@@ -348,7 +348,7 @@ fn seeded_free_problem(
 /// of the bracket, so the λ=0.5 blend is identically zero on [1mm, 2.5mm]: its
 /// argmin is a SET, not a point, and no seed-invariance assertion is
 /// satisfiable there without a tie-break policy. See
-/// `default_bounded_strict_autos`' "Known, ACCEPTED gap" section.
+/// `default_bounded_strict`'s "Known, ACCEPTED gap" section.
 #[test]
 fn gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds() {
     let t_id = ValueCellId::new("CostRobustnessTradeoff", "t");
@@ -381,9 +381,8 @@ fn gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds() {
                 assert!(
                     (t_si - 0.001).abs() < ANCHOR_TOL_M,
                     "λ=1 must reach the TRUE constraint boundary (1mm, floor-free — PRD \
-                     §8.1) on the production `bounds: None` shape, not just the \
-                     explicit-bounds shape `lambda_one_reaches_true_boundary_floor_free` \
-                     covers; seed {seed:?} resolved t = {t_si:.6e} m"
+                     §8.1) on the production shape from every seed, not just the \
+                     one `lambda_one_reaches_true_boundary_floor_free` covers; seed {seed:?} resolved t = {t_si:.6e} m"
                 );
                 assert!(
                     *t_si > 0.001,
@@ -398,7 +397,7 @@ fn gamma_anchor_lambdas_are_seed_invariant_without_explicit_bounds() {
 
 /// The mirror of the λ=1 lower-boundary contract: a monotone DECREASING cost
 /// (`5 USD × (1mm / t)`) drives λ=1 to the strict UPPER bound `t < 4mm`, on the
-/// production `bounds: None` shape. It must land at that boundary and still
+/// production shape. It must land at that boundary and still
 /// satisfy the model's own strict comparison — the nearest representable value
 /// BELOW 4mm, never 4mm itself, which `reify check` would report violated.
 #[test]
@@ -480,9 +479,8 @@ fn lambda_one_with_a_redundant_non_strict_twin_still_satisfies_the_strict_bound(
 
 /// `base_problem`'s shape with the two differences that matter for
 /// `verify_uniqueness`: `free: false` (so `finalise_uniqueness` actually runs
-/// the uniqueness check) and `bounds: None` (the PRODUCTION shape — no `.ri`
-/// surface ever sets `AutoParam.bounds`; `engine_eval.rs` always emits `None`,
-/// which is exactly why the pre-#5711 `effective_bounds` anchor sat at 9m for a
+/// the uniqueness check), in the PRODUCTION shape — which is exactly why the
+/// pre-#5711 dimension-default anchor sat at 9m for a
 /// mm-scale part).
 ///
 /// `upper` supplies the optional `t < upper` constraint: `Some(0.004)` gives the
@@ -497,7 +495,6 @@ fn strict_problem(t_id: &ValueCellId, lambda: f64, upper: Option<f64>) -> Resolu
         auto_params: vec![AutoParam {
             id: t_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            bounds: None,
             free: false,
         }],
         constraints,
@@ -575,7 +572,7 @@ fn gamma_strict_auto_two_sided_bracket_is_solved() {
 ///
 /// This test is GREEN today and must STAY green — its already-green status is
 /// DELIBERATE, not accidental. It is the guard that stops a future maintainer
-/// "simplifying" `default_bounded_strict_autos` into a blanket
+/// "simplifying" `default_bounded_strict` into a blanket
 /// empty result for γ: that was MEASURED on the prd-gate fixture above to
 /// convert an existing loud `error: strict auto parameter resolution is not
 /// uniquely determined` into a silent `thickness = 10 m` — 10 m being
@@ -739,14 +736,13 @@ fn gamma_default_bounds_determined_diagnostic_names_the_missing_bound() {
 
 // ── γ + a bound the DERIVATION cannot read (task #5711, esc-5711-3) ───────
 //
-// `default_bounded_strict_autos` reads its evidence out of
-// `derive_param_intervals`, which recognises only three syntactic shapes
-// (`p OP c`, `p - k OP c`, `k - p OP c`) on `Ge`/`Gt`/`Le`/`Lt` with a
-// CONSTANT, auto-free far operand. Every other legitimate way to bound a
-// param — `Eq` (skipped outright), a coefficient (`2*t > 3mm`), a nonlinear
-// form, or a COUPLED bound naming another auto (`y < 5mm - x`) — derives to
-// `None`, and a `None` read as "the user did not bound this side" turns a
-// perfectly bounded γ model into a user-facing `error: strict auto parameter
+// `default_bounded_strict` reads its evidence from the domain table, whose
+// derivation reads one `Ge`/`Gt`/`Le`/`Lt` leaf at a time by HC4-revise, every
+// other auto unbounded and every far operand CONSTANT and auto-free. Other
+// legitimate ways to bound a param — `Eq` (no order relation), an `Or`, an
+// opaque call, or a COUPLED bound naming another auto (`y < 5mm - x`) — derive
+// no side, and a missing side read as "the user did not bound this side" turns
+// a perfectly bounded γ model into a user-facing `error: strict auto parameter
 // resolution is not uniquely determined`.
 //
 // A derivation BLIND SPOT must never masquerade as positive evidence of
@@ -839,7 +835,6 @@ fn strict_problem_with(
             .map(|id| AutoParam {
                 id: id.clone(),
                 param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-                bounds: None,
                 free: false,
             })
             .collect(),
@@ -924,7 +919,7 @@ fn gamma_strict_autos_coupled_bound_is_not_non_unique() {
     assert_not_non_unique(&problem, "coupled multi-param bound");
 }
 
-/// The KNOWN, ACCEPTED gap in `default_bounded_strict_autos`: a γ blend
+/// The KNOWN, ACCEPTED gap in `default_bounded_strict`: a γ blend
 /// that is FLAT with respect to a bracketed strict auto still reports
 /// `unique: true`.
 ///
@@ -939,7 +934,7 @@ fn gamma_strict_autos_coupled_bound_is_not_non_unique() {
 /// The non-γ path gives the OPPOSITE verdict for the analogous shape
 /// (`solver.rs`'s `flat_objective_over_inequality_bracket_reports_non_unique`,
 /// via `classify_uniqueness`'s tie arm). That divergence is accepted, not
-/// overlooked — see `default_bounded_strict_autos`' "Known, ACCEPTED gap"
+/// overlooked — see `default_bounded_strict`'s "Known, ACCEPTED gap"
 /// section for the reasoning (the widening is monotone: γ reported
 /// `ConstraintNonUnique` for EVERY strict auto before #5711 amendment 2, so no
 /// previously-`Solved` model changes verdict).
@@ -972,7 +967,7 @@ fn gamma_flat_blend_over_bracket_is_accepted_as_unique() {
                 unique,
                 "ACCEPTED GAP: the γ predicate decides §11.6 test (2) from constraint \
                  bracketing alone, so a blend that is flat in `u` still reports unique. \
-                 If this flipped deliberately, update `default_bounded_strict_autos`' \
+                 If this flipped deliberately, update `default_bounded_strict`'s \
                  \"Known, ACCEPTED gap\" section rather than just this assertion"
             );
             let u_si = values
@@ -1043,8 +1038,9 @@ fn gamma_one_sided_plus_coefficient_conjunct_stays_non_unique() {
 /// that actually LOSES safety — the half `gamma_flat_blend_over_bracket_is_
 /// accepted_as_unique` does not reach.
 ///
-/// `params_in_underivable_constraints` is deliberately general: a strict auto
-/// mentioned by ANY constraint the derivation cannot read abstains, including
+/// The blind-spot rule (`derive_sides` in `solver/derive.rs`) is deliberately
+/// general: a strict auto mentioned by ANY constraint the derivation cannot
+/// read abstains, including
 /// one whose missing side really is `default_bounds_for`'s. This is a model
 /// genuinely unbounded above that carries one such conjunct: `t > 1mm ∧
 /// (t > 0.5mm OR t > 0.6mm)`. The disjunction is REDUNDANT (implied by
@@ -1067,8 +1063,8 @@ fn gamma_one_sided_plus_coefficient_conjunct_stays_non_unique() {
 ///
 /// A CHARACTERISATION test: it asserts today's behaviour, not desired
 /// behaviour. If a future change makes this error again, that is progress —
-/// re-decide it deliberately here and in `params_in_underivable_constraints`'
-/// "ACCEPTED CONSEQUENCE" note.
+/// re-decide it deliberately here and in `derive_sides`' "ACCEPTED
+/// CONSEQUENCE" note.
 #[test]
 fn gamma_one_sided_plus_unreadable_conjunct_abstains_to_solved() {
     let t_id = ValueCellId::new("CostRobustnessTradeoff", "t");
