@@ -15,7 +15,7 @@ use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::engine::EngineSession;
-use crate::eval_queue::{EvalProgress, EvalQueue};
+use crate::eval_queue::{EvalActivity, EvalProgress, EvalQueue};
 
 /// One lock-free reading of the engine lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,31 @@ pub struct EngineActivity {
 impl EngineActivity {
     pub fn busy(&self) -> bool {
         self.engine_lock_held || self.queue.outstanding > 0
+    }
+
+    pub fn eval_activity(&self) -> EvalActivity {
+        if self.busy() {
+            EvalActivity::Evaluating
+        } else {
+            EvalActivity::Idle
+        }
+    }
+
+    /// The reading as a queued edit or evaluation sees it while it runs. The
+    /// queue counts that entry as outstanding until it finishes, so the entry
+    /// is removed here. `None` when nothing is outstanding, since then no
+    /// entry can be running.
+    pub fn excluding_running_entry(self) -> Option<Self> {
+        self.queue
+            .outstanding
+            .checked_sub(1)
+            .map(|outstanding| Self {
+                queue: EvalProgress {
+                    outstanding,
+                    ..self.queue
+                },
+                ..self
+            })
     }
 
     /// The `health` tool's reply: the server is up, and whether the lane is busy.

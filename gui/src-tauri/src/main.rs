@@ -70,11 +70,7 @@ struct TauriEvalObserver {
 
 impl EvalObserver for TauriEvalObserver {
     fn activity(&self, activity: EvalActivity) {
-        let phase = match activity {
-            EvalActivity::Evaluating => "evaluating",
-            EvalActivity::Idle => "idle",
-        };
-        emit_status(&self.app, phase);
+        emit_status(&self.app, activity.phase());
     }
 
     fn started(&self, generation: u64) {

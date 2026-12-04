@@ -175,6 +175,16 @@ pub enum EvalActivity {
     Idle,
 }
 
+impl EvalActivity {
+    /// The `phase` the frontend's `EvaluationStatus` and `reify_get_eval_status` carry.
+    pub fn phase(self) -> &'static str {
+        match self {
+            EvalActivity::Evaluating => "evaluating",
+            EvalActivity::Idle => "idle",
+        }
+    }
+}
+
 /// What the frontend is told about evaluation.
 ///
 /// [`EvalQueue`] reports activity while holding its own lock, so that status

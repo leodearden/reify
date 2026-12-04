@@ -259,7 +259,11 @@ fn eval_activity_is_evaluating_exactly_when_the_lane_is_busy() {
             activity(false, Some(true), 4, 1),
             EvalActivity::Evaluating,
         ),
-        ("idle", activity(false, Some(true), 4, 0), EvalActivity::Idle),
+        (
+            "idle",
+            activity(false, Some(true), 4, 0),
+            EvalActivity::Idle,
+        ),
         (
             "not started",
             activity(false, Some(false), 4, 0),
