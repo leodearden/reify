@@ -1581,6 +1581,12 @@ fn a_count_reading_its_own_elements_is_reported() {
          }\n",
     );
     assert_eq!(
+        error_codes(&output),
+        vec![Some(DiagnosticCode::CollectionCountReadsOwnElements)],
+        "{:#?}",
+        output.diagnostics
+    );
+    assert_eq!(
         count_errors(&output),
         vec![(
             DiagnosticCode::CollectionCountReadsOwnElements,
@@ -1601,6 +1607,12 @@ fn a_list_collection_with_no_count_is_reported_and_a_keyed_one_is_not() {
              sub xs : List<Vent>\n    \
              sub ks : Keyed<Vent> { \"a\" => { w = 1mm } }\n\
          }\n",
+    );
+    assert_eq!(
+        error_codes(&output),
+        vec![Some(DiagnosticCode::CollectionCountHasNoSource)],
+        "{:#?}",
+        output.diagnostics
     );
     assert_eq!(
         count_errors(&output),
@@ -1631,6 +1643,12 @@ fn a_list_collection_with_several_counts_is_reported_once() {
              structure def Asm {{ param on : Bool = true  sub xs : List<Vent>  {counts} }}\n"
         );
         let output = accepted(&source);
+        assert_eq!(
+            error_codes(&output),
+            vec![Some(DiagnosticCode::CollectionCountHasSeveralSources)],
+            "{counts}: {:#?}",
+            output.diagnostics
+        );
         assert_eq!(count_errors(&output), vec![several.clone()], "{counts}");
         let asm = table(&output, "Asm");
         assert!(
@@ -1654,7 +1672,19 @@ fn counts_reading_each_other_or_their_own_count_are_not_reported() {
              structure def Asm {{ sub xs : List<Bolt>  {counts} }}\n"
         );
         let output = accepted(&source);
-        assert_eq!(count_errors(&output), Vec::new(), "{counts}");
+        assert_eq!(
+            error_codes(&output),
+            Vec::new(),
+            "{counts}: {:#?}",
+            output.diagnostics
+        );
+        let asm = table(&output, "Asm");
+        let count_constraints = of_kind(asm, MemberKind::CountConstraint);
+        assert!(
+            !count_constraints.is_empty()
+                && count_constraints.iter().all(|count| count.unit.is_some()),
+            "every count constraint has the unit the count rules read: {counts}: {asm:#?}"
+        );
     }
 }
 
