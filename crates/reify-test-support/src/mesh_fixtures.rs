@@ -238,3 +238,50 @@ pub fn tessellated_cylinder_mesh(r: f32, h: f32, n: usize) -> Mesh {
 pub fn tessellated_cylinder_volume(r: f64, h: f64, n: usize) -> f64 {
     0.5 * (n as f64) * r * r * (2.0 * std::f64::consts::PI / n as f64).sin() * h
 }
+
+#[cfg(test)]
+mod tests {
+    /// mesh_aabb: computes the correct (min, max) AABB over a known flat
+    /// vertex buffer.
+    #[test]
+    fn test_mesh_aabb_known_bounds() {
+        let mesh = reify_ir::Mesh {
+            vertices: vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, -1.0, -2.0, -3.0],
+            indices: vec![],
+            normals: None,
+        };
+        let (min, max) = super::mesh_aabb(&mesh);
+        assert_eq!(min, [-1.0, -2.0, -3.0], "unexpected min; got {min:?}");
+        assert_eq!(max, [1.0, 2.0, 3.0], "unexpected max; got {max:?}");
+    }
+
+    /// mesh_aabb: panics on a mesh with an empty vertex buffer.
+    #[test]
+    #[should_panic(expected = "vertex buffer is empty")]
+    fn test_mesh_aabb_empty_vertices_panics() {
+        let mesh = reify_ir::Mesh {
+            vertices: vec![],
+            indices: vec![],
+            normals: None,
+        };
+        let _ = super::mesh_aabb(&mesh);
+    }
+
+    /// mesh_aabb: a vertex buffer whose length is not a multiple of 3 is
+    /// tolerated by silently ignoring the trailing partial vertex, since the
+    /// scan uses `chunks_exact(3)`. Pins down this documented tolerance so a
+    /// future change to the scan strategy doesn't shift it unnoticed.
+    #[test]
+    fn test_mesh_aabb_ignores_trailing_partial_vertex() {
+        let mesh = reify_ir::Mesh {
+            // Trailing lone `99.0` is a malformed partial vertex; it must not
+            // affect min/max (e.g. by leaking into axis 0 of a phantom vertex).
+            vertices: vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 99.0],
+            indices: vec![],
+            normals: None,
+        };
+        let (min, max) = super::mesh_aabb(&mesh);
+        assert_eq!(min, [0.0, 0.0, 0.0], "unexpected min; got {min:?}");
+        assert_eq!(max, [1.0, 2.0, 3.0], "unexpected max; got {max:?}");
+    }
+}
