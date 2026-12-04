@@ -93,7 +93,6 @@ crates/reify-eval/tests/joint_drive_expansion_boundary.rs :: crates/reify-eval/t
 crates/reify-eval/tests/rounded_primitives_e2e.rs :: crates/reify-compiler/tests/rounded_primitives_tests.rs
 crates/reify-ir/tests/feature_id_boundary.rs :: crates/reify-eval/tests/m8_m11_regression_checkpoint.rs
 crates/reify-kernel-gmsh/src/mesh_boundary.rs :: crates/reify-eval/tests/result_carried_topology.rs
-crates/reify-lsp/src/diagnostics.rs :: crates/reify-compiler/tests/forall_statement_lower_tests.rs
 crates/reify-lsp/tests/shadowing_lsp_tests.rs :: crates/reify-compiler/tests/shadowing_warning_tests.rs
 crates/reify-syntax/tests/fixtures/affine_map_spec_example.ri :: crates/reify-syntax/tests/affine_map_spec_example_parses.rs
 crates/reify-syntax/tests/fixtures/sub_placement_spec_example.ri :: crates/reify-syntax/tests/sub_placement_spec_example_parses.rs
