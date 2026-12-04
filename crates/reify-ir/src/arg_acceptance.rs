@@ -185,7 +185,9 @@ pub enum Acceptance {
 }
 
 /// Carried by [`Acceptance::Rejected`]; contains the information needed to
-/// format a `Severity::Warning` diagnostic via [`ArgRejection::message`].
+/// render the rejection: [`ArgRejection::to_error`] for the coded
+/// `Severity::Error`, or [`ArgRejection::message`]'s wording under a severity
+/// the caller chooses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArgRejection {
     /// Short description of the actual value type/dimension that was received.
@@ -197,7 +199,12 @@ pub struct ArgRejection {
 }
 
 impl ArgRejection {
-    /// Format a `Severity::Warning` diagnostic message for this rejection.
+    /// Format the message TEXT of this rejection; the severity is the caller's.
+    ///
+    /// Most rejections are emitted as errors via [`ArgRejection::to_error`].
+    /// Some eval-side scalar readers deliberately keep `Severity::Warning`; the
+    /// reason lives in one place, the `SEVERITY SPLIT` comment in reify-eval
+    /// `geometry_ops`' `resolve_spec_arg`.
     ///
     /// `builtin` is the calling builtin name (e.g. `"moment_of_inertia"`);
     /// `arg_name` is the argument name (e.g. `"density"`).
