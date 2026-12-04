@@ -109,7 +109,7 @@ fn insert_completed_event(db_path: &Path, task_id: &str) {
 
 /// Extract the JSON findings array from binary stderr.
 ///
-/// The binary writes git diagnostic messages (from `RealGitOps::run_or_warn`)
+/// The binary writes git diagnostic messages (from `RealGitOps::run_warned`)
 /// to stderr BEFORE writing the JSON array. Those messages start with
 /// "reify-audit: " and appear on lines before the `[` that opens the JSON.
 ///
@@ -504,6 +504,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -711,6 +715,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -971,6 +979,9 @@ mod cli {
     fn task_spot_check_finds_phantom_done_when_running_all_detectors() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
+        // A tree PTODO and PDSSENTINEL can enumerate, so the all-detector run
+        // reports on the task rather than on an unenumerable root.
+        common::index_fixture::init_git_repo_with_one_commit(dir);
 
         let tasks = vec![
             task_fixture("3242", "done", Some("merged"), Some("deadbeef")),
@@ -1142,6 +1153,8 @@ mod cli {
     fn default_sweep_over_more_than_fifty_tasks_does_not_panic() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
+        // A tree the sweep's PTODO and PDSSENTINEL can enumerate.
+        common::index_fixture::init_git_repo_with_one_commit(dir);
         let tasks: Vec<serde_json::Value> = (0..51)
             .map(|i| task_fixture_with_files(&format!("3000{i:02}"), "pending", None, None, &[]))
             .collect();
@@ -1418,7 +1431,7 @@ mod cli {
     }
 
     /// End-to-end regression for the same defect
-    /// `real_git_ops::try_is_gitignored_answers_for_a_leading_dash_path` pins
+    /// `real_git_ops::is_gitignored_answers_for_a_leading_dash_path` pins
     /// at the seam: a `metadata.files` entry beginning with `-` must not
     /// silence the gitignore filter for the rest of the run.
     ///
@@ -1606,6 +1619,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let unreachable_url = common::net::unreachable_mcp_url();
 
@@ -1688,6 +1705,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -2197,6 +2218,10 @@ mod cli {
         let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let bin = test_package::bin_exe("reify-audit");
         let out = Command::new(&bin)
@@ -3300,6 +3325,43 @@ mod cli {
             "the Exceeded summary must cite the remediation doc; got: {summary:?}"
         );
     }
+
+    /// A root `git ls-files` cannot enumerate is not a clean PCITE run: the
+    /// dispatcher records PCITE as unexamined, High, so the exit code says the
+    /// run checked nothing.
+    #[test]
+    fn pcite_on_a_non_repo_root_reports_one_high_unexamined_finding() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let dir = tmp.path();
+        let tasks_file = write_tasks_json(dir, &[]);
+        let runs_db = write_empty_runs_db(dir);
+
+        let bin = test_package::bin_exe("reify-audit");
+        let out = Command::new(&bin)
+            .args([
+                "--pattern",
+                "PCITE",
+                "--no-jcodemunch",
+                "--tasks-file",
+                tasks_file.to_str().unwrap(),
+                "--runs-db",
+                runs_db.to_str().unwrap(),
+                "--project-root",
+                dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke reify-audit --pattern PCITE");
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr:\n{stderr}");
+        let findings = parse_findings_from_stderr(&stderr);
+        assert_eq!(findings.len(), 1, "stderr:\n{stderr}");
+        let finding = &findings[0];
+        assert_eq!(finding["pattern"], "PManifestCite", "{finding:#}");
+        assert_eq!(finding["kind"], "unexamined", "{finding:#}");
+        assert_eq!(finding["severity"], "High", "{finding:#}");
+        assert_eq!(finding["subject"], "run", "{finding:#}");
+    }
 }
 
 mod http_loader {
@@ -3577,6 +3639,10 @@ mod http_loader {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path();
         let runs_db = write_empty_runs_db(dir);
+        // A git repo whose main holds none of the task's work, so every
+        // P5 rescue question is ANSWERED "no": a git that cannot answer
+        // would only make the phantom-done verdict uncorroborated.
+        git_init_commit_all(dir);
 
         let mock = spawn_mock_mcp(|_args| {
             Some(serde_json::json!({

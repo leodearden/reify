@@ -4,10 +4,10 @@
 //! ## Step-5: hermetic fixture-tree integration test
 //!
 //! Drives `check()` against a `tempfile` tempdir as `project_root` with
-//! fixture `.rs` files at the scoped paths, a `MockGitOps::set_ls_files`, an
-//! in-memory rusqlite, and a `MockJCodemunchOps`. The structural lane reads
+//! fixture `.rs` files at the scoped paths, the [`TrackedFiles`] it is handed,
+//! an in-memory rusqlite, and a `MockJCodemunchOps`. The structural lane reads
 //! working-tree content via `std::fs::read_to_string(project_root.join(path))`
-//! so the files must exist on disk; only the file *list* is mocked.
+//! so the files must exist on disk; only the file *list* is fixed by the test.
 //!
 //! ## Step-9: zero-on-main guard
 //!
@@ -20,10 +20,17 @@
 mod common;
 
 use reify_audit::{
-    AuditContext, EvidenceRef, MockGitOps, MockJCodemunchOps, Pattern, RealGitOps, Severity,
+    AuditContext, EvidenceRef, GitMethod, MockGitOps, MockJCodemunchOps, Pattern, RealGitOps,
+    Severity, TrackedFiles,
 };
 use rusqlite::Connection;
 use std::path::Path;
+
+/// The tracked-file listing a test hands the detector.
+fn tracked(paths: &[&str]) -> TrackedFiles {
+    TrackedFiles::new(paths.iter().map(|p| p.to_string()).collect())
+        .expect("a fixture tracks at least one file")
+}
 
 /// Write `content` to relative `path` inside `root`, creating parent dirs.
 fn write_file(root: &Path, path: &str, content: &str) {
@@ -118,19 +125,14 @@ fn test_helper(diagnostics: &mut Vec<Diagnostic>) -> Type {
 ",
     );
 
-    let mut git = MockGitOps::new();
-    git.set_ls_files(vec![
-        entity_path.to_string(),
-        functions_path.to_string(),
-        ice_path.to_string(),
-        tests_path.to_string(),
-    ]);
+    let git = MockGitOps::new();
+    let tracked = tracked(&[entity_path, functions_path, ice_path, tests_path]);
 
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdssentinel::check(&ctx);
+    let findings = reify_audit::pdssentinel::check(&ctx, &tracked);
 
     // Exactly one finding: the in-scope, non-allow-marked offender in entity.rs.
     assert_eq!(
@@ -208,14 +210,14 @@ fn check_returns_empty_for_clean_scoped_files() {
         "fn resolve_type(ty: Type) -> Type { ty }\n",
     );
 
-    let mut git = MockGitOps::new();
-    git.set_ls_files(vec!["crates/reify-compiler/src/traits.rs".to_string()]);
+    let git = MockGitOps::new();
+    let tracked = tracked(&["crates/reify-compiler/src/traits.rs"]);
 
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdssentinel::check(&ctx);
+    let findings = reify_audit::pdssentinel::check(&ctx, &tracked);
     assert!(
         findings.is_empty(),
         "expected zero findings for clean scoped files; got: {:?}",
@@ -242,17 +244,17 @@ Type::dimensionless_scalar()
     write_file(root, "crates/reify-compiler/src/traits.rs", entity_offender);
 
     // Register in reverse-alphabetical order to confirm sorting is by path not insertion.
-    let mut git = MockGitOps::new();
-    git.set_ls_files(vec![
-        "crates/reify-compiler/src/traits.rs".to_string(),
-        "crates/reify-compiler/src/entity.rs".to_string(),
+    let git = MockGitOps::new();
+    let tracked = tracked(&[
+        "crates/reify-compiler/src/traits.rs",
+        "crates/reify-compiler/src/entity.rs",
     ]);
 
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdssentinel::check(&ctx);
+    let findings = reify_audit::pdssentinel::check(&ctx, &tracked);
 
     assert_eq!(
         findings.len(),
@@ -272,6 +274,48 @@ Type::dimensionless_scalar()
         "crates/reify-compiler/src/traits.rs",
         "second finding must be from traits.rs (sorted second); findings: {:?}",
         findings
+    );
+}
+
+/// The detector scans the listing it is handed and never enumerates the tree
+/// itself: with the context's `git ls-files` failing, the handed listing's
+/// offender is still reported.
+#[test]
+fn pdssentinel_reads_the_enumeration_it_is_handed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let entity_path = "crates/reify-compiler/src/entity.rs";
+    write_file(
+        root,
+        entity_path,
+        "\
+diagnostics.push(
+    Diagnostic::error(format!(\"unresolved: {}\", name))
+        .with_code(DiagnosticCode::UnresolvedType)
+);
+Type::dimensionless_scalar()
+",
+    );
+
+    let mut git = MockGitOps::new();
+    git.fail(GitMethod::LsFiles);
+    let tracked = tracked(&[entity_path]);
+
+    let conn = Connection::open_in_memory().expect("in-memory sqlite");
+    let jc = MockJCodemunchOps::new();
+    let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
+
+    let findings = reify_audit::pdssentinel::check(&ctx, &tracked);
+
+    assert_eq!(
+        findings.iter().map(|f| f.subject_key()).collect::<Vec<_>>(),
+        vec![entity_path],
+        "the handed listing's offender must be reported; got {findings:?}"
+    );
+    assert_eq!(
+        git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
     );
 }
 
@@ -303,20 +347,16 @@ fn zero_on_main_scoped_files_have_no_unmarked_offenders() {
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(repo_root.clone(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdssentinel::check(&ctx);
-
-    // Guard against vacuous pass: if ls_files() returned empty (e.g. running
-    // from an exported/vendored tree without a git index), the scoped-file
-    // loop in check() never executes and the assertion below would pass
-    // trivially without actually scanning any files.  Fail loudly instead.
-    let all_files = ctx.git().ls_files();
-    assert!(
-        !all_files.is_empty(),
-        "ls_files() returned an empty file list — the test is likely running \
-         outside a git work-tree (e.g. a vendored/exported tarball). \
-         The zero-on-main contract cannot be verified; fail rather than pass \
-         vacuously."
-    );
+    // Guard against vacuous pass: outside a git work-tree (e.g. an
+    // exported/vendored tree without a git index) there is no listing to
+    // hand the detector, and the contract cannot be checked.  Fail loudly.
+    let all_files = ctx.git().ls_files().unwrap_or_else(|e| {
+        panic!(
+            "{e} — the test is likely running outside a git work-tree (e.g. a \
+             vendored/exported tarball). The zero-on-main contract cannot be \
+             verified; fail rather than pass vacuously."
+        )
+    });
     // The four exact-scope files must be present in the index.  If any are
     // missing the guard above would have caught an empty list, but these
     // four must be individually present to ensure the detector is scanning
@@ -329,13 +369,15 @@ fn zero_on_main_scoped_files_have_no_unmarked_offenders() {
     ];
     for required in &required_scope_files {
         assert!(
-            all_files.iter().any(|f| f == required),
+            all_files.contains(required),
             "ls_files() is missing required scope file '{}'. \
              The git index may be incomplete or the file was deleted. \
              The zero-on-main contract cannot be verified for this file.",
             required
         );
     }
+
+    let findings = reify_audit::pdssentinel::check(&ctx, &all_files);
 
     assert!(
         findings.is_empty(),

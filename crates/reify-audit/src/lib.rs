@@ -84,9 +84,11 @@ mod model;
 /// Crate-internal: the caller lookup P1 and P5 H2 share.
 pub(crate) mod caller_lookup;
 
-pub use git_ops::{GitCommit, GitOps, RealGitOps, LOG_GREP_FORMAT};
+pub use git_ops::{
+    EnumerationError, GitCommit, GitError, GitOps, RealGitOps, TrackedFiles, LOG_GREP_FORMAT,
+};
 #[cfg(any(test, feature = "test-support"))]
-pub use git_ops::MockGitOps;
+pub use git_ops::{GitMethod, MockGitOps};
 pub use jcodemunch_ops::{
     ChangedSymbol, DeadSymbol, DeclSuppression, JCodemunchCallFailed, JCodemunchOps,
     LayerViolation, NoopJCodemunchOps, SymbolReference, UntestedSymbol,

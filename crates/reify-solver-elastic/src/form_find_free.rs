@@ -100,7 +100,7 @@ pub struct FreeFormResult {
 /// Reason a free-standing form-find is infeasible. Mirrors the
 /// [`crate::form_find::FormFindError`] diagnostic-enum precedent: infeasible
 /// input becomes a clean typed error, never a panic or a silently-wrong result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FreeFormError {
     /// The input violates the force-density input contract. A
     /// [`ForceDensitySpec::GroupRatios`] spec that cannot seed the search is
@@ -113,11 +113,24 @@ pub enum FreeFormError {
     /// The adaptive [`ForceDensitySpec::GroupRatios`] search, or the combined
     /// fixed point, stopped short of a free-standing form. `defect` is `Some`
     /// when it stopped on a `D` that is not a form, and `None` when the
-    /// combined fixed point's budget or stall guard ended a valid-form iterate
-    /// short of equilibrium.
+    /// combined fixed point's iteration budget ran out on a valid-form iterate
+    /// short of equilibrium (a stall there is
+    /// [`FreeFormError::GeometryRelaxationStalled`]).
     SearchDidNotConverge {
         /// What the final iterate's `D` was observed to be, if not a form.
         defect: Option<FormDefect>,
+    },
+    /// The combined fixed point's densities make `D` a valid free-standing
+    /// form, but its geometry relaxation stalled: the stall guard ended the
+    /// loop short of equilibrium before the iteration budget ran out. On the
+    /// membrane-capped triplex a GroupRatios solve stalls this way once the
+    /// ratio dominates (`tests/tensegrity_delta_combined_form_find.rs`).
+    GeometryRelaxationStalled {
+        /// The largest surface stress σ over the smallest line force-density
+        /// magnitude |q| at the stall. Both are force per length, so the
+        /// ratio is gauge-free; it measures how far the membrane term
+        /// dominates the line prestress.
+        surface_to_line_ratio: f64,
     },
     /// Null-space coordinate recovery was rank-deficient (the recovered basis did
     /// not span a 3-D realisation).
@@ -261,7 +274,10 @@ fn form_find_line_only(problem: &ForceDensityProblem<'_>) -> Result<FreeFormResu
 ///   `Explicit` spec (with `σ > 0`), see the negative guard
 ///   `combined_explicit_line_only_q_is_not_a_combined_self_stress` in
 ///   `tests/tensegrity_delta_combined_form_find.rs`. `defect` is `None` when
-///   the budget or stall guard ended a valid form short of equilibrium.
+///   the iteration budget ran out on a valid form short of equilibrium.
+/// - [`FreeFormError::GeometryRelaxationStalled`] — the stall guard ended the
+///   fixed point short of equilibrium on a valid form; it carries the
+///   surface-to-line ratio at the stall.
 /// - [`FreeFormError::SingularRecovery`] — null-space basis is not 3-D.
 /// - [`FreeFormError::Spectrum`] — a `D` the solve classifies has a non-finite
 ///   entry (e.g. densities large enough to overflow it), or its dense
@@ -301,10 +317,23 @@ pub fn form_find_free_surfaces(
 enum CombinedStop {
     /// An iterate met the stop test.
     Equilibrium(CombinedIterate),
-    /// The budget or the stall guard ended the loop: the densities of the
-    /// last iteration whose relax step was kept, with the geometry it moved to
-    /// (the problem's own densities at the starting geometry until one is).
-    ShortOfEquilibrium { q: Vec<f64>, nodes: Vec<[f64; 3]> },
+    /// The budget or the stall guard ended the loop, as `shortfall` says: the
+    /// densities of the last iteration whose relax step was kept, with the
+    /// geometry it moved to (the problem's own densities at the starting
+    /// geometry until one is).
+    ShortOfEquilibrium {
+        q: Vec<f64>,
+        nodes: Vec<[f64; 3]>,
+        shortfall: Shortfall,
+    },
+}
+
+/// Which exit ended the combined fixed point short of equilibrium.
+enum Shortfall {
+    /// The stall guard tripped.
+    Stalled,
+    /// The iteration budget ran out.
+    BudgetSpent,
 }
 
 /// The combined cotangent fixed point: at each iterate assemble the surface
@@ -342,6 +371,7 @@ fn combined_fixed_point(problem: &ForceDensityProblem<'_>) -> Result<CombinedSto
             return Ok(CombinedStop::ShortOfEquilibrium {
                 q: relaxed_q,
                 nodes: iterate.nodes,
+                shortfall: Shortfall::Stalled,
             });
         }
         relaxed_q = iterate.q;
@@ -350,6 +380,7 @@ fn combined_fixed_point(problem: &ForceDensityProblem<'_>) -> Result<CombinedSto
     Ok(CombinedStop::ShortOfEquilibrium {
         q: relaxed_q,
         nodes: current,
+        shortfall: Shortfall::BudgetSpent,
     })
 }
 
@@ -358,9 +389,11 @@ fn combined_fixed_point(problem: &ForceDensityProblem<'_>) -> Result<CombinedSto
 /// [`FreeFormError::SearchDidNotConverge`] names the stopped pair's
 /// [`FormDefect`] when its `D` is not a form, so a model that is not one
 /// connected nullity-4 form names its defect even when its residual never
-/// settled (an isolated node's zero row keeps it unsettled). It is never `Ok`
-/// with `converged = false`, which a consumer reading only the value would
-/// take for an equilibrium.
+/// settled (an isolated node's zero row keeps it unsettled). On a valid form
+/// a stall is [`FreeFormError::GeometryRelaxationStalled`] and a spent budget
+/// is `SearchDidNotConverge` with no defect. It is never `Ok` with
+/// `converged = false`, which a consumer reading only the value would take
+/// for an equilibrium.
 fn certify_combined_stop(
     problem: &ForceDensityProblem<'_>,
     stop: CombinedStop,
@@ -370,7 +403,11 @@ fn certify_combined_stop(
             let nullity = iterate.certify()?.nullity();
             Ok(iterate.into_result(problem, nullity))
         }
-        CombinedStop::ShortOfEquilibrium { q, nodes } => {
+        CombinedStop::ShortOfEquilibrium {
+            q,
+            nodes,
+            shortfall,
+        } => {
             let surface_mat = assemble_surface_matrix(
                 nodes.len(),
                 problem.surfaces(),
@@ -378,15 +415,28 @@ fn certify_combined_stop(
                 &nodes,
             )?;
             let d = combined_force_density_matrix(problem.members(), &q, &surface_mat);
-            Err(match FreeStandingForm::certify(&d) {
-                Ok(_) => FreeFormError::SearchDidNotConverge { defect: None },
-                Err(FreeFormError::NotAForm(defect)) => FreeFormError::SearchDidNotConverge {
+            Err(match (FreeStandingForm::certify(&d), shortfall) {
+                (Ok(_), Shortfall::Stalled) => FreeFormError::GeometryRelaxationStalled {
+                    surface_to_line_ratio: surface_to_line_ratio(problem.surface_stresses(), &q),
+                },
+                (Ok(_), Shortfall::BudgetSpent) => {
+                    FreeFormError::SearchDidNotConverge { defect: None }
+                }
+                (Err(FreeFormError::NotAForm(defect)), _) => FreeFormError::SearchDidNotConverge {
                     defect: Some(defect),
                 },
-                Err(other) => other,
+                (Err(other), _) => other,
             })
         }
     }
+}
+
+/// The largest surface stress σ over the smallest line force-density
+/// magnitude |q|. The sign contract keeps every `q` nonzero.
+fn surface_to_line_ratio(surface_stresses: &[f64], q: &[f64]) -> f64 {
+    let max_sigma = surface_stresses.iter().copied().fold(0.0_f64, f64::max);
+    let min_abs_q = q.iter().map(|qi| qi.abs()).fold(f64::INFINITY, f64::min);
+    max_sigma / min_abs_q
 }
 
 /// Equilibrium-residual convergence tolerance for the free-standing cotangent
@@ -2311,5 +2361,43 @@ mod tests {
         approach_stall(&mut guard, &x, f64::INFINITY);
 
         assert!(guard.stalled_after(&x, &x, f64::INFINITY));
+    }
+
+    #[test]
+    fn certify_combined_stop_tells_a_stalled_form_from_a_spent_budget() {
+        let membrane = PrismMembrane::new();
+        let nodes = canonical_prism();
+        let q = closed_form_combined_q(PrismMembrane::SIGMA);
+        let problem = membrane.problem(&nodes, FreeSpec::Explicit(&q));
+        let certify_short = |shortfall: Shortfall| {
+            certify_combined_stop(
+                &problem,
+                CombinedStop::ShortOfEquilibrium {
+                    q: q.clone(),
+                    nodes: nodes.clone(),
+                    shortfall,
+                },
+            )
+            .unwrap_err()
+        };
+
+        assert_eq!(
+            certify_short(Shortfall::Stalled),
+            FreeFormError::GeometryRelaxationStalled {
+                surface_to_line_ratio: PrismMembrane::SIGMA,
+            },
+        );
+        assert_eq!(
+            certify_short(Shortfall::BudgetSpent),
+            FreeFormError::SearchDidNotConverge { defect: None },
+        );
+    }
+
+    #[test]
+    fn surface_to_line_ratio_is_the_largest_stress_over_the_smallest_density() {
+        assert_eq!(
+            surface_to_line_ratio(&[0.2, 3.0, 0.5], &[-2.0, 1.5, 4.0]),
+            2.0,
+        );
     }
 }

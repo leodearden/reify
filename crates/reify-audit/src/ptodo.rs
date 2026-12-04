@@ -25,9 +25,10 @@
 //!   [`crate::ptodo_promise`]; PRD §8.1, §21.
 //!
 //! A single precedence-correct `scan_file` pass feeds both lanes so they
-//! never drift. Only file enumeration (`GitOps::ls_files`), content reads
-//! (`AuditContext::read_relative`, which owns the fail-safe contract), and
-//! the read-only task-DB open touch IO, inside [`check`].
+//! never drift. Only content reads (`AuditContext::read_relative`, which owns
+//! the fail-safe contract) and the read-only task-DB open touch IO, inside
+//! [`check`]; the tracked-file enumeration is the caller's, handed in as a
+//! [`TrackedFiles`].
 //!
 //! Reference: `docs/prds/reify-audit-ptodo-detector.md` §8 (normative grammar),
 //! §6.7 (liveness degradation contract).
@@ -38,7 +39,7 @@ use crate::ptodo_promise::is_owner_position;
 use ignore_attribute::{IgnoreForm, extract_ignore_reason, ignore_attr};
 use crate::scan_util::{contains_word, is_word_byte};
 use crate::kind::{Kind, PtodoKind, enum_with_all};
-use crate::{AuditContext, EvidenceRef, Finding, Severity};
+use crate::{AuditContext, EvidenceRef, Finding, Severity, TrackedFiles};
 use rusqlite::OptionalExtension;
 use std::collections::HashSet;
 // §8.4 terminal set and the §6.3 membership test now live in the shared
@@ -1937,20 +1938,21 @@ impl TasksDbMode {
 }
 
 /// PTODO sweep (§5/§8) — see [`check_with_stats`], of which this is the
-/// findings projection (`check_with_stats(ctx).0`). Callers that need the §6.6
-/// scan evidence alongside the findings use [`check_with_stats`] directly.
-pub fn check(ctx: &AuditContext) -> Vec<Finding> {
-    check_with_stats(ctx).0
+/// findings projection (`check_with_stats(ctx, tracked).0`). Callers that need
+/// the §6.6 scan evidence alongside the findings use [`check_with_stats`]
+/// directly.
+pub fn check(ctx: &AuditContext, tracked: &TrackedFiles) -> Vec<Finding> {
+    check_with_stats(ctx, tracked).0
 }
 
 /// PTODO sweep (§5/§8) — structural (α), liveness (β), inverse (ζ), and
-/// G-allow advisory (γ-advisory) lanes. Enumerates tracked files via the git
-/// seam ([`GitOps::ls_files`](crate::GitOps::ls_files)), keeps only swept
-/// extensions that are not allowlisted (§6.8), reads each file's
-/// **working-tree** content directly
+/// G-allow advisory (γ-advisory) lanes. Walks the `tracked` files it is
+/// handed, keeps only swept extensions that are not allowlisted (§6.8), reads
+/// each file's **working-tree** content directly
 /// ([`AuditContext::read_relative`](crate::AuditContext::read_relative) —
-/// only enumeration is a git dependency; the lane "runs everywhere, including
-/// worktrees"), and classifies each line via the single [`scan_file`] pass.
+/// only the caller's enumeration is a git dependency; the lane "runs
+/// everywhere, including worktrees"), and classifies each line via the single
+/// [`scan_file`] pass.
 ///
 /// That one pass feeds the structural (α) and liveness (β) lanes:
 /// [`LineClass::Structural`] lines become α structural findings;
@@ -1974,7 +1976,7 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
 /// that type for the exact counting boundary). [`check`] is the findings-only
 /// projection.
 // G-allow: pub for cross-crate test callers (tests/ptodo.rs pins the §6.6 scan-evidence counting contract); pub(crate) would break them. The in-file `check` delegation does not count as a caller (same-file callers are excluded by scripts/audit-orphan-producers.sh).
-pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
+pub fn check_with_stats(ctx: &AuditContext, tracked: &TrackedFiles) -> (Vec<Finding>, ScanStats) {
     // §6.6 RUN evidence, accumulated inside the single sweep below — no second
     // walk, no second derivation. See [`ScanStats`].
     let mut stats = ScanStats::default();
@@ -1985,12 +1987,11 @@ pub fn check_with_stats(ctx: &AuditContext) -> (Vec<Finding>, ScanStats) {
     // G-allow owner-cite lines for the advisory lane (.rs files only).
     let mut g_allow_cited: Vec<(String, usize, Vec<u32>, String)> = Vec::new();
 
-    // Collect ls_files() once: the Vec drives the structural sweep; the HashSet
-    // is reused by the ζ inverse-lane membership test without a second git call.
-    let tracked_files: Vec<String> = ctx.git().ls_files();
-    let tracked_set: HashSet<String> = tracked_files.iter().cloned().collect();
+    // The listing drives the structural sweep; its paths also form the ζ
+    // inverse lane's membership set.
+    let tracked_set: HashSet<String> = tracked.paths().iter().cloned().collect();
 
-    for path in &tracked_files {
+    for path in tracked.paths() {
         let Some(lang) = SweptLang::of_path(path) else {
             continue;
         };

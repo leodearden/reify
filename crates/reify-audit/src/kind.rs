@@ -467,8 +467,10 @@ token_kinds! {
     }
 }
 
-/// The kind of a finding: exactly one variant per [`Pattern`], carrying the
-/// detector's own kind where a pattern has several.
+/// The kind of a finding: one variant per [`Pattern`], carrying the
+/// detector's own kind where a pattern has several, plus
+/// [`Kind::Unexamined`], the one variant every pattern shares except those
+/// whose own kinds already record an unexamined detector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     P5PhantomDone,
@@ -494,6 +496,10 @@ pub enum Kind {
     PPrdStatus(PprdStatusKind),
     PLineCite(PlineCiteKind),
     POldCoreHold(PoldCoreKind),
+    /// The dispatcher could not run this pattern's detector (e.g. a failed
+    /// tree enumeration); the detail names the cause. Never of a pattern
+    /// whose kinds already [record an unexamined detector](Kind::records_unexamined).
+    Unexamined { pattern: Pattern },
 }
 
 impl Kind {
@@ -504,9 +510,52 @@ impl Kind {
             .flat_map(|&pattern| Kind::of_pattern(pattern))
     }
 
-    /// The kinds of `pattern`. Exhaustive over [`Pattern`], so a new pattern
-    /// cannot be left out of [`Kind::all`].
+    /// The kinds of `pattern`: its detector's, then [`Kind::Unexamined`]
+    /// unless those kinds are themselves records of an unexamined detector,
+    /// which nothing dispatches and so nothing can leave unexamined.
+    /// Exhaustive over [`Pattern`], so a new pattern cannot be left out of
+    /// [`Kind::all`].
     fn of_pattern(pattern: Pattern) -> Vec<Kind> {
+        let mut kinds = Kind::of_detector(pattern);
+        if !kinds.iter().any(|kind| kind.records_unexamined()) {
+            kinds.push(Kind::Unexamined { pattern });
+        }
+        kinds
+    }
+
+    /// Whether a finding of this kind records that a detector examined
+    /// nothing, rather than something it found.
+    const fn records_unexamined(self) -> bool {
+        match self {
+            Kind::P1TaskUnexamined(_)
+            | Kind::P5LivePathUnexamined(_)
+            | Kind::PDeadCodeUnexamined
+            | Kind::PUntestedUnexamined
+            | Kind::PLayerViolationUnexamined
+            | Kind::Unexamined { .. } => true,
+            Kind::P5PhantomDone
+            | Kind::P2ConsumerStub
+            | Kind::P1ProducerOrphan
+            | Kind::P5MetadataFilesGitignored
+            | Kind::PDeadCode
+            | Kind::PUntested
+            | Kind::PLayerViolation
+            | Kind::P5TestsAssertEmpty
+            | Kind::P5LivePathStranded
+            | Kind::PTodo(_)
+            | Kind::PDsSentinel
+            | Kind::PDiag(_)
+            | Kind::PDocCover(_)
+            | Kind::PDeliveredCheckPath(_)
+            | Kind::PManifestCite(_)
+            | Kind::PPrdStatus(_)
+            | Kind::PLineCite(_)
+            | Kind::POldCoreHold(_) => false,
+        }
+    }
+
+    /// The kinds `pattern`'s detector emits.
+    fn of_detector(pattern: Pattern) -> Vec<Kind> {
         fn each<T: Copy>(all: &[T], wrap: fn(T) -> Kind) -> Vec<Kind> {
             all.iter().copied().map(wrap).collect()
         }
@@ -564,6 +613,7 @@ impl Kind {
             Kind::PPrdStatus(_) => Pattern::PPrdStatus,
             Kind::PLineCite(_) => Pattern::PLineCite,
             Kind::POldCoreHold(_) => Pattern::POldCoreHold,
+            Kind::Unexamined { pattern } => pattern,
         }
     }
 
@@ -594,6 +644,7 @@ impl Kind {
             Kind::PPrdStatus(kind) => kind.token(),
             Kind::PLineCite(kind) => kind.token(),
             Kind::POldCoreHold(kind) => kind.token(),
+            Kind::Unexamined { .. } => "unexamined",
         }
     }
 
@@ -612,7 +663,8 @@ impl Kind {
             },
             Kind::PDeadCodeUnexamined
             | Kind::PUntestedUnexamined
-            | Kind::PLayerViolationUnexamined => Run,
+            | Kind::PLayerViolationUnexamined
+            | Kind::Unexamined { .. } => Run,
             Kind::PDeadCode | Kind::PUntested | Kind::PDsSentinel => Line,
             Kind::PLayerViolation => Path,
             Kind::PTodo(kind) => match kind {
@@ -687,7 +739,8 @@ impl Kind {
             | Kind::PManifestCite(_)
             | Kind::PPrdStatus(_)
             | Kind::PLineCite(_)
-            | Kind::POldCoreHold(_) => PREFIXED,
+            | Kind::POldCoreHold(_)
+            | Kind::Unexamined { .. } => PREFIXED,
             Kind::PDsSentinel => PREFIXED_LINE,
             Kind::PTodo(_) => Layout::Prefixed {
                 line: matches!(self.locus(), Locus::Line),
@@ -707,6 +760,37 @@ mod tests {
     /// Every kind with its expected `(pattern, token, locus, layout)`. The
     /// tokens are the summary prefixes the detectors emit, byte for byte.
     fn table() -> Vec<(Kind, Pattern, &'static str, Locus, Layout)> {
+        let mut rows = detector_rows();
+        rows.extend(
+            Pattern::ALL
+                .iter()
+                .filter(|pattern| !UNEXAMINED_RECORD_PATTERNS.contains(pattern))
+                .map(|&pattern| {
+                    (
+                        Kind::Unexamined { pattern },
+                        pattern,
+                        "unexamined",
+                        Locus::Run,
+                        PREFIXED,
+                    )
+                }),
+        );
+        rows
+    }
+
+    /// The patterns whose own kinds record an unexamined detector, so no
+    /// [`Kind::Unexamined`] row exists for them.
+    const UNEXAMINED_RECORD_PATTERNS: [Pattern; 5] = [
+        Pattern::P1TaskUnexamined,
+        Pattern::P5LivePathUnexamined,
+        Pattern::PDeadCodeUnexamined,
+        Pattern::PUntestedUnexamined,
+        Pattern::PLayerViolationUnexamined,
+    ];
+
+    /// [`table`]'s rows a detector emits: all but the dispatcher's
+    /// [`Kind::Unexamined`] row of each pattern.
+    fn detector_rows() -> Vec<(Kind, Pattern, &'static str, Locus, Layout)> {
         use Locus::{Line, Path, Run, Task};
         use Pattern as P;
         vec![
@@ -1108,7 +1192,7 @@ mod tests {
     #[test]
     fn each_detector_all_is_exactly_its_own_rows() {
         fn rows_of(pattern: Pattern) -> HashSet<Kind> {
-            table()
+            detector_rows()
                 .into_iter()
                 .filter(|row| row.1 == pattern)
                 .map(|row| row.0)

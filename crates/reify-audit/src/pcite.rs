@@ -44,7 +44,7 @@ use crate::scan_util::{
     allow_marker_body, find_word_boundary_token, is_identifier_shaped, is_word_byte,
 };
 use crate::kind::{Kind, PciteKind};
-use crate::{AuditContext, Finding, Severity};
+use crate::{AuditContext, Finding, Severity, TrackedFiles};
 use std::collections::HashSet;
 
 /// The tree the capability manifests live under.
@@ -63,11 +63,12 @@ const ALLOW_TOKEN: &str = "pcite:allow";
 const PROSE_ROOT: &str = "docs/";
 const PROSE_SUFFIX: &str = ".md";
 
-/// Every phantom cite and malformed allow marker in the tracked manifests,
-/// sorted by `(category, name, path)`.
-pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
-    let tracked = ctx.git().ls_files();
+/// Every phantom cite and malformed allow marker in the manifests `tracked`
+/// lists, with the rest of `tracked` as the oracle, sorted by
+/// `(category, name, path)`.
+pub fn check(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Vec<Finding> {
     let sources: Vec<(String, String)> = tracked
+        .paths()
         .iter()
         .filter(|path| !path.starts_with(PROSE_ROOT) && !path.ends_with(PROSE_SUFFIX))
         .filter_map(|path| {
@@ -78,6 +79,7 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
     let known = symbol_index(&sources);
 
     let mut keyed: Vec<Keyed> = tracked
+        .paths()
         .iter()
         .filter(|path| path.starts_with(MANIFEST_ROOT) && path.ends_with(MANIFEST_SUFFIX))
         .filter_map(|path| ctx.read_relative(path).map(|content| (path, content)))

@@ -31,6 +31,8 @@ VERIFY="$REPO_ROOT/scripts/verify.sh"
 }
 # shellcheck source=tests/infra/test_helpers.sh
 source "$REPO_ROOT/tests/infra/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 if [ ! -r /proc/pressure/cpu ]; then
     echo "SKIP: kernel lacks /proc/pressure/cpu (PSI gate is Linux-only)"
@@ -1047,7 +1049,11 @@ assert "W2: verify-pipeline-guard.sh classifies cpu-admit.sh as load-bearing (ex
 
 # W3: plan shape regression — all --scope all --print-plan still emits both
 # verify.sh psi-gate and verify.sh compile-gate lines (role-invariant)
-_PLAN_W3="$(bash "$VERIFY" all --scope all --print-plan 2>/dev/null | grep -v '^#')"
+_PLAN_W3_FULL=""
+capture_print_plan _PLAN_W3_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$VERIFY" all --scope all --print-plan 2>/dev/null || true
+assert "W3: all plan capture is complete" plan_capture_complete "$_PLAN_W3_FULL"
+_PLAN_W3="$(plan_strip_comments "$_PLAN_W3_FULL")"
 assert "W3: verify.sh all --print-plan still emits 'verify.sh psi-gate'" \
     bash -c 'printf "%s\n" "$1" | grep -q "verify\.sh psi-gate"' _ "$_PLAN_W3"
 assert "W3: verify.sh all --print-plan still emits 'verify.sh compile-gate'" \

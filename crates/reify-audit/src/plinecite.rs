@@ -30,7 +30,7 @@ use crate::plinecite_baseline::{BASELINE_PATH, CiteRow, parse_baseline};
 use crate::ratchet_ledger::{Ledger, committed_rows};
 use crate::scan_util::{allow_marker_body, find_word_boundary_token, is_word_byte};
 use crate::kind::{Kind, PlineCiteKind};
-use crate::{AuditContext, Finding, Severity};
+use crate::{AuditContext, Finding, Severity, TrackedFiles};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -76,11 +76,11 @@ fn is_under_a_crate_src(path: &str) -> bool {
 
 /// Every line cite the committed ledger lacks ([`Ledger::new_debt`]), one
 /// `stale-baseline-entry:` per row no live cite matches ([`Ledger::stale`]),
-/// and every malformed allow marker — sorted by `(category, name, path)`. An
-/// empty scope yields its one `scope-empty:` finding instead. An unreadable
-/// file is skipped.
-pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
-    let Audit { scan, ledger } = match audit(ctx) {
+/// and every malformed allow marker — sorted by `(category, name, path)`, over
+/// the `tracked` listing the caller hands in. An empty scope yields its one
+/// `scope-empty:` finding instead. An unreadable file is skipped.
+pub fn check(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Vec<Finding> {
+    let Audit { scan, ledger } = match audit(ctx, tracked) {
         Ok(audit) => audit,
         Err(empty) => return vec![scope_empty(empty).finding],
     };
@@ -98,12 +98,16 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
 /// derivation [`check`] settles, so a regenerated ledger is by construction
 /// one the ratchet accepts. Refuses an empty scope rather than deriving a
 /// ledger that would wipe the committed one.
-pub fn baseline_ledger(ctx: &AuditContext<'_>) -> Result<Ledger<CiteRow>, ScopeEmpty> {
-    audit(ctx).map(|audit| audit.ledger)
+pub fn baseline_ledger(
+    ctx: &AuditContext<'_>,
+    tracked: &TrackedFiles,
+) -> Result<Ledger<CiteRow>, ScopeEmpty> {
+    audit(ctx, tracked).map(|audit| audit.ledger)
 }
 
-/// No tracked file is in PLINECITE's scope. A failed `git ls-files` reads
-/// this way, so [`check`] reports it and [`baseline_ledger`] refuses it.
+/// No tracked file is in PLINECITE's scope: [`check`] reports it and
+/// [`baseline_ledger`] refuses it. A tree git cannot list never reaches here:
+/// the caller holds no listing to hand in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopeEmpty;
 
@@ -113,7 +117,7 @@ impl fmt::Display for ScopeEmpty {
             f,
             "no tracked file is in PLINECITE's scope, so {BASELINE_PATH} cannot be \
              settled — every committed row would read as stale; check that \
-             --project-root is the git worktree and that `git ls-files` succeeds there."
+             --project-root is the reify worktree."
         )
     }
 }
@@ -125,9 +129,12 @@ struct Audit {
     ledger: Ledger<CiteRow>,
 }
 
-fn audit(ctx: &AuditContext<'_>) -> Result<Audit, ScopeEmpty> {
-    let tracked = ctx.git().ls_files();
-    let scanned: Vec<&String> = tracked.iter().filter(|path| in_scope(path)).collect();
+fn audit(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Result<Audit, ScopeEmpty> {
+    let scanned: Vec<&String> = tracked
+        .paths()
+        .iter()
+        .filter(|path| in_scope(path))
+        .collect();
     if scanned.is_empty() {
         return Err(ScopeEmpty);
     }
@@ -139,7 +146,7 @@ fn audit(ctx: &AuditContext<'_>) -> Result<Audit, ScopeEmpty> {
     }
     let ledger = Ledger {
         live: scan.debt.keys().cloned().collect(),
-        committed: committed_rows(ctx, &tracked, BASELINE_PATH, parse_baseline),
+        committed: committed_rows(ctx, tracked, BASELINE_PATH, parse_baseline),
     };
     Ok(Audit { scan, ledger })
 }

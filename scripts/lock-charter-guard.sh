@@ -108,7 +108,8 @@
 #   (described below) went red — the live DF main-red window this block warns
 #   about, open again.
 #
-#   STATUS 2026-11-26 (#10618) — EXTENSION vector: α LEADS at 62.  First, the
+#   STATUS 2026-11-26 (#10618), SUPERSEDED 2026-12-03 (#11005, below) —
+#   EXTENSION vector AT TIME OF WRITING: α LEADS at 62.  First, the
 #   61-entry lead above is CLOSED: γ mirrored `tsv` in dark_factory:6992
 #   (dark-factory commits 9fa908f58b and fb0077644f).  Measured at DF main
 #   792d69ef1e by parsing FILE_EXTENSIONS out of both γ copies named below and
@@ -121,11 +122,25 @@
 #   its evidence rather than repairing a RED Cycle 10 alarm: measured on reify
 #   main 2026-11-26, no tracked file ends in `.stderr` yet.  The same DF main
 #   measurement shows `stderr` is the one α entry neither γ copy carries.  The γ
-#   mirror is dark_factory:11872.  CONSEQUENCE until it lands: a `.stderr` path
-#   is declarable in a lock charter at α but REJECTed at the γ submit_task
-#   backstop; once this widening reaches reify main γ's Tier-2 drift guard
-#   (described below) reds; and once #10554's .stderr files reach reify main,
-#   DF's corpus->allowlist guard reds as well.
+#   mirror is dark_factory:11872.  CONSEQUENCE while that held: a `.stderr` path
+#   was declarable in a lock charter at α but REJECTed at the γ submit_task
+#   backstop, and γ's Tier-2 drift guard (described below) would red once this
+#   widening reached reify main.
+#
+#   STATUS 2026-12-03 (#11005) — EXTENSION vector: CONVERGED at 63.  First, the
+#   62-entry lead above is CLOSED: γ mirrored `stderr` in dark_factory:11872
+#   (dark-factory commit 8c9484dc60), so the `.stderr` consequence above is
+#   DISCHARGED.  Then `sql`, for #8712's
+#   crates/reify-audit/tests/fixtures/tasks_db_schema.sql (Leo's ruling,
+#   esc-8712-4), and this time γ LANDED FIRST — the second γ-first inversion,
+#   after #6067's `csv`: dark_factory:12485 (merged as dark-factory b5246a2972)
+#   reached DF main before this α widening did.  Measured at DF main 0f41e58725
+#   by parsing FILE_EXTENSIONS out of both γ copies named below and diffing
+#   them against this script's --list-extensions output with `sql` added: 63
+#   entries each, set-identical.  Like `stderr`, `sql` lands AHEAD of its
+#   evidence: measured on reify 2026-12-03, no tracked file ends in `.sql` yet.
+#   CONSEQUENCE until this widening reaches reify main: γ carries one entry α
+#   lacks, so γ's cross-source drift checks see a reify main one entry short.
 #
 #   STATUS 2026-07-31 (#5890), SUPERSEDED 2026-08-27 (#6856, below) —
 #   EXTENSIONLESS vector AT TIME OF WRITING: α LEADS, γ LAGS.  This
@@ -251,6 +266,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Widened 61 -> 62 on 2026-11-26 (#10618): `stderr` — trybuild reads expected compiler output
 # only from `<case>.stderr`, so #10554's must_not_compile/*.stderr files cannot be renamed
 # (Leo's ruling, esc-10554-4).  The γ mirror is dark_factory:11872 — see the header status note.
+# Widened 62 -> 63 on 2026-12-03 (#11005): `sql` — for #8712's tasks_db_schema.sql fixture,
+# whose name #8712's delivered_check pins, so not renamed (Leo's ruling, esc-8712-4).  γ
+# landed it first, in dark_factory:12485 — see the header status note.
 # A LIVE ALARM NOW GUARDS THIS LIST: Cycle 10 of tests/infra/test_lock_charter_guard.sh
 # sweeps the tracked corpus and goes RED if a tracked reify extension is missing here —
 # the standing signal a pin inside this repo (Cycle 4's CANONICAL_EXTS) cannot give, since
@@ -260,7 +278,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # and is deliberately not restated here — follow it rather than guessing, because this is
 # a SHARED α/γ vector and a unilateral α widening re-opens the seam divergence noted above.
 # ---------------------------------------------------------------------------
-_EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-config gcode gitattributes gitignore gitkeep gitmodules golden grammar h hh hpp html icns ico jq js json jsonc jsonl jsx lock log manifest md mjs mts npmrc png py python-version ri rs scss service sh stderr step stl svg template timer tombstones toml ts tsv tsx txt typed yaml yml"
+_EXTS="c cc cjs conf cpp css csv cts cxx diff envrc example example-systemd-config gcode gitattributes gitignore gitkeep gitmodules golden grammar h hh hpp html icns ico jq js json jsonc jsonl jsx lock log manifest md mjs mts npmrc png py python-version ri rs scss service sh sql stderr step stl svg template timer tombstones toml ts tsv tsx txt typed yaml yml"
 
 # ---------------------------------------------------------------------------
 # Canonical extensionless-basename allowlist (C-P1 clause (ii) — PRD §11 Q2;

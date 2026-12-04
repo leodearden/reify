@@ -99,6 +99,7 @@ rs
 scss
 service
 sh
+sql
 stderr
 step
 stl

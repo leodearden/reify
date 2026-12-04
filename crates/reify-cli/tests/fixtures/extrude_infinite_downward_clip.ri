@@ -1,0 +1,20 @@
+// extrude_infinite_downward_clip.ri — CLI eval fixture for #9654: a semi-infinite
+// prism pointing down (-Z) clipped or bored by a box encloses the disk's area times
+// the depth of box it crosses, never a silent 0 or an untouched box.
+
+module extrude_infinite_downward_clip
+
+structure def DownwardClip {
+    let g = intersection(extrude_infinite(circle(3mm), dir(0, 0, -1)), box(40mm, 40mm, 40mm))
+    let v = volume(g)
+}
+
+structure def DownwardClipBelow {
+    let g = intersection(extrude_infinite(circle(3mm), dir(0, 0, -1)), translate(box(40mm, 40mm, 40mm), 0mm, 0mm, -30mm))
+    let v = volume(g)
+}
+
+structure def DownwardBore {
+    let g = difference(box(40mm, 40mm, 40mm), extrude_infinite(circle(3mm), dir(0, 0, -1)))
+    let v = volume(g)
+}

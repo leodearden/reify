@@ -301,30 +301,31 @@ enum AddedLineSource<'a> {
 }
 
 impl<'a> AddedLineSource<'a> {
-    /// NOTE (transient errors): `is_ancestor` also returns `false` on any git
-    /// error, so a transient error routes a provenance task to the noisier
-    /// `MainlineScan` rather than `LiveBranch`. Accepted: that route is gated to
-    /// tasks with a provenance commit, so it cannot reintroduce 4076's
-    /// false-positive volume; an `Option<bool>` `is_ancestor` would fix it at
-    /// the cost of a trait-breaking change.
+    /// Only a commit git confirms main reaches is read as a merge; an unknown
+    /// or recycled SHA errs and, like a non-ancestor, takes the mainline scan.
     fn resolve(meta: &'a TaskMetadata, git: &dyn GitOps) -> Self {
         match meta
             .done_provenance
             .as_ref()
             .and_then(|p| p.commit.as_deref())
         {
-            Some(commit) if git.is_ancestor(commit, MAINLINE) => Self::MergeCommit(commit),
+            Some(commit) if git.is_ancestor(commit, MAINLINE) == Ok(true) => {
+                Self::MergeCommit(commit)
+            }
             Some(_) => Self::MainlineScan,
             None => Self::LiveBranch(format!("task/{}", meta.task_id)),
         }
     }
 
+    /// Lines git did not return carry no stub: an `Err` is no lines, and
+    /// `RealGitOps` has already breadcrumbed it.
     fn added_lines(&self, git: &dyn GitOps, path: &str) -> Vec<(usize, String)> {
-        match self {
+        let answer = match self {
             Self::MergeCommit(commit) => git.diff_added_lines_in_commit(commit, path),
             Self::MainlineScan => git.file_lines_on(MAINLINE, path),
             Self::LiveBranch(branch) => git.diff_added_lines(MAINLINE, branch, path),
-        }
+        };
+        answer.unwrap_or_default()
     }
 
     /// `true` only for the merge-commit route: the one that reads a historical
@@ -338,17 +339,17 @@ impl<'a> AddedLineSource<'a> {
 enum MainlineCopy {
     /// Its trimmed lines; empty when main no longer tracks the file.
     Read(HashSet<String>),
-    /// The read came back empty for a path main may still track: git failed
-    /// (`file_lines_on` reports an error as an empty file) or the file is empty.
+    /// The read failed or came back empty for a path main may still track.
     Unread,
 }
 
 impl MainlineCopy {
-    /// An empty read counts as "file gone" only when git confirms main no
-    /// longer tracks the path; an unanswered probe leaves it [`Self::Unread`].
+    /// A failed or empty read counts as "file gone" only when git confirms
+    /// main no longer tracks the path; an unanswered probe leaves it
+    /// [`Self::Unread`].
     fn read(git: &dyn GitOps, path: &str) -> Self {
-        let lines = git.file_lines_on(MAINLINE, path);
-        if lines.is_empty() && !matches!(git.try_path_tracked_on(MAINLINE, path), Ok(false)) {
+        let lines = git.file_lines_on(MAINLINE, path).unwrap_or_default();
+        if lines.is_empty() && !matches!(git.path_tracked_on(MAINLINE, path), Ok(false)) {
             return Self::Unread;
         }
         Self::Read(

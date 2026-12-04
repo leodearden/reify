@@ -177,7 +177,7 @@ seed-warm-lane.sh <base_target_dir> <lane_dir> (--fresh-checkout | --reset-in-pl
 
 ### 9.3 Base-refresh + defrag-signal — `scripts/refresh-warm-base.sh`
 
-*(Updated 2026-06-18 — D10 amendment. The pre-D10 prose described a `<base_dir>.new` atomic rename; the landed implementation uses generation-dir staging + atomic symlink-flip + reader-refcount GC as described below. Updated 2026-06-25 — esc-3468-75 fix: now also stamps the authoritative per-gen landed-commit (step 4b) and reaps it in GC. Updated 2026-07-03 — task 4983: now also stamps the per-gen build-worktree root (step 2b) and reaps it in GC. Updated 2026-07-07 — task 5126: the step 2b `.buildroot` stamp gains a second consumer — seed-warm-lane.sh now also relocates (rewrites, not just relinks) foreign-prefix links-metadata/OUT_DIR baked into build-script `output`/`root-output` replay files; no change to refresh-warm-base.sh itself. Updated 2026-10-16 — task 9180: the guard now verifies that `<sha>` has landed (ancestor of `refs/heads/main`) instead of inferring it from HEAD == `<sha>`. Updated 2026-11-07 — task 9765: the guard also checks the target's built tree (`reify-verify-attempt.json` `tree_oid`) against the landed commit's tree. Updated 2026-11-28 — task 10785: the stamp is the built-at commit (dark-factory's pin, else `--landed-commit`), whose tree the sidecar must name; a missing sidecar is refused; and each gen's stamp is pinned by a ref that GC removes with its gen (step 2c).)*
+*(Updated 2026-06-18 — D10 amendment. The pre-D10 prose described a `<base_dir>.new` atomic rename; the landed implementation uses generation-dir staging + atomic symlink-flip + reader-refcount GC as described below. Updated 2026-06-25 — esc-3468-75 fix: now also stamps the authoritative per-gen landed-commit (step 4b) and reaps it in GC. Updated 2026-07-03 — task 4983: now also stamps the per-gen build-worktree root (step 2b) and reaps it in GC. Updated 2026-07-07 — task 5126: the step 2b `.buildroot` stamp gains a second consumer — seed-warm-lane.sh now also relocates (rewrites, not just relinks) foreign-prefix links-metadata/OUT_DIR baked into build-script `output`/`root-output` replay files; no change to refresh-warm-base.sh itself. Updated 2026-10-16 — task 9180: the guard now verifies that `<sha>` has landed (ancestor of `refs/heads/main`) instead of inferring it from HEAD == `<sha>`. Updated 2026-11-07 — task 9765: the guard also checks the target's built tree (`reify-verify-attempt.json` `tree_oid`) against the landed commit's tree. Updated 2026-11-28 — task 10785: the stamp is the built-at commit (dark-factory's pin, else `--landed-commit`), whose tree the sidecar must name; a missing sidecar is refused; and each gen's stamp is pinned by a ref that GC removes with its gen (step 2c). Updated 2026-12-03 — task 9183: each gen's reader lock is created with the gen, before the swap (step 2d), and GC finds a retired gen through its sidecars as well as its dir, so the leftovers of a gen whose dir is already gone are reaped too (step 4).)*
 
 ```
 refresh-warm-base.sh --advancing-dir <dir> --base-dir <base> --landed-commit <sha> [--check-frag [--frag-threshold <N>]]
@@ -229,19 +229,37 @@ refresh-warm-base.sh --advancing-dir <dir> --base-dir <base> --landed-commit <sh
        Written with step 2, before the swap; a failed write aborts the refresh. Keeps X
        reachable after the _merge-verify reflog and the dark-factory pin drop it: a
        seed's delta-touch diff against a vanished stamp fails closed.
+    2d. per-gen reader lock (task 9183):
+         touch <base>.gen.<N>.lock
+       Created with step 2, before the swap, so the lock exists the instant the symlink
+       flips: a reader opens the EXISTING lock and never creates it.
     3. atomic whole-tree swap:
          ln -sfn <base>.gen.<N>  <base>    (atomic symlink replace on Linux)
-    4. reader-refcount GC — sweep retired <base>.gen.*:
+    4. reader-refcount GC — sweep every retired gen N, found through its <base>.gen.<N>
+       dir OR any of its .lock/.basecommit/.buildroot sidecars (task 9183), so a gen whose
+       dir is already gone (an interrupted reap, a reader that re-created the lock) stays
+       visible to every later sweep; the live gen and .partial staging dirs are skipped:
          for each <gen> in retired gens:
-           flock -n -x <gen>.lock  (try exclusive — fails if a reader holds flock -s)
-           if acquired: rm -rf <gen>  (held across the rm)
-                        rm -f <gen>.basecommit  (reap sibling alongside gen — no orphans)
-                        rm -f <gen>.buildroot   (reap sibling alongside gen — no orphans)
-                        git update-ref -d <gen's step-2c pin ref>  (a gen kept for a
-                                                reader keeps its pin)
-       A consuming clone MUST hold  flock -s <base>.gen.<N>.lock  for its cp -a walk
-       so GC defers until the clone completes (dir-entry refcount is orthogonal to
-       the kernel's XFS extent-refcount).
+           flock -E 75 -n -x <gen>.lock rm -rf <gen>
+                        (try exclusive — exits 75 if a reader holds flock -s; held across
+                         the rm; rm -rf of a gone dir is a no-op, so one mechanism reaps
+                         a retired gen and the leftovers of a dirless one alike)
+           if 0:        git update-ref -d <gen's step-2c pin ref>
+                        rm -f <gen>.basecommit <gen>.buildroot
+                        rm -f <gen>.lock   (last, so an interrupted reap always leaves a
+                                            file the next sweep finds)
+           if 75:       skip — a reader holds the gen; the next refresh retries
+           otherwise:   warn with the exit status (an unopenable lock, a failed rm),
+                        never report it as a reader; the next refresh retries
+       The sidecar suffixes are one list in the script (GEN_SIDECARS), read by both the
+       discovery and the reap. A gen kept for a reader keeps its sidecars and its pin.
+       A consuming clone MUST hold  flock -s <base>.gen.<N>.lock  for its cp -a walk so
+       GC defers until the clone completes (dir-entry refcount is orthogonal to the
+       kernel's XFS extent-refcount), and opens the EXISTING lock (step 2d) without
+       creating it. reify's scripts/warm-lane-gc.sh does so; dark-factory's
+       `_seed_warm_lane` (and DF's own warm-lane-gc.sh copy) still create a missing lock
+       and do not re-check the gen under it — owned by dark_factory:12624. Until then a
+       lock DF re-creates for a reaped gen is reaped by the next refresh's sweep.
   sidecars: stamps <base>.rustflags and <base>.invocation beside the base symlink
     (for preflight/seed guards). Per-gen <base>.gen.<N>.basecommit is the authoritative
     built-at commit for seed-warm-lane.sh delta-touch (see §9.3 step 2 and esc-3468-75).

@@ -587,6 +587,72 @@ fn generator_emits_scan_evidence_on_a_marker_free_repo() {
     );
 }
 
+/// `--help` / `-h` render no baseline, so they must not report success: the
+/// documented `> ptodo-baseline.txt` redirect has already truncated the file
+/// by the time the generator runs, and exit 0 would bless that empty baseline.
+/// Usage stays on stderr, so nothing lands IN the redirect target.
+#[test]
+fn ptodo_baseline_gen_help_exits_2_with_empty_stdout() {
+    for flag in ["--help", "-h"] {
+        let mut cmd = Command::new(test_package::bin_exe("ptodo-baseline-gen"));
+        cmd.arg(flag);
+        reify_git_env::sanitize(&mut cmd);
+        let out = cmd.output().expect("ptodo-baseline-gen spawns");
+
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flag} renders no baseline, so it must exit 2; stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{flag} must keep usage text on stderr; got stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Usage:"),
+            "{flag} must still print its usage, on stderr"
+        );
+    }
+}
+
+/// A root git cannot enumerate renders no baseline: the generator exits 3
+/// before anything reaches stdout, names the enumeration failure, and emits
+/// no `@@PTODO_SCAN@@` line, since no scan ran.
+#[test]
+fn ptodo_baseline_gen_refuses_a_root_git_cannot_enumerate() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("ptodo_baseline: skipping enumeration-refusal test — git not available");
+        return;
+    }
+    let not_a_repo = tempfile::tempdir().expect("tempdir");
+    std::fs::write(not_a_repo.path().join("lib.rs"), "// TODO: wire this\n")
+        .expect("write fixture file");
+
+    let out = run_generator(not_a_repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a failed enumeration must exit 3, not report a baseline; stderr:\n{stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "nothing may reach the baseline stream; got stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("cannot enumerate the tree") && stderr.contains("ls-files"),
+        "stderr must name the enumeration failure; got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("@@PTODO_SCAN@@"),
+        "no scan ran, so no scan evidence may be emitted; got:\n{stderr}"
+    );
+}
+
 /// (C3) EXTENSIBILITY, parser level — `parse_scan_line` IGNORES an unrecognised
 /// `key=value` token and still returns the two required counters.
 ///

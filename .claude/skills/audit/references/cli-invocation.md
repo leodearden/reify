@@ -206,6 +206,10 @@ jcodemunch is still not listed in reify's `.mcp.json`, so it must be brought up 
 
 **Trailing-slash gotcha:** use `/mcp` as the endpoint path, **not** `/mcp/` — the trailing slash triggers a 307 redirect that drops the `mcp-session-id` header, causing the connection to fail silently. The default `http://127.0.0.1:8901/mcp` is correct; do not add a trailing slash when overriding via `--jcodemunch-url`.
 
+### §4.2 Tree enumeration failed — one run-level High per tree lane (NOT exit 125)
+
+The tree-enumerating detectors — PTODO, PDSSENTINEL, PDIAG, PDOCCOVER, PDCHECK, PCITE, PPRDSTATUS and PLINECITE — read the tracked tree the dispatcher enumerates once per run with `git ls-files`. When that fails (e.g. `--project-root` is not a git worktree) or lists nothing, no such detector runs. Instead each one the run selected records **one High run-level finding**: `kind` `unexamined`, `subject` `run`, the detector's own `pattern`, and the cause in `detail`. The run still emits its findings array and exits with the High count (§3), so it is never read as a clean sweep. PPRDSTATUS, the one tree lane that also needs the task corpus, records none when an empty corpus already skipped it (§4.1). The baseline generators (`ptodo-`, `pdiag-`, `pdoccover-` and `plinecite-baseline-gen`) exit 3 with nothing on stdout on the same failure.
+
 ---
 
 ## §5 Worked examples

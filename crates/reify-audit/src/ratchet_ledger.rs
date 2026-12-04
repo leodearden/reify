@@ -3,11 +3,12 @@
 //! committed row no live debt matches is stale — and the rule that only a
 //! git-tracked ledger file is read ([`committed_rows`]). It knows nothing
 //! about a ledger file's row grammar or about how a detector finds its debt.
-//! [`regenerator`] is the driver each lane's `*-baseline-gen` binary shares.
+//! [`regenerator`] is the driver `pdoccover-baseline-gen` and
+//! `plinecite-baseline-gen` share.
 
 pub mod regenerator;
 
-use crate::AuditContext;
+use crate::{AuditContext, TrackedFiles};
 use std::collections::BTreeSet;
 
 /// The rows of the committed ledger file at `path`, read with the lane's own
@@ -16,11 +17,11 @@ use std::collections::BTreeSet;
 /// debt.
 pub fn committed_rows<R: Ord>(
     ctx: &AuditContext<'_>,
-    tracked: &[String],
+    tracked: &TrackedFiles,
     path: &str,
     parse: fn(&str) -> BTreeSet<R>,
 ) -> BTreeSet<R> {
-    if !tracked.iter().any(|tracked_path| tracked_path == path) {
+    if !tracked.contains(path) {
         return BTreeSet::new();
     }
     ctx.read_relative(path)

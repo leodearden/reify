@@ -5,9 +5,9 @@
 //!
 //! - **Hermetic fixture trees** — a `tempfile` tempdir as `project_root` with
 //!   synthetic `units.rs` / `chunks/*.md` / `pdoccover-baseline.txt` files, a
-//!   `MockGitOps::set_ls_files`, an in-memory rusqlite and a
+//!   handed `TrackedFiles` listing, an in-memory rusqlite and a
 //!   `MockJCodemunchOps` (the `tests/pdssentinel.rs` harness). Only the file
-//!   *list* is mocked; `check()` reads real content from disk. Every
+//!   *list* is synthetic; `check()` reads real content from disk. Every
 //!   disposition assertion — including the `offset_surface` fabrication
 //!   fixture — lives here, never against the real tree, so a sibling task
 //!   editing chunk content cannot flip these RED.
@@ -24,7 +24,8 @@ use reify_audit::pdoccover::{CHUNKS_PREFIX, DegenerateInputs, UNITS_PATH};
 use reify_audit::pdoccover_baseline::{BASELINE_PATH, BaselineRow};
 use reify_audit::ratchet_ledger::Ledger;
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern, Severity,
+    AuditContext, EvidenceRef, Finding, GitMethod, MockGitOps, MockJCodemunchOps, Pattern,
+    Severity, TrackedFiles,
 };
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -44,24 +45,26 @@ fn repo_root() -> PathBuf {
 }
 
 /// Owns the mock seams so an [`AuditContext`] (which borrows all three) can be
-/// handed out without every test repeating the construction.
+/// handed out without every test repeating the construction, plus the listing
+/// the detector is handed.
 ///
-/// Only the file *list* is mocked — `check()` reads real content from disk
+/// Only the file *list* is synthetic — `check()` reads real content from disk
 /// under `project_root`, exactly as `pdssentinel::check` does.
 struct Harness {
     conn: Connection,
     git: MockGitOps,
     jc: MockJCodemunchOps,
+    tracked: TrackedFiles,
 }
 
 impl Harness {
     fn new(tracked: &[&str]) -> Self {
-        let mut git = MockGitOps::new();
-        git.set_ls_files(tracked.iter().map(|p| p.to_string()).collect());
         Self {
             conn: Connection::open_in_memory().expect("in-memory sqlite"),
-            git,
+            git: MockGitOps::new(),
             jc: MockJCodemunchOps::new(),
+            tracked: TrackedFiles::new(tracked.iter().map(|p| p.to_string()).collect())
+                .expect("a listing is never empty: track an out-of-scope file instead"),
         }
     }
 
@@ -138,7 +141,7 @@ fn omission_lane_reports_only_the_bare_name() {
     );
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         findings.len(),
@@ -227,7 +230,7 @@ fn a_non_ascii_registry_and_chunk_are_scanned_not_panicked_on() {
     write_file(root, FIX_CHUNK, NON_ASCII_CHUNK);
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     let names: Vec<&str> = findings.iter().map(finding_name).collect();
     assert_eq!(
@@ -252,7 +255,7 @@ fn omission_lane_tolerates_an_absent_baseline_file() {
     // No baseline file written, and none tracked.
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     let names: Vec<&str> = findings.iter().map(finding_name).collect();
     assert_eq!(
@@ -282,7 +285,7 @@ fn omission_lane_tolerates_an_empty_baseline_file() {
     write_file(root, FIX_BASELINE, "");
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     let names: Vec<&str> = findings.iter().map(finding_name).collect();
     assert_eq!(
@@ -329,7 +332,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_BASELINE]);
     let ctx = h.ctx(root);
-    let findings = reify_audit::pdoccover::check(&ctx);
+    let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
 
     // (category, name), fully: `allow-missing-reason` < `stale-baseline-entry`
     // < `undocumented-name` lexicographically, and names sort within each.
@@ -370,7 +373,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
     );
 
     // Re-running over the same tree must reproduce the list byte-for-byte.
-    let again = reify_audit::pdoccover::check(&ctx);
+    let again = reify_audit::pdoccover::check(&ctx, &h.tracked);
     assert_eq!(
         again.iter().map(Finding::summary).collect::<Vec<_>>(),
         findings.iter().map(Finding::summary).collect::<Vec<_>>(),
@@ -433,7 +436,7 @@ fn fabrication_lane_reports_names_that_exist_nowhere() {
     write_file(root, FIX_STDLIB_CHUNK, FABRICATION_CHUNK);
 
     let h = Harness::new(&[FIX_UNITS, FIX_RI, FIX_STDLIB_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     let names: Vec<&str> = findings.iter().map(finding_name).collect();
     assert_eq!(
@@ -554,7 +557,7 @@ fn reasonless_marker_survives_every_mention_side_filter() {
         write_file(root, FIX_STDLIB_CHUNK, chunk);
 
         let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK]);
-        let findings = reify_audit::pdoccover::check(&h.ctx(root));
+        let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
         let got: Vec<(&str, &str)> = findings
             .iter()
@@ -596,7 +599,7 @@ fn reasonless_marker_on_a_filtered_line_still_subsumes_the_fabrication() {
     );
 
     let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     let got: Vec<(&str, &str)> = findings
         .iter()
@@ -667,7 +670,7 @@ fn reasonless_marker_costs_exactly_one_finding_per_marker_line() {
         write_file(root, FIX_STDLIB_CHUNK, chunk);
 
         let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK]);
-        let findings = reify_audit::pdoccover::check(&h.ctx(root));
+        let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
         let got: Vec<(&str, &str)> = findings
             .iter()
@@ -736,7 +739,7 @@ fn reasonless_marker_subsumes_a_fabrication_it_names_only_as_a_receiver() {
     );
 
     let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     let got: Vec<(&str, &str)> = findings
         .iter()
@@ -803,7 +806,7 @@ fn reasonless_marker_wins_over_fabrication_in_either_line_order() {
         write_file(root, FIX_STDLIB_CHUNK, chunk);
 
         let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK]);
-        let findings = reify_audit::pdoccover::check(&h.ctx(root));
+        let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
         let cats: Vec<&str> = findings.iter().map(finding_category).collect();
         assert_eq!(
@@ -859,7 +862,7 @@ let x = offset_surface(s, 1mm)
     );
 
     let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         findings.len(),
@@ -906,7 +909,7 @@ fn baselined_name_that_is_documented_is_a_stale_baseline_entry() {
     write_file(root, FIX_BASELINE, "alpha_op\n");
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         findings.len(),
@@ -958,7 +961,7 @@ fn allow_marked_name_that_is_documented_is_a_stale_allow_entry() {
     write_file(root, FIX_CHUNK, ALPHA_CHUNK);
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         findings.len(),
@@ -1010,7 +1013,7 @@ fn reasonless_allow_marker_is_reported_and_confers_no_exemption() {
     write_file(root, FIX_CHUNK, SILENT_CHUNK);
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     let cats: Vec<&str> = findings.iter().map(finding_category).collect();
     let names: Vec<&str> = findings.iter().map(finding_name).collect();
@@ -1060,7 +1063,7 @@ fn legacy_unprefixed_doccover_allow_confers_no_exemption() {
     write_file(root, FIX_CHUNK, SILENT_CHUNK);
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         findings.len(),
@@ -1129,7 +1132,7 @@ fn a_path_name_row_absorbs_its_fabrication() {
     write_file(root, FIX_BASELINE, &format!("{GHOST_ROW}\n"));
 
     let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert!(
         findings.is_empty(),
@@ -1148,7 +1151,7 @@ fn a_path_name_row_whose_mention_is_gone_is_stale() {
     write_file(root, FIX_BASELINE, &format!("{GHOST_ROW}\n"));
 
     let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         category_name_pairs(&findings),
@@ -1174,7 +1177,7 @@ fn a_path_name_row_absorbs_only_its_own_chunk() {
     write_file(root, FIX_BASELINE, &format!("{geometry_row}\n"));
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_STDLIB_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         category_name_pairs(&findings),
@@ -1206,7 +1209,7 @@ fn a_path_name_row_for_a_name_the_oracle_now_vouches_for_is_stale() {
     write_file(root, FIX_BASELINE, &format!("{GHOST_ROW}\n"));
 
     let h = Harness::new(&[FIX_UNITS, FIX_RI, FIX_STDLIB_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         category_name_pairs(&findings),
@@ -1225,7 +1228,7 @@ fn a_bare_row_for_a_name_no_registry_declares_is_stale() {
     write_file(root, FIX_BASELINE, "vanished_op\n");
 
     let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         category_name_pairs(&findings),
@@ -1254,7 +1257,7 @@ fn a_bare_row_for_an_allow_marked_name_is_stale() {
     write_file(root, FIX_BASELINE, "shim_op\n");
 
     let h = Harness::new(&[FIX_UNITS, FIX_STDLIB_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         category_name_pairs(&findings),
@@ -1278,7 +1281,7 @@ fn a_documented_allow_marked_and_baselined_name_reports_both_dead_channels_at_on
     write_file(root, FIX_BASELINE, "alpha_op\n");
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_BASELINE]);
-    let findings = reify_audit::pdoccover::check(&h.ctx(root));
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
 
     assert_eq!(
         category_name_pairs(&findings),
@@ -1795,8 +1798,9 @@ fn fabricated(chunk: &str, name: &str) -> BaselineRow {
     }
 }
 
-fn ledger_of(ctx: &AuditContext<'_>) -> Ledger<BaselineRow> {
-    reify_audit::pdoccover::baseline_ledger(ctx).expect("fixture inputs are not degenerate")
+fn ledger_of(h: &Harness, root: &Path) -> Ledger<BaselineRow> {
+    reify_audit::pdoccover::baseline_ledger(&h.ctx(root), &h.tracked)
+        .expect("fixture inputs are not degenerate")
 }
 
 /// Live debt must be EXACTLY the debt findings `check()` reports when no
@@ -1814,7 +1818,7 @@ fn live_debt_equals_the_debt_findings_of_an_unbaselined_run() {
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
     let ctx = h.ctx(root);
 
-    let findings = reify_audit::pdoccover::check(&ctx);
+    let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
     let omissions: Vec<BaselineRow> = findings
         .iter()
         .filter(|f| finding_category(f) == "undocumented-name")
@@ -1832,7 +1836,7 @@ fn live_debt_equals_the_debt_findings_of_an_unbaselined_run() {
 
     let from_check = omissions.into_iter().chain(fabrications).collect();
     assert_eq!(
-        ledger_of(&ctx).live,
+        ledger_of(&h, root).live,
         from_check,
         "live debt and check()'s debt findings are one derivation"
     );
@@ -1849,9 +1853,9 @@ fn live_debt_is_blind_to_the_committed_baseline() {
     write_file(root, FIX_CHUNK, MIXED_CHUNK);
     write_file(root, FIX_BASELINE, "# ledger\n\ngamma_op\nnot a row\n");
 
-    let unbaselined = ledger_of(&Harness::new(&[FIX_UNITS, FIX_CHUNK]).ctx(root));
+    let unbaselined = ledger_of(&Harness::new(&[FIX_UNITS, FIX_CHUNK]), root);
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_BASELINE]);
-    let baselined = ledger_of(&h.ctx(root));
+    let baselined = ledger_of(&h, root);
 
     assert!(
         unbaselined.committed.is_empty(),
@@ -1876,7 +1880,7 @@ fn live_debt_excludes_documented_allowed_and_reasonless_marked_names() {
     write_file(root, FIX_UNITS, MIXED_UNITS);
     write_file(root, FIX_CHUNK, MIXED_CHUNK);
 
-    let live = ledger_of(&Harness::new(&[FIX_UNITS, FIX_CHUNK]).ctx(root)).live;
+    let live = ledger_of(&Harness::new(&[FIX_UNITS, FIX_CHUNK]), root).live;
 
     for (name, why) in [
         ("alpha_op", "is documented in a chunk"),
@@ -1910,7 +1914,7 @@ fn live_debt_carries_fabrications_as_path_name_rows() {
     write_file(root, FIX_UNITS, MIXED_UNITS);
     write_file(root, FIX_CHUNK, MIXED_CHUNK);
 
-    let live = ledger_of(&Harness::new(&[FIX_UNITS, FIX_CHUNK]).ctx(root)).live;
+    let live = ledger_of(&Harness::new(&[FIX_UNITS, FIX_CHUNK]), root).live;
 
     assert!(
         live.contains(&fabricated(FIX_CHUNK, "phantom_op")),
@@ -1921,8 +1925,8 @@ fn live_debt_carries_fabrications_as_path_name_rows() {
 
 /// A ledger derived from an empty census or an empty chunk corpus would read
 /// every committed row as stale, so a shrink-only regeneration over it would
-/// wipe the file — and an empty index, what any git failure degrades to,
-/// scans nothing at all. Both entry points refuse the same trees:
+/// wipe the file — and a listing holding neither input scans nothing at all.
+/// Both entry points refuse the same trees:
 /// `baseline_ledger` by name, `check()` as exactly one High finding naming the
 /// empty input, so the hard gate reds rather than passing a tree it never read.
 #[test]
@@ -1935,7 +1939,7 @@ fn check_and_baseline_ledger_refuse_the_same_degenerate_trees() {
 
     for (tracked, refusal, category, input) in [
         (
-            &[][..],
+            &["README.md"][..],
             DegenerateInputs::EmptyCensus,
             "census-empty",
             UNITS_PATH,
@@ -1956,12 +1960,12 @@ fn check_and_baseline_ledger_refuse_the_same_degenerate_trees() {
         let h = Harness::new(tracked);
         let ctx = h.ctx(root);
         assert_eq!(
-            reify_audit::pdoccover::baseline_ledger(&ctx),
+            reify_audit::pdoccover::baseline_ledger(&ctx, &h.tracked),
             Err(refusal),
             "tracked {tracked:?}"
         );
 
-        let findings = reify_audit::pdoccover::check(&ctx);
+        let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
         assert_eq!(findings.len(), 1, "tracked {tracked:?}: got {findings:?}");
         let f = &findings[0];
         assert_eq!(f.severity(), Severity::High, "tracked {tracked:?}");
@@ -2027,28 +2031,28 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(repo_root.clone(), &conn, &git, &jc);
 
-    // Guard against a vacuous pass: an empty index (a vendored/exported tree
-    // with no git work-tree) would make every loop in check() a no-op and the
-    // assertions below meaningless.
-    let tracked = ctx.git().ls_files();
-    assert!(
-        !tracked.is_empty(),
-        "ls_files() returned an empty file list — the test is likely running \
-         outside a git work-tree. Fail rather than pass vacuously."
-    );
+    // The listing check() is handed. A tree git cannot list (a
+    // vendored/exported tree with no work-tree, or an empty index) has none,
+    // and the assertions below would be meaningless.
+    let tracked = ctx.git().ls_files().unwrap_or_else(|e| {
+        panic!(
+            "{e} — the test is likely running outside a git work-tree. Fail rather \
+             than pass vacuously."
+        )
+    });
     for required in [
         "crates/reify-compiler/src/units.rs",
         "crates/reify-mcp/src/tools/chunks/stdlib.md",
     ] {
         assert!(
-            tracked.iter().any(|p| p == required),
+            tracked.contains(required),
             "{required} must be tracked — it is a PDOCCOVER input, and without \
              it the corresponding lane silently scans nothing"
         );
     }
 
     // (iv) Completes without panicking on the real tree.
-    let findings = reify_audit::pdoccover::check(&ctx);
+    let findings = reify_audit::pdoccover::check(&ctx, &tracked);
 
     // (i) The omission lane is not blind. The property this test actually
     // wants is NON-VACUITY — that the lane built a census at all — not that
@@ -2155,7 +2159,7 @@ fn real_repo_smoke_findings_are_well_formed_and_deterministic() {
     // (iii) Deterministic across two consecutive runs over an unchanged tree.
     // Sort order is the reporting contract: /audit diffs consecutive runs, and
     // an unstable order would show spurious churn on every sweep.
-    let again = reify_audit::pdoccover::check(&ctx);
+    let again = reify_audit::pdoccover::check(&ctx, &tracked);
     let first: Vec<String> = findings.iter().map(|f| f.summary()).collect();
     let second: Vec<String> = again.iter().map(|f| f.summary()).collect();
     assert_eq!(
@@ -2204,7 +2208,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
 
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
     let ctx = h.ctx(root);
-    let findings = reify_audit::pdoccover::check(&ctx);
+    let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
 
     // First-well-formed-reason-wins: the second declaration's marker exempts
     // the name, so the merged entry is Exempt and nothing is reported.
@@ -2220,7 +2224,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
 
     // An exempt name is not debt, so there is nothing for the ledger to hold.
     assert_eq!(
-        reify_audit::pdoccover::baseline_ledger(&ctx).map(|ledger| ledger.live),
+        reify_audit::pdoccover::baseline_ledger(&ctx, &h.tracked).map(|ledger| ledger.live),
         Ok(BTreeSet::new()),
     );
 }
@@ -2268,7 +2272,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
 
         let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
         let ctx = h.ctx(root);
-        let findings = reify_audit::pdoccover::check(&ctx);
+        let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
 
         let summaries: Vec<String> = findings.iter().map(|f| f.summary()).collect();
         assert_eq!(
@@ -2295,7 +2299,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
         );
 
         assert_eq!(
-            reify_audit::pdoccover::baseline_ledger(&ctx).map(|ledger| ledger.live),
+            reify_audit::pdoccover::baseline_ledger(&ctx, &h.tracked).map(|ledger| ledger.live),
             Ok(BTreeSet::new()),
             "[{label}] a malformed marker is fixed, never ledgered"
         );
@@ -2307,7 +2311,7 @@ pub const DYNAMICS_QUERY_NAMES: &[&str] = &[
 ///
 /// The module header claims "a stray untracked `units.rs.orig` or a scratch
 /// chunk never perturbs the census" — this is what verifies it. Without the
-/// `ls_files()` filter, an agent's scratch markdown in the chunks directory
+/// tracked-listing filter, an agent's scratch markdown in the chunks directory
 /// would silently satisfy the ratchet.
 #[test]
 fn an_untracked_chunk_documents_nothing() {
@@ -2326,7 +2330,7 @@ fn an_untracked_chunk_documents_nothing() {
     write_file(root, FIX_CHUNK, SILENT_CHUNK);
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
     let ctx = h.ctx(root);
-    let findings = reify_audit::pdoccover::check(&ctx);
+    let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
 
     let names: Vec<&str> = findings.iter().map(finding_name).collect();
     assert_eq!(
@@ -2336,6 +2340,32 @@ fn an_untracked_chunk_documents_nothing() {
          marker exempts it. Had the scratch file counted, all four names would \
          be documented and the sole finding would be a `stale-allow-entry:` \
          for `beta_op`. Got {findings:?}"
+    );
+}
+
+/// The dispatcher enumerates once and hands the listing over: PDOCCOVER must
+/// census THAT listing, never re-ask `ctx.git()`. The context's git fails
+/// `ls_files` outright, so a detector that re-enumerated would lose the tree.
+#[test]
+fn pdoccover_reads_the_enumeration_it_is_handed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    write_file(root, FIX_UNITS, FOUR_WAY_UNITS);
+    write_file(root, FIX_CHUNK, SILENT_CHUNK);
+
+    let mut h = Harness::new(&[FIX_UNITS, FIX_CHUNK]);
+    h.git.fail(GitMethod::LsFiles);
+    let findings = reify_audit::pdoccover::check(&h.ctx(root), &h.tracked);
+
+    assert_eq!(
+        findings.iter().map(finding_name).collect::<Vec<_>>(),
+        vec!["alpha_op", "delta_op", "gamma_op"],
+        "the handed listing's undocumented names must be reported; got {findings:?}"
+    );
+    assert_eq!(
+        h.git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
     );
 }
 
@@ -2355,14 +2385,14 @@ fn a_tracked_but_missing_file_is_skipped_fail_safe() {
     let h = Harness::new(&[FIX_UNITS, FIX_CHUNK, FIX_BASELINE]);
     let ctx = h.ctx(root);
 
-    let findings = reify_audit::pdoccover::check(&ctx);
+    let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
     assert_eq!(
         findings.iter().map(finding_category).collect::<Vec<_>>(),
         vec!["census-empty"],
         "an unreadable census source is one finding naming it; got {findings:?}"
     );
     assert_eq!(
-        reify_audit::pdoccover::baseline_ledger(&ctx),
+        reify_audit::pdoccover::baseline_ledger(&ctx, &h.tracked),
         Err(DegenerateInputs::EmptyCensus),
         "an unreadable census must be refused, never read as a clean ledger"
     );
@@ -2370,7 +2400,7 @@ fn a_tracked_but_missing_file_is_skipped_fail_safe() {
     // The inverse half: a readable units.rs over an unreadable chunk corpus is
     // the one `no-chunks:` finding, not every name reported undocumented.
     write_file(root, FIX_UNITS, FOUR_WAY_UNITS);
-    let findings = reify_audit::pdoccover::check(&ctx);
+    let findings = reify_audit::pdoccover::check(&ctx, &h.tracked);
     assert_eq!(
         findings.iter().map(finding_category).collect::<Vec<_>>(),
         vec!["no-chunks"],

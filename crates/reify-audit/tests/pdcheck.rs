@@ -17,8 +17,8 @@ mod pdcheck {
 use common::schema::{insert_task, insert_task_with_metadata, seed_tasks_db};
 use reify_audit::kind::{Kind, PdeliveredCheckKind};
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, GitCommit, GitOps, MockGitOps, MockJCodemunchOps, Pattern,
-    Severity, Subject,
+    AuditContext, EnumerationError, EvidenceRef, Finding, GitCommit, GitError, GitMethod, GitOps,
+    MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TrackedFiles,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +33,12 @@ const LIVE: &str = "crates/reify-ir/src/arg_acceptance.rs";
 
 fn tracked(paths: &[&str]) -> HashSet<String> {
     paths.iter().map(|s| s.to_string()).collect()
+}
+
+/// The listing `check` is handed.
+fn listing(paths: &[&str]) -> TrackedFiles {
+    TrackedFiles::new(paths.iter().map(|s| s.to_string()).collect())
+        .expect("a fixture tracks at least one file")
 }
 
 fn mock_commit(sha: &str, subject: &str) -> GitCommit {
@@ -105,42 +111,61 @@ impl CountingGitOps {
 }
 
 impl GitOps for CountingGitOps {
-    fn last_commit_for_path(&self, path: &str) -> Option<GitCommit> {
+    fn last_commit_for_path(&self, path: &str) -> Result<Option<GitCommit>, GitError> {
         self.last_commit_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.last_commit_for_path(path)
     }
 
-    fn try_log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, String> {
-        self.inner.try_log_grep(branch, pattern)
+    fn log_grep(&self, branch: &str, pattern: &str) -> Result<Vec<GitCommit>, GitError> {
+        self.inner.log_grep(branch, pattern)
     }
-    fn diff_changed_paths(&self, from: &str, to: &str) -> Vec<String> {
+    fn diff_changed_paths(&self, from: &str, to: &str) -> Result<Vec<String>, GitError> {
         self.inner.diff_changed_paths(from, to)
     }
-    fn changed_paths_in_commit(&self, commit: &str) -> Vec<String> {
+    fn changed_paths_in_commit(&self, commit: &str) -> Result<Vec<String>, GitError> {
         self.inner.changed_paths_in_commit(commit)
     }
-    fn try_is_gitignored(&self, path: &str) -> Result<bool, String> {
-        self.inner.try_is_gitignored(path)
+    fn is_gitignored(&self, path: &str) -> Result<bool, GitError> {
+        self.inner.is_gitignored(path)
     }
-    fn try_path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, String> {
-        self.inner.try_path_tracked_on(branch, path)
+    fn is_gitignored_each(&self, paths: &[String]) -> Result<Vec<bool>, GitError> {
+        self.inner.is_gitignored_each(paths)
     }
-    fn diff_added_lines(&self, from: &str, to: &str, path: &str) -> Vec<(usize, String)> {
+    fn path_tracked_on(&self, branch: &str, path: &str) -> Result<bool, GitError> {
+        self.inner.path_tracked_on(branch, path)
+    }
+    fn diff_added_lines(
+        &self,
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
         self.inner.diff_added_lines(from, to, path)
     }
-    fn diff_added_lines_in_commit(&self, commit: &str, path: &str) -> Vec<(usize, String)> {
+    fn diff_added_lines_in_commit(
+        &self,
+        commit: &str,
+        path: &str,
+    ) -> Result<Vec<(usize, String)>, GitError> {
         self.inner.diff_added_lines_in_commit(commit, path)
     }
-    fn file_lines_on(&self, reference: &str, path: &str) -> Vec<(usize, String)> {
+    fn added_lines_in_commit_superset(
+        &self,
+        commit: &str,
+        paths: &[String],
+    ) -> Result<Vec<(usize, String)>, GitError> {
+        self.inner.added_lines_in_commit_superset(commit, paths)
+    }
+    fn file_lines_on(&self, reference: &str, path: &str) -> Result<Vec<(usize, String)>, GitError> {
         self.inner.file_lines_on(reference, path)
     }
-    fn is_ancestor(&self, commit: &str, branch: &str) -> bool {
+    fn is_ancestor(&self, commit: &str, branch: &str) -> Result<bool, GitError> {
         self.inner.is_ancestor(commit, branch)
     }
-    fn ls_files(&self) -> Vec<String> {
+    fn ls_files(&self) -> Result<TrackedFiles, EnumerationError> {
         self.inner.ls_files()
     }
-    fn rename_target_for_path(&self, path: &str, sha: &str) -> Option<String> {
+    fn rename_target_for_path(&self, path: &str, sha: &str) -> Result<Option<String>, GitError> {
         self.inner.rename_target_for_path(path, sha)
     }
 }
@@ -567,7 +592,6 @@ fn the_git_seam_is_called_once_per_distinct_path() {
 fn check_degrades_to_zero_findings_when_tasks_db_absent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut git = MockGitOps::new();
-    git.set_ls_files(vec![LIVE.to_string()]);
     // Git knows the dead path's history, so nothing but the absent DB can
     // explain an empty result.
     git.set_last_commit_for_path(DEAD, mock_commit("abc123", "relocate arg_acceptance"));
@@ -576,7 +600,7 @@ fn check_degrades_to_zero_findings_when_tasks_db_absent() {
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(dir.path().to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdcheck::check(&ctx);
+    let findings = reify_audit::pdcheck::check(&ctx, &listing(&[LIVE]));
     assert!(
         findings.is_empty(),
         "an absent task DB must degrade fail-soft, not fabricate findings; got {findings:?}"
@@ -600,7 +624,6 @@ fn check_resolves_the_lane_against_the_default_db_path() {
     );
 
     let mut git = MockGitOps::new();
-    git.set_ls_files(vec![LIVE.to_string()]);
     git.set_last_commit_for_path(DEAD, mock_commit("abc123", "relocate arg_acceptance"));
     git.set_rename_target_for_path(DEAD, "abc123", LIVE);
 
@@ -608,10 +631,50 @@ fn check_resolves_the_lane_against_the_default_db_path() {
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(dir.path().to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::pdcheck::check(&ctx);
+    let findings = reify_audit::pdcheck::check(&ctx, &listing(&[LIVE]));
     assert_eq!(findings.len(), 1, "expected the seeded row to be flagged; got {findings:?}");
     assert_eq!(findings[0].severity(), Severity::High);
     assert!(findings[0].summary().starts_with("delivered-check-unsatisfiable-path:"));
+}
+
+/// `check` resolves paths against the listing it is handed and never
+/// enumerates the tree itself: with the context's `git ls-files` failing, the
+/// rename target is still advertised, which it is only when the listing it was
+/// handed tracks it.
+#[test]
+fn pdcheck_reads_the_enumeration_it_is_handed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    common::schema::seed_tasks_db_at_with_metadata(
+        &dir.path().join(".taskmaster/tasks/tasks.db"),
+        &[(
+            "master",
+            5778,
+            "deferred",
+            &one_grep_row("angle-spec-absent-today", "present", &[DEAD]),
+        )],
+    );
+
+    let mut git = MockGitOps::new();
+    git.fail(GitMethod::LsFiles);
+    git.set_last_commit_for_path(DEAD, mock_commit("abc123", "relocate arg_acceptance"));
+    git.set_rename_target_for_path(DEAD, "abc123", LIVE);
+
+    let conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+    let jc = MockJCodemunchOps::new();
+    let ctx = AuditContext::new(dir.path().to_path_buf(), &conn, &git, &jc);
+
+    let findings = reify_audit::pdcheck::check(&ctx, &listing(&[LIVE]));
+
+    assert_eq!(findings.len(), 1, "expected the seeded row to be flagged; got {findings:?}");
+    assert!(
+        findings[0]
+            .evidence()
+            .iter()
+            .any(|e| matches!(e, EvidenceRef::File { path } if path == LIVE)),
+        "the handed listing tracks the rename target, so it is advertised: {:?}",
+        findings[0].evidence()
+    );
+    assert_eq!(git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
 }
 
 }

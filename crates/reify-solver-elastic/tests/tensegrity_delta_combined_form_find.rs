@@ -76,6 +76,29 @@ fn perturbed_prism_guess() -> Vec<[f64; 3]> {
     perturbed_prism_guess_scaled(1.0)
 }
 
+/// The `PERTURB` displacements the σ tables start from, labelled: ×1, ×10
+/// and ×50.
+fn perturbed_guesses() -> Vec<(&'static str, Vec<[f64; 3]>)> {
+    vec![
+        ("scaled x1", perturbed_prism_guess_scaled(1.0)),
+        ("scaled x10", perturbed_prism_guess_scaled(10.0)),
+        ("scaled x50", perturbed_prism_guess_scaled(50.0)),
+    ]
+}
+
+/// Every starting guess of the σ tables, labelled: the triplex equilibrium
+/// itself, [`perturbed_guesses`], and the zero-twist prism, 150° of strut
+/// azimuth away from it.
+fn sigma_table_guesses() -> Vec<(&'static str, Vec<[f64; 3]>)> {
+    let mut guesses = vec![("triplex", triplex_node_coords(TALL_TRIPLEX_BOTTOM_Z))];
+    guesses.extend(perturbed_guesses());
+    guesses.push((
+        "zero-twist",
+        zero_twist_prism_node_coords(TALL_TRIPLEX_BOTTOM_Z),
+    ));
+    guesses
+}
+
 /// Top {0,1,2} and bottom {3,4,5} membrane triangles.
 fn prism_surfaces() -> Vec<(usize, usize, usize)> {
     vec![(0, 1, 2), (3, 4, 5)]
@@ -403,18 +426,7 @@ fn combined_explicit_analytic_q_converges_across_sigma_and_perturbation() {
         let q = analytic_combined_q(sigma);
         let spec = ForceDensitySpec::Explicit(q);
 
-        let guesses: [(&str, Vec<[f64; 3]>); 5] = [
-            ("triplex", triplex_node_coords(TALL_TRIPLEX_BOTTOM_Z)),
-            ("scaled x1", perturbed_prism_guess_scaled(1.0)),
-            ("scaled x10", perturbed_prism_guess_scaled(10.0)),
-            ("scaled x50", perturbed_prism_guess_scaled(50.0)),
-            (
-                "zero-twist",
-                zero_twist_prism_node_coords(TALL_TRIPLEX_BOTTOM_Z),
-            ),
-        ];
-
-        for (label, guess) in guesses {
+        for (label, guess) in sigma_table_guesses() {
             let cell = format!("sigma={sigma}, guess={label}");
             let result =
                 form_find_free_surfaces(&guess, &members, &kinds, &surfaces, &sigmas, &spec)
@@ -461,6 +473,127 @@ fn combined_explicit_analytic_q_converges_across_sigma_and_perturbation() {
                 "[{cell}] combined equilibrium residual ‖D(x)·x‖∞/(1+scale) = {resid:.3e}, \
                  expected < {EQUIL_TOL:.0e}",
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GroupRatios + surfaces across σ: the searched densities converge up to a
+// membrane-dominated regime, and past it the solve reports a stall.
+// ---------------------------------------------------------------------------
+
+/// Relative tolerance of a searched density against [`analytic_combined_q`].
+const SEARCHED_Q_REL_TOL: f64 = 1e-9;
+
+/// Regression lock: the GroupRatios combined form-find converges in every
+/// cell of this table, the measured envelope from the [`sigma_table_guesses`].
+/// The next decade of σ stalls instead, see
+/// `combined_group_ratios_membrane_dominated_stall_is_reported_as_one`.
+///
+/// Unlike the Explicit table's echo, the densities here are a solver output,
+/// so each cell checks them against the closed form. The table starts at
+/// σ = 0.2 because the ×10 and ×50 guesses at σ = 0.05 stall at the stop
+/// tolerance's floor, a separate gap.
+#[test]
+fn combined_group_ratios_converges_across_sigma_and_perturbation() {
+    let (members, kinds) = triplex_topology();
+    let surfaces = prism_surfaces();
+    let spec = delta_group_ratios_spec();
+
+    for &sigma in &[0.2_f64, 2.0, 10.0, 50.0] {
+        let sigmas = vec![sigma; 2];
+        let analytic_q = analytic_combined_q(sigma);
+
+        for (label, guess) in sigma_table_guesses() {
+            let cell = format!("sigma={sigma}, guess={label}");
+            let result =
+                form_find_free_surfaces(&guess, &members, &kinds, &surfaces, &sigmas, &spec)
+                    .unwrap_or_else(|e| panic!("[{cell}] must form-find, got {e:?}"));
+
+            assert!(result.converged, "[{cell}] combined solve must converge");
+            assert_eq!(result.nullity, 4, "[{cell}] combined D must have nullity 4");
+
+            assert_eq!(
+                result.surface_stresses.len(),
+                2,
+                "[{cell}] surface_stresses length",
+            );
+            for (t, &s) in result.surface_stresses.iter().enumerate() {
+                assert!(
+                    (s - sigma).abs() < 1e-12,
+                    "[{cell}] surface_stresses[{t}] = {s}, expected {sigma}",
+                );
+            }
+
+            // No force-sign loop: member_forces[i] = q[i]·len_i, and the
+            // seeds fix q's signs, so it would re-check an input.
+            assert_prism_membranes_equilateral(&result.nodes, &cell);
+
+            assert_eq!(
+                result.force_densities.len(),
+                analytic_q.len(),
+                "[{cell}] force_densities length",
+            );
+            for (i, (&q, &expected)) in result.force_densities.iter().zip(&analytic_q).enumerate() {
+                assert!(
+                    (q - expected).abs() <= SEARCHED_Q_REL_TOL * expected.abs(),
+                    "[{cell}] force_densities[{i}] = {q}, expected the closed form {expected}",
+                );
+            }
+
+            // D's entries scale with the densities, so its residual bound does.
+            let max_abs_q = result
+                .force_densities
+                .iter()
+                .fold(0.0_f64, |max, q| max.max(q.abs()));
+            let d = reassemble_d_combined(
+                6,
+                &members,
+                &result.force_densities,
+                &surfaces,
+                &sigmas,
+                &result.nodes,
+            );
+            let resid = free_residual_scaled(&d, &result.nodes);
+            assert!(
+                resid < EQUIL_TOL * max_abs_q,
+                "[{cell}] combined equilibrium residual ‖D(x)·x‖∞/(1+scale) = {resid:.3e}, \
+                 expected < {EQUIL_TOL:.0e}·max|q| = {:.3e}",
+                EQUIL_TOL * max_abs_q,
+            );
+        }
+    }
+}
+
+/// Past [`combined_group_ratios_converges_across_sigma_and_perturbation`]'s
+/// envelope the membrane dominates the line prestress, and the geometry
+/// relaxation stalls. Every cell here ends at the stall guard on a valid
+/// form; at σ = 1000 that holds from every guess, the exact triplex included. The solve must report the stall with
+/// its surface-to-line ratio, which is σ because the reference horizontals
+/// hold q = 1. A solver change that makes a cell converge must move it into
+/// that table.
+#[test]
+fn combined_group_ratios_membrane_dominated_stall_is_reported_as_one() {
+    let (members, kinds) = triplex_topology();
+    let surfaces = prism_surfaces();
+    let spec = delta_group_ratios_spec();
+
+    for (sigma, guesses) in [
+        (100.0_f64, perturbed_guesses()),
+        (1000.0, sigma_table_guesses()),
+    ] {
+        let sigmas = vec![sigma; 2];
+        for (label, guess) in guesses {
+            let cell = format!("sigma={sigma}, guess={label}");
+            match form_find_free_surfaces(&guess, &members, &kinds, &surfaces, &sigmas, &spec) {
+                Err(FreeFormError::GeometryRelaxationStalled {
+                    surface_to_line_ratio,
+                }) if (surface_to_line_ratio - sigma).abs() <= 1e-12 * sigma => {}
+                other => panic!(
+                    "[{cell}] must report a geometry-relaxation stall at surface-to-line \
+                     ratio {sigma}, got {other:?}"
+                ),
+            }
         }
     }
 }

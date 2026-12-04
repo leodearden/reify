@@ -21,7 +21,8 @@ use crate::common::schema::{seed_db, insert_event, insert_task_completed_event};
 use reify_audit::kind::{Kind, PtodoKind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding, GitCommit,
-    MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata, p5_phantom_done,
+    GitMethod, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata,
+    p5_phantom_done,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -704,6 +705,56 @@ mod tests {
         );
     }
 
+    /// A sweep's one batched gitignore probe is a prefetch, not the answer:
+    /// when git refuses the batch, each declared path is still asked on its
+    /// own, so a gitignored entry still earns its Medium.
+    #[test]
+    fn a_sweep_whose_batched_gitignore_probe_fails_still_answers_each_path() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "6001");
+
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths(
+            "main",
+            "abc123",
+            vec![
+                "tree-sitter-reify/src/parser.c".to_string(),
+                "real/file.rs".to_string(),
+            ],
+        );
+        git.set_log_grep("main", "6001", vec![]);
+        git.fail(GitMethod::IsGitignoredEach);
+        git.set_is_gitignored("tree-sitter-reify/src/parser.c", true);
+
+        let mut meta = pre_done_meta(
+            "6001",
+            "done",
+            &["tree-sitter-reify/src/parser.c", "real/file.rs"],
+        );
+        meta.done_provenance = Some(DoneProvenance {
+            kind: Some("merged".to_string()),
+            commit: Some("abc123".to_string()),
+            note: None,
+        });
+        let task_metadata = HashMap::from([("6001".to_string(), meta)]);
+
+        let jc = MockJCodemunchOps::new();
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
+
+        let findings = p5_phantom_done::check(&ctx);
+        assert_eq!(findings.len(), 1, "expected the gitignore Medium alone; got {findings:?}");
+        let f = &findings[0];
+        assert_eq!(f.pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(f.severity(), Severity::Medium);
+        assert_eq!(
+            f.evidence(),
+            &[EvidenceRef::MetadataFiles {
+                entries: vec!["tree-sitter-reify/src/parser.c".to_string()],
+            }],
+        );
+    }
+
     /// Pins both clauses of the production query (sourced from
     /// `p5_phantom_done::PRODUCTION_QUERY`) against the seeded `RUNS_DB_SCHEMA`.
     ///
@@ -1374,6 +1425,82 @@ mod tests {
             "a task whose landed merge commit's own delta covers metadata.files must \
              produce no finding — reading the degenerate main..<commit> instead is the \
              false-High this fix removes; got {:?}",
+            findings
+        );
+    }
+
+    /// A claimed commit whose ancestry git did not answer is corroborated by
+    /// NEITHER diff. `main..<commit>` is the right delta only for a
+    /// non-ancestor; reading the unanswered fork as "not an ancestor" would let
+    /// the degenerate reverse-delta of later landings corroborate the claim,
+    /// silently, whatever it happens to name.
+    ///
+    /// The control differs only in that git ANSWERS "not an ancestor", where
+    /// `main..<commit>` IS the branch delta and must corroborate cleanly. The
+    /// declared file is tracked on main, so the uncorroborated claim falls to
+    /// the deliverable-presence rescue's Low rather than to a High.
+    #[test]
+    fn an_unanswered_ancestry_question_lets_neither_diff_corroborate() {
+        let sweep = |fail_ancestry: bool| {
+            let conn = seed_db();
+            insert_task_completed_event(&conn, "6345U");
+            let mut git = MockGitOps::new();
+            // Names the declared file, so it corroborates whenever it is read.
+            git.set_diff_changed_paths(
+                "main",
+                "unansweredsha",
+                vec!["crates/reify-x/src/landed.rs".to_string()],
+            );
+            git.set_path_tracked_on("main", "crates/reify-x/src/landed.rs", true);
+            git.set_log_grep("main", "6345U", vec![]);
+            if fail_ancestry {
+                git.fail(GitMethod::IsAncestor);
+            }
+            let mut task_metadata = HashMap::new();
+            task_metadata.insert(
+                "6345U".to_string(),
+                TaskMetadata {
+                    task_id: "6345U".to_string(),
+                    status: "done".to_string(),
+                    files: vec!["crates/reify-x/src/landed.rs".to_string()],
+                    done_provenance: Some(DoneProvenance {
+                        kind: Some("merged".to_string()),
+                        commit: Some("unansweredsha".to_string()),
+                        note: None,
+                    }),
+                    title: "A task whose claimed commit's ancestry git did not answer"
+                        .to_string(),
+                    prd: None,
+                    consumer_ref: None,
+                    audit_foundation: None,
+                    done_at: None,
+                    dependencies: vec![],
+                    has_old_core_release: false,
+                    has_deferred_watch: false,
+                    trigger_met: false,
+                },
+            );
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+                .with_tasks(task_metadata);
+            p5_phantom_done::check(&ctx)
+        };
+
+        let findings = sweep(true);
+        assert_eq!(
+            findings.len(),
+            1,
+            "an unanswered ancestry question must not let main..<commit> corroborate \
+             the claim; got {:?}",
+            findings
+        );
+        assert_eq!(findings[0].severity(), Severity::Low, "{:?}", findings[0]);
+
+        let findings = sweep(false);
+        assert!(
+            findings.is_empty(),
+            "a commit git answered is not an ancestor is corroborated by its \
+             main..<commit> branch delta; got {:?}",
             findings
         );
     }
@@ -2218,6 +2345,71 @@ mod tests {
              a `merge-base` fork — the reachability invariant makes the answer \
              `true` by construction; got {:?}",
             findings
+        );
+    }
+
+    /// A sibling diff git did not give must not manufacture a blocking
+    /// refusal: that sibling may be the very landing commit the rescue leg
+    /// looks for. The control differs only in that git ANSWERS the sibling's
+    /// diff, with a delta that does not cover the declared entry, and must
+    /// still refuse at High.
+    #[test]
+    fn pre_done_gate_sibling_diff_failure_downgrades_to_advisory_low() {
+        let gate = |fail_diff: bool| {
+            let conn = seed_db();
+            let mut git = MockGitOps::new();
+            git.set_is_ancestor("main", "main", true);
+            git.set_path_tracked_on("main", "crates/reify-x/src/gone.rs", false);
+            git.set_log_grep(
+                "main",
+                "6345SDIFF",
+                vec![GitCommit {
+                    sha: "sdiffmerge".to_string(),
+                    subject: "Merge task/6345SDIFF into main".to_string(),
+                }],
+            );
+            git.set_changed_paths_in_commit(
+                "sdiffmerge",
+                vec!["crates/reify-x/src/unrelated.rs".to_string()],
+            );
+            if fail_diff {
+                git.fail(GitMethod::ChangedPathsInCommit);
+            }
+            let mut task_metadata = HashMap::new();
+            task_metadata.insert(
+                "6345SDIFF".to_string(),
+                pre_done_meta("6345SDIFF", "review", &["crates/reify-x/src/gone.rs"]),
+            );
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+                .with_tasks(task_metadata);
+            p5_phantom_done::check_pre_done(&ctx, "6345SDIFF")
+        };
+
+        let findings = gate(true);
+        assert_eq!(findings.len(), 1, "expected one finding; got {:?}", findings);
+        assert_eq!(
+            findings[0].severity(),
+            Severity::Low,
+            "a sibling whose diff git did not give was never inspected, so the \
+             refusal rests on evidence this leg did not gather; got {:?}",
+            findings[0]
+        );
+        assert!(
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("diff errored for sibling sdiffmerge"),
+            "the failing sibling must be named in the summary; got {:?}",
+            findings[0].summary()
+        );
+
+        let findings = gate(false);
+        assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
+        assert_eq!(
+            findings[0].severity(),
+            Severity::High,
+            "a sibling diff git answered without the declared entry is evidence \
+             and must still refuse; got {:?}",
+            findings[0]
         );
     }
 
@@ -4568,6 +4760,182 @@ mod tests {
             "domain-noun 'stub' (stub-kernel module fn) must NOT be flagged as \
              phantom-done; got {:?}",
             findings
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The sweep's High verdicts rest on rescue-leg answers git actually gave
+    // -----------------------------------------------------------------------
+
+    const UNCORROBORATED: &str = "[uncorroborated: git failed — ";
+    const MERGED_NO_EVENT: &str = "metadata.status=done but no task_completed event in runs.db";
+    const DIFF_MISMATCH: &str = "metadata.files mismatch / commit not reachable from main";
+
+    /// A done task with `kind` provenance claiming `commit`, as the sweep sees it.
+    fn swept_meta(task_id: &str, kind: &str, commit: &str, files: &[&str]) -> TaskMetadata {
+        let mut meta = pre_done_meta(task_id, "done", files);
+        meta.done_provenance = Some(DoneProvenance {
+            kind: Some(kind.to_string()),
+            commit: Some(commit.to_string()),
+            note: None,
+        });
+        meta
+    }
+
+    /// The sweep's P5PhantomDone findings over the one task `meta`.
+    fn sweep_phantom_done(conn: &Connection, git: &MockGitOps, meta: TaskMetadata) -> Vec<Finding> {
+        let jc = MockJCodemunchOps::new();
+        let tasks = HashMap::from([(meta.task_id.clone(), meta)]);
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), conn, git, &jc)
+            .with_tasks(tasks);
+        p5_phantom_done::check(&ctx)
+            .into_iter()
+            .filter(|f| f.pattern() == Pattern::P5PhantomDone)
+            .collect()
+    }
+
+    fn missing_event(task_id: &str) -> EvidenceRef {
+        EvidenceRef::RunsDb {
+            table: "events".to_string(),
+            key: format!("task_id={task_id} AND event_type=task_completed"),
+        }
+    }
+
+    /// Assert `findings` is one Low whose detail is `detail` behind the
+    /// uncorroborated prefix.
+    fn assert_one_uncorroborated(findings: &[Finding], detail: &str) -> Finding {
+        assert_eq!(findings.len(), 1, "expected one P5PhantomDone; got {findings:?}");
+        let f = findings[0].clone();
+        assert_eq!(f.severity(), Severity::Low, "a High resting on a failed git question; got {f:?}");
+        assert!(
+            f.detail().starts_with(UNCORROBORATED) && f.detail().ends_with(&format!("] {detail}")),
+            "detail must be the High's text behind the uncorroborated prefix; got {:?}",
+            f.detail()
+        );
+        f
+    }
+
+    #[test]
+    fn a_genuine_phantom_done_with_healthy_git_stays_high() {
+        let conn = seed_db();
+        let mut git = MockGitOps::new();
+        git.set_is_ancestor("reaped_7000", "main", false);
+        git.set_log_grep("main", "7000", vec![]);
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7000", "merged", "reaped_7000", &["crates/x/a.rs"]),
+        );
+        assert_eq!(findings.len(), 1, "expected one P5PhantomDone; got {findings:?}");
+        assert_eq!(findings[0].severity(), Severity::High);
+        assert_eq!(findings[0].detail(), MERGED_NO_EVENT);
+        assert_eq!(findings[0].evidence(), &[missing_event("7000")]);
+    }
+
+    #[test]
+    fn merged_no_event_with_a_failed_log_grep_is_low_uncorroborated() {
+        let conn = seed_db();
+        let mut git = MockGitOps::new();
+        git.set_is_ancestor("reaped_7001", "main", false);
+        git.set_log_grep_error("main", "7001", "fatal: unable to read pack");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7001", "merged", "reaped_7001", &["crates/x/a.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, MERGED_NO_EVENT);
+        assert_eq!(f.evidence(), &[missing_event("7001")]);
+    }
+
+    #[test]
+    fn merged_no_event_with_a_failed_ls_tree_is_low_uncorroborated() {
+        let conn = seed_db();
+        let mut git = MockGitOps::new();
+        git.set_is_ancestor("reaped_7002", "main", false);
+        git.set_log_grep("main", "7002", vec![]);
+        git.set_path_tracked_on_error("main", "crates/x/a.rs", "fatal: unable to read tree");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7002", "merged", "reaped_7002", &["crates/x/a.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, MERGED_NO_EVENT);
+        assert_eq!(f.evidence(), &[missing_event("7002")]);
+    }
+
+    #[test]
+    fn git_diff_leg_with_a_failed_log_grep_is_low_uncorroborated() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "7003");
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths("main", "stale_7003", vec![]);
+        git.set_log_grep_error("main", "7003", "fatal: unable to read pack");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7003", "merged", "stale_7003", &["crates/x/a.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, DIFF_MISMATCH);
+        assert_eq!(
+            f.evidence(),
+            &[EvidenceRef::MetadataFiles {
+                entries: vec!["crates/x/a.rs".to_string()],
+            }],
+        );
+    }
+
+    /// `a.rs` answers absent, so the all-present rescue is answered "no" before
+    /// `b.rs` is asked; `b.rs`'s failure then surfaces while listing what is
+    /// absent, and the unanswered entry stays listed.
+    #[test]
+    fn git_diff_leg_with_a_failed_absent_probe_keeps_the_entry_and_is_low() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "7004");
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths("main", "stale_7004", vec![]);
+        git.set_log_grep("main", "7004", vec![]);
+        git.set_path_tracked_on("main", "crates/x/a.rs", false);
+        git.set_path_tracked_on_error("main", "crates/x/b.rs", "fatal: unable to read tree");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7004", "merged", "stale_7004", &["crates/x/a.rs", "crates/x/b.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, DIFF_MISMATCH);
+        assert_eq!(
+            f.evidence(),
+            &[EvidenceRef::MetadataFiles {
+                entries: vec!["crates/x/a.rs".to_string(), "crates/x/b.rs".to_string()],
+            }],
+        );
+    }
+
+    #[test]
+    fn a_rescue_that_answers_is_not_masked_by_another_legs_failure() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "7005");
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths("main", "stale_7005", vec![]);
+        git.set_log_grep_error("main", "7005", "fatal: unable to read pack");
+        git.set_path_tracked_on("main", "crates/x/a.rs", true);
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7005", "merged", "stale_7005", &["crates/x/a.rs"]),
+        );
+        assert_eq!(findings.len(), 1, "expected one P5PhantomDone; got {findings:?}");
+        let f = &findings[0];
+        assert_eq!(f.severity(), Severity::Low);
+        assert!(
+            f.detail().starts_with("deliverable present on main"),
+            "the answered rescue's own verdict, unprefixed; got {:?}",
+            f.detail()
         );
     }
 }

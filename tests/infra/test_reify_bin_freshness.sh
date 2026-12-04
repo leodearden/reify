@@ -91,6 +91,8 @@ FRESHNESS_LIB="$REPO_ROOT/scripts/reify-bin-freshness.sh"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== reify-bin-freshness.sh unit tests (task #5133) ==="
 
@@ -488,7 +490,11 @@ assert "resolve_trusted_reify_bin: both bins present+fresh → resolves release 
 echo ""
 echo "--- Check 18: verify.sh merge-tier plan orders the reify-cli pre-build + stamp before run_all.sh ---"
 
-MERGE_ALL_PLAN="$(DF_VERIFY_ROLE=merge bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan | grep -v '^#')"
+MERGE_ALL_PLAN_FULL=""
+capture_print_plan MERGE_ALL_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=merge bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan || true
+assert "merge-all plan: capture is complete" plan_capture_complete "$MERGE_ALL_PLAN_FULL"
+MERGE_ALL_PLAN="$(plan_strip_comments "$MERGE_ALL_PLAN_FULL")"
 
 assert "merge-all plan: reify-cli release pre-build line present (cargo build --release -p reify-cli)" \
     bash -c 'printf "%s\n" "$1" | grep -q "cargo build --release" && printf "%s\n" "$1" | grep "cargo build --release" | grep -q "\-p reify-cli"' _ "$MERGE_ALL_PLAN"
