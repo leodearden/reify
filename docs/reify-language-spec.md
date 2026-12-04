@@ -3040,13 +3040,14 @@ unit_decl       ::= 'unit' IDENT ':' type_expr ('=' expr)? ('offset' expr)? ('sc
 (* === Type expressions === *)
 type_params     ::= '<' type_param (',' type_param)* '>'
 type_param      ::= TYPE_IDENT (':' trait_bound)? ('=' type_expr)?
-                   | IDENT ':' kind ('=' expr)?
+                   (* A kind bound (§3.9) is an ordinary bound, written `N: Nat`
+                      or `Q: Dimension`; there is no separate kind production. The
+                      compiler gives `Dimension` its kind meaning on function type
+                      parameters (§3.9.1). *)
 
 trait_bound     ::= trait_ref ('+' trait_ref)*
 trait_list      ::= ':' trait_ref ('+' trait_ref)*
 trait_ref       ::= type_expr
-
-kind            ::= 'Nat' | 'Dimension'
 
 type_expr       ::= TYPE_IDENT type_args?
                    | type_expr '*' type_expr
