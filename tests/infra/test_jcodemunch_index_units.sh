@@ -523,11 +523,6 @@ assert "E3: no tracked file under scripts/ names jcodemunch-serve.service (excep
         [ -z "$hits" ]
     ' _ "$REPO_ROOT"
 
-# E4: the layer-rules file's schema-provenance comment no longer points at the
-# deleted unit as its deployed reference
-assert "E4: .jcodemunch.jsonc does not name deploy/systemd/jcodemunch-serve.service" \
-    bash -c '! grep -q "deploy/systemd/jcodemunch-serve[.]service" "$1/.jcodemunch.jsonc"' _ "$REPO_ROOT"
-
 # E5: watcher regression guard. jcodemunch-watcher.service is `enabled enabled`
 # on this host and serves five other repos, so the retirement must have swept the
 # serve unit and left the watcher untouched — asserted in both directions: the

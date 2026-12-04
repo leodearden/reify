@@ -60,7 +60,7 @@ reify-audit \
 
 ---
 
-## §4 Pattern-restricted mode (`--pattern P1|P2|P5|PTODO|PDSSENTINEL|PDEAD|PUNTESTED|PLAYER|PDIAG|PDOCCOVER|PDCHECK|PCITE|PPRDSTATUS|PLINECITE|POLDCORE`)
+## §4 Pattern-restricted mode (`--pattern P1|P2|P5|PTODO|PDSSENTINEL|PDEAD|PUNTESTED|PDIAG|PDOCCOVER|PDCHECK|PCITE|PPRDSTATUS|PLINECITE|POLDCORE`)
 
 **When to use:** User wants to run only one detector, e.g. `/audit --pattern P5`, `/audit --pattern PTODO`, `/audit --pattern PDEAD`, or `/audit --pattern PDOCCOVER`.
 
@@ -68,7 +68,7 @@ reify-audit \
 
 ```bash
 reify-audit \
-  --pattern <P1|P2|P5|PTODO|PDSSENTINEL|PDEAD|PUNTESTED|PLAYER|PDIAG|PDOCCOVER|PDCHECK|PCITE|PPRDSTATUS|PLINECITE|POLDCORE> \
+  --pattern <P1|P2|P5|PTODO|PDSSENTINEL|PDEAD|PUNTESTED|PDIAG|PDOCCOVER|PDCHECK|PCITE|PPRDSTATUS|PLINECITE|POLDCORE> \
   --runs-db    "$REPO_ROOT/data/orchestrator/runs.db" \
   --project-root "$REPO_ROOT"
 ```
@@ -83,7 +83,6 @@ reify-audit \
 { "patterns": ["PDSSENTINEL"] } // ds-sentinel reintroduction guard (default-sweep, deterministic)
 { "patterns": ["PDEAD"] }     // advisory: dead code
 { "patterns": ["PUNTESTED"] } // advisory: untested symbols
-{ "patterns": ["PLAYER"] }    // advisory: layer/import-boundary violations
 { "patterns": ["PDIAG"] }     // structural opt-in: codes-mandatory diagnostic ratchet
 { "patterns": ["PDOCCOVER"] } // structural opt-in: registry <-> MCP chunk name drift
 { "patterns": ["PDCHECK"] }   // structural opt-in: dead delivered_checks paths (needs tasks.db)
@@ -113,12 +112,12 @@ PDSSENTINEL (`--pattern PDSSENTINEL`) is **part of the no-`--pattern` default al
 - **Implementation:** tracked-file enumeration plus working-tree reads; no jcodemunch, no task DB.
 - **Measured:** 0 findings on main `0bbb9075d3`, 2026-09-23.
 
-### Advisory P-* patterns (PDEAD / PUNTESTED / PLAYER) — notes
+### Advisory P-* patterns (PDEAD / PUNTESTED) — notes
 
-These three patterns are **opt-in only** — they are NOT part of the default all-detector sweep (`references/severity-routing.md` §0). They fire only when named explicitly via `--pattern`.
+These two patterns are **opt-in only** — they are NOT part of the default all-detector sweep (`references/severity-routing.md` §0). They fire only when named explicitly via `--pattern`.
 
-- **Severity:** All three emit Severity Low — log-only, advisory, **never auto-filed** as a follow-up task. See `references/severity-routing.md` for routing details.
-- **Serve dependency:** PDEAD, PUNTESTED, and PLAYER all require a serve for the duration of the run. When no serve answers, they degrade to **zero findings** (the fail-soft path P1 takes — NOT exit 125). P2 and PTODO are unaffected; P1 and P5's H2 live-path pass each record themselves unexamined with one run-level Low finding, and P5's other passes still run. One asymmetry to know: because all three are jcodemunch-backed, invoking them alone (`--pattern PDEAD`, `--pattern PDEAD,PUNTESTED`, …) is an all-jcodemunch run set, so a serve that IS reachable but whose index is stale/empty/unreadable hard-exits 125 instead of fail-softing. See `references/cli-invocation.md` §4.1 for both arms, the refusal codes and their remedies.
+- **Severity:** Both emit Severity Low — log-only, advisory, **never auto-filed** as a follow-up task. See `references/severity-routing.md` for routing details.
+- **Serve dependency:** PDEAD and PUNTESTED both require a serve for the duration of the run. When no serve answers, they degrade to **zero findings** (the fail-soft path P1 takes — NOT exit 125). P2 and PTODO are unaffected; P1 and P5's H2 live-path pass each record themselves unexamined with one run-level Low finding, and P5's other passes still run. One asymmetry to know: because both are jcodemunch-backed, invoking them alone (`--pattern PDEAD`, `--pattern PDEAD,PUNTESTED`, …) is an all-jcodemunch run set, so a serve that IS reachable but whose index is stale/empty/unreadable hard-exits 125 instead of fail-softing. See `references/cli-invocation.md` §4.1 for both arms, the refusal codes and their remedies.
 - **Activation:** Bring a serve up by wrapping the invocation in `scripts/with-jcodemunch-serve.sh`; there is no persistent unit to start. `docs/architecture-audit/jcodemunch-serve-activation.md` remains the identifier and runbook record.
 
 ### Structural opt-in patterns (PDIAG / PDOCCOVER / PDCHECK / PCITE / PLINECITE) — notes

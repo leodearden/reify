@@ -1,6 +1,6 @@
 ---
 name: audit
-description: "Periodic architecture-audit sweep for the Reify codebase. ALWAYS use this skill for: /audit commands, running the architecture-audit detector CLI against live task state, filing follow-up tasks for phantom-done or orphan-symbol findings, and producing per-run JSON artifacts under data/audit-runs/. Triggers on: '/audit', '/audit --task <id>', '/audit --pattern P1|P2|P5|PTODO|PDSSENTINEL|PDEAD|PUNTESTED|PLAYER|PDIAG|PDOCCOVER|PDCHECK|PCITE|PPRDSTATUS|PLINECITE|POLDCORE', '/audit --format markdown', any request to run the F-infra audit sweep, or any mention of TODO-tracking invariant detection or PTODO. This is NOT for: editing audit findings or gap-register.md (that is manual curation), running tasks (/orchestrate), reviewing landed code (/review), unblocking tasks (/unblock)."
+description: "Periodic architecture-audit sweep for the Reify codebase. ALWAYS use this skill for: /audit commands, running the architecture-audit detector CLI against live task state, filing follow-up tasks for phantom-done or orphan-symbol findings, and producing per-run JSON artifacts under data/audit-runs/. Triggers on: '/audit', '/audit --task <id>', '/audit --pattern P1|P2|P5|PTODO|PDSSENTINEL|PDEAD|PUNTESTED|PDIAG|PDOCCOVER|PDCHECK|PCITE|PPRDSTATUS|PLINECITE|POLDCORE', '/audit --format markdown', any request to run the F-infra audit sweep, or any mention of TODO-tracking invariant detection or PTODO. This is NOT for: editing audit findings or gap-register.md (that is manual curation), running tasks (/orchestrate), reviewing landed code (/review), unblocking tasks (/unblock)."
 ---
 
 # Architecture Audit Sweep (`/audit`)
@@ -20,7 +20,7 @@ Pick from the user's invocation and context:
 | `/audit --pattern P1\|P2\|P5` | Restrict to one of the standard detectors | `references/modes.md` §4 |
 | `/audit --pattern PTODO` | Run only the TODO-tracking invariant detector (deterministic, no jcodemunch) | `references/modes.md` §4 |
 | `/audit --pattern PDSSENTINEL` | Run only the ds-sentinel reintroduction guard (deterministic, no jcodemunch) | `references/modes.md` §4 |
-| `/audit --pattern PDEAD\|PUNTESTED\|PLAYER` | Run one advisory jcodemunch detector (opt-in, Severity Low, serve-dependent) | `references/modes.md` §4 |
+| `/audit --pattern PDEAD\|PUNTESTED` | Run one advisory jcodemunch detector (opt-in, Severity Low, serve-dependent) | `references/modes.md` §4 |
 | `/audit --pattern PDIAG\|PDOCCOVER\|PDCHECK\|PCITE\|PLINECITE` | Run one opt-in structural detector (deterministic, no jcodemunch) | `references/modes.md` §4 |
 | `/audit --pattern PPRDSTATUS` | PRD status-prose drift: all-leaves-terminal PRDs whose Status header is not terminal, plus cites whose status parenthetical contradicts the task (reads the loaded task corpus; opt-in; High) | `references/modes.md` §4 |
 | `/audit --pattern POLDCORE` | Old-core hold: open tasks on the held files with no edge on the holder and no release, plus the holder's state (reads the loaded task corpus; opt-in; High) | `references/modes.md` §4 |
@@ -30,12 +30,12 @@ Pick from the user's invocation and context:
 
 **jcodemunch resilience — two arms, and they behave differently.**
 
-*Serve unreachable.* The default sweep, `--pattern P1`, `--pattern P5` (which now attempts the handshake for its H2 pass) and the advisory patterns (`--pattern PDEAD|PUNTESTED|PLAYER`) are all resilient: every pass that does not query jcodemunch still runs normally, and the sweep does **not** exit 125. One stderr breadcrumb names the cause and the affected detectors — `reify-audit: jcodemunch unreachable at '<url>'` when nothing answered, `reify-audit: jcodemunch handshake refused at '<url>'` when something answered but is not a live MCP serve (a 4xx/5xx, or a non-MCP body). P1 and P5's H2 pass do **not** read as clean: each records ONE Low run-level unexamined finding (`P1TaskUnexamined` / `P5LivePathUnexamined`, empty `task_id`) carrying that reason. H2's appears only when the run sweeps a cross-crate done task H2 would have examined. PDEAD/PUNTESTED/PLAYER still degrade to **zero findings**.
+*Serve unreachable.* The default sweep, `--pattern P1`, `--pattern P5` (which now attempts the handshake for its H2 pass) and the advisory patterns (`--pattern PDEAD|PUNTESTED`) are all resilient: every pass that does not query jcodemunch still runs normally, and the sweep does **not** exit 125. One stderr breadcrumb names the cause and the affected detectors — `reify-audit: jcodemunch unreachable at '<url>'` when nothing answered, `reify-audit: jcodemunch handshake refused at '<url>'` when something answered but is not a live MCP serve (a 4xx/5xx, or a non-MCP body). P1 and P5's H2 pass do **not** read as clean: each records ONE Low run-level unexamined finding (`P1TaskUnexamined` / `P5LivePathUnexamined`, empty `task_id`) carrying that reason. H2's appears only when the run sweeps a cross-crate done task H2 would have examined. PDEAD/PUNTESTED still degrade to **zero findings**.
 
 *Serve reachable but the index is not usable.* After a **successful** handshake, a freshness gate probes the index for this checkout before any detector runs, and here the outcome splits on what `--pattern` selected:
 
-- An **all-jcodemunch** pattern set — any comma set drawn only from `P1`, `PDEAD`, `PUNTESTED`, `PLAYER` — **hard-exits 125** with the refusal on stderr and emits **no JSON array**. Nothing in the run set could have survived, so nothing is salvaged.
-- A **mixed or pattern-less** run — including any set that selects `P5` — keeps fail-softing: the jcodemunch-backed passes run on the inert stub, P1 and P5's H2 pass each record one run-level unexamined finding carrying the marker token, PDEAD/PUNTESTED/PLAYER yield zero findings, every other selected detector still runs, and the findings array is still emitted.
+- An **all-jcodemunch** pattern set — any comma set drawn only from `P1`, `PDEAD`, `PUNTESTED` — **hard-exits 125** with the refusal on stderr and emits **no JSON array**. Nothing in the run set could have survived, so nothing is salvaged.
+- A **mixed or pattern-less** run — including any set that selects `P5` — keeps fail-softing: the jcodemunch-backed passes run on the inert stub, P1 and P5's H2 pass each record one run-level unexamined finding carrying the marker token, PDEAD/PUNTESTED yield zero findings, every other selected detector still runs, and the findings array is still emitted.
 
 The refusal names its cause with an `E_JC_INDEX_STALE` / `E_JC_INDEX_EMPTY` / `E_JC_INDEX_UNREADABLE` marker token — plus one deliberately token-less case, where HEAD itself could not be read and so nothing was learned about the index at all. The per-code remedies differ, and re-indexing is the wrong first move for two of the four; `references/cli-invocation.md` §4.1 holds the single normative table.
 
@@ -43,17 +43,18 @@ The refusal names its cause with an `E_JC_INDEX_STALE` / `E_JC_INDEX_EMPTY` / `E
 
 **The structural lanes are unaffected by jcodemunch outages**, but the two that read `tasks.db` degrade without it — and a skipped PDCHECK reports zero findings that mean "not checked", not "clean". Which lanes those are, their stderr breadcrumbs and the recovery: `references/cli-invocation.md` §4.1. Use `--no-jcodemunch` to force the inert stub and silence the jcodemunch breadcrumb: a declared scope reduction (the per-run artifact records the argv), so it records **no** unexamined finding.
 
-## Advisory jcodemunch patterns (PDEAD / PUNTESTED / PLAYER)
+## Advisory jcodemunch patterns (PDEAD / PUNTESTED)
 
-Three opt-in detectors backed by jcodemunch — invoked only when named explicitly via `--pattern`:
+Two opt-in detectors backed by jcodemunch — invoked only when named explicitly via `--pattern`:
 
 | Pattern | What it detects |
 |---|---|
 | `PDEAD` | Dead code — exported or public symbols with no callers/references (as observed by jcodemunch) |
 | `PUNTESTED` | Untested symbols — public symbols with no corresponding test coverage paths |
-| `PLAYER` | Layer/import-boundary violations — modules importing from layers they should not depend on |
 
-**Severity and routing:** All three patterns emit Severity **Low** only — log-only, advisory, **never auto-filed** as a follow-up task, and never promoted to Medium. See `references/severity-routing.md` for the Low row routing details.
+PLAYER was retired by task 6116 — see `docs/notes/jcodemunch-player-determination.md`.
+
+**Severity and routing:** Both patterns emit Severity **Low** only — log-only, advisory, **never auto-filed** as a follow-up task, and never promoted to Medium. See `references/severity-routing.md` for the Low row routing details.
 
 **Serve prerequisite:** These patterns need two things to produce real findings. (1) A serve, for the duration of the run — there is no persistent unit; wrap the invocation in `scripts/with-jcodemunch-serve.sh`, which spawns one, readiness-polls it, runs the command, and tears it down on every exit path. When no serve answers, they degrade gracefully to zero findings (the fail-soft path P1 and P5's H2 pass take, minus the unexamined record those two add; P2 is unaffected). (2) A **current index for this checkout**, kept warm by `scripts/jcodemunch-index-reify.sh` and the `reify-jcodemunch-index.timer` daily pass — a stale one is refused rather than answered, per the freshness arm above. See `docs/architecture-audit/jcodemunch-serve-activation.md` — that document is the single source of truth for serve operational identifiers.
 
@@ -66,7 +67,7 @@ Three opt-in detectors backed by jcodemunch — invoked only when named explicit
 
 See `references/cli-invocation.md` §2 and §4.1 for full flag documentation and the trailing-slash gotcha.
 
-**Not part of the default sweep:** PDEAD/PUNTESTED/PLAYER fire **only** when named explicitly via `--pattern`. Running `/audit` without a `--pattern` flag runs the default-sweep detectors (`references/severity-routing.md` §0), which exclude the advisory P-* patterns.
+**Not part of the default sweep:** PDEAD/PUNTESTED fire **only** when named explicitly via `--pattern`. Running `/audit` without a `--pattern` flag runs the default-sweep detectors (`references/severity-routing.md` §0), which exclude the advisory P-* patterns.
 
 ## PTODO — TODO-tracking invariant
 
