@@ -608,7 +608,9 @@ pub fn solve_elastic_static_trampoline(
         LoadPath::ElasticBox
     };
     let loads: &[LoadSpec] = &gate_or_fail!(decode_loads(&value_inputs[4], load_path));
-    let has_gravity = loads.iter().any(|load| matches!(load, LoadSpec::Gravity(_)));
+    let has_gravity = loads
+        .iter()
+        .any(|load| matches!(load, LoadSpec::Gravity(_)));
     let density = if has_gravity && !matches!(model, MaterialModel::Heterogeneous(_)) {
         Some(gate_or_fail!(MaterialDensity::decode(&value_inputs[0])).0)
     } else {
@@ -5256,7 +5258,10 @@ mod tests {
         loads: &Value,
         density: Option<f64>,
     ) -> Result<ExtractedLoads, InputDecodeError> {
-        Ok(collect_loads(&decode_loads(loads, LoadPath::ElasticBox)?, density))
+        Ok(collect_loads(
+            &decode_loads(loads, LoadPath::ElasticBox)?,
+            density,
+        ))
     }
 
     // ── task 4091: realized-VolumeMesh consumption test scaffolding ───────────
@@ -7157,7 +7162,10 @@ mod tests {
 
         // Build a PressureLoad StructureInstance
         let pressure_fields: PersistentMap<String, Value> = [
-            ("magnitude".to_string(), scalar(1.0e6, DimensionVector::PRESSURE)),
+            (
+                "magnitude".to_string(),
+                scalar(1.0e6, DimensionVector::PRESSURE),
+            ),
             ("face".to_string(), named_face("x_max")),
             (
                 "direction".to_string(),
@@ -9231,8 +9239,10 @@ mod tests {
             panic!("an Undef force beside a dimensioned one must solve, got {outcome:?}");
         };
         assert!(
-            !diagnostics.iter().any(|d| d.severity == reify_core::Severity::Error
-                || d.code == Some(DiagnosticCode::DimensionedArgRejected)),
+            !diagnostics
+                .iter()
+                .any(|d| d.severity == reify_core::Severity::Error
+                    || d.code == Some(DiagnosticCode::DimensionedArgRejected)),
             "an unresolved force is omitted quietly, got {diagnostics:?}"
         );
     }
@@ -9255,8 +9265,10 @@ mod tests {
                 normal_pressure_direction(),
             ),
         ]);
-        let realization_inputs =
-            [vm_read_handle(make_box_tet_volume_mesh([2.0, 0.5, 0.5], [2, 1, 1]))];
+        let realization_inputs = [vm_read_handle(make_box_tet_volume_mesh(
+            [2.0, 0.5, 0.5],
+            [2, 1, 1],
+        ))];
         let outcome = solve_elastic_static_trampoline(
             &value_inputs,
             &realization_inputs,

@@ -54,7 +54,10 @@ fn make_point_load_list(force_n: f64) -> Value {
     let fields: PersistentMap<String, Value> = [
         (
             "force".to_string(),
-            Value::Scalar { si_value: force_n, dimension: DimensionVector::FORCE },
+            Value::Scalar {
+                si_value: force_n,
+                dimension: DimensionVector::FORCE,
+            },
         ),
         (
             "direction".to_string(),
@@ -327,7 +330,10 @@ fn heterogeneous_field_with_gravity_load_emits_warning_absent_for_point_load() {
             fields: [
                 (
                     "magnitude".to_string(),
-                    Value::Scalar { si_value: 9.80665, dimension: DimensionVector::ACCELERATION },
+                    Value::Scalar {
+                        si_value: 9.80665,
+                        dimension: DimensionVector::ACCELERATION,
+                    },
                 ),
                 // A Direction, as the declared `Gravity.direction : Direction`.
                 (

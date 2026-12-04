@@ -101,7 +101,12 @@ const REALIZED_PRESSURE_OWNER: u32 = 5313;
 /// Which load kinds each solver path honours: a kind `path` does not honour
 /// yet is refused, naming the live task that owns honouring it there.
 fn honoured_kind(path: LoadPath, kind: LoadKind) -> Result<AppliedKind, HonourOwner> {
-    let owned_by = |task| Err(HonourOwner { on: path.on(), task });
+    let owned_by = |task| {
+        Err(HonourOwner {
+            on: path.on(),
+            task,
+        })
+    };
     match (kind, path) {
         (LoadKind::Point, _) => Ok(AppliedKind::Point),
         (LoadKind::Pressure | LoadKind::Gravity, LoadPath::BucklingColumn) => {
@@ -784,11 +789,8 @@ mod tests {
                 assert_eq!(got, kind, "{path:?}");
                 assert_eq!(owner.task, 5800, "{path:?}: {kind}");
                 let outcome = err.into_failed(TARGET);
-                let diagnostic = assert_one_coded_error(
-                    &outcome,
-                    DiagnosticCode::FeaLoadKindUnsupported,
-                    kind,
-                );
+                let diagnostic =
+                    assert_one_coded_error(&outcome, DiagnosticCode::FeaLoadKindUnsupported, kind);
                 assert!(
                     diagnostic.message.ends_with("#5800"),
                     "{path:?}: {kind}: the message cites the owner: {:?}",
@@ -821,7 +823,10 @@ mod tests {
             ),
             "{err:?}"
         );
-        assert!(decode(vec![pressure()]).is_ok(), "the elastic box decodes it");
+        assert!(
+            decode(vec![pressure()]).is_ok(),
+            "the elastic box decodes it"
+        );
     }
 
     #[test]

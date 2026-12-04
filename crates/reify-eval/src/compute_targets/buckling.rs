@@ -1378,7 +1378,8 @@ mod tests {
         ];
         for (kind, load) in refused {
             let alone = vec![load.clone()];
-            let beside_a_point_load = vec![point_load(scalar(1000.0, DimensionVector::FORCE)), load];
+            let beside_a_point_load =
+                vec![point_load(scalar(1000.0, DimensionVector::FORCE)), load];
             for loads in [alone, beside_a_point_load] {
                 let decoded = decode_loads(&Value::List(loads.clone()), LoadPath::BucklingColumn);
                 assert!(

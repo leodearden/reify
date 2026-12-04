@@ -310,7 +310,10 @@ mod tests {
 
     /// A one-`PointLoad{force, direction: -Z}` loads list.
     fn point_loads(force_n: f64) -> Value {
-        point_load_list(Value::Scalar { si_value: force_n, dimension: DimensionVector::FORCE })
+        point_load_list(Value::Scalar {
+            si_value: force_n,
+            dimension: DimensionVector::FORCE,
+        })
     }
 
     fn point_load_list(force: Value) -> Value {

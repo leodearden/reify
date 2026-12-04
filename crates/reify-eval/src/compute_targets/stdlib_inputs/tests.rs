@@ -148,7 +148,11 @@ fn an_unsupported_kind_fails_as_one_unsupported_kind_error_naming_it() {
     assert_eq!(d.severity, Severity::Error);
     assert_eq!(d.code, Some(DiagnosticCode::FeaLoadKindUnsupported));
     assert!(d.message.contains("MyForce"), "{:?}", d.message);
-    assert!(!d.message.contains('#'), "no owner, no cite: {:?}", d.message);
+    assert!(
+        !d.message.contains('#'),
+        "no owner, no cite: {:?}",
+        d.message
+    );
 }
 
 /// Undef in, Undef out, quietly: an unresolved input is no Error.
