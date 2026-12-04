@@ -1353,6 +1353,100 @@ pub fn fresh_i64(builder: Builder, inputs: Vec<(InputKey, Input)>, paths: &[Path
     told_i64(&events, &request, paths)
 }
 
+/// The counters G1 asserts on (contract 11), at one moment or between
+/// two: the body runs of each kind counted, store lookups, index entries
+/// touched and paths resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    runs: BTreeMap<KindId, u64>,
+    pub lookups: u64,
+    pub touched: u64,
+    pub resolved: u64,
+}
+
+impl Work {
+    /// What `core` has done so far, counting the body runs of `kinds`.
+    pub fn of(core: &Core, kinds: &[KindId]) -> Self {
+        let counters = core.counters();
+        Self {
+            runs: kinds
+                .iter()
+                .map(|kind| (*kind, counters.body_runs(*kind)))
+                .collect(),
+            lookups: counters.store_lookups(),
+            touched: counters.index_entries_touched(),
+            resolved: counters.paths_resolved(),
+        }
+    }
+
+    /// The work done since `before`, which counted the same kinds.
+    pub fn since(&self, before: &Work) -> Work {
+        let runs = self
+            .runs
+            .iter()
+            .map(|(kind, runs)| (*kind, runs - before.runs_of(*kind)))
+            .collect();
+        Work {
+            runs,
+            lookups: self.lookups - before.lookups,
+            touched: self.touched - before.touched,
+            resolved: self.resolved - before.resolved,
+        }
+    }
+
+    /// The body runs of `kind`, one of the kinds counted.
+    pub fn runs_of(&self, kind: KindId) -> u64 {
+        let runs = self.runs.get(&kind).copied();
+        runs.unwrap_or_else(|| panic!("{kind:?} is not among the kinds counted"))
+    }
+
+    /// The body runs of every kind counted.
+    pub fn runs(&self) -> u64 {
+        self.runs.values().sum()
+    }
+}
+
+/// The work of the first request on S2 demanding `demand`, on a core
+/// built by `builder` that first answered `demand` on S1, counting the
+/// body runs of `kinds`; and the answer that request was told at each path
+/// of `demand`, in order. S1 is the snapshot of `inputs` with the input
+/// "unrelated", which they must leave unread, set to 1; S2 is S1 with it
+/// set to 2. With `keep`, S1's request is still live when S2's is made, so
+/// S2 inherits what is kept; otherwise it was ended first, and S2 inherits
+/// nothing. Both ways the store holds what S1's request filed.
+pub fn after_an_unrelated_edit(
+    builder: Builder,
+    mut inputs: Vec<(InputKey, Input)>,
+    kinds: &[KindId],
+    demand: &[Path],
+    keep: bool,
+) -> (Work, Vec<Answer<Erased>>) {
+    let mut core = builder.build();
+    let demanded: Vec<&Path> = demand.iter().collect();
+    inputs.push(named("unrelated", 1_i64));
+    let s1 = core.snapshot(inputs);
+    let (first, _) = evaluate_to_idle(&mut core, &s1, &demanded);
+    let first = if keep {
+        Some(first)
+    } else {
+        core.end(first);
+        None
+    };
+    let before = Work::of(&core, kinds);
+    let s2 = edited(&s1, [named("unrelated", 2_i64)]);
+    let (second, events) = evaluate_to_idle(&mut core, &s2, &demanded);
+    let work = Work::of(&core, kinds).since(&before);
+    let told = demand
+        .iter()
+        .map(|path| answer_at(&events, &second, path))
+        .collect();
+    core.end(second);
+    if let Some(first) = first {
+        core.end(first);
+    }
+    (work, told)
+}
+
 /// The answer at `at` to a fresh request for it alone on `snapshot`.
 pub fn answer_alone(core: &mut Core, snapshot: &Snapshot, at: &Path) -> Answer<Erased> {
     let (request, events) = evaluate_to_idle(core, snapshot, &[at]);

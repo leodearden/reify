@@ -10,8 +10,8 @@ use reify_eval_core::{
 };
 
 use crate::toy::{
-    self, Call, Calls, Cell, Contented, Members, Scope, edited, fresh_i64, live_i64, told_i64,
-    with_changed,
+    self, Call, Calls, Cell, Contented, Members, Scope, Work, after_an_unrelated_edit, edited,
+    fresh_i64, live_i64, told_i64, with_changed,
 };
 
 /// The space of the child a peak check declares.
@@ -674,12 +674,11 @@ fn a_call_and_its_child_are_not_kept_by_one_another() {
 
 /// R's members: call, a toy call over the input a whose one child, at call
 /// step [1], is a cell; and maker, whose run declares a scope with the
-/// member leaf, a cell over a. The input "unrelated" is read by nothing.
-fn calls_and_a_maker(unrelated: i64) -> Vec<(InputKey, Input)> {
+/// member leaf, a cell over a.
+fn calls_and_a_maker() -> Vec<(InputKey, Input)> {
     let calls = Calls(vec![toy::site(&[1], false, 0, Declaration::new(Cell::ID))]);
     let mut inputs = vec![
         toy::named("a", 1_i64),
-        toy::named("unrelated", unrelated),
         toy::named("calls", calls),
         toy::named("made.members", toy::members([("leaf", toy::cell(&["a"]))])),
     ];
@@ -693,65 +692,16 @@ fn calls_and_a_maker(unrelated: i64) -> Vec<(InputKey, Input)> {
     inputs
 }
 
-/// The work a core did: paths resolved, body runs of every kind
-/// `calls_and_a_maker` and `fan_inputs` declare, store lookups and index
-/// entries touched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Work {
-    resolved: u64,
-    runs: u64,
-    lookups: u64,
-    touched: u64,
-}
+/// The kinds whose body runs this module's work counts: every kind
+/// `calls_and_a_maker` and `fan_inputs` declare.
+const COUNTED: [KindId; 5] = [Cell::ID, Scope::ID, Call::ID, Maker::ID, Fan::ID];
 
-impl Work {
-    fn of(core: &Core) -> Self {
-        let counters = core.counters();
-        let kinds = [Cell::ID, Scope::ID, Call::ID, Maker::ID, Fan::ID];
-        Self {
-            resolved: counters.paths_resolved(),
-            runs: kinds.iter().map(|kind| counters.body_runs(*kind)).sum(),
-            lookups: counters.store_lookups(),
-            touched: counters.index_entries_touched(),
-        }
-    }
-
-    fn since(self, before: Work) -> Work {
-        Work {
-            resolved: self.resolved - before.resolved,
-            runs: self.runs - before.runs,
-            lookups: self.lookups - before.lookups,
-            touched: self.touched - before.touched,
-        }
-    }
-}
-
-/// The work of the first request on S2 demanding `demand`, on a core that
-/// first answered `demand` on S1, and the i64s that request was told. S1
-/// is `calls_and_a_maker`; S2 is S1 with only "unrelated" changed. With
-/// `keep`, S1's request is still live when S2's is made, so S2 inherits
-/// what is kept; otherwise it was ended first, and S2 inherits nothing.
-fn after_an_unrelated_edit(demand: &[Path], keep: bool) -> (Work, Vec<i64>) {
-    let mut core = builder().build();
-    let demanded: Vec<&Path> = demand.iter().collect();
-    let s1 = core.snapshot(calls_and_a_maker(1));
-    let (first, _) = toy::evaluate_to_idle(&mut core, &s1, &demanded);
-    let first = if keep {
-        Some(first)
-    } else {
-        core.end(first);
-        None
-    };
-    let before = Work::of(&core);
-    let s2 = edited(&s1, [toy::named("unrelated", 2_i64)]);
-    let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &demanded);
-    let work = Work::of(&core).since(before);
-    let told = told_i64(&events, &second, demand);
-    core.end(second);
-    if let Some(first) = first {
-        core.end(first);
-    }
-    (work, told)
+/// `toy::after_an_unrelated_edit` on `calls_and_a_maker`, with the i64s
+/// told.
+fn calls_and_a_maker_after_an_unrelated_edit(demand: &[Path], keep: bool) -> (Work, Vec<i64>) {
+    let (work, told) =
+        after_an_unrelated_edit(builder(), calls_and_a_maker(), &COUNTED, demand, keep);
+    (work, told.into_iter().map(toy::value_of::<i64>).collect())
 }
 
 /// Contract 7.1 and 4.4: a kept call and the child its run declared are
@@ -764,10 +714,10 @@ fn after_an_unrelated_edit(demand: &[Path], keep: bool) -> (Work, Vec<i64>) {
 fn a_kept_call_and_its_child_are_inherited_and_confirmed_without_work() {
     let call = toy::below("R", &["call"]);
     let child = call.child(toy::call_step(&[1], None));
-    let (work, told) = after_an_unrelated_edit(&[call, child], true);
+    let (work, told) = calls_and_a_maker_after_an_unrelated_edit(&[call, child], true);
     assert_eq!(told, [2, 1], "call is a + its child, given a");
     assert_eq!(
-        (work.resolved, work.runs, work.lookups),
+        (work.resolved, work.runs(), work.lookups),
         (0, 0, 0),
         "S2 confirms both with no work: {work:?}"
     );
@@ -776,9 +726,9 @@ fn a_kept_call_and_its_child_are_inherited_and_confirmed_without_work() {
         .child(made_step())
         .child(Step::named("leaf"));
     let leaves = std::slice::from_ref(&leaf);
-    let (inheriting, told) = after_an_unrelated_edit(leaves, true);
+    let (inheriting, told) = calls_and_a_maker_after_an_unrelated_edit(leaves, true);
     assert_eq!(told, [1], "leaf is a");
-    let (inheriting_nothing, _) = after_an_unrelated_edit(leaves, false);
+    let (inheriting_nothing, _) = calls_and_a_maker_after_an_unrelated_edit(leaves, false);
     assert!(
         inheriting.resolved < inheriting_nothing.resolved,
         "leaf is inherited: {inheriting:?} against {inheriting_nothing:?}"
@@ -818,10 +768,10 @@ fn work_after_a_fan_edit(count: usize, children: &[u64], changed: &[(InputKey, I
     let inputs = fan_inputs(count);
     let s1 = core.snapshot(inputs.clone());
     let (first, _) = toy::evaluate_to_idle(&mut core, &s1, &demanded);
-    let before = Work::of(&core);
+    let before = Work::of(&core, &COUNTED);
     let s2 = edited(&s1, changed.iter().cloned());
     let (second, events) = toy::evaluate_to_idle(&mut core, &s2, &demanded);
-    let work = Work::of(&core).since(before);
+    let work = Work::of(&core, &COUNTED).since(&before);
     let fresh = fresh_i64(builder(), with_changed(&inputs, changed), &demand);
     assert_eq!(told_i64(&events, &second, &demand), fresh, "N = {count}");
     core.end(first);
@@ -842,7 +792,7 @@ fn an_edit_inside_a_call_with_n_children_costs_work_independent_of_n() {
     type Part = (&'static str, fn(&Work) -> u64);
     let lookups: Part = ("store lookups", |work| work.lookups);
     let touched: Part = ("entries touched", |work| work.touched);
-    let runs: Part = ("body runs", |work| work.runs);
+    let runs: Part = ("body runs", Work::runs);
     let edits: [(&str, (InputKey, Input), Vec<Part>); 3] = [
         (
             "a child answering alike",
@@ -864,7 +814,7 @@ fn an_edit_inside_a_call_with_n_children_costs_work_independent_of_n() {
         let changed = [change];
         let works = FAN_SIZES.map(|count| work_after_a_fan_edit(count, &[], &changed));
         for (part, of) in parts {
-            let at_each = works.map(|work| of(&work));
+            let at_each = works.each_ref().map(of);
             assert!(
                 at_each.iter().all(|at| *at == at_each[0]),
                 "{what}: {part} grow with N: {at_each:?} at N = {FAN_SIZES:?}"
@@ -888,7 +838,7 @@ fn a_declarer_re_checked_for_its_demanded_child_declares_that_child_again() {
     let changed = [toy::named("x0", 31_i64)];
     let fan_alone = work_after_a_fan_edit(2, &[], &changed);
     let with_child = work_after_a_fan_edit(2, &[0], &changed);
-    let costs = |work: &Work| (work.resolved, work.runs, work.lookups);
+    let costs = |work: &Work| (work.resolved, work.runs(), work.lookups);
     assert_eq!(
         costs(&with_child),
         costs(&fan_alone),
