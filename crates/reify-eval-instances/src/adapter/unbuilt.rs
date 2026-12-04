@@ -99,6 +99,20 @@ mod tests {
         census(&member_unit(&definitions, "A", member).tree)
     }
 
+    /// Member reads on a collection's element value: through a computed
+    /// index, through a conditional, and through a quantifier's binder.
+    const VALUES: &str = "structure def Vent { param w : Length = 2mm }\n\
+                          structure def B { sub vs : List<Vent>  constraint vs.count == 2  \
+                          param i : Int = 0  \
+                          let wi = vs[i].w  \
+                          let pick = (if i > 0 then vs[0] else vs[1]).w  \
+                          let q = forall v in vs: v.w > 1mm }\n";
+
+    fn census_of_value_read(member: &str) -> Option<Unbuilt> {
+        let definitions = compiled(VALUES);
+        census(&member_unit(&definitions, "B", member).tree)
+    }
+
     #[test]
     fn making_an_instance_is_not_built() {
         assert_eq!(census_of("c"), Some(Unbuilt::MakingAnInstance));
@@ -120,5 +134,16 @@ mod tests {
     fn arithmetic_and_determined_are_built() {
         assert_eq!(census_of("plain"), None);
         assert_eq!(census_of("d"), None);
+    }
+
+    #[test]
+    fn a_member_read_on_a_structure_value_that_is_not_a_read_opens_a_value() {
+        assert_eq!(census_of_value_read("wi"), Some(Unbuilt::OpeningAValue));
+        assert_eq!(census_of_value_read("pick"), Some(Unbuilt::OpeningAValue));
+    }
+
+    #[test]
+    fn a_binders_member_read_is_built() {
+        assert_eq!(census_of_value_read("q"), None);
     }
 }
