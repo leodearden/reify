@@ -108,6 +108,7 @@ function makeStore(overrides?: { onSend?: ReturnType<typeof vi.fn>; onAbort?: Re
     onSend: overrides?.onSend ?? vi.fn(),
     onAbort: overrides?.onAbort ?? vi.fn(),
     onPermissionDecision: vi.fn(),
+    onClearSession: vi.fn(),
   });
 }
 
@@ -350,6 +351,7 @@ describe('ChatPanel', () => {
         onSend: vi.fn(),
         onAbort: vi.fn(),
         onPermissionDecision,
+        onClearSession: vi.fn(),
       });
       return { store, onPermissionDecision };
     }

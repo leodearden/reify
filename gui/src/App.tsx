@@ -78,6 +78,7 @@ import {
   focusEntity as bridgeFocusEntity,
   claudeSendMessage,
   claudeAbort,
+  claudeClearSession,
   claudePermissionDecision,
   subscribeToClaudeEvents,
   subscribeToSidecarCrashed,
@@ -414,6 +415,12 @@ const App: Component = () => {
       claudeAbort().catch((err) => {
         console.error('[claude] abort failed:', err);
         showToast(`Abort failed: ${errorMessage(err)}`, 'error');
+      });
+    },
+    onClearSession: () => {
+      claudeClearSession().catch((err) => {
+        console.error('[claude] clear session failed:', err);
+        showToast(`New conversation failed: ${errorMessage(err)}`, 'error');
       });
     },
     onPermissionDecision: ({ requestId, behavior, message, updatedInput, remember }) => {

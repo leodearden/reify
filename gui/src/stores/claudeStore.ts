@@ -74,6 +74,7 @@ export interface ClaudeStoreOptions {
   onSend: (id: string, text: string, context: MessageContext) => void;
   onAbort: () => void;
   onPermissionDecision: (decision: { requestId: string } & PermissionDecision) => void;
+  onClearSession: () => void;
 }
 
 // The sidecar decides how often a notice fires; this table decides which notice codes reach the transcript, and with which SystemMessage errorType.
@@ -355,6 +356,7 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
       setState('currentMessageId', null);
       setState('pendingPermissionRequests', []);
     });
+    options.onClearSession();
   }
 
   /**
