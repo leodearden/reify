@@ -64,6 +64,21 @@ impl KernelId {
         }
     }
 
+    /// Whether this kernel may be named by a module's `#kernel(...)` pragma.
+    ///
+    /// The accepted `#kernel(...)` set is [`KernelId::ALL`] filtered by this
+    /// predicate.  Gmsh is excluded: it is a surface→volume mesher, not one
+    /// of the geometry-kernel candidates of
+    /// `docs/reify-implementation-architecture.md` §10.8, so it is never a
+    /// `#kernel(...)` target.  Exhaustive in-crate `match` — adding a variant
+    /// forces a decision here.
+    pub const fn is_pragma_target(self) -> bool {
+        match self {
+            KernelId::Fidget | KernelId::Manifold | KernelId::Occt | KernelId::OpenVdb => true,
+            KernelId::Gmsh => false,
+        }
+    }
+
     /// Inverse of [`as_registry_name`](KernelId::as_registry_name): resolve a
     /// canonical registry name back to its `KernelId`, or `None` if the string
     /// is not a registered kernel name.
