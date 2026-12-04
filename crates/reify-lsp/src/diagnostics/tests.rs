@@ -1,7 +1,13 @@
-use super::*;
+use super::document_compile::CompiledDocument;
 use super::fea_hint::{FEA_NOT_EVALUATED_CODE, FEA_NOT_EVALUATED_HINT};
+use super::{
+    DiagnosticsResult, EvalState, compute_diagnostics_with_state, constraint_violated_message,
+    freshness_diagnostics,
+};
+use crate::convert;
 use crate::decl_oracle::test_fixtures::{FEA_BEARING_SRC, FEA_WITH_AUTO_PARAM_SRC, test_uri};
-use tower_lsp::lsp_types::DiagnosticSeverity;
+use reify_constraints::SimpleConstraintChecker;
+use tower_lsp::lsp_types::{self, DiagnosticSeverity};
 
 // Shared `auto:` fixtures + anti-vacuity guards, also imported by
 // `crate::analysis::tests` so the two entry-point test families cannot
@@ -18,8 +24,11 @@ use super::auto_type_param_fixtures::{
 
 // Additional imports for the eval-diagnostics regression-lock cluster.
 use reify_test_support::MockConstraintSolver;
-use reify_core::{DiagnosticCode, DimensionVector, Severity, ValueCellId};
-use reify_ir::Value;
+use reify_core::{
+    ConstraintNodeId, Diagnostic, DiagnosticCode, DimensionVector, ModulePath, Severity,
+    ValueCellId, VersionId,
+};
+use reify_ir::{Satisfaction, Value};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
