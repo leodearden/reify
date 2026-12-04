@@ -529,7 +529,7 @@ fn range_valid_compiles_without_ice() {
 /// assertion no longer has to match on prose.
 ///
 /// The surviving legacy-warning path — a KNOWN zero-arg builtin still awaiting
-/// its registry row, e.g. `world()` — is pinned by
+/// its registry row, e.g. `gravity()` — is pinned by
 /// `unresolved_function_tests::zero_arg_known_but_unregistered_callee_keeps_only_the_legacy_warning`.
 #[test]
 fn zero_arg_unresolvable_callee_emits_exactly_one_unresolved_function_warning() {

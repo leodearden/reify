@@ -324,11 +324,12 @@ fn zero_arg_unknown_callee_result_type_is_unchanged() {
 /// The converse: a KNOWN zero-arg name that is merely unregistered keeps the
 /// legacy warning and gains NO `UnresolvedFunction`.
 ///
-/// `world()` (`reify-stdlib/src/mechanism.rs:42`) is the case that exists: it
-/// is a genuine zero-arg builtin — its eval arm rejects any argument — and it
-/// sits in `EVAL_DEFERRED_BUILTIN_NAMES` awaiting #6007 (registry τ5). So the
-/// compiler really cannot infer its return type, and really does know the
-/// name. Exactly one warning, and it is the legacy one.
+/// `gravity()` is the case that exists: it has a genuine zero-arg eval form
+/// (Earth standard gravity in `reify-stdlib/src/loads.rs`'s `"gravity"` arm),
+/// it is declared in no `.ri`, and it sits in `EVAL_DEFERRED_BUILTIN_NAMES`
+/// with no registry row. So the compiler really cannot infer its return type,
+/// and really does know the name. Exactly one warning, and it is the legacy
+/// one.
 ///
 /// Without this direction, "emit UnresolvedFunction instead of the zero-arg
 /// warning" could be implemented by deleting the zero-arg warning outright,
@@ -338,14 +339,14 @@ fn zero_arg_known_but_unregistered_callee_keeps_only_the_legacy_warning() {
     let module = compile_source_with_stdlib(
         r#"
         structure ZeroArgKnown {
-            let w = world()
+            let g = gravity()
         }
     "#,
     );
 
     assert!(
         unresolved_function_diags(&module).is_empty(),
-        "`world` is in EVAL_DEFERRED_BUILTIN_NAMES, so it is inside the closed \
+        "`gravity` is in EVAL_DEFERRED_BUILTIN_NAMES, so it is inside the closed \
          world and must not be reported unresolved"
     );
     assert!(
