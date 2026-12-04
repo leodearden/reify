@@ -17,6 +17,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
 
+#[path = "common/remedy_command.rs"]
+mod remedy_command;
+
 /// `git` on PATH. `false` means "skipped", with the reason already on stderr.
 fn git_available(check: &str) -> bool {
     if Command::new("git").arg("--version").output().is_err() {
@@ -307,5 +310,42 @@ fn admit_new_ledgers_all_live_debt_and_the_ratchet_accepts_it() {
         findings.is_empty(),
         "a freshly admitted ledger must satisfy its own ratchet: no line-cite and \
          no stale-baseline-entry; got {findings:#?}"
+    );
+}
+
+/// The stale-baseline-entry remedy, typed exactly as the finding quotes it
+/// from the repo root, must rewrite the ledger to the kept rows in place.
+#[test]
+fn the_stale_entry_remedy_run_verbatim_clears_the_stale_row() {
+    if !git_available("the_stale_entry_remedy_run_verbatim_clears_the_stale_row") {
+        return;
+    }
+    let dir = ledger_fixture();
+    let stale: Vec<Finding> = check_real(dir.path())
+        .into_iter()
+        .filter(|f| f.kind().token() == "stale-baseline-entry")
+        .collect();
+    let [finding] = stale.as_slice() else {
+        panic!("the fixture holds exactly one stale row; got {stale:#?}");
+    };
+
+    let command = remedy_command::quoted_cargo_run(finding.detail());
+    let out = remedy_command::run_cargo_run(command, dir.path());
+
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr_of(&out));
+    let written =
+        std::fs::read_to_string(dir.path().join(BASELINE_PATH)).expect("the ledger is readable");
+    assert_eq!(
+        written,
+        render_baseline(&[row("kept.rs:1")].into()),
+        "the remedy `{command}` must rewrite the ledger in place"
+    );
+    let still_stale: Vec<Finding> = check_real(dir.path())
+        .into_iter()
+        .filter(|f| f.kind().token() == "stale-baseline-entry")
+        .collect();
+    assert!(
+        still_stale.is_empty(),
+        "after `{command}` no row may be stale; got {still_stale:#?}"
     );
 }
