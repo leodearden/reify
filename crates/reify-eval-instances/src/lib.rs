@@ -24,6 +24,7 @@ mod member_kinds;
 mod member_table;
 mod presence;
 mod step_map;
+mod structure_value;
 mod summary;
 mod summary_result;
 mod table_site;
