@@ -8,6 +8,7 @@ pub mod adoption_ratchet;
 pub mod bare_scalar;
 pub mod bin_run;
 pub mod builders;
+mod compile;
 pub mod ctor_conformance;
 pub mod ctor_conformance_debt;
 pub mod declaration_diagnostics;

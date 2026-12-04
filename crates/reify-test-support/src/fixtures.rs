@@ -28,6 +28,19 @@ pub fn bracket_source() -> &'static str {
 }"#
 }
 
+/// A source whose ONLY compile-layer Error is the bare-length
+/// `ArgTypeMismatch`: the shape
+/// [`compile_expecting_only_arg_type_mismatch`](crate::compile_expecting_only_arg_type_mismatch)
+/// exists to accept. Measured: exactly one Error diagnostic, code
+/// `Some(DiagnosticCode::ArgTypeMismatch)`.
+pub fn bare_fillet_source() -> &'static str {
+    r#"
+        structure def BareFillet {
+            let body = fillet(box(10mm, 10mm, 10mm), 1)
+        }
+        "#
+}
+
 /// Return the bracket source with the default width replaced by `width_str`.
 ///
 /// E.g. `bracket_source_with_width("120mm")` gives `param width: Length = 120mm`.
