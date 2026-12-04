@@ -24,6 +24,7 @@ export interface ChatPanelProps {
     };
     sendMessage: (text: string, context: MessageContext) => void;
     claudeAbort: () => void;
+    clearSession: () => void;
     decidePermission: (requestId: string, decision: PermissionDecision) => void;
   };
   selectedEntity?: string;
@@ -129,12 +130,35 @@ export const ChatPanel: Component<ChatPanelProps> = (props) => {
 
   const isActive = () => props.store.state.sessionStatus !== 'idle';
 
+  const turnInFlight = () => {
+    const currentId = props.store.state.currentMessageId;
+    return props.store.state.messages.some(
+      (m) => m.role === 'assistant' && m.id === currentId && !m.complete,
+    );
+  };
+
+  const canStartNewConversation = () =>
+    props.store.state.messages.length > 0 && !isActive() && !turnInFlight();
+
   const hasViolatedConstraints = () =>
     (props.engineConstraints ?? []).some((c) => c.status === 'violated');
 
   return (
     <div data-testid="chat-panel" class={styles.panel}>
-      <div class="panel-title" data-testid="panel-title-assistant">Assistant</div>
+      <div class="panel-title" data-testid="panel-title-assistant">
+        Assistant
+        <button
+          type="button"
+          data-testid="new-conversation-button"
+          class={styles.newConversationButton}
+          aria-label="New conversation"
+          title="New conversation"
+          disabled={!canStartNewConversation()}
+          onClick={() => props.store.clearSession()}
+        >
+          New
+        </button>
+      </div>
       <div ref={messageListRef} class={styles.messageList}>
         <Show when={props.store.state.messages.length === 0}>
           <div class={styles.emptyState}>Start a conversation</div>
