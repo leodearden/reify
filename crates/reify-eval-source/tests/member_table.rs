@@ -1356,6 +1356,49 @@ fn a_collection_member_says_list_or_keyed_with_its_entries() {
     }
 }
 
+/// A key written twice in one keyed sub is an error labelled at the repeat
+/// and at the first, and only the first entry of the key is lowered, so the
+/// collection never has two elements at one step.
+#[test]
+fn a_key_written_twice_is_reported_and_only_its_first_entry_lowered() {
+    let output = accepted(
+        r#"
+structure def Vent { param w : Length = 2mm }
+structure def Asm {
+    sub ducts : Keyed<Vent> { "a" => { w = 1mm  constraint w > 2mm }  "b" => { w = 3mm }  "a" => { w = 5mm } }
+}
+"#,
+    );
+    let repeats: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::DuplicateMemberKey))
+        .collect();
+    let [repeat] = repeats.as_slice() else {
+        panic!(
+            "one repeated key is reported once: {:#?}",
+            output.diagnostics
+        );
+    };
+    assert_eq!(repeat.severity, Severity::Error);
+    assert_eq!(repeat.labels.len(), 2, "{repeat:#?}");
+    assert!(
+        repeat.labels[0].span.start > repeat.labels[1].span.start,
+        "the repeat is labelled before the first: {repeat:#?}"
+    );
+
+    let asm = definition(&output, "Asm");
+    let Some(CollectionMember::Keyed(entries)) = &member(&asm.members, "ducts").collection else {
+        panic!("`ducts` is keyed: {:#?}", member(&asm.members, "ducts"));
+    };
+    let keys: Vec<&PathKey> = entries.iter().map(|entry| &entry.key).collect();
+    assert_eq!(keys, [&PathKey::new("a"), &PathKey::new("b")]);
+    assert!(
+        entries[0].braces.is_some(),
+        "the first `a` is the one lowered: {entries:#?}"
+    );
+}
+
 /// A keyed entry's braces are lowered as a single sub's are: their
 /// assignments are the entry's arguments, their other members the entry's
 /// braces table, and their guards are numbered among that entry's own.

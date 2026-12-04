@@ -30,6 +30,25 @@ pub(crate) enum ElementsBy {
     Keys(Vec<WrittenEntry>),
 }
 
+impl ElementsBy {
+    /// The elements of a keyed collection whose entries are `entries`.
+    ///
+    /// Panics, naming the key, if two entries have one key: the second
+    /// output keeps only the first entry of a repeated key, so a repeat here
+    /// would declare two elements at one step.
+    pub(crate) fn keys(entries: Vec<WrittenEntry>) -> ElementsBy {
+        let mut seen = std::collections::HashSet::new();
+        for entry in &entries {
+            assert!(
+                seen.insert(&entry.key),
+                "keyed collection has two entries with key {:?}",
+                entry.key
+            );
+        }
+        ElementsBy::Keys(entries)
+    }
+}
+
 impl Elements {
     /// The step of each element, yielded in order without being built up
     /// front.

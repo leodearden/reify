@@ -689,7 +689,8 @@ impl Lowering<'_> {
 
     /// What the sub `sub`, a list or keyed one, says of its collection: a
     /// keyed one its entries, each with what its braces write, lowered as a
-    /// single sub's are. `None` for a single sub.
+    /// single sub's are. A key written again is an error, and only its
+    /// first entry is lowered. `None` for a single sub.
     fn collection(
         &mut self,
         sub: &SubDecl,
@@ -699,9 +700,23 @@ impl Lowering<'_> {
         if list_or_keyed(sub)? {
             return Some(CollectionMember::List);
         }
+        let mut first_spans: BTreeMap<&str, SourceSpan> = BTreeMap::new();
         let entries = sub
             .keyed_members
             .iter()
+            .filter(|entry| match first_spans.get(entry.key.as_str()) {
+                Some(first) => {
+                    self.diagnostics
+                        .push(key_written_again(sub, &entry.key, entry.span, *first));
+                    false
+                }
+                None => {
+                    first_spans.insert(entry.key.as_str(), entry.span);
+                    true
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
             .map(|entry| {
                 let instance = WrittenInstance::of_entry(sub, entry);
                 let (arguments, braces) = self.written_instance(&instance, written, own);
@@ -1380,4 +1395,19 @@ struct RangedOver {
     element: DefinitionName,
     /// The name its elements' definition has in the compile scope.
     written: String,
+}
+
+fn key_written_again(
+    sub: &SubDecl,
+    key: &str,
+    repeat: SourceSpan,
+    first: SourceSpan,
+) -> Diagnostic {
+    Diagnostic::error(format!(
+        "the key \"{key}\" is written more than once in the keyed sub `{}`",
+        sub.name
+    ))
+    .with_code(DiagnosticCode::DuplicateMemberKey)
+    .with_label(DiagnosticLabel::new(repeat, "written again here"))
+    .with_label(DiagnosticLabel::new(first, "first written here"))
 }

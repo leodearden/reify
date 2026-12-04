@@ -66,7 +66,7 @@ async fn elements(cx: &Cx) -> Result<Elements, Produced<Elements>> {
     let definition = core_seam::need::<DefinitionName, _>(cx, &Ref::binding(DEFINITION)).await?;
     let keys = core_seam::optional::<Vec<WrittenEntry>, _>(cx, &Ref::binding(KEYS)).await?;
     let by = match keys {
-        Some(entries) => ElementsBy::Keys(entries.to_vec()),
+        Some(entries) => ElementsBy::keys(entries.to_vec()),
         None => ElementsBy::Positions(positions(cx).await?),
     };
     Ok(Elements {
