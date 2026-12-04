@@ -114,3 +114,48 @@ fn feedrate_with_trailing_tokens_is_unexpected_trailing_tokens() {
         }
     );
 }
+
+// `f64::from_str` accepts NaN/inf spellings, but the grammar is
+// `<letter><number>` and round-trip holds only for finite values, so a
+// non-finite body is an `InvalidParameter`. Parsing stops at the first
+// bad token, hence X/"NaN" rather than Y/"inf".
+#[test]
+fn nan_and_inf_axis_values_are_invalid_parameter() {
+    let err = parse_marlin("G1 XNaN Yinf").unwrap_err();
+    assert_eq!(
+        err,
+        ParseError {
+            line: 1,
+            kind: ParseErrorKind::InvalidParameter {
+                letter: 'X',
+                value: "NaN".to_string(),
+            },
+        }
+    );
+}
+
+#[test]
+fn non_finite_values_are_invalid_parameter_on_every_parameter_path() {
+    let cases = [
+        ("G1 Yinf", 'Y', "inf"),
+        ("G0 ZInfinity", 'Z', "Infinity"),
+        ("G92 E-inf", 'E', "-inf"),
+        ("G2 X1 Y1 I1e999", 'I', "1e999"),
+        ("G1 X1 F-1e999", 'F', "-1e999"),
+        ("Fnan", 'F', "nan"),
+    ];
+    for (src, letter, value) in cases {
+        let err = parse_marlin(src).expect_err(&format!("src: {src:?} must not parse"));
+        assert_eq!(
+            err,
+            ParseError {
+                line: 1,
+                kind: ParseErrorKind::InvalidParameter {
+                    letter,
+                    value: value.to_string(),
+                },
+            },
+            "src: {src:?}"
+        );
+    }
+}
