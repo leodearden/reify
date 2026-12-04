@@ -1,19 +1,18 @@
 //! FEA support (boundary-condition) constructors for the stdlib.
 //!
-//! Provides `FixedSupport`, `PinnedSupport`, `DisplacementSupport`, and
-//! `RollerSupport` constructors.  Each returns a `Value::Map` with a `kind`
-//! discriminator field, matching the loads/joints constructor pattern.
+//! Provides the `DisplacementSupport` and `RollerSupport` builtins.  Each
+//! returns a `Value::Map` with a `kind` discriminator field, matching the
+//! loads/joints constructor pattern.  `FixedSupport` and `PinnedSupport` are
+//! `structure def`s in `crates/reify-compiler/stdlib/fea_multi_case.ri`, not
+//! builtins.
 //!
 //! Selector-target validation is delegated to
-//! [`crate::helpers::validate_selector_target`] (see that helper's doc-comment
-//! for the rationale on why opaque pass-through is currently the right policy).
+//! [`crate::helpers::validate_selector_target`].
 //!
 //! ## BC framework (v0.4 shell-aware contract — PRD T15)
 //!
 //! The following contracts apply at solver time (task T8 — shell BC
-//! application).  At constructor time (this module) the selector target is an
-//! opaque pass-through because topology selectors are not yet distinguishable
-//! by entity kind; see `helpers::validate_selector_target` and PRD task 16.
+//! application).
 //!
 //! * **`FixedSupport` on a shell entity** — the solver (T8) automatically
 //!   clamps all 6 DOFs: 3 translational + 3 rotational.  This is the
@@ -42,50 +41,6 @@ use reify_core::DimensionVector;
 use reify_ir::{Value, decode_direction};
 
 use crate::helpers::{make_kind_map, validate_dimensioned_vec3, validate_selector_target};
-
-/// Canonical set of support kinds recognized by this module.
-///
-/// Analogous to `loads::LOAD_KINDS`.  Consumed by `is_support_value` and
-/// guarded by the `support_kinds_all_dispatched_by_eval_supports` partition
-/// test to prevent silent drift between this list and `eval_supports`'s
-/// dispatch arms.
-///
-/// Not yet referenced by any external caller — the FEA solver (PRD task 16)
-/// will wire this up when it lands.
-///
-/// Retired kinds (removed in lockstep so this list and its partition guard stay
-/// in sync): `"fixed_support"` (task 3540, SIR-α wave-1) and `"pinned_support"`
-/// (task 3546, SIR-β-sup wave-2) — both now evaluate through their respective
-/// `structure def … : Support { … }` declarations in
-/// `crates/reify-compiler/stdlib/fea_multi_case.ri` via the
-/// `CompiledExprKind::StructureInstanceCtor` lowering path.
-#[allow(dead_code)]
-pub(crate) const SUPPORT_KINDS: &[&str] = &[
-    "displacement_support",
-    "roller_support",
-];
-
-/// Returns `true` if `v` is a support `Value::Map` produced by this module —
-/// i.e., a Map with a `kind` field whose value is one of `SUPPORT_KINDS`.
-///
-/// Analogous to `loads::is_load_value`.  Used by the FEA solver (PRD
-/// task 16) once it lands; not yet called from any external module.
-#[allow(dead_code)]
-pub(crate) fn is_support_value(v: &Value) -> bool {
-    match v {
-        Value::Map(m) => m
-            .get(&Value::String("kind".to_string()))
-            .and_then(|k| {
-                if let Value::String(s) = k {
-                    Some(s.as_str())
-                } else {
-                    None
-                }
-            })
-            .is_some_and(|s| SUPPORT_KINDS.contains(&s)),
-        _ => false,
-    }
-}
 
 /// Evaluate a supports stdlib function by name.
 ///
@@ -444,116 +399,6 @@ mod tests {
         );
     }
 
-    // ── Discoverability surface ───────────────────────────────────────────────
-
-    #[test]
-    fn support_kinds_lists_remaining_two_in_canonical_order() {
-        use super::SUPPORT_KINDS;
-        // `fixed_support` retired in SIR-α wave-1 (task 3540 step-20) — it is
-        // now the `structure def FixedSupport : Support` ctor path.
-        // `pinned_support` retired in SIR-β-sup wave-2 (task 3546 step-4) — it
-        // is now the `structure def PinnedSupport : Support` ctor path.
-        // The remaining name-dispatched support kinds keep their canonical order.
-        assert_eq!(
-            SUPPORT_KINDS,
-            &["displacement_support", "roller_support"]
-        );
-    }
-
-    // `is_support_value_recognises_pinned_support` removed in SIR-β-sup wave-2
-    // (task 3546 step-4): `PinnedSupport` no longer produces a kind-tagged
-    // `Value::Map` — it is a `structure def` evaluating to a
-    // `Value::StructureInstance`, which `is_support_value` (a Map-shape
-    // predicate) is not designed to recognise. Structure-instance recognition
-    // is the SIR-β-sup boundary suite's concern
-    // (`crates/reify-eval/tests/pinned_support.rs`), not this Map-kind predicate.
-
-    // `is_support_value_recognises_fixed_support` removed in SIR-α wave-1
-    // (task 3540 step-20): `FixedSupport` no longer produces a kind-tagged
-    // `Value::Map` — it is a `structure def` evaluating to a
-    // `Value::StructureInstance`, which `is_support_value` (a Map-shape
-    // predicate) is not designed to recognise. Structure-instance recognition
-    // is the SIR-α boundary suite's concern, not this Map-kind predicate.
-
-    #[test]
-    fn is_support_value_recognises_displacement_support() {
-        use super::is_support_value;
-        let disp = make_scalar_vec3([0.001, 0.0, 0.0], DimensionVector::LENGTH);
-        let v = eval_builtin("DisplacementSupport", &[point_selector_stub(), disp]);
-        assert!(
-            is_support_value(&v),
-            "is_support_value should recognize DisplacementSupport result"
-        );
-    }
-
-    #[test]
-    fn is_support_value_recognises_roller_support() {
-        use super::is_support_value;
-        let normal = direction_val(0.0, 0.0, 1.0);
-        let v = eval_builtin("RollerSupport", &[point_selector_stub(), normal]);
-        assert!(
-            is_support_value(&v),
-            "is_support_value should recognize RollerSupport result"
-        );
-    }
-
-    #[test]
-    fn is_support_value_negative_cases() {
-        use super::is_support_value;
-
-        // Cross-module isolation: build a load value via eval_builtin to confirm
-        // LOAD_KINDS and SUPPORT_KINDS don't cross-contaminate is_support_value.
-        // Uses `traction_load` (still name-dispatched) rather than `point_load`
-        // (retired in SIR-α wave-1, task 3540 step-20 — now Undef) or
-        // `pressure_load` (retired in SIR-β-load, task 3544 step-4 — also Undef
-        // now). `traction_load` produces an analogous kind-tagged Map with a
-        // `traction` field; `is_support_value` must return false for it.
-        let stub = point_selector_stub();
-        let traction_vec = make_scalar_vec3([1.0, 0.0, 0.0], DimensionVector::PRESSURE);
-        let load_value = eval_builtin("traction_load", &[stub, traction_vec]);
-
-        // Map without a `kind` key.
-        let map_no_kind = Value::Map(BTreeMap::new());
-
-        // Map with kind="not_a_support".
-        let map_wrong_kind = Value::Map({
-            let mut m = BTreeMap::new();
-            m.insert(
-                Value::String("kind".to_string()),
-                Value::String("not_a_support".to_string()),
-            );
-            m
-        });
-
-        // Map with kind=Value::Int(0) (non-string kind).
-        let map_int_kind = Value::Map({
-            let mut m = BTreeMap::new();
-            m.insert(Value::String("kind".to_string()), Value::Int(0));
-            m
-        });
-
-        let negative_cases: Vec<(&str, Value)> = vec![
-            ("Real(1.0)", Value::Real(1.0)),
-            ("Int(0)", Value::Int(0)),
-            (
-                "String(\"fixed_support\")",
-                Value::String("fixed_support".to_string()),
-            ),
-            ("Map without kind key", map_no_kind),
-            ("Map with kind=\"not_a_support\"", map_wrong_kind),
-            ("Map with kind=Int(0)", map_int_kind),
-            ("load value from eval_builtin(traction_load)", load_value),
-        ];
-
-        for (label, v) in negative_cases {
-            assert!(
-                !is_support_value(&v),
-                "is_support_value should return false for: {}",
-                label
-            );
-        }
-    }
-
     // ── task 3540 step-19 (RED): post-retirement contract ────────────────────
     //
     // After step-20 (SIR-α stdlib swap), `FixedSupport` is no longer a
@@ -566,10 +411,6 @@ mod tests {
     // `eval_builtin("FixedSupport", ...)` Rust API path (used by tests below)
     // returns `Value::Undef` because the dispatch arm in `eval_supports` is
     // removed.
-    //
-    // RED: this test currently fails because `eval_builtin("FixedSupport", ...)`
-    // returns a `Value::Map` (the pre-retirement happy path). Step-20 retires
-    // the arm and updates `SUPPORT_KINDS` so the partition guard stays green.
 
     #[test]
     fn fixed_support_eval_builtin_returns_undef_post_retirement() {
@@ -593,10 +434,6 @@ mod tests {
     // `Value::StructureInstance`. The `eval_builtin("PinnedSupport", ...)`
     // Rust API path returns `Value::Undef` because the dispatch arm in
     // `eval_supports` is removed.
-    //
-    // RED: this test currently fails because `eval_builtin("PinnedSupport", ...)`
-    // returns a `Value::Map` (the pre-retirement happy path). Step-4 retires
-    // the arm and updates `SUPPORT_KINDS` so the partition guard stays green.
 
     #[test]
     fn pinned_support_eval_builtin_returns_undef_post_retirement() {
@@ -608,67 +445,5 @@ mod tests {
              structure-def ctor path replaces the builtin entirely \
              (PRD §8 Phase 2, Q-SIR-4 — PinnedSupport → structure def)"
         );
-    }
-
-    // ── SUPPORT_KINDS partition test ──────────────────────────────────────────
-
-    /// Guard that every kind listed in `SUPPORT_KINDS` is actually dispatched
-    /// by `eval_supports`.  If a kind is renamed or removed in `eval_supports`
-    /// but not updated in `SUPPORT_KINDS` (or vice versa), this test will
-    /// catch it.
-    #[test]
-    fn support_kinds_all_dispatched_by_eval_supports() {
-        use super::{SUPPORT_KINDS, eval_supports, is_support_value};
-
-        let stub_selector = Value::Map({
-            let mut m = BTreeMap::new();
-            m.insert(
-                Value::String("kind".to_string()),
-                Value::String("stub".to_string()),
-            );
-            m
-        });
-        let length_vec = make_scalar_vec3([0.001, 0.0, 0.0], DimensionVector::LENGTH);
-        let z_direction = direction_val(0.0, 0.0, 1.0);
-
-        for kind in SUPPORT_KINDS {
-            // NOTE: SUPPORT_KINDS contains the snake_case kind-tag strings used
-            // in the Map's `kind` field.  The eval_supports dispatch arms use the
-            // PascalCase constructor names.  We map explicitly here so the test
-            // still guards both the SUPPORT_KINDS list and the dispatch arms.
-            // `fixed_support` retired in SIR-α wave-1 (step-20) — no longer in
-            // SUPPORT_KINDS, so no fixture arm here.
-            // `pinned_support` retired in SIR-β-sup wave-2 (task 3546 step-4) —
-            // no longer in SUPPORT_KINDS, so no fixture arm here.
-            let result = match *kind {
-                "displacement_support" => eval_supports(
-                    "DisplacementSupport",
-                    &[stub_selector.clone(), length_vec.clone()],
-                ),
-                "roller_support" => eval_supports(
-                    "RollerSupport",
-                    &[stub_selector.clone(), z_direction.clone()],
-                ),
-                other => panic!(
-                    "SUPPORT_KINDS contains '{}' but no fixture is defined for it — \
-                     add a fixture arm to this test and an arm to eval_supports",
-                    other
-                ),
-            };
-
-            assert!(
-                result.is_some(),
-                "eval_supports('{}', ...) returned None — SUPPORT_KINDS is out of sync \
-                 with eval_supports dispatch arms",
-                kind
-            );
-
-            let value = result.unwrap();
-            assert!(
-                is_support_value(&value),
-                "is_support_value should recognize a Map produced by eval_supports('{}', ...)",
-                kind
-            );
-        }
     }
 }
