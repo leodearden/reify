@@ -19,15 +19,17 @@ cargo test -p reify-eval-core --test eval_core store_validity -- --nocapture
 
 About 45 s and 142 CPU-seconds after the build at a load average of 130, in the dev profile; the inheriting walk is half of that. Within the whole `eval_core` binary it runs beside G0 and the reduce shards, which set the binary's wall time. `cargo` is the trampoline on PATH (see `CLAUDE.md`, "Canonical build path"). `--nocapture` prints one line per family and setting with what the walk reached.
 
-The wider walk, for a change to the covered code that you want checked harder (about 4 minutes at 3 before the inheriting walk was added, not measured since; not in the gate):
+The wider walk is `store_validity_wider`: sessions of up to three asks, the store walk at every setting. Its tests are `#[ignore]`d, so the gate skips them. The offline deep-test lane runs them in release, after merges and at idle priority: they are the ninth atom of its heavy filterset (`scripts/heavy-test-filter-lib.sh`, with the matching ceiling block in `.config/nextest.toml`). Run them by hand for a change to the covered code that you want checked harder:
 
 ```
-REIFY_EVAL_CORE_STORE_VALIDITY=3 cargo test -p reify-eval-core --test eval_core store_validity -- --nocapture
+cargo test --release -p reify-eval-core --test eval_core store_validity_wider -- --ignored --nocapture
 ```
+
+In release at a load average of 145, under nextest, the nine tests took 11 to 114 s each, 541 s in all, against the heavy tier's per-test ceiling of 2160 s.
 
 ## What it does
 
-Code: `crates/reify-eval-core/tests/eval_core/store_validity/`.
+Code: `crates/reify-eval-core/tests/eval_core/store_validity/`, and the wider walk's tests in `crates/reify-eval-core/tests/eval_core/store_validity_wider.rs`.
 
 Each family (`families.rs`) is walked twice. A family is one small design with a few inputs that each take two or three values; a snapshot is one choice of value for each. An ask is one path, alone in a request, on one snapshot of the family, run to rest. A session makes each new snapshot by `Snapshot::edit` from the one it asked on before (`session.rs`).
 
@@ -45,7 +47,7 @@ The inheriting walk (`inheriting.rs`), with every record kept:
 3. Every answer told, in the session and after it, must equal the answer of a core on an empty store.
 4. It counts the answers told from what was inherited: on an edited snapshot, with no body run and no store probed, where a core on an empty store asked for the same paths in turn runs a body. It fails if that count is zero.
 
-The gate walks N = 2: the store walk at the settings unset and 1, the inheriting walk unset. With `REIFY_EVAL_CORE_STORE_VALIDITY=N` both walk sessions of up to N asks, the store walk at the settings unset, 0, 1 and 2.
+How far each walks is an `Extent` in `gate.rs`. The gate (`Extent::GATE`) walks N = 2: the store walk at the settings unset and 1, the inheriting walk unset. The wider walk (`Extent::WIDER`) walks N = 3: the store walk at the settings unset, 0, 1 and 2, the inheriting walk unset. What a family holds that a stored result can be of (`Holds`, in `family.rs`) sets which counts each walk must reach.
 
 One sequence of host calls is one schedule: `Executor::turn` runs every ready body in arrival order. The check does not vary schedules.
 
@@ -147,7 +149,8 @@ Real fault or fault in the check:
 - **The store may now find more or less** (a no-store case closed, a new one added): the answers must still agree. Expect counts to move. A count that drops to zero needs a family that reaches the new rule, not a relaxed assertion.
 - **A new thing a record pins, or a new kind of read**: add a variation to a family, or a new small family, in which that one thing changes between two snapshots, and show that removing the new comparison from the source makes the check fail. Add the row to "Shown to fail".
 - **What a snapshot inherits, or how it is confirmed**: the inheriting walk's count must stay above zero in every family. A new reason to re-check or leave out an entry needs a family in which that reason changes between two snapshots.
-- **Cost**: each walk grows with the cube of a family's number of snapshots at N = 2, and the inheriting walk makes each session again for every snapshot, so it costs about as much as two settings of the store walk. Prefer a new family of four to eight snapshots over another varied input in an old one. Keep the gate run near its present time. One-ask sessions in the inheriting walk cost about a tenth as much, but leave seven of the nine families with nothing told purely from what was inherited.
+- **Cost**: each walk grows with the cube of a family's number of snapshots at N = 2, and the inheriting walk makes each session again for every snapshot, so it costs about as much as two settings of the store walk. Prefer a new family of four to eight snapshots over another varied input in an old one. Keep the gate run near its present time, and keep each wider test well under the heavy ceiling. One-ask sessions in the inheriting walk cost about a tenth as much, but leave seven of the nine families with nothing told purely from what was inherited.
+- **A new family** gets a test in `gate.rs` and one in `store_validity_wider.rs`, each calling `walked` with its extent.
 - **A family with a toy shape** needs the toy kernel on the core (`toy::ungated`), which `gate.rs::toy_core` leaves out. `Session::store` already keeps shapes out of the store handed over, because a shape holds a thing inside the first core's resource.
 
 ## Not covered
