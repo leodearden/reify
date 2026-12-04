@@ -23,6 +23,7 @@ pub mod kernel_assertions;
 pub mod lsp_fixtures;
 pub mod mesh_fixtures;
 pub mod mocks;
+mod module_lookup;
 pub mod orphan_audit;
 pub mod panic_capture;
 pub mod prd_gate_probe_set;
