@@ -229,11 +229,11 @@ use super::shell_solve::{
 // Task 2929: FEA diagnostic mapping glue.
 use super::fea_diagnostics::fea_diagnostic_to_core;
 use super::stdlib_inputs::{
-    AdaptiveParams, ComponentRead, DecodeFailure, DecodeStdlibInput, ElasticOptions,
-    ExecutionParams, GravitySpec, InputDecodeError, LoadPath, LoadSpec, MaterialDensity,
-    PointLoadSpec, PressureDirection, PressureLoadSpec, ShellRouteParams, SupportSpec, Target,
-    decode_loads, decode_supports, read_component, read_positional, required_field,
-    support_structure_name,
+    AdaptiveParams, ComponentRead, DecodeFailure, DecodeStdlibInput, DensityNeed, ElasticOptions,
+    ExecutionParams, GravitySpec, InputDecodeError, LoadPath, LoadSpec, PointLoadSpec,
+    PressureDirection, PressureLoadSpec, ShellRouteParams, SupportSpec, Target, decode_loads,
+    decode_supports, material_density, read_component, read_positional, required_field,
+    structure_fields, support_structure_name,
 };
 use crate::arg_acceptance::{dimensionless_spec, length_spec, pressure_spec};
 use reify_solver_elastic::{
@@ -586,8 +586,9 @@ pub fn solve_elastic_static_trampoline(
     //                  (`LoadPath::ElasticRealized`; its owner is named in
     //                  `stdlib_inputs::loads`), so that solve never receives one.
     //   Gravity      — ρ · magnitude · direction → body_force, ρ the
-    //                  material's `density`, read only when a Gravity load
-    //                  needs it. A heterogeneous material has no uniform ρ:
+    //                  material's `density`, required only when a Gravity
+    //                  load needs it (a present one is checked on every
+    //                  solve). A heterogeneous material has no uniform ρ:
     //                  its Gravity loads apply no body force, and the
     //                  advisory below says so.
     //
@@ -611,10 +612,16 @@ pub fn solve_elastic_static_trampoline(
     let has_gravity = loads
         .iter()
         .any(|load| matches!(load, LoadSpec::Gravity(_)));
-    let density = if has_gravity && !matches!(model, MaterialModel::Heterogeneous(_)) {
-        Some(gate_or_fail!(MaterialDensity::decode(&value_inputs[0])).0)
-    } else {
+    let heterogeneous = matches!(model, MaterialModel::Heterogeneous(_));
+    let density = if heterogeneous {
         None
+    } else {
+        let need = if has_gravity {
+            DensityNeed::Required
+        } else {
+            DensityNeed::CheckedIfPresent
+        };
+        gate_or_fail!(homogeneous_density(&value_inputs[0], need))
     };
     let ExtractedLoads {
         tip_force,
@@ -732,19 +739,18 @@ pub fn solve_elastic_static_trampoline(
 
     // Heterogeneous-material + Gravity advisory (task ε/#4757).
     //
-    // An AsPrintedZones field has no uniform density, so step (3) reads none
+    // A heterogeneous material has no uniform density, so step (3) reads none
     // and its Gravity loads apply no body force. Emit a visible Warning so the
-    // caller is not surprised by the missing body force.
-    if matches!(&value_inputs[0], Value::Field { source: FieldSourceKind::AsPrintedZones, .. }) {
-        let has_gravity = loads.iter().any(|load| matches!(load, LoadSpec::Gravity(_)));
-        if has_gravity {
-            route_diagnostics.push(Diagnostic::warning(
-                "Gravity load with heterogeneous AsPrintedZones material: per-zone \
-                 density is not yet supported; body force is computed as zero (gravity \
-                 is silently ignored). Use a point or pressure load instead, or supply \
-                 a representative scalar density via a homogeneous material wrapper."
-            ));
-        }
+    // caller is not surprised by the missing body force. Applying Gravity from
+    // the per-zone density is owned by #11171.
+    if heterogeneous && has_gravity {
+        route_diagnostics.push(Diagnostic::warning(format!(
+            "Gravity load with heterogeneous AsPrintedZones material: per-zone \
+             density is not yet supported; body force is computed as zero (gravity \
+             is silently ignored). Use a point or pressure load instead, or supply \
+             a representative scalar density via a homogeneous material wrapper. \
+             Honouring it is owned by #{HETEROGENEOUS_GRAVITY_OWNER}."
+        )));
     }
 
     // Thin-body advisory: aspect ratio > threshold (~10), tet/solid route only.
@@ -4760,7 +4766,31 @@ fn law_from_value(
 /// round 2 suggestion 2) — adding a third named law only touches that
 /// `match` and this predicate, side by side.
 fn is_named_anisotropic_law(type_name: &str) -> bool {
-    matches!(type_name, ORTHOTROPIC | TRANSVERSE_ISOTROPIC)
+    named_anisotropic_law(type_name).is_some()
+}
+
+/// The named anisotropic law `type_name` spells, if any.
+fn named_anisotropic_law(type_name: &str) -> Option<&'static str> {
+    [ORTHOTROPIC, TRANSVERSE_ISOTROPIC]
+        .into_iter()
+        .find(|law| *law == type_name)
+}
+
+/// Applying a Gravity load on a heterogeneous material, from its per-zone
+/// density, is owned by #11171.
+const HETEROGENEOUS_GRAVITY_OWNER: u32 = 11171;
+
+/// The `density` of a homogeneous `material`, read at the structure that
+/// declares it: a named anisotropic law declares its own, and every other
+/// conformer `ElasticMaterial`'s. `ConstitutiveLaw`, the solver's declared
+/// material type, declares none.
+fn homogeneous_density(
+    material: &Value,
+    need: DensityNeed,
+) -> Result<Option<f64>, InputDecodeError> {
+    let data = structure_fields(material, "material")?;
+    let declared_by = named_anisotropic_law(&data.type_name).unwrap_or(IsotropicElastic::STRUCTURE);
+    material_density(data, declared_by, need)
 }
 
 const ORTHOTROPIC: &str = "OrthotropicMaterial";
@@ -7328,9 +7358,10 @@ mod tests {
 
     /// The heterogeneous-material Gravity advisory keys on a decoded Gravity
     /// load: with an AsPrintedZones material, a Gravity beside a PointLoad
-    /// adds exactly one Warning the PointLoad alone does not carry. (The
-    /// PointLoad keeps the NoLoads advisory out of the comparison: the field
-    /// material has no scalar density, so the Gravity alone loads nothing.)
+    /// adds exactly one Warning the PointLoad alone does not carry, and it
+    /// names the live task that owns honouring that Gravity. (The PointLoad
+    /// keeps the NoLoads advisory out of the comparison: the field material
+    /// has no scalar density, so the Gravity alone loads nothing.)
     #[test]
     fn as_printed_zones_gravity_advisory_fires_off_the_decoded_gravity() {
         use crate::compute_targets::stdlib_inputs::test_support::{down, gravity_load, point_load};
@@ -7391,6 +7422,11 @@ mod tests {
             advisory.len(),
             1,
             "Gravity must add exactly one advisory; gravity: {with_gravity:?}, point: {with_point:?}"
+        );
+        assert!(
+            advisory[0].ends_with("owned by #11171."),
+            "the advisory cites its owner: {:?}",
+            advisory[0]
         );
     }
 
@@ -9330,12 +9366,14 @@ mod tests {
         }
     }
 
-    /// The density is read only when a Gravity load needs it, and then as a
-    /// required, dimension-checked field: never a 0.0 default.
+    /// The density is required only when a Gravity load needs it, and never
+    /// defaults to 0.0; a present density is dimension-checked on every solve,
+    /// so a malformed one is refused even when nothing reads it.
     #[test]
-    fn trampoline_reads_density_only_for_a_gravity_load() {
+    fn trampoline_requires_density_only_for_gravity_and_always_refuses_a_malformed_one() {
         use crate::compute_targets::stdlib_inputs::test_support::{
-            assert_one_coded_error, down, gravity_load, point_load, with_field, without_field,
+            assert_one_coded_error, assert_quiet_failure, down, gravity_load, point_load,
+            with_field, without_field,
         };
         let solve = |material: Value, loads: Vec<Value>| {
             let mut value_inputs = shell9_valid_inputs();
@@ -9352,11 +9390,16 @@ mod tests {
         let tip = || point_load(scalar(1000.0, DimensionVector::FORCE), down());
         let gravity = || gravity_load(scalar(9.81, DimensionVector::ACCELERATION), down());
         let no_density = without_field(shell9_valid_inputs()[0].clone(), "density");
+        let assert_completed = |outcome: ComputeOutcome, why: &str| {
+            assert!(
+                matches!(outcome, ComputeOutcome::Completed { .. }),
+                "{why}, got {outcome:?}"
+            );
+        };
 
-        let outcome = solve(no_density.clone(), vec![tip()]);
-        assert!(
-            matches!(outcome, ComputeOutcome::Completed { .. }),
-            "no Gravity load reads the density, got {outcome:?}"
+        assert_completed(
+            solve(no_density.clone(), vec![tip()]),
+            "no Gravity load needs the density",
         );
         assert_one_coded_error(
             &solve(no_density.clone(), vec![tip(), gravity()]),
@@ -9364,30 +9407,79 @@ mod tests {
             "ElasticMaterial.density",
         );
 
+        let undef_density = with_field(no_density.clone(), "density", Value::Undef);
+        assert_completed(
+            solve(undef_density.clone(), vec![tip()]),
+            "an unresolved density nothing needs does not hold up the solve",
+        );
+        assert_quiet_failure(&solve(undef_density, vec![tip(), gravity()]));
+
         for density in [
             Value::Real(7850.0),
             scalar(7850.0, DimensionVector::PRESSURE),
         ] {
             let material = with_field(no_density.clone(), "density", density.clone());
-            let refused = solve(material.clone(), vec![tip(), gravity()]);
-            let diagnostic = assert_one_coded_error(
-                &refused,
-                DiagnosticCode::DimensionedArgRejected,
-                "ElasticMaterial.density",
-            );
-            assert!(
-                diagnostic
-                    .message
-                    .contains(reify_core::units::DENSITY_MIGRATION_HINT),
-                "{density:?}: the shared wording carries the density migration hint: {:?}",
-                diagnostic.message
-            );
-            let outcome = solve(material, vec![tip()]);
-            assert!(
-                matches!(outcome, ComputeOutcome::Completed { .. }),
-                "{density:?}: a density no Gravity load reads is never read, got {outcome:?}"
-            );
+            for loads in [vec![tip(), gravity()], vec![tip()]] {
+                let refused = solve(material.clone(), loads);
+                let diagnostic = assert_one_coded_error(
+                    &refused,
+                    DiagnosticCode::DimensionedArgRejected,
+                    "ElasticMaterial.density",
+                );
+                assert!(
+                    diagnostic
+                        .message
+                        .contains(reify_core::units::DENSITY_MIGRATION_HINT),
+                    "{density:?}: the shared wording carries the density migration hint: {:?}",
+                    diagnostic.message
+                );
+            }
         }
+    }
+
+    /// A named anisotropic law declares its own `density`, so a refused or
+    /// missing one is named at the law, not at `ElasticMaterial`, which the
+    /// law does not conform to.
+    #[test]
+    fn trampoline_names_an_anisotropic_density_at_its_law() {
+        use crate::compute_targets::stdlib_inputs::test_support::{
+            assert_one_coded_error, down, gravity_load, point_load, with_field,
+        };
+        let pascals = |p| scalar(p, DimensionVector::PRESSURE);
+        let law = crate::compute_targets::structure(
+            "TransverseIsotropicMaterial",
+            vec![
+                ("e_in_plane", pascals(10e9)),
+                ("e_axial", pascals(140e9)),
+                ("nu_in_plane", Value::Real(0.3)),
+                ("nu_axial", Value::Real(0.02)),
+                ("g_axial", pascals(5e9)),
+            ],
+        );
+        let solve = |material: Value, loads: Vec<Value>| {
+            let mut value_inputs = shell9_valid_inputs();
+            value_inputs[0] = material;
+            value_inputs[4] = Value::List(loads);
+            solve_elastic_static_trampoline(
+                &value_inputs,
+                &[],
+                &Value::Undef,
+                None,
+                &CancellationHandle::new(),
+            )
+        };
+        let tip = || point_load(scalar(1000.0, DimensionVector::FORCE), down());
+        let gravity = gravity_load(scalar(9.81, DimensionVector::ACCELERATION), down());
+        assert_one_coded_error(
+            &solve(law.clone(), vec![tip(), gravity]),
+            DiagnosticCode::ComputeInputMalformed,
+            "TransverseIsotropicMaterial.density",
+        );
+        assert_one_coded_error(
+            &solve(with_field(law, "density", Value::Real(1600.0)), vec![tip()]),
+            DiagnosticCode::DimensionedArgRejected,
+            "TransverseIsotropicMaterial.density",
+        );
     }
 
     // ── task 4366: cancel short-circuit + cadence ─────────────────────────────
