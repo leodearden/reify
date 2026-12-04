@@ -367,19 +367,22 @@ pub fn angle_spec() -> ArgSpec {
 //
 // # Why every one of them sets `migration_hint: None`
 //
-// `reify_core::units` today holds exactly two shared hint consts —
-// [`reify_core::units::LENGTH_MIGRATION_HINT`] and
-// [`reify_core::units::DENSITY_MIGRATION_HINT`] — and its "Why a HOIST and not
-// a copy" module doc records precisely why: those two are IRREGULAR hard-coded
-// literals that the EVAL layer (this module) and the COMPILE layer
+// `reify_core::units` holds three shared hint consts —
+// [`reify_core::units::LENGTH_MIGRATION_HINT`],
+// [`reify_core::units::DENSITY_MIGRATION_HINT`] and
+// [`reify_core::units::ANGLE_MIGRATION_HINT`] — and its "Why a HOIST and not
+// a copy" module doc records why: they are IRREGULAR hard-coded literals that
+// the EVAL layer (this module) and the COMPILE layer
 // (`reify-compiler::builtin_signatures`) must render byte-identically for the
-// same authoring mistake, so they genuinely can drift and that is what earns
-// them a shared const. None of the specs below has a compile-layer twin to
-// keep byte-identical yet, so minting more consts there would add an
-// edit site with nothing on the other end of it. The slot is left
-// INTENTIONALLY EMPTY until a consuming leaf grows that twin; the leaf
-// that does is the one that should hoist the const, following the same
-// hoist-not-a-copy argument.
+// same authoring mistake, so they can drift, and that is what earns each a
+// shared const. They serve the three hint-carrying specs ABOVE this banner:
+// [`density_spec`], [`length_spec`] and [`angle_spec`]. The compile layer's
+// counterpart for the dimensions below is the ctor-slot conformance check,
+// which COMPUTES its hint from the dimension
+// (`dimensioned_scalar_migration_hint` in `reify-compiler`'s
+// `conformance/mod.rs`) rather than reading a fixed literal, so no clause
+// exists for a shared const to hoist, and a runtime rejection at one of these
+// positions carries no hint.
 
 /// Returns the [`ArgSpec`] for a PRESSURE-semantic reader position (Pa =
 /// kg·m⁻¹·s⁻²).
@@ -633,7 +636,6 @@ pub fn impulse_spec() -> ArgSpec {
     }
 }
 
-
 /// Returns the [`ArgSpec`] for a DELIBERATELY-BARE reader position — one whose
 /// quantity is genuinely dimensionless (a ratio, a count, a relative
 /// tolerance), so demanding a dimension of it would reject correct `.ri` code.
@@ -660,6 +662,8 @@ pub fn dimensionless_spec() -> ArgSpec {
         migration_hint: None,
     }
 }
+
+// ── the acceptance predicate and its positional readers ───────────────────────
 
 /// Classify `value` against `spec`.
 ///
