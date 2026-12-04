@@ -19,6 +19,10 @@ phase; without one it starts them in discovered order. Either way every
 member runs once and the `--- Running:` replay stays in discovered order.
 Assertions are on order only; the one time bound is a hang guard.
 
+RealWeightsFile lints the tracked tests/infra/run-all-spawn-weights.manifest
+through the same lib functions: it has rows, none is malformed, and every
+row names a `pool` member of tests/infra/run-all-classification.manifest.
+
 run_all.sh discovers `test_*.sh` only; the gate runs this file through its
 thin wrapper tests/infra/test_run_all_spawn_order.sh.
 """
@@ -39,7 +43,9 @@ from run_all_fixture import run_all_env, write_executable  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUN_ALL = REPO_ROOT / "tests" / "infra" / "run_all.sh"
-SPAWN_ORDER_LIB = REPO_ROOT / "tests" / "infra" / "run-all-spawn-order-lib.sh"
+INFRA = REPO_ROOT / "tests" / "infra"
+SPAWN_ORDER_LIB = INFRA / "run-all-spawn-order-lib.sh"
+CLASSIFICATION_LIB = INFRA / "run-all-classification-lib.sh"
 WEIGHTS_FILENAME = "run-all-spawn-weights.manifest"
 
 NAMES = ("test_a.sh", "test_b.sh", "test_c.sh", "test_d.sh", "test_e.sh")
@@ -55,6 +61,13 @@ def call_lib(lib, function, *args):
     )
 
 
+def lib_stdout(test, lib, function, *args):
+    """call_lib's stdout, after `test` asserts the call exited 0."""
+    result = call_lib(lib, function, *args)
+    test.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    return result.stdout
+
+
 class SpawnOrderLib(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="ra-spawn-order-"))
@@ -64,9 +77,7 @@ class SpawnOrderLib(unittest.TestCase):
         (self.dir / WEIGHTS_FILENAME).write_text("".join(f"{line}\n" for line in lines))
 
     def call(self, function, *args):
-        result = call_lib(SPAWN_ORDER_LIB, function, self.dir, *args)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return result.stdout
+        return lib_stdout(self, SPAWN_ORDER_LIB, function, self.dir, *args)
 
     def lines(self, function, *args):
         return self.call(function, *args).splitlines()
@@ -201,6 +212,26 @@ class RunAllSpawnOrder(unittest.TestCase):
     def test_without_a_weights_file_the_pool_starts_in_discovered_order(self):
         self.assert_passed(self.unweighted)
         self.assertEqual(first_attempt_starts(self.unweighted_events), list(DISCOVERED))
+
+
+class RealWeightsFile(unittest.TestCase):
+    def weighted_names(self):
+        rows = lib_stdout(self, SPAWN_ORDER_LIB, "spawn_weights", INFRA).splitlines()
+        return [row.split()[0] for row in rows]
+
+    def test_the_weights_file_has_rows(self):
+        self.assertTrue((INFRA / WEIGHTS_FILENAME).is_file(), INFRA / WEIGHTS_FILENAME)
+        self.assertNotEqual(self.weighted_names(), [])
+
+    def test_no_row_is_malformed(self):
+        malformed = lib_stdout(self, SPAWN_ORDER_LIB, "spawn_weights_malformed", INFRA).splitlines()
+        self.assertEqual(malformed, [], f"malformed rows in {WEIGHTS_FILENAME}")
+
+    def test_every_row_names_a_pool_member(self):
+        manifest = INFRA / "run-all-classification.manifest"
+        pool = set(lib_stdout(self, CLASSIFICATION_LIB, "classification_bucket", "pool", manifest).splitlines())
+        not_pool = [name for name in self.weighted_names() if name not in pool]
+        self.assertEqual(not_pool, [], f"rows in {WEIGHTS_FILENAME} naming no pool member")
 
 
 if __name__ == "__main__":
