@@ -70,7 +70,7 @@ use crate::dual_builtin_rules::{
 };
 use crate::dual_env::DualEnv;
 use crate::dual_seeds::Seeds;
-use crate::kleene::{self, KBool};
+use crate::kleene::{KBool, KleeneOp};
 use crate::non_differentiable::NonDifferentiable;
 
 /// Forward-mode dual evaluation of `expr` at the point held in `ctx`.
@@ -692,24 +692,20 @@ fn eval_dual_kleene(
     record: &mut BranchRecord,
     path: &mut Vec<u16>,
 ) -> DualValue {
+    let Ok(kop) = KleeneOp::try_from(op) else {
+        unreachable!("guarded by the caller")
+    };
     let ld = descend(left, 0, ctx, seeds, env, record, path);
     let Ok(lk) = KBool::try_from(&ld.value) else {
         // Short-circuit on type error: the right operand is never evaluated.
         note(record, path, KinkKind::Kleene(op), BranchChoice::LeftTypeError);
         return DualValue::opaque(Value::Undef);
     };
-    // Short-circuit on the absorbing element, matching `eval_and`/`eval_or`/
-    // `eval_implies` exactly.
-    let absorbed = match op {
-        BinOp::And => matches!(lk, KBool::False).then_some(Value::Bool(false)),
-        BinOp::Or => matches!(lk, KBool::True).then_some(Value::Bool(true)),
-        // `False ⇒ anything = True`, vacuously.
-        BinOp::Implies => matches!(lk, KBool::False).then_some(Value::Bool(true)),
-        _ => unreachable!("guarded by the caller"),
-    };
-    if let Some(value) = absorbed {
+    // Short-circuit when the left operand decides alone. The rule comes from
+    // `KleeneOp::left_absorbs`, the same call `eval_kleene` makes.
+    if let Some(decided) = kop.left_absorbs(lk) {
         note(record, path, KinkKind::Kleene(op), BranchChoice::LeftAbsorbing);
-        return DualValue::opaque(value);
+        return DualValue::opaque(decided.into());
     }
 
     // Pushed before descending into the right operand, so a flip between
@@ -720,13 +716,7 @@ fn eval_dual_kleene(
     let Ok(rk) = KBool::try_from(&rd.value) else {
         return DualValue::opaque(Value::Undef);
     };
-    let folded = match op {
-        BinOp::And => kleene::kleene_and(lk, rk),
-        BinOp::Or => kleene::kleene_or(lk, rk),
-        BinOp::Implies => kleene::kleene_implies(lk, rk),
-        _ => unreachable!("guarded by the caller"),
-    };
-    DualValue::opaque(folded.into())
+    DualValue::opaque(kop.apply(lk, rk).into())
 }
 
 /// One column of `d(a^b)`.

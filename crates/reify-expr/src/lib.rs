@@ -4025,11 +4025,8 @@ fn eval_method_call(obj: &Value, method: &str, result_type: &Type) -> Value {
 
 fn eval_binop(op: BinOp, left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) -> Value {
     // Kleene three-valued logic: short-circuit with Undef support
-    match op {
-        BinOp::And => return eval_and(left, right, ctx),
-        BinOp::Or => return eval_or(left, right, ctx),
-        BinOp::Implies => return eval_implies(left, right, ctx),
-        _ => {}
+    if let Ok(kop) = kleene::KleeneOp::try_from(op) {
+        return eval_kleene(kop, left, right, ctx);
     }
 
     let lv = eval_expr(left, ctx);
@@ -4076,86 +4073,38 @@ fn eval_binop(op: BinOp, left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalCo
     result
 }
 
-/// Kleene AND: false ∧ Undef = false
+/// Kleene connective `op` (§9.2.3 of `docs/reify-language-spec.md`), with
+/// three short-circuit outcomes:
+/// - type error: a non-bool, non-undef left gives `Value::Undef`, and the
+///   right operand is not evaluated;
+/// - left-absorbing: when [`kleene::KleeneOp::left_absorbs`] says the left
+///   operand decides the result alone, the right operand is not evaluated;
+/// - both evaluated: otherwise the result folds through
+///   [`kleene::KleeneOp::apply`], and a non-bool, non-undef right gives
+///   `Value::Undef`.
 ///
-/// Delegates truth-table folding to [`kleene::kleene_and`] while preserving
-/// (the right operand is still read under a reader that may answer "not here
-/// yet", see [`decided_by_left`]):
-/// - Short-circuit on type error (non-bool/non-undef left → `Value::Undef`,
-///   right not evaluated).
-/// - Short-circuit on absorbing element (`False` left → `Value::Bool(false)`,
-///   right not evaluated).
-fn eval_and(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) -> Value {
+/// A right operand that is not evaluated is still read under a reader that
+/// may answer "not here yet", see [`decided_by_left`].
+fn eval_kleene(
+    op: kleene::KleeneOp,
+    left: &CompiledExpr,
+    right: &CompiledExpr,
+    ctx: &EvalContext,
+) -> Value {
     let lv = eval_expr(left, ctx);
     let lk = match kleene::KBool::try_from(&lv) {
         Ok(k) => k,
         Err(_) => return decided_by_left(Value::Undef, right, ctx),
     };
-    // Short-circuit on absorbing element: False ∧ anything = False.
-    if matches!(lk, kleene::KBool::False) {
-        return decided_by_left(Value::Bool(false), right, ctx);
+    if let Some(decided) = op.left_absorbs(lk) {
+        return decided_by_left(decided.into(), right, ctx);
     }
     let rv = eval_expr(right, ctx);
     let rk = match kleene::KBool::try_from(&rv) {
         Ok(k) => k,
         Err(_) => return Value::Undef,
     };
-    kleene::kleene_and(lk, rk).into()
-}
-
-/// Kleene OR: true ∨ Undef = true
-///
-/// Delegates truth-table folding to [`kleene::kleene_or`] while preserving
-/// (the right operand is still read under a reader that may answer "not here
-/// yet", see [`decided_by_left`]):
-/// - Short-circuit on type error (non-bool/non-undef left → `Value::Undef`,
-///   right not evaluated).
-/// - Short-circuit on absorbing element (`True` left → `Value::Bool(true)`,
-///   right not evaluated).
-fn eval_or(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) -> Value {
-    let lv = eval_expr(left, ctx);
-    let lk = match kleene::KBool::try_from(&lv) {
-        Ok(k) => k,
-        Err(_) => return decided_by_left(Value::Undef, right, ctx),
-    };
-    // Short-circuit on absorbing element: True ∨ anything = True.
-    if matches!(lk, kleene::KBool::True) {
-        return decided_by_left(Value::Bool(true), right, ctx);
-    }
-    let rv = eval_expr(right, ctx);
-    let rk = match kleene::KBool::try_from(&rv) {
-        Ok(k) => k,
-        Err(_) => return Value::Undef,
-    };
-    kleene::kleene_or(lk, rk).into()
-}
-
-/// Kleene IMPLIES: `False ⇒ anything = True` (vacuous)
-///
-/// Mirrors the structure of [`eval_or`]:
-/// - Short-circuit on type error (non-bool/non-undef left → `Value::Undef`,
-///   right not evaluated).
-/// - Short-circuit on vacuous absorbing element (`False` left → `Value::Bool(true)`,
-///   right not evaluated; because `¬False = True` is absorbing for OR).
-/// - Otherwise delegates to [`kleene::kleene_implies`].
-///
-/// See `docs/reify-language-spec.md` §9.2.3.
-fn eval_implies(left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalContext) -> Value {
-    let lv = eval_expr(left, ctx);
-    let lk = match kleene::KBool::try_from(&lv) {
-        Ok(k) => k,
-        Err(_) => return decided_by_left(Value::Undef, right, ctx),
-    };
-    // Short-circuit on vacuous element: False ⇒ anything = True.
-    if matches!(lk, kleene::KBool::False) {
-        return decided_by_left(Value::Bool(true), right, ctx);
-    }
-    let rv = eval_expr(right, ctx);
-    let rk = match kleene::KBool::try_from(&rv) {
-        Ok(k) => k,
-        Err(_) => return Value::Undef,
-    };
-    kleene::kleene_implies(lk, rk).into()
+    op.apply(lk, rk).into()
 }
 
 /// The value `decided` that a logical operator's left operand gave, without
@@ -8111,11 +8060,11 @@ mod tests {
         let _ = eval_expr(&sentinel, &EvalContext::simple(&ValueMap::new()));
     }
 
-    /// Pins that `eval_and` short-circuits on a non-bool left operand:
+    /// Pins that `eval_kleene` short-circuits AND on a non-bool left operand:
     /// the right operand is **never evaluated** when the left is not bool/undef.
     ///
     /// Contract: non-bool left → `Value::Undef`, right NOT evaluated
-    /// (see `eval_and`, type-error branch).
+    /// (see `eval_kleene`, type-error branch).
     ///
     /// The right operand is a `panic_on_eval_sentinel()`: if the implementation
     /// silently starts evaluating the right operand on this path, the test panics
@@ -8132,11 +8081,11 @@ mod tests {
         assert!(eval_expr(&expr, &EvalContext::simple(&ValueMap::new())).is_undef());
     }
 
-    /// Pins that `eval_and` short-circuits on the absorbing element `False`:
+    /// Pins that `eval_kleene` short-circuits AND on the absorbing element `False`:
     /// the right operand is **never evaluated** when the left is `Bool(false)`.
     ///
     /// Contract: `False` left → `Value::Bool(false)`, right NOT evaluated
-    /// (see `eval_and`, absorbing-element branch).
+    /// (see `eval_kleene`, left-absorbing branch).
     ///
     /// The right operand is a `panic_on_eval_sentinel()`: if the implementation
     /// silently starts evaluating the right operand on this path, the test panics
@@ -8156,11 +8105,11 @@ mod tests {
         );
     }
 
-    /// Pins that `eval_or` short-circuits on a non-bool left operand:
+    /// Pins that `eval_kleene` short-circuits OR on a non-bool left operand:
     /// the right operand is **never evaluated** when the left is not bool/undef.
     ///
     /// Contract: non-bool left → `Value::Undef`, right NOT evaluated
-    /// (see `eval_or`, type-error branch).
+    /// (see `eval_kleene`, type-error branch).
     ///
     /// The right operand is a `panic_on_eval_sentinel()`: if the implementation
     /// silently starts evaluating the right operand on this path, the test panics
@@ -8177,11 +8126,11 @@ mod tests {
         assert!(eval_expr(&expr, &EvalContext::simple(&ValueMap::new())).is_undef());
     }
 
-    /// Pins that `eval_or` short-circuits on the absorbing element `True`:
+    /// Pins that `eval_kleene` short-circuits OR on the absorbing element `True`:
     /// the right operand is **never evaluated** when the left is `Bool(true)`.
     ///
     /// Contract: `True` left → `Value::Bool(true)`, right NOT evaluated
-    /// (see `eval_or`, absorbing-element branch).
+    /// (see `eval_kleene`, left-absorbing branch).
     ///
     /// The right operand is a `panic_on_eval_sentinel()`: if the implementation
     /// silently starts evaluating the right operand on this path, the test panics
@@ -8203,7 +8152,7 @@ mod tests {
 
     // ── BinOp::Implies eval (task-3921) ──────────────────────────────────
 
-    /// Pins eval_implies truth table row T⇒F = Bool(false).
+    /// Pins eval_kleene's Implies truth table row T⇒F = Bool(false).
     #[test]
     fn eval_implies_true_implies_false_is_false() {
         let expr = CompiledExpr::binop(
@@ -8218,7 +8167,7 @@ mod tests {
         );
     }
 
-    /// Pins eval_implies truth table row T⇒T = Bool(true).
+    /// Pins eval_kleene's Implies truth table row T⇒T = Bool(true).
     #[test]
     fn eval_implies_true_implies_true_is_true() {
         let expr = CompiledExpr::binop(
@@ -8233,7 +8182,7 @@ mod tests {
         );
     }
 
-    /// Pins eval_implies truth table row F⇒U = Bool(true) (vacuous).
+    /// Pins eval_kleene's Implies truth table row F⇒U = Bool(true) (vacuous).
     #[test]
     fn eval_implies_false_implies_undef_is_true() {
         let expr = CompiledExpr::binop(
@@ -8248,7 +8197,7 @@ mod tests {
         );
     }
 
-    /// Pins eval_implies truth table row U⇒F = Undef.
+    /// Pins eval_kleene's Implies truth table row U⇒F = Undef.
     #[test]
     fn eval_implies_undef_implies_false_is_undef() {
         let expr = CompiledExpr::binop(

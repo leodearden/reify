@@ -362,6 +362,39 @@ fn kleene_records_left_type_error_when_the_left_operand_is_not_boolean() {
     }
 }
 
+#[test]
+fn kleene_connectives_branch_over_the_full_kleene_domain() {
+    // Every (op, left, right) over the Kleene domain: `run` checks the dual
+    // value against `eval_expr`, and the record must name the left operand as
+    // absorbing in exactly the three short-circuit rows. Undef never absorbs.
+    let absorbing = [
+        (BinOp::And, Value::Bool(false)),
+        (BinOp::Or, Value::Bool(true)),
+        (BinOp::Implies, Value::Bool(false)),
+    ];
+    let domain = [Value::Bool(true), Value::Bool(false), Value::Undef];
+    for op in [BinOp::And, BinOp::Or, BinOp::Implies] {
+        for left in &domain {
+            for right in &domain {
+                let label = format!("{op:?}({left:?},{right:?})");
+                let expr = binop(op, vref("f"), vref("g"));
+                let cells = [
+                    ("f", left.clone()),
+                    ("g", right.clone()),
+                    ("x", Value::Real(2.0)),
+                ];
+                let (_, _, rec) = run(&expr, &cells, &["x"]);
+                let expected = if absorbing.contains(&(op, left.clone())) {
+                    BranchChoice::LeftAbsorbing
+                } else {
+                    BranchChoice::BothEvaluated
+                };
+                assert_single_entry(&rec, &[], KinkKind::Kleene(op), expected, &label);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // min / max
 // ---------------------------------------------------------------------------
