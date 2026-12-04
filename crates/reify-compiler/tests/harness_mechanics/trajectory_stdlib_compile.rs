@@ -3379,9 +3379,9 @@ structure RoundTripSmoke {
 /// placeholder was itself `Real` and silently interchangeable with the
 /// `LocationId` Real index.
 ///
-/// Holds from step-4 (Pose3 = Transform3): `LocationId = Real` (Selector routing
-/// was deliberately split out of task 4577 — deferred to task 4122), so this
-/// locks Transform3 != Real; the cross-type call must not resolve.
+/// Holds from step-4 (Pose3 = Transform3). `LocationId` was then `Real`; it is
+/// now `FaceSelector` (#4655), so this locks Transform3 != FaceSelector and the
+/// cross-type call must not resolve.
 #[test]
 fn pose3_arg_to_location_id_param_yields_type_error() {
     let source = r#"

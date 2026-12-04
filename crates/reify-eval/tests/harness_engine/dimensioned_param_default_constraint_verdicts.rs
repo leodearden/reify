@@ -19,11 +19,12 @@
 //!
 //! ## Residuals, by owner
 //!
-//! - R1: an `Undef` with every leaf defined still maps to an `Indeterminate`
-//!   WARNING (exit 0) — owned by #10027.
-//! - R2: `==` gives a definite `false` where `>` gives `Indeterminate` on the
-//!   same incomparable operands — owned by #10027.
-//! - R3: ctor args and prelude template constraints never reach the checker —
+//! - R1: an `Undef` with every leaf defined that is not traced to a pure
+//!   operation's refusal (one inside a user function, say) still maps to an
+//!   Indeterminate WARNING (exit 0) — owned by #10034. A traced refusal has
+//!   been an ERROR since #10027, which also made `==`/`!=` refuse
+//!   incomparable operands as `>` does.
+//! - R2: ctor args and prelude template constraints never reach the checker —
 //!   owned by #5765.
 //!
 //! The engine is driven the way `reify check` drives it (stdlib compile,

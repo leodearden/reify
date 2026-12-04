@@ -50,7 +50,7 @@ pub(super) fn fea_not_evaluated_hints(
     // This guard is intentionally coarse — it is NOT "only FEA documents pay
     // this cost". A genuinely-unresolved `auto` param is *also*
     // `Indeterminate` with no solver attached, and `auto` params are routine
-    // in this parametric DSL (`diagnostics.rs`'s
+    // in this parametric DSL (`diagnostics/tests.rs`'s
     // `fea_hint_excludes_auto_param_indeterminate_and_dedups_per_constraint`
     // test uses `param gap : Length = auto` as its non-FEA control case), so
     // plenty of non-FEA documents still build the maps below on every
@@ -129,7 +129,7 @@ pub(super) fn fea_not_evaluated_hints(
     // already yields at most one hint per constraint without any extra
     // bookkeeping. Pinned by
     // `fea_hint_two_fea_constraints_each_get_distinct_span_hint` (in
-    // `diagnostics.rs`'s `mod tests`), which is the case most sensitive
+    // `diagnostics/tests.rs`), which is the case most sensitive
     // to a regression in this upstream invariant.
     let mut hints = Vec::new();
     for entry in &check_result.constraint_results {
@@ -182,7 +182,7 @@ pub(super) const FEA_NOT_EVALUATED_HINT: &str =
 ///
 /// Unlike the message, which is free-text prose, this is the
 /// wording-independent handle consumers — including the pipeline's
-/// regression tests in `diagnostics.rs` — should match on to identify the
+/// regression tests in `diagnostics/tests.rs` — should match on to identify the
 /// diagnostic, mirroring the `"computation-pending"` / `"computation-failed"`
 /// codes the freshness diagnostics carry (emitted by
 /// `diagnostics::freshness_diagnostics`). A future copy-edit to
@@ -386,7 +386,7 @@ mod tests {
     /// C2): pins the *other* half of
     /// `constraint_depends_on_unregistered_optimized_compute`'s
     /// discriminator — `engine.compute_dispatch(t).is_none()` — that every
-    /// FEA-hint test in `diagnostics.rs` leaves unexercised. Those tests run
+    /// FEA-hint test in `diagnostics/tests.rs` leaves unexercised. Those tests run
     /// the pipeline on `EvalState::new()`, which never registers a compute
     /// trampoline, so `compute_dispatch` returns `None` for every target in
     /// each of them; the "registered target ⇒ not FEA-dependent ⇒ no

@@ -584,7 +584,7 @@ pub struct EngineSession {
     /// `commit_state` cycle or a rejected `open_document_even_if_rejected`, or
     /// before any reload has been attempted).
     ///
-    /// Set by `record_reload_error` at the `commands::update_source_impl`
+    /// Set by `record_reload_error` at the `commands::reload_recording_failure`
     /// chokepoint: inside the failing reload's own lock for a compile error,
     /// and in a second acquisition — after `with_engine_lock` has converted it
     /// to `Err` — for a `check()` panic.  Covers both paths uniformly.
@@ -827,7 +827,7 @@ pub(crate) fn module_key(name: &str) -> String {
 ///  * `debug_server::filter_diagnostics_for_file` —
 ///    `f(&d.file_path, requested)`: the STAMPED key is the loose side, the
 ///    caller's path the strict one.
-///  * `debug_server::update_source_target_matches_active` —
+///  * `commands::update_source_target_matches_active` —
 ///    `f(requested, active)`: the CALLER's spelling is the loose side (an AI
 ///    client may echo back the stem-only key it read off a diagnostic), the
 ///    session's own entry path the strict one.
@@ -836,12 +836,6 @@ pub(crate) fn module_key(name: &str) -> String {
 /// asymmetry itself, so a future tightening (rejecting an absolute `spelling`,
 /// or taking stems on both sides) cannot silently break the active-file guard
 /// while the diagnostics filter stays green.
-///
-/// Gated to match its consumers: `debug_server` is the only one and is itself
-/// `#[cfg(feature = "gui")]` in lib.rs, so an ungated definition is dead code
-/// in the default-feature build that `scripts/verify.sh`'s
-/// `clippy ... -- -D warnings` pass runs.
-#[cfg(feature = "gui")]
 pub(crate) fn source_key_matches_path(spelling: &str, path: &str) -> bool {
     spelling == path
         || Path::new(path)
@@ -2950,10 +2944,7 @@ impl EngineSession {
     /// `input_cone_hash` (or sibling hash) that also covers post-process inputs
     /// such as `material.density`, or a forward-dependency query exposed on
     /// `Engine` (`DependencyMap::forward_reachable`, reify-eval deps.rs, exists
-    /// but is not reachable through `Engine`'s public surface). Filed as a
-    /// follow-up under ticket `tkt_0RS0ZAKJPSH78DVB56QJ5E5V13`; deliberately not
-    /// written as a tracked-pattern comment, since the curator assigns the task id
-    /// asynchronously and a cite must resolve to a live task to be valid.
+    /// but is not reachable through `Engine`'s public surface). Owned by #5978.
     fn invalidate_geometry_derived_cache_for_entity(&mut self, entity: &str) {
         self.geometry_derived_cache
             .retain(|id, _| id.entity != entity);
@@ -3117,16 +3108,13 @@ impl EngineSession {
     ///   `contained_rigid_sub_part_is_not_served_as_final_under_the_composed_key`
     ///   and its positive twin (commands_tests.rs), which show the same source
     ///   retaining correctly once the demand key resolves. Closing the upstream key
-    ///   gap is filed under ticket `tkt_0RSRP0RVHF2SMG12S7QB1F9VHT` — a ticket
-    ///   rather than a `#NNNN` cite because the curator assigns the task id
-    ///   asynchronously and a cite must resolve to a live task to be valid.
+    ///   gap is owned by #6470.
     ///
     ///   Under-retention degrades to the pre-#5338 behaviour (the cell reads
     ///   `Undef`), never to a stale value served as Final, so it fails safe.
     ///
     /// Closing either would need an explicit `ValueCellId` → realization
-    /// association rather than a string join, which is a reify-eval-side change
-    /// out of this task's scope.
+    /// association rather than a string join, which is a reify-eval-side change.
     pub fn sync_demand(&mut self, visible_realizations: &[String]) {
         // Parse ONCE, with `parse_realization_key` as the single definition of a
         // valid key: a key that is malformed for the demand roots must also be
@@ -3354,7 +3342,7 @@ impl EngineSession {
 
     /// Record a hot-reload failure message as the authoritative staleness signal.
     ///
-    /// Called from `commands::update_source_impl` for any `Err` from
+    /// Called from `commands::reload_recording_failure` for any `Err` from
     /// `update_source`: inside the same lock as the failing reload, or — for a
     /// `check()` panic, which `with_engine_lock` converts to `Err` — in a second
     /// acquisition. Covers the compile-error and check-panic paths uniformly.
@@ -3437,10 +3425,10 @@ impl EngineSession {
     /// Distinct from [`Self::is_stale`], which reports the *hot-reload* banner
     /// (`last_reload_error`) rather than the recorded failing SOURCE.
     ///
-    /// Gated to match its consumers, exactly as [`source_key_matches_path`] is:
-    /// the only production caller is `debug_server`, which is itself
-    /// `#[cfg(feature = "gui")]` in lib.rs, so an ungated definition is dead
-    /// code in the default-feature build that `scripts/verify.sh`'s
+    /// Gated to match its consumers: the only production caller is
+    /// `debug_server`, which is itself `#[cfg(feature = "gui")]` in lib.rs,
+    /// so an ungated definition is dead code in the default-feature build
+    /// that `scripts/verify.sh`'s
     /// `clippy … -- -D warnings` pass runs. `test` is in the `any` so
     /// `engine_tests::holds_rejected_source_tracks_the_compile_failure` still
     /// runs in BOTH feature configurations rather than only under `gui`.
@@ -5554,10 +5542,7 @@ fn surface_geometry_derived_cells(
     // the edited entity, leaving reachable only an op failure in an entity OTHER
     // than the edited one — an extension of the cross-entity residual documented on
     // that method. Closing it needs reify-eval to report the dispatched-realization
-    // set on `TessellateResult` directly (out of this task's locked scope); filed as
-    // a follow-up under ticket `tkt_0RSMMRJ9E6HZHWYYYRFJP028ST`, not as a
-    // tracked-pattern comment, since the curator assigns the task id asynchronously
-    // and a cite must resolve to a live task to be valid.
+    // set on `TessellateResult` directly; owned by #5978.
     let mut dispatched_entities: Option<HashSet<String>> = None;
     // Task #6962: the declared dimension each surfaced cell is formatted under,
     // built LAZILY on the first surfaced cell for the same reason as

@@ -166,9 +166,9 @@ fn force_si(v: &Value) -> f64 {
 ///
 /// `Value::Real(r)` and `Value::Scalar { dimension: DIMENSIONLESS }` are BOTH accepted
 /// on purpose. Both satisfy the `List<Real>` declaration and both satisfy Leg B, and the
-/// value model already treats them as interchangeable (`compute_targets::
-/// tensegrity_crack::scalar_f64` accepts either; geometry_ops / modal_ops explicitly
-/// accept DIMENSIONLESS scalars). Pinning the bare-Real REPRESENTATION on top of the
+/// value model already treats them as interchangeable (`reify_ir::Value::as_f64`
+/// accepts either; geometry_ops / modal_ops explicitly accept DIMENSIONLESS
+/// scalars). Pinning the bare-Real REPRESENTATION on top of the
 /// dimensional claim would fail a contract-preserving normalisation of the echo emitters
 /// — e.g. routing them through a `scalar_list` with a dimensionless vector — which is a
 /// false regression signal on a change that violates nothing #6095 adjudicated, and it

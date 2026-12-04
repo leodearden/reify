@@ -343,7 +343,7 @@ fn engine_seam_g_allow_owner_cites_resolve_live_hermetic() {
         .expect("resolve_g_allow_owner_liveness");
     let orphaned: Vec<_> = real_findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-orphaned:"))
+        .filter(|f| f.summary().starts_with("g-allow-orphaned:"))
         .collect();
     assert!(
         orphaned.is_empty(),
@@ -355,7 +355,7 @@ fn engine_seam_g_allow_owner_cites_resolve_live_hermetic() {
         orphaned.len(),
         orphaned
             .iter()
-            .map(|f| format!("  {}: {}", f.task_id, f.summary))
+            .map(|f| format!("  {}: {}", f.subject_key(), f.summary()))
             .collect::<Vec<_>>()
             .join("\n"),
     );
@@ -372,7 +372,7 @@ fn engine_seam_g_allow_owner_cites_resolve_live_hermetic() {
         .expect("resolve control");
     let control_orphaned: Vec<_> = control_findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-orphaned:"))
+        .filter(|f| f.summary().starts_with("g-allow-orphaned:"))
         .collect();
     assert_eq!(
         control_orphaned.len(),
@@ -380,11 +380,11 @@ fn engine_seam_g_allow_owner_cites_resolve_live_hermetic() {
         "synthetic done-cite control must yield exactly one g-allow-orphaned; \
          got {control_findings:?}"
     );
-    assert_eq!(control_orphaned[0].severity, Severity::High);
+    assert_eq!(control_orphaned[0].severity(), Severity::High);
     assert!(
-        control_orphaned[0].summary.contains("#9999"),
+        control_orphaned[0].summary().contains("#9999"),
         "control finding must name the id: {}",
-        control_orphaned[0].summary
+        control_orphaned[0].summary()
     );
 }
 
@@ -438,7 +438,7 @@ fn engine_seam_g_allow_owner_cites_resolve_live_real_db() {
         .expect("resolve_g_allow_owner_liveness against real DB");
     let orphaned: Vec<_> = findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-orphaned:"))
+        .filter(|f| f.summary().starts_with("g-allow-orphaned:"))
         .collect();
     assert!(
         orphaned.is_empty(),
@@ -449,7 +449,7 @@ fn engine_seam_g_allow_owner_cites_resolve_live_real_db() {
         orphaned.len(),
         orphaned
             .iter()
-            .map(|f| format!("  {}: {}", f.task_id, f.summary))
+            .map(|f| format!("  {}: {}", f.subject_key(), f.summary()))
             .collect::<Vec<_>>()
             .join("\n"),
     );

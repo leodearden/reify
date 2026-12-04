@@ -23,7 +23,6 @@
 //! * [`Evaluation`] — output of a single forward pass.
 //! * [`TotsResult`] — full optimiser output with outcome code.
 //! * [`solve_tots`] — top-level SQP driver.
-#![allow(dead_code)]
 
 use faer::Mat;
 
@@ -399,14 +398,12 @@ pub(crate) struct TotsModel {
 
 impl TotsParams {
     /// Total number of free variables: `Σ n_interior_j + 1` (T).
-    // G-allow: TOTS SQP optimizer internal helper (n_vars), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-    pub(crate) fn n_vars(&self) -> usize {
+    fn n_vars(&self) -> usize {
         self.joints.iter().map(|j| j.interior.len()).sum::<usize>() + 1
     }
 
     /// Pack free variables into a flat vector: `[interiors_j0…, interiors_j1…, T]`.
-    // G-allow: TOTS SQP optimizer internal helper (variable_vector), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-    pub(crate) fn variable_vector(&self) -> Vec<f64> {
+    fn variable_vector(&self) -> Vec<f64> {
         let mut v = Vec::with_capacity(self.n_vars());
         for joint in &self.joints {
             v.extend_from_slice(&joint.interior);
@@ -419,8 +416,7 @@ impl TotsParams {
     ///
     /// The last element is `T`; the preceding elements are interior waypoints
     /// in per-joint order. Returns `None` if `x` has wrong length or `T ≤ 0`.
-    // G-allow: TOTS SQP optimizer internal helper (unpack_variable_vector), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-    pub(crate) fn unpack_variable_vector(&self, x: &[f64]) -> Option<TotsParams> {
+    fn unpack_variable_vector(&self, x: &[f64]) -> Option<TotsParams> {
         if x.len() != self.n_vars() {
             return None;
         }
@@ -451,8 +447,7 @@ impl TotsParams {
 /// - `joints` is empty
 /// - `T ≤ 0` or non-finite
 /// - `n_interior` inconsistent or CubicSpline fit fails
-// G-allow: TOTS SQP optimizer internal helper (build_spline), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn build_spline(params: &TotsParams) -> Option<MultiJointSpline> {
+fn build_spline(params: &TotsParams) -> Option<MultiJointSpline> {
     let t = params.t_initial;
     if !t.is_finite() || t <= 0.0 {
         return None;
@@ -491,23 +486,23 @@ pub(crate) fn build_spline(params: &TotsParams) -> Option<MultiJointSpline> {
 
 /// Result of a single TOTS forward evaluation.
 #[derive(Debug, Clone)]
-pub(crate) struct Evaluation {
+struct Evaluation {
     /// Objective value = T (trajectory duration).
-    pub(crate) objective: f64,
+    objective: f64,
     /// Peak vibration L2 norm across all locations and time samples (m).
-    pub(crate) vib_peak: f64,
+    vib_peak: f64,
     /// Per-joint peak velocity magnitude (rad/s or m/s).
-    pub(crate) vel_peak: Vec<f64>,
+    vel_peak: Vec<f64>,
     /// Per-joint peak acceleration magnitude.
-    pub(crate) acc_peak: Vec<f64>,
+    acc_peak: Vec<f64>,
     /// Per-joint peak force/torque magnitude (N or N·m).
-    pub(crate) force_peak: Vec<f64>,
+    force_peak: Vec<f64>,
 }
 
 /// Evaluate objective and constraint peaks for `params` given `model`.
 ///
 /// Returns `None` if the spline cannot be built.
-pub(crate) fn evaluate(params: &TotsParams, model: &TotsModel) -> Option<Evaluation> {
+fn evaluate(params: &TotsParams, model: &TotsModel) -> Option<Evaluation> {
     let spline = build_spline(params)?;
     let n_joints = params.joints.len();
     let t = spline.duration();
@@ -578,8 +573,7 @@ fn vibration_peak(track: &EndEffectorTrackData) -> f64 {
 ///
 /// Layout: `[vib - vib_tol, vel_peak[0] - vel_limit[0], …,
 ///           acc_peak[0] - acc_limit[0], …, force_peak[0] - max_force[0], …]`
-// G-allow: TOTS SQP optimizer internal helper (constraint_violations), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn constraint_violations(eval: &Evaluation, params: &TotsParams) -> Vec<f64> {
+fn constraint_violations(eval: &Evaluation, params: &TotsParams) -> Vec<f64> {
     let n_j = params.joints.len();
     let mut v = Vec::with_capacity(1 + 3 * n_j);
     v.push(eval.vib_peak - params.vib_tol);
@@ -596,14 +590,12 @@ pub(crate) fn constraint_violations(eval: &Evaluation, params: &TotsParams) -> V
 }
 
 /// Returns true if all constraints are satisfied (violations ≤ 0).
-// G-allow: TOTS SQP optimizer internal helper (is_feasible), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn is_feasible(eval: &Evaluation, params: &TotsParams) -> bool {
+fn is_feasible(eval: &Evaluation, params: &TotsParams) -> bool {
     constraint_violations(eval, params).iter().all(|&v| v <= 0.0)
 }
 
 /// Returns the maximum constraint violation (0.0 if all feasible).
-// G-allow: TOTS SQP optimizer internal helper (max_violation), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn max_violation(eval: &Evaluation, params: &TotsParams) -> f64 {
+fn max_violation(eval: &Evaluation, params: &TotsParams) -> f64 {
     constraint_violations(eval, params)
         .iter()
         .cloned()
@@ -613,8 +605,7 @@ pub(crate) fn max_violation(eval: &Evaluation, params: &TotsParams) -> f64 {
 // ── Gradient and Jacobian ─────────────────────────────────────────────────────
 
 /// Objective gradient ∂T/∂x = [0, …, 0, 1] (unit vector on T).
-// G-allow: TOTS SQP optimizer internal helper (objective_gradient), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn objective_gradient(n_vars: usize) -> Vec<f64> {
+fn objective_gradient(n_vars: usize) -> Vec<f64> {
     let mut g = vec![0.0; n_vars];
     if n_vars > 0 {
         g[n_vars - 1] = 1.0;
@@ -629,8 +620,7 @@ pub(crate) fn objective_gradient(n_vars: usize) -> Vec<f64> {
 ///
 /// Returns an `(n_constraints × n_vars)` matrix stored row-major as `Vec<Vec<f64>>`.
 /// Returns `None` if any perturbed evaluation fails.
-// G-allow: TOTS SQP optimizer internal helper (constraint_jacobian), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn constraint_jacobian(
+fn constraint_jacobian(
     params: &TotsParams,
     model: &TotsModel,
     baseline: &Evaluation,
@@ -664,8 +654,7 @@ pub(crate) fn constraint_jacobian(
 /// updated `B'` satisfying the damped secant condition.
 ///
 /// Powell damping ensures `B'` remains positive definite.
-// G-allow: TOTS SQP optimizer internal helper (bfgs_update), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn bfgs_update(b: &Mat<f64>, s: &[f64], y: &[f64]) -> Mat<f64> {
+fn bfgs_update(b: &Mat<f64>, s: &[f64], y: &[f64]) -> Mat<f64> {
     let n = s.len();
     debug_assert_eq!(y.len(), n);
     debug_assert_eq!(b.nrows(), n);
@@ -742,8 +731,7 @@ pub(crate) fn bfgs_update(b: &Mat<f64>, s: &[f64], y: &[f64]) -> Mat<f64> {
 /// where `g` is the objective gradient and `c = active_viol`.
 ///
 /// Returns the step `dx` (length `n_vars`).  Returns `None` if solve fails.
-// G-allow: TOTS SQP optimizer internal helper (solve_qp_step), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn solve_qp_step(
+fn solve_qp_step(
     b: &Mat<f64>,
     grad: &[f64],
     active_jac: &[Vec<f64>],
@@ -798,8 +786,7 @@ pub(crate) fn solve_qp_step(
 // ── L1-penalty merit + Armijo line search ────────────────────────────────────
 
 /// L1-penalty merit function: `φ(x) = T(x) + μ · Σ max(0, c_i(x))`.
-// G-allow: TOTS SQP optimizer internal helper (merit), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn merit(params: &TotsParams, model: &TotsModel, mu: f64) -> f64 {
+fn merit(params: &TotsParams, model: &TotsModel, mu: f64) -> f64 {
     match evaluate(params, model) {
         None => f64::INFINITY,
         Some(eval) => {
@@ -817,8 +804,7 @@ pub(crate) fn merit(params: &TotsParams, model: &TotsModel, mu: f64) -> f64 {
 ///
 /// Returns the accepted step length `alpha ∈ (0, 1]`.
 /// Returns `0.0` if no acceptable step found.
-// G-allow: TOTS SQP optimizer internal helper (line_search), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-pub(crate) fn line_search(
+fn line_search(
     params: &TotsParams,
     dx: &[f64],
     mu: f64,
@@ -871,18 +857,6 @@ pub(crate) enum TotsOutcome {
     ConstraintInfeasible,
 }
 
-impl TotsOutcome {
-    /// Diagnostic code string for the outcome.
-    // G-allow: TOTS SQP optimizer internal helper (code_str), task #3870 (κ — TOTS SQP, DONE); entry point solve_tots is wired (trampoline.rs → trajectory_ops.rs); helper is 0-external-caller by design.
-    pub(crate) fn code_str(&self) -> Option<&'static str> {
-        match self {
-            TotsOutcome::Converged => None,
-            TotsOutcome::NonConvergence => Some("W_TrajectorySolverNonConvergence"),
-            TotsOutcome::ConstraintInfeasible => Some("E_TrajectoryConstraintInfeasible"),
-        }
-    }
-}
-
 /// Full result from the TOTS solver.
 #[derive(Debug, Clone)]
 pub(crate) struct TotsResult {
@@ -890,17 +864,6 @@ pub(crate) struct TotsResult {
     pub(crate) outcome: TotsOutcome,
     /// Best params found (may not be fully optimal if non-converged).
     pub(crate) params: TotsParams,
-    /// Best evaluation found.
-    pub(crate) evaluation: Evaluation,
-    /// Number of SQP iterations performed.
-    pub(crate) iterations: usize,
-}
-
-impl TotsResult {
-    /// Total trajectory duration from the best result.
-    pub(crate) fn duration(&self) -> f64 {
-        self.params.t_initial
-    }
 }
 
 // ── SQP driver ────────────────────────────────────────────────────────────────
@@ -968,18 +931,9 @@ pub(crate) fn solve_tots(
     // always infeasible regardless of T.
     for joint in &initial.joints {
         if joint.vel_limit <= 0.0 && (joint.end - joint.start).abs() > 1e-12 {
-            let dummy_eval = Evaluation {
-                objective: initial.t_initial,
-                vib_peak: f64::INFINITY,
-                vel_peak: vec![f64::INFINITY; initial.joints.len()],
-                acc_peak: vec![f64::INFINITY; initial.joints.len()],
-                force_peak: vec![f64::INFINITY; initial.joints.len()],
-            };
             return TotsResult {
                 outcome: TotsOutcome::ConstraintInfeasible,
                 params: initial,
-                evaluation: dummy_eval,
-                iterations: 1,
             };
         }
     }
@@ -989,18 +943,9 @@ pub(crate) fn solve_tots(
     let mut current_eval = match evaluate(&current, model) {
         Some(e) => e,
         None => {
-            let dummy_eval = Evaluation {
-                objective: current.t_initial,
-                vib_peak: f64::INFINITY,
-                vel_peak: vec![f64::INFINITY; current.joints.len()],
-                acc_peak: vec![f64::INFINITY; current.joints.len()],
-                force_peak: vec![f64::INFINITY; current.joints.len()],
-            };
             return TotsResult {
                 outcome: TotsOutcome::ConstraintInfeasible,
                 params: current,
-                evaluation: dummy_eval,
-                iterations: 0,
             };
         }
     };
@@ -1015,8 +960,8 @@ pub(crate) fn solve_tots(
 
     // Track best feasible point found so far.
     let mut best_params = current.clone();
-    let mut best_eval = current_eval.clone();
-    let mut best_is_feasible = is_feasible(&best_eval, &best_params);
+    let mut best_objective = current_eval.objective;
+    let mut best_is_feasible = is_feasible(&current_eval, &current);
 
     let grad = objective_gradient(n_vars);
     // prev_x stores x_{i-1} (the point BEFORE the step taken last iteration).
@@ -1044,8 +989,6 @@ pub(crate) fn solve_tots(
                 return TotsResult {
                     outcome: TotsOutcome::Converged,
                     params: current.clone(),
-                    evaluation: current_eval.clone(),
-                    iterations: iter + 1,
                 };
             }
         }
@@ -1056,8 +999,6 @@ pub(crate) fn solve_tots(
             return TotsResult {
                 outcome: TotsOutcome::ConstraintInfeasible,
                 params: current,
-                evaluation: current_eval,
-                iterations: iter + 1,
             };
         }
 
@@ -1130,8 +1071,6 @@ pub(crate) fn solve_tots(
             return TotsResult {
                 outcome: TotsOutcome::Converged,
                 params: current.clone(),
-                evaluation: current_eval.clone(),
-                iterations: iter + 1,
             };
         }
 
@@ -1174,9 +1113,9 @@ pub(crate) fn solve_tots(
 
         // Track best feasible solution.
         let new_is_feasible = is_feasible(&new_eval, &new_params);
-        if new_is_feasible && (!best_is_feasible || new_eval.objective < best_eval.objective) {
+        if new_is_feasible && (!best_is_feasible || new_eval.objective < best_objective) {
             best_params = new_params.clone();
-            best_eval = new_eval.clone();
+            best_objective = new_eval.objective;
             best_is_feasible = true;
         }
 
@@ -1190,17 +1129,15 @@ pub(crate) fn solve_tots(
     }
 
     // Max iters reached — return best result found.
-    let (final_params, final_eval) = if best_is_feasible {
-        (best_params, best_eval)
+    let final_params = if best_is_feasible {
+        best_params
     } else {
-        (current, current_eval)
+        current
     };
 
     TotsResult {
         outcome: TotsOutcome::NonConvergence,
         params: final_params,
-        evaluation: final_eval,
-        iterations: config.max_iters,
     }
 }
 
@@ -1775,7 +1712,7 @@ mod tests {
         (params, model)
     }
 
-    /// 1-DOF gantry: Converged, iterations ≤ 100, result shorter than baseline.
+    /// 1-DOF gantry: Converged, result no longer than baseline, vibration within tolerance.
     #[test]
     fn sqp_gantry_converges() {
         let (params, model) = gantry_fixture(3.0);
@@ -1785,16 +1722,17 @@ mod tests {
 
         assert_eq!(result.outcome, TotsOutcome::Converged,
             "expected Converged, got {:?}", result.outcome);
-        assert!(result.iterations <= 100, "iterations={}", result.iterations);
-        assert!(result.duration() <= baseline_t + 1e-6,
-            "result T={:.4} should be ≤ baseline T={:.4}", result.duration(), baseline_t);
-        assert!(result.evaluation.vib_peak <= 1e-3 + 1e-9,
-            "vib_peak={:.4e}", result.evaluation.vib_peak);
+        assert!(result.params.t_initial <= baseline_t + 1e-6,
+            "result T={:.4} should be ≤ baseline T={:.4}", result.params.t_initial, baseline_t);
+        let vib_peak = evaluate(&result.params, &model)
+            .expect("converged params evaluate")
+            .vib_peak;
+        assert!(vib_peak <= 1e-3 + 1e-9, "vib_peak={:.4e}", vib_peak);
     }
 
     // ── Step-17 tests: non-convergence ───────────────────────────────────────
 
-    /// max_iters=2 → NonConvergence, code_str, finite params.
+    /// max_iters=2 → NonConvergence, finite params.
     #[test]
     fn sqp_non_convergence_with_max_iters_2() {
         let (params, model) = gantry_fixture(3.0);
@@ -1803,9 +1741,8 @@ mod tests {
 
         assert_eq!(result.outcome, TotsOutcome::NonConvergence,
             "expected NonConvergence, got {:?}", result.outcome);
-        assert_eq!(result.outcome.code_str(), Some("W_TrajectorySolverNonConvergence"));
-        assert!(result.duration().is_finite(), "duration should be finite");
-        assert!(result.duration() > 0.0, "duration should be > 0");
+        assert!(result.params.t_initial.is_finite(), "duration should be finite");
+        assert!(result.params.t_initial > 0.0, "duration should be > 0");
     }
 
     // ── Step-19 tests: infeasibility detection ────────────────────────────────
@@ -1837,8 +1774,6 @@ mod tests {
 
         assert_eq!(result.outcome, TotsOutcome::ConstraintInfeasible,
             "expected ConstraintInfeasible, got {:?}", result.outcome);
-        assert_eq!(result.outcome.code_str(), Some("E_TrajectoryConstraintInfeasible"));
-        assert!(result.iterations <= 20, "should exit quickly");
-        assert!(result.duration().is_finite(), "params should be finite");
+        assert!(result.params.t_initial.is_finite(), "params should be finite");
     }
 }

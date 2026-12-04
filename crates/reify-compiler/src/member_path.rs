@@ -25,9 +25,9 @@
 //!
 //! # Visibility of this module's items
 //!
-//! `pub(crate)` throughout. The known future consumers — PRD task β (geometry
-//! position acceptance) and task η (sub-matcher retirement) — are same-crate
-//! callers, so no `pub` export is warranted yet.
+//! `pub(crate)` throughout. Every consumer is a same-crate caller —
+//! `geometry_operand` (geometry-position acceptance, task #5425) today, the
+//! sub-matcher retirement (#5430) next — so no `pub` export is warranted.
 
 use super::*;
 
@@ -346,15 +346,12 @@ fn visibility_of(v: Visibility) -> MemberVisibility {
 ///   (`let m = Inner()`) receiver, and to `Sub`/`Port` terminals, which carry no
 ///   solver cell of their own (today's `expr.rs` lowers those to exactly this
 ///   `IndexAccess` shape under its permissive dimensionless fallback).
-/// * [`TerminalKind::Realization`] — a named realization, `Type::Geometry`.
+/// * [`TerminalKind::Realization`] — any `Type::Geometry`-typed terminal,
+///   whichever container declared it (PRD D1: acceptance is by type). A
+///   top-level geometry `let` is both a value cell and a named realization in
+///   production templates, so classifying by container would call it an
+///   `InstanceField`.
 /// * [`TerminalKind::Synthesized`] — the PRD §7 extension point.
-// TODO(#5425): first production consumer — task β's type-driven geometry-position
-// acceptance calls `resolve_member_path`; #5430 (η) then converts the two-level
-// `self.<sub>.<member>` matchers. Until one of those lands the chain walk has no
-// non-`cfg(test)` caller, and `scripts/verify.sh` runs
-// `cargo clippy --all-targets -- -D warnings`, which builds the lib WITHOUT
-// `cfg(test)` — so the unit tests below do not keep these items alive.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TerminalKind {
     ValueCell(ValueCellId),
@@ -372,9 +369,6 @@ pub(crate) enum TerminalKind {
 
 /// A resolved dotted path: every hop it took, what it landed on, and the static
 /// type of the whole expression.
-// TODO(#5425): see the `TerminalKind` note above — β is the first production
-// consumer, #5430 (η) the second.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Resolved {
     /// One entry per `.member` step, in source order.
@@ -382,6 +376,22 @@ pub(crate) struct Resolved {
     pub(crate) terminal: TerminalKind,
     /// The terminal hop's `next_type`.
     pub(crate) ty: Type,
+    /// What the terminal member is read FROM. Kept off [`TerminalKind`] so an
+    /// alias root and the sub it aliases still agree on the terminal.
+    pub(crate) receiver: Receiver,
+}
+
+/// The receiver a resolved terminal member is read from — what a consumer
+/// needs to pick a lowering (C1-iv) without re-matching the AST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Receiver {
+    /// A `self`/bare-sub root followed only by `Sub` hops: the sub names on
+    /// the way, relative to the entity being compiled (`[]` for a
+    /// `self.<member>` terminal).
+    ScopedSub(Vec<String>),
+    /// A value receiver: the root binding name, then every intermediate
+    /// member.
+    Value(Vec<String>),
 }
 
 /// How the chain's innermost node was typed, and whether it names a
@@ -394,6 +404,9 @@ pub(crate) struct Resolved {
 struct RootBinding {
     ty: Type,
     scoped_entity: Option<String>,
+    /// The receiver path the root contributes: `[]` for `self`, `[name]` for
+    /// a bare sub or a `scope.names` binding.
+    receiver_path: Vec<String>,
 }
 
 /// Resolve a whole `<root>.<m0>.<m1>…` chain of arbitrary depth (C1).
@@ -407,9 +420,6 @@ struct RootBinding {
 /// stamps a placeholder `0`) and the synthesized-member table, which lives here
 /// and NOT in `resolve_hop` so that declared members shadow synthesized ones and
 /// `resolve_hop`'s verdict — the one production consumes — stays byte-identical.
-// TODO(#5425): see the `TerminalKind` note above — β is the first production
-// consumer, #5430 (η) the second.
-#[allow(dead_code)]
 pub(crate) fn resolve_member_path(
     expr: &reify_ast::Expr,
     scope: &CompilationScope,
@@ -432,6 +442,7 @@ pub(crate) fn resolve_member_path(
     ))?;
     let mut object_type = root.ty;
     let mut scoped_entity = root.scoped_entity;
+    let mut receiver_path = root.receiver_path;
     let mut segments: Vec<Hop> = Vec::with_capacity(members.len());
     let last = members.len() - 1;
 
@@ -487,12 +498,17 @@ pub(crate) fn resolve_member_path(
 
         // 5. Classify the terminal, or thread the scoped-entity prefix forward.
         if hop_index == last {
-            let terminal = classify_terminal(&hop, scoped_entity.as_deref());
+            let terminal = classify_terminal(&hop, &next_type, scoped_entity.as_deref());
+            let receiver = match scoped_entity {
+                Some(_) => Receiver::ScopedSub(receiver_path),
+                None => Receiver::Value(receiver_path),
+            };
             segments.push(hop);
             return Ok(Resolved {
                 segments,
                 terminal,
                 ty: next_type,
+                receiver,
             });
         }
         scoped_entity = match (&hop.member_kind, &scoped_entity) {
@@ -503,6 +519,7 @@ pub(crate) fn resolve_member_path(
             // are `Value::StructureInstance` fields rather than scoped cells.
             _ => None,
         };
+        receiver_path.push(hop.member.clone());
         object_type = next_type;
         segments.push(hop);
     }
@@ -529,12 +546,14 @@ fn root_binding(expr: &reify_ast::Expr, scope: &CompilationScope) -> Option<Root
         return scope.is_entity_scope.then(|| RootBinding {
             ty: Type::StructureRef(scope.entity_name.clone()),
             scoped_entity: Some(scope.entity_name.clone()),
+            receiver_path: Vec::new(),
         });
     }
     if let Some((_, ty, _)) = scope.names.get(name.as_str()) {
         return Some(RootBinding {
             ty: ty.clone(),
             scoped_entity: None,
+            receiver_path: vec![name.clone()],
         });
     }
     scope
@@ -545,6 +564,7 @@ fn root_binding(expr: &reify_ast::Expr, scope: &CompilationScope) -> Option<Root
             // `self.X` ≡ `X` (spec §8.6): a bare sub root names the same scoped
             // entity the `self.`-prefixed form does.
             scoped_entity: Some(format!("{}.{}", scope.entity_name, name)),
+            receiver_path: vec![name.clone()],
         })
 }
 
@@ -561,8 +581,16 @@ fn synthesized_member(member: &str) -> Option<(SynthesizedMember, Type)> {
     }
 }
 
-fn classify_terminal(hop: &Hop, scoped_entity: Option<&str>) -> TerminalKind {
+fn classify_terminal(hop: &Hop, terminal_type: &Type, scoped_entity: Option<&str>) -> TerminalKind {
     let structure = hop.object_structure.clone().unwrap_or_default();
+    // PRD D1: a Geometry-typed terminal is a realization endpoint by TYPE, not
+    // by which container happened to declare it.
+    if *terminal_type == Type::Geometry {
+        return TerminalKind::Realization {
+            structure,
+            name: hop.member.clone(),
+        };
+    }
     match hop.member_kind {
         // Matched exhaustively with NO `_` arm ON PURPOSE: adding a variant to
         // `SynthesizedMember` (the placement-relations belt's `.world_frame`,
@@ -1812,5 +1840,167 @@ mod tests {
                 resolve_member_path(&bad, scope)
             );
         });
+    }
+
+    // ───────────── geometry endpoint (task #5425, PRD β) ─────────────
+
+    /// `structure def Cutter { let body = <geom>  let half_d : Length }`, shaped
+    /// the way PRODUCTION compiles it (entity.rs's top-level geometry-let arm):
+    /// `body` is BOTH a `Let` value cell typed `Type::Geometry` AND a named
+    /// realization. α's `template_leaf` declares `body` only as a realization,
+    /// so it never exercises the value-cell-first container scan.
+    fn template_cutter() -> TopologyTemplate {
+        TopologyTemplate {
+            value_cells: vec![
+                value_cell(
+                    "Cutter",
+                    "body",
+                    ValueCellKind::Let,
+                    Visibility::Private,
+                    Type::Geometry,
+                ),
+                value_cell(
+                    "Cutter",
+                    "half_d",
+                    ValueCellKind::Let,
+                    Visibility::Private,
+                    Type::length(),
+                ),
+            ],
+            realizations: vec![realization("Cutter", 0, "body")],
+            ..empty_template("Cutter")
+        }
+    }
+
+    /// `Mid { sub c = Cutter() }`, `Kit { let cutter = Cutter() }` and
+    /// `Holder { sub inner = Cutter()  let inst = Cutter() }` around
+    /// [`template_cutter`].
+    fn geometry_endpoint_templates() -> [TopologyTemplate; 4] {
+        let cutter_ref = || Type::StructureRef("Cutter".to_string());
+        [
+            template_cutter(),
+            TopologyTemplate {
+                sub_components: vec![sub_component("c", "Cutter", Visibility::Public)],
+                ..empty_template("Mid")
+            },
+            TopologyTemplate {
+                value_cells: vec![value_cell(
+                    "Kit",
+                    "cutter",
+                    ValueCellKind::Let,
+                    Visibility::Public,
+                    cutter_ref(),
+                )],
+                ..empty_template("Kit")
+            },
+            TopologyTemplate {
+                value_cells: vec![value_cell(
+                    "Holder",
+                    "inst",
+                    ValueCellKind::Let,
+                    Visibility::Public,
+                    cutter_ref(),
+                )],
+                sub_components: vec![sub_component("inner", "Cutter", Visibility::Public)],
+                ..empty_template("Holder")
+            },
+        ]
+    }
+
+    /// The consuming entity's roots: value roots `c : Cutter` and `k : Kit`,
+    /// sub roots `s = Cutter()`, `m = Mid()` and `h = Holder()`.
+    fn geometry_endpoint_seed() -> RootSeed {
+        RootSeed {
+            names: vec![
+                ("c", Type::StructureRef("Cutter".to_string())),
+                ("k", Type::StructureRef("Kit".to_string())),
+            ],
+            subs: vec![("s", "Cutter"), ("m", "Mid"), ("h", "Holder")],
+            is_entity_scope: true,
+        }
+    }
+
+    fn resolve_geometry_endpoint(root: &str, members: &[&str]) -> Resolved {
+        let templates = geometry_endpoint_templates();
+        with_seeded_scope("Test", &templates, geometry_endpoint_seed(), |scope| {
+            resolve_member_path(&ast_path(root, members), scope)
+                .unwrap_or_else(|e| panic!("{root}.{} must resolve: {e:?}", members.join(".")))
+        })
+    }
+
+    /// PRD D1 — acceptance is by TYPE: a Geometry-typed terminal is a
+    /// realization endpoint whichever container declared it. In production the
+    /// value cell is scanned first, so a shape-driven classifier would call this
+    /// an `InstanceField`.
+    #[test]
+    fn resolve_member_path_types_a_geometry_value_cell_terminal_as_a_realization() {
+        let r = resolve_geometry_endpoint("c", &["body"]);
+        assert_eq!(
+            r.terminal,
+            TerminalKind::Realization {
+                structure: "Cutter".to_string(),
+                name: "body".to_string(),
+            }
+        );
+        assert_eq!(r.ty, Type::Geometry);
+    }
+
+    /// Only Geometry flips: a non-geometry value cell of the same instance is
+    /// still an instance-field projection.
+    #[test]
+    fn resolve_member_path_keeps_non_geometry_value_cells_as_instance_fields() {
+        let r = resolve_geometry_endpoint("c", &["half_d"]);
+        assert_eq!(
+            r.terminal,
+            TerminalKind::InstanceField {
+                structure: "Cutter".to_string(),
+                member: "half_d".to_string(),
+                member_kind: MemberKind::ValueCell(ValueCellKind::Let),
+            }
+        );
+        assert_eq!(r.ty, Type::length());
+    }
+
+    /// A value root names the instance by its binding path: the root name, then
+    /// every intermediate member.
+    #[test]
+    fn resolved_receiver_records_the_value_path_for_instance_roots() {
+        assert_eq!(
+            resolve_geometry_endpoint("c", &["body"]).receiver,
+            Receiver::Value(vec!["c".to_string()])
+        );
+        assert_eq!(
+            resolve_geometry_endpoint("k", &["cutter", "body"]).receiver,
+            Receiver::Value(vec!["k".to_string(), "cutter".to_string()])
+        );
+    }
+
+    /// A bare sub root followed only by sub hops stays in the solver-scoped
+    /// world: the receiver is the sub path relative to the consuming entity.
+    #[test]
+    fn resolved_receiver_records_the_scoped_sub_path_for_sub_roots() {
+        assert_eq!(
+            resolve_geometry_endpoint("s", &["body"]).receiver,
+            Receiver::ScopedSub(vec!["s".to_string()])
+        );
+        assert_eq!(
+            resolve_geometry_endpoint("m", &["c", "body"]).receiver,
+            Receiver::ScopedSub(vec!["m".to_string(), "c".to_string()])
+        );
+    }
+
+    /// Mirrors the scoped-entity rule: any non-`Sub` intermediate hop leaves
+    /// the scoped world, so the receiver becomes a value path.
+    #[test]
+    fn a_value_hop_after_a_sub_hop_makes_the_receiver_a_value() {
+        assert_eq!(
+            resolve_geometry_endpoint("h", &["inst", "body"]).receiver,
+            Receiver::Value(vec!["h".to_string(), "inst".to_string()])
+        );
+        assert_eq!(
+            resolve_geometry_endpoint("h", &["inner", "body"]).receiver,
+            Receiver::ScopedSub(vec!["h".to_string(), "inner".to_string()]),
+            "the all-Sub control through the same root"
+        );
     }
 }

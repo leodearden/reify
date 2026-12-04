@@ -11,16 +11,17 @@
 //!
 //! - Output is `Vec<FacetProvenance>` keyed by a stable `FacetDescriptor`
 //!   rather than minted `GeometryHandleId`s (which are non-deterministic).
-//!   Task 4262 will add the descriptor-keyed store; this module's output is
-//!   forward-compatible with that interface.
+//!   `propagate_attributes` persists it into the descriptor-keyed
+//!   `result_faces` store (`reify_ir::ResultFaceDescriptor`, introduced by #4637).
 //! - `correlate_from_vectors` is a pure function testable with synthetic
 //!   vectors, beneath `correlate_facets` which extracts vectors from the FFI.
 //! - Unmapped `run_original_id` values yield `source: None` — a
 //!   boolean result may legitimately contain runs from a parent that carried
 //!   no attribute (lossy-but-valid). This is not a contract violation.
 //! - The merge vectors are consumed only for structural pairing validation
-//!   (`merge_from_vert.len() == merge_to_vert.len()`). Per-vertex merge
-//!   resolution and per-planar-face identity are task 4262's scope.
+//!   (`merge_from_vert.len() == merge_to_vert.len()`); per-vertex merge
+//!   resolution is not implemented. Per-planar-face identity is
+//!   `extract_faces`'s coplanar coalescing (introduced by #4262).
 
 use std::collections::HashMap;
 
@@ -29,7 +30,8 @@ use reify_ir::TopologyAttribute;
 /// Stable facet descriptor that identifies a result triangle by its Manifold
 /// provenance coordinates.
 ///
-/// Forward-compatible with task 4262's descriptor-keyed attribute store.
+/// Its fields form the `run_original_id`/`face_id` of a
+/// `reify_ir::ResultFaceDescriptor` key in the `result_faces` store.
 /// `run_original_id` matches the `Manifold::original_id()` of one of the
 /// parent inputs; `face_id` is the per-triangle face identifier from
 /// `MeshGL64::face_id()`.

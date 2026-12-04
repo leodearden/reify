@@ -1,8 +1,9 @@
 //! The evaluation core driven through its public interface, as a host and
 //! as a kind author see it (docs/evaluation-core-contract.md, Part A).
 //! Layout: toy.rs holds what several tests share (the toy kinds, the toy
-//! kernel, host-side helpers); each other module holds the tests of one
-//! subject, with any kind only one of its tests uses.
+//! kernel, host-side helpers); probe.rs holds the probe, the logging
+//! view-opener several tests share; each other module holds the tests of
+//! one subject, with any kind only one of its tests uses.
 
 mod belonging;
 mod bindings;
@@ -24,6 +25,7 @@ mod must_not_compile;
 mod nested_views;
 mod outside;
 mod outside_kinds;
+mod probe;
 mod reading;
 mod rested_on;
 mod roots;
@@ -33,6 +35,7 @@ mod sequences;
 mod snapshots;
 mod store;
 mod store_validity;
+mod store_validity_wider;
 mod structure;
 mod t_model;
 mod toy;

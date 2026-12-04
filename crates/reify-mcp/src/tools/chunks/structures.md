@@ -75,6 +75,7 @@ structure def Bracket {
 
 Every position the rule covers, and the code each reports: topic `units` of
 `reify_language_reference`, section "The Construction Boundary".
+Worked, compile-gated exemplar: `examples/best_practices/dimensioned_construction.ri`.
 
 ## Meta Blocks
 

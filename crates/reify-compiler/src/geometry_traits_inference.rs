@@ -663,6 +663,8 @@ pub fn infer_traits_for_expr_in_env(
 /// - Empty array → `InferredTraits::all()` (defensive; compiler never emits an
 ///   empty realization).
 /// - `GeomRef::Sub(_)` → `InferredTraits::all()` (see above).
+/// - `GeomRef::InstanceMember(_)` → `InferredTraits::all()` (safe-default:
+///   instance geometry is not chased through the call stack).
 /// - Out-of-range `GeomRef::Step(idx)` → `InferredTraits::all()` (defensive;
 ///   well-formed IR never produces an out-of-range index).
 /// - Self-referential or forward-chain `GeomRef::Step(idx)` (`idx >=
@@ -775,6 +777,7 @@ fn infer_op(
 /// Resolve a `GeomRef` within an op-array, returning the inferred traits for
 /// the referenced op. `GeomRef::Sub(name)` delegates to `env.lookup_sub(name)`
 /// and falls back to the safe all() default only when the env declines.
+/// `GeomRef::InstanceMember(_)` returns the safe all() default.
 ///
 /// # Cycle guard — `idx < current_position` invariant
 ///
@@ -820,6 +823,8 @@ fn infer_geom_ref(
         // the env declined (unknown name, out of scope, or already in flight),
         // which collapses to the module-wide safe default.
         GeomRef::Sub(name) => env.lookup_sub(name).unwrap_or(InferredTraits::all()),
+        // Instance geometry is not chased through the call stack.
+        GeomRef::InstanceMember(_) => InferredTraits::all(),
     }
 }
 

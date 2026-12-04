@@ -23,6 +23,9 @@
 //!   - **Topological walks** (`adjacent_to_face`, `ancestor_faces_of_edge`,
 //!     `siblings_of_face`, `owner_body_of`) use new `GeometryQuery`
 //!     variants backed by OCCT FFI.
+//!   - **Edge-class filters** (`edges_bounding_faces_by_normal`,
+//!     `edges_by_convexity`) build on the `ancestor_faces_of_edge` walk
+//!     (task 5202).
 //!
 //! Order discipline: every combinator and filter preserves the input
 //! encounter order with dedup-on-first-seen. This keeps selector
@@ -66,9 +69,11 @@
 
 use std::collections::HashSet;
 
+use reify_ir::value::EdgeConvexity;
 use reify_ir::{
-    EdgeCurveKind, FaceSurfaceKind, FeatureId, GeometryHandleId, GeometryKernel, GeometryQuery,
-    KernelHandle, KernelId, QueryError, TopologyAttributeTable, Value,
+    DEFAULT_CONTAINS_TOLERANCE_M, EdgeCurveKind, FaceSurfaceKind, FeatureId, GeometryHandleId,
+    GeometryKernel, GeometryQuery, KernelHandle, KernelId, QueryError, TopologyAttributeTable,
+    Value,
 };
 
 use crate::topology_selectors::{
@@ -886,6 +891,18 @@ pub fn ancestor_faces_of_edge<K: GeometryKernel + ?Sized>(
     // `GeometryHandleId`s; do this before issuing the kernel query so any
     // extraction error surfaces ahead of the FFI roundtrip.
     let faces = kernel.extract_faces(parent)?;
+    ancestor_faces_at(kernel, parent, edge_index, &faces)
+}
+
+/// The ancestor faces of the `edge_index`-th edge of `parent`, as handles of
+/// `faces` (which must be `extract_faces(parent)`): one `AncestorFacesOfEdge`
+/// query, decoded. Errors as [`ancestor_faces_of_edge`]'s query half.
+fn ancestor_faces_at<K: GeometryKernel + ?Sized>(
+    kernel: &K,
+    parent: GeometryHandleId,
+    edge_index: usize,
+    faces: &[GeometryHandleId],
+) -> Result<Vec<GeometryHandleId>, QueryError> {
     let value = kernel.query(&GeometryQuery::AncestorFacesOfEdge {
         shape: parent,
         edge_index,
@@ -929,6 +946,22 @@ pub fn ancestor_faces_of_edge<K: GeometryKernel + ?Sized>(
         }
     }
     Ok(out)
+}
+
+/// Every edge of `parent` in canonical `extract_edges` order, paired with its
+/// ancestor faces. Extracts the edges and faces once, then issues one
+/// `AncestorFacesOfEdge` query per edge.
+fn edges_with_ancestor_faces<K: GeometryKernel + ?Sized>(
+    kernel: &mut K,
+    parent: GeometryHandleId,
+) -> Result<Vec<(GeometryHandleId, Vec<GeometryHandleId>)>, QueryError> {
+    let edges = kernel.extract_edges(parent)?;
+    let faces = kernel.extract_faces(parent)?;
+    edges
+        .into_iter()
+        .enumerate()
+        .map(|(edge_index, edge)| Ok((edge, ancestor_faces_at(kernel, parent, edge_index, &faces)?)))
+        .collect()
 }
 
 /// Return every face of `parent` other than `face_handle`, preserving
@@ -1002,4 +1035,213 @@ pub fn owner_body_of<K: GeometryKernel + ?Sized>(
             "owner_body_of: expected Value::Int from OwnerBody, got {other:?}"
         ))),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Edge-class filters (task 5202): top_edges / bottom_edges
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The `.ri` name a [`LeafQuery::BoundaryOfFacesByNormal`] leaf with this
+/// `dir` was written as: `top_edges` for +Z, `bottom_edges` for −Z, and
+/// [`edges_bounding_faces_by_normal`] for any other direction (no `.ri` call
+/// mints one).
+///
+/// [`LeafQuery::BoundaryOfFacesByNormal`]: reify_ir::value::LeafQuery::BoundaryOfFacesByNormal
+pub(crate) fn boundary_of_faces_selector_name(dir: [f64; 3]) -> &'static str {
+    match dir {
+        [x, y, z] if x == 0.0 && y == 0.0 && z > 0.0 => "top_edges",
+        [x, y, z] if x == 0.0 && y == 0.0 && z < 0.0 => "bottom_edges",
+        _ => "edges_bounding_faces_by_normal",
+    }
+}
+
+/// Return the edges of `parent` that bound the region
+/// `S = faces_by_normal(parent, dir, angular_tol_rad)`, in canonical
+/// `extract_edges` order.
+///
+/// An edge is selected iff at least one of its ancestor faces is in `S`,
+/// unless it has two or more ancestors and every one is in `S`: such an edge
+/// lies inside the region (a flat seam between two coplanar faces), not on its
+/// boundary. A free edge whose single ancestor is in `S` is selected.
+///
+/// Every face in `S` contributes its boundary, so on an open-top tray
+/// `dir = +Z` selects both rim loops and the pocket floor's ring.
+///
+/// # Errors
+///
+/// - `QueryFailed` naming the `.ri` selector ([`boundary_of_faces_selector_name`])
+///   if `angular_tol_rad` is not finite or outside `[0, π]`.
+/// - Every other error of [`crate::topology_selectors::faces_by_normal`].
+/// - Every error of `extract_edges`, `extract_faces` and the per-edge
+///   `AncestorFacesOfEdge` query, plus `QueryFailed` on a malformed reply.
+pub fn edges_bounding_faces_by_normal<K: GeometryKernel + ?Sized>(
+    kernel: &mut K,
+    parent: GeometryHandleId,
+    dir: [f64; 3],
+    angular_tol_rad: f64,
+) -> Result<Vec<GeometryHandleId>, QueryError> {
+    validate_angular_tol(
+        boundary_of_faces_selector_name(dir),
+        angular_tol_rad,
+        std::f64::consts::PI,
+        "π",
+    )?;
+    let region: HashSet<GeometryHandleId> =
+        crate::topology_selectors::faces_by_normal(kernel, parent, dir, angular_tol_rad)?
+            .into_iter()
+            .collect();
+    let mut out = Vec::new();
+    for (edge, ancestors) in edges_with_ancestor_faces(kernel, parent)? {
+        let in_region = ancestors.iter().filter(|f| region.contains(f)).count();
+        let interior = ancestors.len() >= 2 && in_region == ancestors.len();
+        if in_region > 0 && !interior {
+            out.push(edge);
+        }
+    }
+    Ok(out)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Edge-class filters (task 5202): concave_edges / convex_edges
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The least distance [`edges_by_convexity`]'s probe keeps from both face
+/// planes. The membership test counts a point within a face's tolerance as on
+/// the boundary, hence contained, and boolean or fillet results commonly carry
+/// face tolerances around 1e-5 m, so the clearance sits well above that.
+const CONVEXITY_PROBE_CLEARANCE_M: f64 = 1e-4;
+
+/// The furthest [`edges_by_convexity`]'s probe travels from the edge. Keeping
+/// [`CONVEXITY_PROBE_CLEARANCE_M`] takes a travel of clearance / sin(θ/2) for
+/// face normals θ apart; this cap keeps the probe local on shallow dihedrals at
+/// the cost of clearance below θ ≈ 3.8° (about 26 µm at θ = 1°).
+const CONVEXITY_PROBE_MAX_OFFSET_M: f64 = 3e-3;
+
+/// Return the edges of the solid `parent` whose dihedral class is
+/// `convexity`, in canonical `extract_edges` order.
+///
+/// At a point `P` on the edge, with outward normals `n1`, `n2` of its two
+/// faces, `n1 − n2` is perpendicular to the dihedral bisector, and a direction
+/// perpendicular to the bisector leaves the solid's local wedge iff the
+/// interior angle is below π. So the edge is convex iff a probe from `P` along
+/// `n1 − n2` is outside the solid, concave iff it is inside. Edges whose faces
+/// meet within `angular_tol_rad` of tangent, and edges without exactly two
+/// ancestor faces (seams, free and non-manifold edges), belong to neither
+/// class. A face-centroid sign test is not used because it misreads a
+/// non-convex face, such as a tray's rim ring whose centroid floats over the
+/// pocket.
+///
+/// Limits: `parent` must be a closed solid, since the probe is a solid
+/// membership test; an open shell or sheet is not detected and classifies
+/// meaninglessly. The probe keeps [`CONVEXITY_PROBE_CLEARANCE_M`] (0.1 mm) off both
+/// face planes, travelling up to [`CONVEXITY_PROBE_MAX_OFFSET_M`] (3 mm) from
+/// the edge on shallow dihedrals. A face tolerance above the clearance, which
+/// the cap makes likelier for faces meeting within about 4° of tangent, reads
+/// the probe as contained and a convex edge as concave. A feature within the
+/// probe's travel (a face narrower than it, or one curving into its path) can
+/// misclassify the edge either way.
+///
+/// # Errors
+///
+/// - `QueryFailed` if `angular_tol_rad` is not finite or outside `[0, π]`.
+/// - Every error of `extract_edges`, `extract_faces` and the
+///   per-edge `AncestorFacesOfEdge`, `BoundingBox`, `ClosestPointOnShape`,
+///   `FaceNormalAt` and `Contains` queries, plus `QueryFailed` on a malformed
+///   reply.
+pub fn edges_by_convexity<K: GeometryKernel + ?Sized>(
+    kernel: &mut K,
+    parent: GeometryHandleId,
+    convexity: EdgeConvexity,
+    angular_tol_rad: f64,
+) -> Result<Vec<GeometryHandleId>, QueryError> {
+    validate_angular_tol("edges_by_convexity", angular_tol_rad, std::f64::consts::PI, "π")?;
+    let mut out = Vec::new();
+    for (edge, ancestors) in edges_with_ancestor_faces(kernel, parent)? {
+        let [face_a, face_b] = ancestors[..] else {
+            continue;
+        };
+        let class = classify_edge(kernel, parent, edge, [face_a, face_b], angular_tol_rad)?;
+        if class == Some(convexity) {
+            out.push(edge);
+        }
+    }
+    Ok(out)
+}
+
+/// The dihedral class of `edge` between `faces`, or `None` when they meet
+/// within `angular_tol_rad` of tangent. See [`edges_by_convexity`].
+fn classify_edge<K: GeometryKernel + ?Sized>(
+    kernel: &K,
+    parent: GeometryHandleId,
+    edge: GeometryHandleId,
+    faces: [GeometryHandleId; 2],
+    angular_tol_rad: f64,
+) -> Result<Option<EdgeConvexity>, QueryError> {
+    let p = point_on_edge(kernel, edge)?;
+    let n1 = outward_normal_at(kernel, faces[0], p)?;
+    let n2 = outward_normal_at(kernel, faces[1], p)?;
+    if dot3(n1, n2).clamp(-1.0, 1.0).acos() <= angular_tol_rad {
+        return Ok(None);
+    }
+    let chord = [n1[0] - n2[0], n1[1] - n2[1], n1[2] - n2[2]];
+    let Some(off_bisector) = normalize3(chord) else {
+        return Ok(None);
+    };
+    // |n1 − n2| = 2·sin(θ/2), and a probe `offset` along it sits
+    // offset·sin(θ/2) off each face plane.
+    let sin_half_angle = 0.5 * dot3(chord, chord).sqrt();
+    let offset = (CONVEXITY_PROBE_CLEARANCE_M / sin_half_angle).min(CONVEXITY_PROBE_MAX_OFFSET_M);
+    let probe = [0, 1, 2].map(|i| p[i] + offset * off_bisector[i]);
+    let inside = kernel.query(&GeometryQuery::Contains {
+        handle: parent,
+        px: probe[0],
+        py: probe[1],
+        pz: probe[2],
+        tolerance: DEFAULT_CONTAINS_TOLERANCE_M,
+    })?;
+    match inside {
+        Value::Bool(true) => Ok(Some(EdgeConvexity::Concave)),
+        Value::Bool(false) => Ok(Some(EdgeConvexity::Convex)),
+        other => Err(QueryError::QueryFailed(format!(
+            "edges_by_convexity: expected Value::Bool from Contains, got {other:?}"
+        ))),
+    }
+}
+
+/// A point on `edge`: the closest point to the centre of its bounding box.
+fn point_on_edge<K: GeometryKernel + ?Sized>(
+    kernel: &K,
+    edge: GeometryHandleId,
+) -> Result<[f64; 3], QueryError> {
+    let bbox = kernel.query(&GeometryQuery::BoundingBox(edge))?;
+    let mut centre = [0.0; 3];
+    for (c, axis) in centre.iter_mut().zip([b'x', b'y', b'z']) {
+        let (lo, hi) = parse_bbox_axis_extents(&bbox, axis)?;
+        *c = 0.5 * (lo + hi);
+    }
+    let closest = kernel.query(&GeometryQuery::ClosestPointOnShape {
+        handle: edge,
+        px: centre[0],
+        py: centre[1],
+        pz: centre[2],
+    })?;
+    parse_xyz_value(&closest, "ClosestPointOnShape")
+}
+
+fn outward_normal_at<K: GeometryKernel + ?Sized>(
+    kernel: &K,
+    face: GeometryHandleId,
+    p: [f64; 3],
+) -> Result<[f64; 3], QueryError> {
+    let reply = kernel.query(&GeometryQuery::FaceNormalAt {
+        handle: face,
+        px: p[0],
+        py: p[1],
+        pz: p[2],
+    })?;
+    normalize3(parse_xyz_value(&reply, "FaceNormalAt")?).ok_or_else(|| {
+        QueryError::QueryFailed(format!(
+            "FaceNormalAt({face:?}) returned a degenerate (near-zero) normal"
+        ))
+    })
 }

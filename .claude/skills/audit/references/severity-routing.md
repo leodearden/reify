@@ -15,9 +15,9 @@ One row per `reify-audit --pattern` token, the CLI vocabulary defined in `reify_
 | `P5` | `P5PhantomDone`, `P5MetadataFilesGitignored`, `P5TestsAssertEmpty`, `P5LivePathStranded`, `P5LivePathUnexamined` | yes | task id; empty string for the run-level unexamined finding | §2 P5 note; §2 unexamined-task note |
 | `PTODO` | `PTodo` | yes | repo path for the structural and liveness lanes, which include every High kind; task id for the inverse lane (`task-cites-deleted-path` / `task-cites-renamed-path`) | §2 PTODO |
 | `PDSSENTINEL` | `PDsSentinel` | yes | repo path | §2 PDSSENTINEL |
-| `PDEAD` | `PDeadCode`, `PDeadCodeUnexamined` | no | empty string | §2 P-* note; §2 corpus-level unexamined note |
-| `PUNTESTED` | `PUntested`, `PUntestedUnexamined` | no | empty string | §2 P-* note; §2 corpus-level unexamined note |
-| `PLAYER` | `PLayerViolation`, `PLayerViolationUnexamined` | no | empty string | §2 P-* note; §2 corpus-level unexamined note |
+| `PDEAD` | `PDeadCode`, `PDeadCodeUnexamined` | no | the symbol's file path; empty string for the corpus-level unexamined finding | §2 P-* note; §2 corpus-level unexamined note |
+| `PUNTESTED` | `PUntested`, `PUntestedUnexamined` | no | the symbol's file path; empty string for the corpus-level unexamined finding | §2 P-* note; §2 corpus-level unexamined note |
+| `PLAYER` | `PLayerViolation`, `PLayerViolationUnexamined` | no | the importing path (the violation's `from`: a file, or a crate directory); empty string for the corpus-level unexamined finding | §2 P-* note; §2 corpus-level unexamined note |
 | `PDIAG` | `PDiag` | no | repo path: the swept file, or `crates/reify-audit/pdiag-baseline.txt` for baseline/census faults | §2 PDIAG |
 | `PDOCCOVER` | `PDocCover` | no | repo path: `crates/reify-compiler/src/units.rs`, `crates/reify-audit/pdoccover-baseline.txt`, or a `crates/reify-mcp/src/tools/chunks/*.md` | §2 PDOCCOVER (batched) |
 | `PDCHECK` | `PDeliveredCheckPath` | no | task id: the owning non-terminal task | §2 PDCHECK |
@@ -153,7 +153,9 @@ P5 findings never reach Medium in the periodic sweep context, so no Medium title
 
 **PDSSENTINEL note:** Medium only, so it never escalates. The follow-up's remedy is to resolve the site per `docs/prds/dimensionless-scalar-sentinel-stampout.md`, or to mark a legitimate KEEP with `// ds-sentinel:allow <reason>`. Substitute `<n>` from the summary (`ds-sentinel: line <n>: …`). The dedupe symbol is the path, so every site in one file shares one follow-up.
 
-**PDIAG note:** the High kinds (`pdiag-ratchet` / `pdiag-baseline-unreadable` / `pdiag-census-empty`) escalate per finding under subject `"audit"`. They are the same verdicts the merge gate `tests/infra/test_reify_audit_pdiag.sh` fails on, so a High on main means that gate was bypassed or skipped its ratchet scenario — or, for `pdiag-census-empty`, that this run's git enumeration came back empty. Medium `pdiag-baseline-stale` files a follow-up whose fix is the regeneration command quoted in its summary.
+**PDIAG note:** the High kinds (`pdiag-ratchet` / `pdiag-baseline-unreadable` / `pdiag-census-empty`) escalate per finding under subject `"audit"`. They are the same verdicts the merge gate `tests/infra/test_reify_audit_pdiag.sh` fails on, so a High on main means that gate was bypassed or skipped its ratchet scenario — or, for `pdiag-census-empty`, that the tracked tree holds no swept file. A failed or empty git enumeration is not `pdiag-census-empty`: it is the tree-enumeration unexamined finding below. Medium `pdiag-baseline-stale` files a follow-up whose fix is the regeneration command quoted in its summary.
+
+**Tree-enumeration unexamined note (kind `unexamined`, subject `run`):** one High per selected tree-enumerating detector (PTODO, PDSSENTINEL, PDIAG, PDOCCOVER, PDCHECK, PCITE, PPRDSTATUS, PLINECITE), with that detector's own `pattern` and the `git ls-files` failure in `detail` (`references/cli-invocation.md` §4.2). It is an infrastructure signal, not debt: the detector examined nothing, so the run's silence from it is not a clean result. Re-run inside the git worktree (`--project-root` at a checkout where `git ls-files` lists the tree), and file no task per finding. A run carrying several of them is ONE event.
 
 **PDOCCOVER note:** every PDOCCOVER category is High (the categories are listed in `references/modes.md` §4), and they are escalated **once per run**, not per finding:
 

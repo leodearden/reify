@@ -30,6 +30,7 @@
 //! filtering) without a real git repo, a real runs.db, or a real jcodemunch
 //! MCP server.
 
+pub mod kind;
 pub mod p5_phantom_done;
 pub mod p2_consumer_stub;
 pub mod p1_producer_orphan;
@@ -83,17 +84,20 @@ mod model;
 /// Crate-internal: the caller lookup P1 and P5 H2 share.
 pub(crate) mod caller_lookup;
 
-pub use git_ops::{GitCommit, GitOps, RealGitOps, LOG_GREP_FORMAT};
+pub use git_ops::{
+    EnumerationError, GitCommit, GitError, GitOps, RealGitOps, TrackedFiles, LOG_GREP_FORMAT,
+};
 #[cfg(any(test, feature = "test-support"))]
-pub use git_ops::MockGitOps;
+pub use git_ops::{GitMethod, MockGitOps};
 pub use jcodemunch_ops::{
     ChangedSymbol, DeadSymbol, DeclSuppression, JCodemunchCallFailed, JCodemunchOps,
     LayerViolation, NoopJCodemunchOps, SymbolReference, UntestedSymbol,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use jcodemunch_ops::MockJCodemunchOps;
+pub use kind::Pattern;
 pub use model::{
-    AuditContext, DoneProvenance, EvidenceRef, Finding, Pattern, Severity, TaskMetadata,
+    AuditContext, DoneProvenance, EvidenceRef, Finding, Severity, Subject, TaskMetadata,
 };
 
 // -----------------------------------------------------------------------

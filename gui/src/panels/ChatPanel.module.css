@@ -99,3 +99,24 @@
   color: var(--reify-text-muted);
   font-style: italic;
 }
+
+.newConversationButton {
+  margin-left: auto;
+  padding: 1px 8px;
+  border: 1px solid var(--reify-border, #45475a);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--reify-text-secondary, #a6adc8);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.newConversationButton:hover:not(:disabled) {
+  color: var(--reify-text);
+  border-color: var(--reify-accent);
+}
+
+.newConversationButton:disabled {
+  opacity: 0.4;
+  cursor: default;
+}

@@ -304,10 +304,9 @@ pub struct ObjectiveProvenance {
 pub struct AutoParam {
     /// The value cell this auto param corresponds to.
     pub id: ValueCellId,
-    /// The declared type of the parameter.
+    /// The declared type of the parameter. Its feasible domain is not carried
+    /// here: the solver derives it from the problem's constraints.
     pub param_type: Type,
-    /// Optional lower and upper bounds for numeric resolution.
-    pub bounds: Option<(f64, f64)>,
     /// Whether this is an `auto(free)` parameter that skips uniqueness verification.
     /// When `true`, the solver skips the perturbation-based uniqueness check and
     /// returns `SolveResult::Solved { unique: false }` directly.
@@ -768,22 +767,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_param_with_bounds() {
-        use reify_core::identity::ValueCellId;
-        use reify_core::ty::Type;
-
-        let ap = AutoParam {
-            id: ValueCellId::new("Bracket", "width"),
-            param_type: Type::length(),
-            bounds: Some((0.01, 1.0)),
-            free: false,
-        };
-        assert_eq!(ap.id, ValueCellId::new("Bracket", "width"));
-        assert_eq!(ap.param_type, Type::length());
-        assert_eq!(ap.bounds, Some((0.01, 1.0)));
-    }
-
-    #[test]
     fn auto_param_with_free_flag() {
         use reify_core::identity::ValueCellId;
         use reify_core::ty::Type;
@@ -791,7 +774,6 @@ mod tests {
         let strict = AutoParam {
             id: ValueCellId::new("Bracket", "width"),
             param_type: Type::length(),
-            bounds: Some((0.01, 1.0)),
             free: false,
         };
         assert!(!strict.free);
@@ -799,28 +781,9 @@ mod tests {
         let free = AutoParam {
             id: ValueCellId::new("Bracket", "height"),
             param_type: Type::length(),
-            bounds: Some((0.01, 1.0)),
             free: true,
         };
         assert!(free.free);
-    }
-
-    #[test]
-    fn auto_param_without_bounds() {
-        use reify_core::identity::ValueCellId;
-        use reify_core::ty::Type;
-
-        let ap = AutoParam {
-            id: ValueCellId::new("Bracket", "angle"),
-            param_type: Type::angle(),
-            bounds: None,
-            free: false,
-        };
-        assert!(ap.bounds.is_none());
-
-        // Debug works
-        let debug = format!("{:?}", ap);
-        assert!(debug.contains("AutoParam"));
     }
 
     fn make_literal_expr() -> CompiledExpr {
@@ -863,7 +826,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: ValueCellId::new("Bracket", "width"),
                 param_type: Type::length(),
-                bounds: Some((0.01, 1.0)),
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Bracket", 0), make_literal_expr())],

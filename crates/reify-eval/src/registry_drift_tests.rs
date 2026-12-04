@@ -560,9 +560,9 @@ fn topology_selector_eval_recognition_agrees_with_selector_names_family() {
     let universe = all_family_names();
     let selector_names = to_set(reify_compiler::GEOMETRY_TOPOLOGY_SELECTOR_NAMES);
 
-    // The kernel-free ctor set is exactly the documented 23 names (17
+    // The kernel-free ctor set is exactly the documented 28 names (17
     // original leaf ctors + the 6 probe-universe-visible task #5120 R2c
-    // additions).
+    // additions + the 5 task-5202 edge-class sugar ctors).
     let kernel_free_ctor_set = recognized(
         crate::geometry_ops::is_symbolic_eval_wired_selector_ctor,
         &universe,
@@ -586,6 +586,11 @@ fn topology_selector_eval_recognition_agrees_with_selector_names_family() {
         "extremal_by_centroid",
         "created_by_feature",
         "split_by_feature",
+        "top_edges",
+        "bottom_edges",
+        "vertical_edges",
+        "concave_edges",
+        "convex_edges",
         // task #5120 R2c: selector-composition algebra — the two members of
         // [`SOLID_CSG_SELECTOR_COMPOSITION_OVERLOAD`]. (`intersect` is also
         // wired eval-side but belongs to no compiler family, so it never

@@ -179,7 +179,6 @@ fn length_auto_param(id: ValueCellId) -> AutoParam {
         param_type: Type::Scalar {
             dimension: DimensionVector::LENGTH,
         },
-        bounds: None,
         free: false,
     }
 }
@@ -226,7 +225,6 @@ fn real_auto_param(id: ValueCellId, free: bool) -> AutoParam {
     AutoParam {
         id,
         param_type: Type::Scalar { dimension: DimensionVector::DIMENSIONLESS },
-        bounds: None,
         free,
     }
 }
@@ -298,7 +296,7 @@ fn money_times_real_sum(q_ids: &[ValueCellId]) -> CompiledExpr {
 
 /// Builds the #5618 headline problem: one auto param bracketed away from 0 by an
 /// inequality pair, under a Money `Minimize` objective, with NO current value and
-/// NO explicit `AutoParam.bounds` (the production shape).
+/// nothing but its constraints to bound it (the production shape).
 ///
 /// The constraint node ids take their entity from the first auto param, so they
 /// cannot name an entity the fixture's `ValueCellId`s do not carry.  That was
@@ -369,8 +367,9 @@ fn bracketed_money_problem(
 /// floor diagnostic.
 ///
 /// Uses `free: true` to bypass the uniqueness check (floor behaviour is the
-/// concern, not determinism). Explicit bounds `[1mm, 1.5mm]` place the seed
-/// at 1.25mm (initially feasible under the floor).
+/// concern, not determinism). Box constraints `[1mm, 1.5mm]` place the seed
+/// at 1.25mm, their derived midpoint (initially feasible under the floor, which
+/// is synthesised over the box rows too).
 #[test]
 fn money_objective_floor_holds_value_off_boundary() {
     let x_id = ValueCellId::new("CostMinFloor", "x");
@@ -389,13 +388,22 @@ fn money_objective_floor_holds_value_off_boundary() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::Scalar { dimension: DimensionVector::LENGTH },
-            // Bounds [1mm, 1.5mm]: seed = midpoint = 1.25mm (initially feasible under floor).
-            // Without floor: optimizer converges to x=1mm (feasible, Gt residual≈0) → on boundary.
-            // With floor:    x=1mm infeasible (floor residual=0.02mm) → fallback to seed 1.25mm.
-            bounds: Some((0.001, 0.0015)),
             free: true,
         }],
-        constraints: vec![(constraint_id("CostMinFloor", 0), constraint)],
+        // Box [1mm, 1.5mm]: seed = midpoint = 1.25mm (initially feasible under floor).
+        // Without floor: optimizer converges to x=1mm (feasible, Gt residual≈0) → on boundary.
+        // With floor:    x=1mm infeasible (floor residual=0.02mm) → fallback to seed 1.25mm.
+        constraints: vec![
+            (constraint_id("CostMinFloor", 0), constraint),
+            (
+                constraint_id("CostMinFloor", 1),
+                length_cmp(BinOp::Ge, &x_id, 0.001),
+            ),
+            (
+                constraint_id("CostMinFloor", 2),
+                length_cmp(BinOp::Le, &x_id, 0.0015),
+            ),
+        ],
         current_values: ValueMap::new(),
         objective: Some(objective),
         functions: vec![].into(),
@@ -415,7 +423,7 @@ fn money_objective_floor_holds_value_off_boundary() {
             );
             // Must be near the floor region (< 1.3mm = 0.00130m), not at an arbitrary
             // far-from-boundary value.  1.25mm (seed fallback) < 1.30mm ✓.
-            // This is tighter than the explicit bounds ceiling (1.5mm) and excludes
+            // This is tighter than the box ceiling (1.5mm) and excludes
             // seeds that would accidentally pass without the floor having any effect.
             assert!(
                 x_si < 0.00130,
@@ -483,8 +491,8 @@ fn non_money_objective_unchanged() {
     let problem = ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![
-            AutoParam { id: a_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: Some((0.0, 0.1)), free: false },
-            AutoParam { id: b_id.clone(), param_type: Type::Scalar { dimension: length_dim }, bounds: Some((0.0, 0.1)), free: false },
+            AutoParam { id: a_id.clone(), param_type: Type::Scalar { dimension: length_dim }, free: false },
+            AutoParam { id: b_id.clone(), param_type: Type::Scalar { dimension: length_dim }, free: false },
         ],
         constraints: vec![
             (constraint_id("NonMoneyObjTest", 0), a_lt),
@@ -642,9 +650,8 @@ fn non_money_infeasible_is_refuted_not_floor_infeasible() {
 // task #5618 — a Money-objective auto bracketed away from 0 must not report a
 // false RobustnessFloorInfeasible.
 //
-// Mechanism of the defect: `AutoParam.bounds` is always `None` in production, so
-// `effective_bounds` degraded to `default_bounds_for` = `(-1e6, 1e6)` for a
-// dimensionless Real.  `extract_initial_point` then fell all the way through to the
+// Mechanism of the defect: the box an auto fell back to was its dimension default,
+// `default_bounds_for` = `(-1e6, 1e6)` for a dimensionless Real.  `extract_initial_point` then fell all the way through to the
 // fixed `0.01`, which is OUTSIDE the window `synthesise_floor_constraints` carves
 // out of `q ∈ [1, 100]` (`q - 1 ≥ 0.02` ∧ `100 - q ≥ 2%·q_seed`), and `build_simplex`
 // stepped by `(1e6 − −1e6)·0.1 = 2e5` off the same useless box.  Nelder-Mead
@@ -723,8 +730,9 @@ fn bracketed_money_auto_from_zero_still_solves() {
 /// report `Infeasible` with `RobustnessFloorInfeasible`.
 ///
 /// `q ∈ [99, 100]` is only 1 unit wide, but the 2% margins are ~1.98 and ~1.99 —
-/// the floored bounds invert (lo ≈ 100.98 > hi ≈ 98.01), so `resolve_bounds`'
-/// empty-box guard discards the derived box wholesale and behaviour is unchanged.
+/// the floored bounds invert (lo ≈ 100.98 > hi ≈ 98.01), so the floor-narrowed
+/// domain keeps no sides, the clamp box falls back to the base box wholesale, and
+/// behaviour is unchanged.
 #[test]
 fn floor_empty_bracket_still_infeasible() {
     let q_id = ValueCellId::new("Bracketed", "q");
@@ -795,7 +803,7 @@ fn bracketed_money_length_auto_solves_inside_floored_window() {
 // ─────────────────────────────────────────────────────────────────────────────
 // task #5618 step-7 — solution QUALITY, and the two remaining seed consumers
 // (`build_perturbation_anchors` and `multistart_points`), which step-6 left on
-// the useless `effective_bounds` default box.
+// the useless dimension-default box.
 //
 // Steps 5-6 removed the false `Infeasible`.  These three pin that the answer is
 // also GOOD: the exact argmin rather than the seed, a strict auto that survives
@@ -810,7 +818,7 @@ fn bracketed_money_length_auto_solves_inside_floored_window() {
 ///
 /// This is the assertion that distinguishes the full fix from a seed-only fix.
 /// The architect's runtime probe measured exactly two outcomes by injecting
-/// candidate boxes into `AutoParam.bounds`: the raw constraint box `(1, 100)` gives
+/// candidate boxes into the since-deleted `AutoParam.bounds`: the raw constraint box `(1, 100)` gives
 /// `Solved` at **q = 50.5** (its own midpoint seed, returned via the drift
 /// fallback — 50× off the argmin), while the floored box `(1.02, 98)` gives
 /// `Solved` at **q = 1.02**, the exact argmin.  A test that only asserted
@@ -1195,8 +1203,8 @@ fn coefficient_length_cmp(
 ///
 /// WHY the floored solve's own converged point cannot witness that, all
 /// MEASURED: the floored derived interval INVERTS (floored lower 10.2mm >
-/// floored upper ≈ 10.094mm), so `compose_interval` returns `None` and
-/// `resolve_bounds` falls back wholesale to `default_bounds_for(Length) =
+/// floored upper ≈ 10.094mm), so the floor-narrowed domain keeps no sides and
+/// its clamp box falls back wholesale to `default_bounds_for(Length) =
 /// (1e-6, 10.0)`.  With no useful clamp the minimiser of
 /// `5000·x + 1e6·[(0.010 − x)² + (0.0102 − x)²]` parks at x ≈ 8.85e-3 — 1.35e-3
 /// below the floored lower bound and OUTSIDE the user's box — so #5618's
@@ -1228,9 +1236,9 @@ fn steep_objective_margin_only_infeasibility_names_the_margin() {
 /// non-degenerate keeps the region-empty wording.
 ///
 /// `2·x > 60mm ∧ 2·x < 20mm` admits no point at all.  MEASURED,
-/// `derive_param_intervals` abstains completely on the coefficient form —
-/// `DerivedInterval { lo: None, hi: None }` — so `compose_interval` hands back
-/// the NON-DEGENERATE `default_bounds_for(Length) = (1e-6, 10.0)` for a region
+/// the bound derivation abstains completely on the coefficient form — the
+/// auto's domain has neither side — so its clamp box is the NON-DEGENERATE
+/// base box `default_bounds_for(Length) = (1e-6, 10.0)` for a region
 /// that is empty.  A cheap "is the derived box empty?" test would therefore
 /// claim satisfiability *exactly here*, which is why the witness must stay a
 /// verified point and never an inferred box.

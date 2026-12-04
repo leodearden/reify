@@ -1943,6 +1943,8 @@ pub(crate) fn compile_geometry_op_in(
                         )
                     })
             }
+            // TODO(#5426): per-instance lazy realization (PRD uniform-member-access M3) resolves this endpoint.
+            GeomRef::InstanceMember(m) => Err(instance_member_not_yet_realized(m)),
         }
     };
 
@@ -2440,7 +2442,21 @@ fn resolve_geom_ref_impl(
                     )
                 })
         }
+        // TODO(#5426): per-instance lazy realization (PRD uniform-member-access M3) resolves this endpoint.
+        reify_compiler::GeomRef::InstanceMember(m) => Err(instance_member_not_yet_realized(m)),
     }
+}
+
+/// The loud interim refusal for an instance geometry member: the compiler
+/// accepts it in geometry position, but nothing realizes it yet. An `Err`, so
+/// the caller reports exactly one Error — never a panic or a fabricated handle.
+fn instance_member_not_yet_realized(m: &reify_compiler::InstanceMemberRef) -> String {
+    format!(
+        "geometry member '{}' of let-constructed instance '{}' cannot be realized yet — \
+         instance geometry members are accepted in geometry position but not yet realized",
+        m.member,
+        m.instance_path.join(".")
+    )
 }
 
 // ── fn-type aliases ──────────────────────────────────────────────────────────
@@ -6619,10 +6635,78 @@ fn try_build_kernel_free_leaf_selector(
                 diagnostics,
             )
         }
+        // ── task 5202: edge-class sugar, `NAME(solid[, tol])` ───────────────
+        TopologySelectorHelper::TopEdges => {
+            build_edge_class_leaf(args, values, function_name, diagnostics, |tol_rad| {
+                reify_ir::value::LeafQuery::BoundaryOfFacesByNormal {
+                    dir: [0.0, 0.0, 1.0],
+                    tol_rad,
+                }
+            })
+        }
+        TopologySelectorHelper::BottomEdges => {
+            build_edge_class_leaf(args, values, function_name, diagnostics, |tol_rad| {
+                reify_ir::value::LeafQuery::BoundaryOfFacesByNormal {
+                    dir: [0.0, 0.0, -1.0],
+                    tol_rad,
+                }
+            })
+        }
+        TopologySelectorHelper::VerticalEdges => {
+            build_edge_class_leaf(args, values, function_name, diagnostics, |tol_rad| {
+                reify_ir::value::LeafQuery::ByParallel {
+                    axis: [0.0, 0.0, 1.0],
+                    tol_rad,
+                }
+            })
+        }
+        TopologySelectorHelper::ConcaveEdges => {
+            build_edge_class_leaf(args, values, function_name, diagnostics, |tol_rad| {
+                reify_ir::value::LeafQuery::ByConvexity {
+                    convexity: reify_ir::value::EdgeConvexity::Concave,
+                    tol_rad,
+                }
+            })
+        }
+        TopologySelectorHelper::ConvexEdges => {
+            build_edge_class_leaf(args, values, function_name, diagnostics, |tol_rad| {
+                reify_ir::value::LeafQuery::ByConvexity {
+                    convexity: reify_ir::value::EdgeConvexity::Convex,
+                    tol_rad,
+                }
+            })
+        }
         // Non-kernel-free helpers (kernel-bearing, composition, named-leaf):
         // return None so the cell stays at Value::Undef.
         _ => None,
     }
+}
+
+/// The `tol` an edge-class sugar ctor uses when the call omits it: 1°.
+const EDGE_CLASS_DEFAULT_TOL_RAD: f64 = std::f64::consts::PI / 180.0;
+
+/// Mint an edge-class sugar leaf (task 5202): `args[0]` is the solid and the
+/// optional `args[1]` the Angle `tol` (default [`EDGE_CLASS_DEFAULT_TOL_RAD`]);
+/// `query_for_tol` fixes the class.
+fn build_edge_class_leaf(
+    args: &[reify_ir::CompiledExpr],
+    values: &reify_ir::ValueMap,
+    function_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    query_for_tol: impl FnOnce(f64) -> reify_ir::value::LeafQuery,
+) -> Option<reify_ir::Value> {
+    let target = resolve_symbolic_selector_target(&args[0], values)?;
+    let tol_rad = match args.get(1) {
+        Some(tol) => resolve_angle_scalar_arg(tol, values, function_name, "tol", diagnostics)?,
+        None => EDGE_CLASS_DEFAULT_TOL_RAD,
+    };
+    build_leaf_selector(
+        reify_core::ty::SelectorKind::Edge,
+        target,
+        query_for_tol(tol_rad),
+        function_name,
+        diagnostics,
+    )
 }
 
 /// Package a kernel-FREE leaf `Value::Selector` (task 4118 γ): the 7
@@ -6693,6 +6777,12 @@ fn symbolic_eval_helper_for_name(name: &str) -> Option<TopologySelectorHelper> {
         // task 4831 (P3β): feature-provenance leaf ctors (kernel-free).
         "created_by_feature" => TopologySelectorHelper::CreatedByFeature,
         "split_by_feature" => TopologySelectorHelper::SplitByFeature,
+        // task 5202: edge-class sugar (kernel-free).
+        "top_edges" => TopologySelectorHelper::TopEdges,
+        "bottom_edges" => TopologySelectorHelper::BottomEdges,
+        "vertical_edges" => TopologySelectorHelper::VerticalEdges,
+        "concave_edges" => TopologySelectorHelper::ConcaveEdges,
+        "convex_edges" => TopologySelectorHelper::ConvexEdges,
         // task #5120 R2c: selector-composition algebra. Pure reconstruct over
         // already-minted Value::Selector operands (no kernel query) — see
         // reconstruct_selector_value_symbolic / eval_variadic_composition_symbolic.
@@ -6985,8 +7075,8 @@ fn eval_named_leaf_selector_ctor_symbolic(
 ///
 /// Maps the function name to a [`TopologySelectorHelper`] via
 /// [`symbolic_eval_helper_for_name`], runs the per-helper arity check
-/// (variadic ≥2 for `union`/`intersect`, exact `helper.expected_arity()` for
-/// everything else — mirroring [`try_eval_topology_selector`]'s gate), then
+/// (`helper.expected_arity()`, mirroring [`try_eval_topology_selector`]'s
+/// gate), then
 /// dispatches: `union`/`intersect`/`difference` recurse through THIS
 /// kernel-free dispatcher (via [`eval_variadic_composition_symbolic`] /
 /// [`reconstruct_selector_value_symbolic`]) so an inline nested-leaf operand
@@ -7012,20 +7102,9 @@ pub(crate) fn try_eval_symbolic_topology_selector(
     // helpers (kernel-bearing, named-leaf, unknown) → None.
     let helper = symbolic_eval_helper_for_name(&function.name)?;
 
-    // Per-helper arity check (same contract as try_eval_topology_selector):
-    // task #5120 R2c — union/intersect are variadic (≥ 2); every other
-    // helper (difference included) uses the exact expected_arity() check.
-    match helper {
-        TopologySelectorHelper::Union | TopologySelectorHelper::Intersect => {
-            if args.len() < 2 {
-                return None;
-            }
-        }
-        _ => {
-            if args.len() != helper.expected_arity() {
-                return None;
-            }
-        }
+    // Per-helper arity check (same contract as try_eval_topology_selector).
+    if !helper.expected_arity().contains(&args.len()) {
+        return None;
     }
 
     match helper {
@@ -7799,25 +7878,18 @@ pub(crate) fn try_eval_topology_selector(
         // task 4831 (P3β): feature-provenance leaf ctors (kernel-free).
         "created_by_feature" => TopologySelectorHelper::CreatedByFeature,
         "split_by_feature" => TopologySelectorHelper::SplitByFeature,
+        // task 5202: edge-class sugar (kernel-free).
+        "top_edges" => TopologySelectorHelper::TopEdges,
+        "bottom_edges" => TopologySelectorHelper::BottomEdges,
+        "vertical_edges" => TopologySelectorHelper::VerticalEdges,
+        "concave_edges" => TopologySelectorHelper::ConcaveEdges,
+        "convex_edges" => TopologySelectorHelper::ConvexEdges,
         _ => return None,
     };
 
-    // (3) Per-helper arity check. Each new selector in task 3560 carries its
-    // own arity contract; the legacy 2-arg trio (closest_point, is_on,
-    // angle_between_surfaces) shares the arity-2 branch.
-    // task 4119 δ: union/intersect are variadic (≥ 2); difference is binary (== 2).
-    match helper {
-        TopologySelectorHelper::Union | TopologySelectorHelper::Intersect => {
-            if args.len() < 2 {
-                return None;
-            }
-        }
-        _ => {
-            let expected_arity = helper.expected_arity();
-            if args.len() != expected_arity {
-                return None;
-            }
-        }
+    // (3) Per-helper arity check (`expected_arity` holds each helper's contract).
+    if !helper.expected_arity().contains(&args.len()) {
+        return None;
     }
 
     match helper {
@@ -7906,7 +7978,13 @@ pub(crate) fn try_eval_topology_selector(
                 | TopologySelectorHelper::ExtremalByCentroid
                 // task 4831 (P3β) — provenance leaf ctors
                 | TopologySelectorHelper::CreatedByFeature
-                | TopologySelectorHelper::SplitByFeature => {
+                | TopologySelectorHelper::SplitByFeature
+                // task 5202 — edge-class sugar
+                | TopologySelectorHelper::TopEdges
+                | TopologySelectorHelper::BottomEdges
+                | TopologySelectorHelper::VerticalEdges
+                | TopologySelectorHelper::ConcaveEdges
+                | TopologySelectorHelper::ConvexEdges => {
                     unreachable!("ClosestPoint/IsOn outer match guarantees this")
                 }
             }
@@ -8276,7 +8354,13 @@ pub(crate) fn try_eval_topology_selector(
         // task 4831 (P3β): the two feature-provenance leaf ctors are likewise
         // kernel-free at construction — same shared-helper delegation.
         | TopologySelectorHelper::CreatedByFeature
-        | TopologySelectorHelper::SplitByFeature => {
+        | TopologySelectorHelper::SplitByFeature
+        // task 5202: the edge-class sugar ctors, likewise kernel-free.
+        | TopologySelectorHelper::TopEdges
+        | TopologySelectorHelper::BottomEdges
+        | TopologySelectorHelper::VerticalEdges
+        | TopologySelectorHelper::ConcaveEdges
+        | TopologySelectorHelper::ConvexEdges => {
             try_build_kernel_free_leaf_selector(helper, args, values, &function.name, diagnostics)
         }
         TopologySelectorHelper::CenterOfMass => {
@@ -8965,8 +9049,8 @@ enum TopologySelectorHelper {
     /// `union(a, b, …) -> Selector(k)` — variadic same-kind selector union (task
     /// 4119 δ).  All operands must already be `Value::Selector(k)` of the SAME
     /// kind (K1); reconstructed via `reconstruct_selector_value` and combined via
-    /// `SelectorValue::union`.  Arity ≥ 2 (variadic; bypasses the fixed
-    /// `expected_arity` gate — see arity guard in `try_eval_topology_selector`).
+    /// `SelectorValue::union`.  Arity ≥ 2 (variadic; `expected_arity` is
+    /// `2..=usize::MAX`).
     /// On `SelectorError::KindMismatch` from the value-layer: Warning + Undef
     /// (defensive backstop; compile-time E_SELECTOR_KIND_MISMATCH should have
     /// already fired).
@@ -9028,14 +9112,25 @@ enum TopologySelectorHelper {
     /// face(s) extreme along `axis` with `sense` by centroid coordinate. Arity 4,
     /// kernel-FREE; builds `LeafQuery::ByExtremalCentroid`.
     ExtremalByCentroid,
+    // ── Task 5202: edge-class sugar, `NAME(solid[, tol])` -> Selector(Edge) ──
+    /// `top_edges`: edges bounding the +Z-facing faces (`BoundaryOfFacesByNormal`).
+    TopEdges,
+    /// `bottom_edges`: edges bounding the −Z-facing faces (`BoundaryOfFacesByNormal`).
+    BottomEdges,
+    /// `vertical_edges`: edges parallel to +Z (`ByParallel`).
+    VerticalEdges,
+    /// `concave_edges`: edges whose dihedral angle is reflex (`ByConvexity`).
+    ConcaveEdges,
+    /// `convex_edges`: edges whose dihedral angle is salient (`ByConvexity`).
+    ConvexEdges,
 }
 
 impl TopologySelectorHelper {
-    /// The exact number of arguments this helper takes. Used by the
-    /// per-helper arity gate in `try_eval_topology_selector` before any
+    /// The argument counts this helper accepts. Used by the per-helper arity
+    /// gate in `try_eval_topology_selector` (and its symbolic twin) before any
     /// arg-shape resolution runs — non-matching arities fall through to
     /// `None` so the cell stays at the `Value::Undef` left by `eval_expr`.
-    fn expected_arity(self) -> usize {
+    fn expected_arity(self) -> std::ops::RangeInclusive<usize> {
         match self {
             TopologySelectorHelper::ClosestPoint
             | TopologySelectorHelper::IsOn
@@ -9056,14 +9151,8 @@ impl TopologySelectorHelper {
             | TopologySelectorHelper::Distance
             | TopologySelectorHelper::Intersects
             | TopologySelectorHelper::Split
-            // task 4119 δ: difference is binary; Union/Intersect are variadic
-            // (≥ 2) but list 2 here as their minimum arity. The arity gate in
-            // try_eval_topology_selector special-cases them to use a ≥2 check
-            // rather than the exact equality check, so this value is not used
-            // for the Union/Intersect path.
+            // task 4119 δ: difference is binary.
             | TopologySelectorHelper::Difference
-            | TopologySelectorHelper::Union
-            | TopologySelectorHelper::Intersect
             // task 4119 δ: Named-leaf ctors are arity 2 (geometry, name).
             | TopologySelectorHelper::Face
             | TopologySelectorHelper::Edge
@@ -9075,24 +9164,32 @@ impl TopologySelectorHelper {
             | TopologySelectorHelper::EdgesByCurveKind
             // task 4831 (P3β): provenance leaf ctors are arity 2 (solid, f).
             | TopologySelectorHelper::CreatedByFeature
-            | TopologySelectorHelper::SplitByFeature => 2,
+            | TopologySelectorHelper::SplitByFeature => 2..=2,
             TopologySelectorHelper::Edges
             | TopologySelectorHelper::Faces
             | TopologySelectorHelper::MidSurface
             | TopologySelectorHelper::Length
             | TopologySelectorHelper::Perimeter
             // task 4368: All-leaf vertex ctor is arity 1 (geometry).
-            | TopologySelectorHelper::Vertices => 1,
+            | TopologySelectorHelper::Vertices => 1..=1,
             TopologySelectorHelper::FacesByNormal
             | TopologySelectorHelper::EdgesParallelTo
             | TopologySelectorHelper::EdgesAtHeight
             | TopologySelectorHelper::GeoEquiv
             // task 3523: perpendicular selectors share the (solid, dir, tol) shape.
             | TopologySelectorHelper::FacesPerpendicularTo
-            | TopologySelectorHelper::EdgesPerpendicularTo => 3,
+            | TopologySelectorHelper::EdgesPerpendicularTo => 3..=3,
             // task 3523: extremal selectors are arity 4 (solid, axis, sense, tol).
             TopologySelectorHelper::ExtremalByBbox
-            | TopologySelectorHelper::ExtremalByCentroid => 4,
+            | TopologySelectorHelper::ExtremalByCentroid => 4..=4,
+            // task 4119 δ: union/intersect are variadic (≥ 2).
+            TopologySelectorHelper::Union | TopologySelectorHelper::Intersect => 2..=usize::MAX,
+            // task 5202: edge-class sugar takes the solid and an optional tol.
+            TopologySelectorHelper::TopEdges
+            | TopologySelectorHelper::BottomEdges
+            | TopologySelectorHelper::VerticalEdges
+            | TopologySelectorHelper::ConcaveEdges
+            | TopologySelectorHelper::ConvexEdges => 1..=2,
         }
     }
 }

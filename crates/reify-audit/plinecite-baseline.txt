@@ -551,7 +551,6 @@ crates/reify-kernel-openvdb/src/mesh_to_voxel_options.rs :: reify-ir/src/value.r
 crates/reify-kernel-openvdb/src/register.rs :: crates/reify-kernel-manifold/src/register.rs:106
 crates/reify-lsp/src/analysis.rs :: crates/reify-eval/src/engine_eval.rs:210
 crates/reify-lsp/src/diagnostics.rs :: cache.rs:482
-crates/reify-lsp/src/diagnostics.rs :: crates/reify-eval/src/engine_eval.rs:210
 crates/reify-lsp/src/diagnostics/auto_type_param_fixtures.rs :: crates/reify-cli/src/main.rs:200
 crates/reify-lsp/src/diagnostics/auto_type_param_fixtures.rs :: crates/reify-eval/src/engine_eval.rs:206
 crates/reify-lsp/src/diagnostics/auto_type_param_fixtures.rs :: crates/reify-eval/src/engine_eval.rs:210
@@ -647,8 +646,6 @@ crates/reify-stdlib/src/snapshot.rs :: joints.rs:172
 crates/reify-stdlib/src/snapshot.rs :: lib.rs:475
 crates/reify-stdlib/src/snapshot.rs :: snapshot.rs:726
 crates/reify-stdlib/src/sweep.rs :: snapshot.rs:597
-crates/reify-stdlib/src/trajectory/impulse_shaper.rs :: gcode_import.rs:35
-crates/reify-stdlib/src/trajectory/impulse_shaper.rs :: spline.rs:14
 crates/reify-stdlib/src/trajectory/tots.rs :: kinematic.ri:145
 crates/reify-stdlib/src/trajectory/tots.rs :: kinematic.ri:214
 crates/reify-stdlib/src/trajectory/tots.rs :: solver_elastic.ri:660

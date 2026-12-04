@@ -29,7 +29,8 @@
 use crate::plinecite_baseline::{BASELINE_PATH, CiteRow, parse_baseline};
 use crate::ratchet_ledger::{Ledger, committed_rows};
 use crate::scan_util::{allow_marker_body, find_word_boundary_token, is_word_byte};
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PlineCiteKind};
+use crate::{AuditContext, Finding, Severity, TrackedFiles};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -75,11 +76,11 @@ fn is_under_a_crate_src(path: &str) -> bool {
 
 /// Every line cite the committed ledger lacks ([`Ledger::new_debt`]), one
 /// `stale-baseline-entry:` per row no live cite matches ([`Ledger::stale`]),
-/// and every malformed allow marker — sorted by `(category, name, path)`. An
-/// empty scope yields its one `scope-empty:` finding instead. An unreadable
-/// file is skipped.
-pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
-    let Audit { scan, ledger } = match audit(ctx) {
+/// and every malformed allow marker — sorted by `(category, name, path)`, over
+/// the `tracked` listing the caller hands in. An empty scope yields its one
+/// `scope-empty:` finding instead. An unreadable file is skipped.
+pub fn check(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Vec<Finding> {
+    let Audit { scan, ledger } = match audit(ctx, tracked) {
         Ok(audit) => audit,
         Err(empty) => return vec![scope_empty(empty).finding],
     };
@@ -97,12 +98,16 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
 /// derivation [`check`] settles, so a regenerated ledger is by construction
 /// one the ratchet accepts. Refuses an empty scope rather than deriving a
 /// ledger that would wipe the committed one.
-pub fn baseline_ledger(ctx: &AuditContext<'_>) -> Result<Ledger<CiteRow>, ScopeEmpty> {
-    audit(ctx).map(|audit| audit.ledger)
+pub fn baseline_ledger(
+    ctx: &AuditContext<'_>,
+    tracked: &TrackedFiles,
+) -> Result<Ledger<CiteRow>, ScopeEmpty> {
+    audit(ctx, tracked).map(|audit| audit.ledger)
 }
 
-/// No tracked file is in PLINECITE's scope. A failed `git ls-files` reads
-/// this way, so [`check`] reports it and [`baseline_ledger`] refuses it.
+/// No tracked file is in PLINECITE's scope: [`check`] reports it and
+/// [`baseline_ledger`] refuses it. A tree git cannot list never reaches here:
+/// the caller holds no listing to hand in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopeEmpty;
 
@@ -112,7 +117,7 @@ impl fmt::Display for ScopeEmpty {
             f,
             "no tracked file is in PLINECITE's scope, so {BASELINE_PATH} cannot be \
              settled — every committed row would read as stale; check that \
-             --project-root is the git worktree and that `git ls-files` succeeds there."
+             --project-root is the reify worktree."
         )
     }
 }
@@ -124,9 +129,12 @@ struct Audit {
     ledger: Ledger<CiteRow>,
 }
 
-fn audit(ctx: &AuditContext<'_>) -> Result<Audit, ScopeEmpty> {
-    let tracked = ctx.git().ls_files();
-    let scanned: Vec<&String> = tracked.iter().filter(|path| in_scope(path)).collect();
+fn audit(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Result<Audit, ScopeEmpty> {
+    let scanned: Vec<&String> = tracked
+        .paths()
+        .iter()
+        .filter(|path| in_scope(path))
+        .collect();
     if scanned.is_empty() {
         return Err(ScopeEmpty);
     }
@@ -138,7 +146,7 @@ fn audit(ctx: &AuditContext<'_>) -> Result<Audit, ScopeEmpty> {
     }
     let ledger = Ledger {
         live: scan.debt.keys().cloned().collect(),
-        committed: committed_rows(ctx, &tracked, BASELINE_PATH, parse_baseline),
+        committed: committed_rows(ctx, tracked, BASELINE_PATH, parse_baseline),
     };
     Ok(Audit { scan, ledger })
 }
@@ -178,54 +186,46 @@ impl Scan {
 
 /// A finding with its `(category, name, path)` sort key.
 struct Keyed {
-    category: &'static str,
+    kind: PlineCiteKind,
     name: String,
     finding: Finding,
 }
 
 impl Keyed {
     fn key(&self) -> (&str, &str, &str) {
-        (self.category, &self.name, &self.finding.task_id)
+        (self.kind.token(), &self.name, self.finding.subject_key())
     }
 }
 
-/// One finding about `path`, named by `name`; the summary names the same
-/// handle the evidence carries.
-fn keyed(
-    category: &'static str,
+/// One finding about `path:line`, named by `name` — the cited `symbol`
+/// there, or the line itself when `symbol` is `None`. The summary names the
+/// same handle the evidence carries.
+fn line_keyed(
+    kind: PlineCiteKind,
     name: String,
     path: &str,
-    evidence: EvidenceRef,
+    line: usize,
+    symbol: Option<&str>,
     detail: &str,
 ) -> Keyed {
-    let finding = Finding {
-        pattern: Pattern::PLineCite,
-        severity: Severity::Medium,
-        task_id: path.to_string(),
-        summary: format!("{category}: {name} — {detail}"),
-        evidence: vec![evidence],
-    };
-    Keyed {
-        category,
-        name,
-        finding,
-    }
-}
-
-fn file_line(path: &str, line: usize, symbol: Option<&str>) -> EvidenceRef {
-    EvidenceRef::FileLine {
-        path: path.to_string(),
+    let finding = Finding::at_line(
+        Kind::PLineCite(kind),
+        Severity::Medium,
+        path,
         line,
-        symbol: symbol.map(str::to_string),
-    }
+        symbol.map(str::to_string),
+        format!("{name} — {detail}"),
+    );
+    Keyed { kind, name, finding }
 }
 
 fn line_cite(path: &str, line: usize, cite: &str) -> Keyed {
-    keyed(
-        "line-cite",
+    line_keyed(
+        PlineCiteKind::LineCite,
         cite.to_string(),
         path,
-        file_line(path, line, Some(cite)),
+        line,
+        Some(cite),
         &format!(
             "{path}:{line} cites code by line number, which rots silently; cite \
              the enclosing symbol instead, or mark a deliberate dated cite \
@@ -235,11 +235,12 @@ fn line_cite(path: &str, line: usize, cite: &str) -> Keyed {
 }
 
 fn allow_missing_reason(path: &str, line: usize) -> Keyed {
-    keyed(
-        "allow-missing-reason",
+    line_keyed(
+        PlineCiteKind::AllowMissingReason,
         format!("{path}:{line}"),
         path,
-        file_line(path, line, None),
+        line,
+        None,
         &format!(
             "`{ALLOW_TOKEN}` with no reason body exempts nothing; write \
              `{ALLOW_TOKEN} — <reason>`"
@@ -248,22 +249,25 @@ fn allow_missing_reason(path: &str, line: usize) -> Keyed {
 }
 
 /// A finding about the ledger file itself rather than one citing line.
-fn ledger_finding(category: &'static str, name: String, detail: &str) -> Keyed {
-    let evidence = EvidenceRef::File {
-        path: BASELINE_PATH.to_string(),
-    };
-    keyed(category, name, BASELINE_PATH, evidence, detail)
+fn ledger_finding(kind: PlineCiteKind, name: String, detail: &str) -> Keyed {
+    let finding = Finding::at_path(
+        Kind::PLineCite(kind),
+        Severity::Medium,
+        BASELINE_PATH,
+        format!("{name} — {detail}"),
+    );
+    Keyed { kind, name, finding }
 }
 
 fn scope_empty(empty: ScopeEmpty) -> Keyed {
-    ledger_finding("scope-empty", BASELINE_PATH.to_string(), &empty.to_string())
+    ledger_finding(PlineCiteKind::ScopeEmpty, BASELINE_PATH.to_string(), &empty.to_string())
 }
 
 /// The finding for a committed row that absorbs nothing, named by the row's
 /// own text so the line to delete is the one quoted.
 fn stale_baseline_entry(row: &CiteRow) -> Keyed {
     ledger_finding(
-        "stale-baseline-entry",
+        PlineCiteKind::StaleBaselineEntry,
         row.to_string(),
         &format!(
             "listed in {BASELINE_PATH} but matches no live cite, so it absorbs \

@@ -88,7 +88,7 @@ git config --worktree core.hooksPath hooks \
 # (merge-starvation / livelock; PRD §5 D5). Exporting propagates the role to the
 # pre-merge-commit child spawned by git merge.
 #
-# That same child inherits REIFY_GATE_EXCLUDE_HEAVY, which scopes the 8 heavy-filter
+# That same child inherits REIFY_GATE_EXCLUDE_HEAVY, which scopes the heavy-filter
 # members (scripts/heavy-test-filter-lib.sh) out of this local gate exactly as
 # dark-factory-orchestrator.yaml:230 already does for every orchestrator-spawned
 # role. Defaulting it to 1 is load-bearing, not tidiness: this path runs

@@ -22,20 +22,8 @@
 //! Diagnostics: `E_GcodeParseError` reuses `reify_gcode::ParseError` verbatim;
 //! the two `W_` warnings (`DialectUnsupported`, `ShaperConflict`) are a local
 //! enum (the shared `reify-core` `DiagnosticCode` set is out of this task's
-//! scope). Eval-path diagnostic surfacing is deferred per the `mechanism.rs`
-//! precedent and asserted only at the pure-function level.
-//!
-//! # Dead-code suppression
-//!
-//! The pure lowering layer (`lower_gcode` + its result types) is built and
-//! tested here ahead of the `eval_trajectory` marshalling arm that consumes it
-//! (task ο step-12). The collected `warnings` are asserted only at the
-//! pure-function level — the `eval_builtin` path has no diagnostic sink to
-//! surface them through (deferred per the `mechanism.rs` precedent) — so in a
-//! non-test build several fields/variants are written-but-never-read. Suppress
-//! the lint module-wide rather than scattering per-item allows, mirroring the
-//! sibling `spline` submodule.
-#![allow(dead_code)]
+//! scope). Eval-path diagnostic surfacing is owned by #9281; until it lands
+//! they are asserted only at the pure-function level.
 
 use reify_core::DimensionVector;
 use reify_ir::Value;
@@ -120,8 +108,10 @@ pub(crate) enum GcodeImportWarning {
 }
 
 /// A single resolved motion waypoint: absolute machine coordinates after
-/// applying the running position and any `G92` rebases. `feedrate` is the feed
-/// in effect for the move that produced this waypoint, if one is known.
+/// applying the running position and any `G92` rebases. `e` is the absolute
+/// extruder position whichever mode the source used: relative (`M83`) `E`
+/// words are already accumulated. `feedrate` is the feed in effect for the move
+/// that produced this waypoint, if one is known.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Waypoint {
     pub x: f64,
@@ -157,15 +147,6 @@ pub(crate) struct GcodeImportResult {
 }
 
 impl GcodeImportResult {
-    /// An empty result: no segments, no parse error, no warnings.
-    fn empty() -> Self {
-        GcodeImportResult {
-            segments: Vec::new(),
-            parse_error: None,
-            warnings: Vec::new(),
-        }
-    }
-
     /// A short-circuited result carrying a parse error and no segments. The
     /// `reify_gcode::ParseError` is reused verbatim as the `E_GcodeParseError`
     /// carrier (1-indexed line + dialect-specific reason).
@@ -178,8 +159,39 @@ impl GcodeImportResult {
     }
 }
 
+/// How an `E` word reads: `M82` selects [`Absolute`](Self::Absolute) (the word
+/// is the extruder position), `M83` [`Relative`](Self::Relative) (the word is a
+/// per-move delta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtrusionMode {
+    Absolute,
+    Relative,
+}
+
+impl ExtrusionMode {
+    /// The mode an M-code selects, or `None` for any other code.
+    fn selected_by(code: u16) -> Option<Self> {
+        match code {
+            82 => Some(ExtrusionMode::Absolute),
+            83 => Some(ExtrusionMode::Relative),
+            _ => None,
+        }
+    }
+
+    /// The absolute extruder position after a move carrying `word`, given the
+    /// `running` position before it. A move without an `E` word leaves it be.
+    fn resolve(self, running: f64, word: Option<f64>) -> f64 {
+        match (self, word) {
+            (_, None) => running,
+            (ExtrusionMode::Absolute, Some(e)) => e,
+            (ExtrusionMode::Relative, Some(delta)) => running + delta,
+        }
+    }
+}
+
 /// Running kinematic state threaded through the command walk: the absolute
-/// position on each axis plus the current feedrate.
+/// position on each axis, the current feedrate, and the extrusion mode that
+/// resolves `E` words.
 #[derive(Debug, Clone, Copy)]
 struct PosState {
     x: f64,
@@ -187,10 +199,12 @@ struct PosState {
     z: f64,
     e: f64,
     feedrate: Option<f64>,
+    extrusion: ExtrusionMode,
 }
 
 impl PosState {
-    /// The machine origin with no feedrate yet established.
+    /// The machine origin with no feedrate yet established and absolute
+    /// extrusion, the Marlin/Klipper power-on default.
     fn origin() -> Self {
         PosState {
             x: 0.0,
@@ -198,6 +212,7 @@ impl PosState {
             z: 0.0,
             e: 0.0,
             feedrate: None,
+            extrusion: ExtrusionMode::Absolute,
         }
     }
 
@@ -229,7 +244,7 @@ impl PosState {
         self.x = x.unwrap_or(self.x);
         self.y = y.unwrap_or(self.y);
         self.z = z.unwrap_or(self.z);
-        self.e = e.unwrap_or(self.e);
+        self.e = self.extrusion.resolve(self.e, e);
         if let Some(f) = feedrate {
             self.feedrate = Some(f);
         }
@@ -271,11 +286,14 @@ pub(crate) fn lower_gcode(source: &str, dialect: GcodeImportDialect) -> GcodeImp
 ///   waypoint, exactly like a linear move, and the `i`/`j`/`k` center offsets
 ///   and rotation direction are discarded. Each flattened arc raises a
 ///   [`GcodeImportWarning::ArcFlattened`] so the approximation is not silent.
-/// - `SetPosition` (G92) rebases the running position; `Feedrate` (standalone
-///   F) updates the running feedrate. Both are in-segment state — no split.
+/// - `SetPosition` (G92) rebases the running position (`G92 E` rebases the
+///   absolute extruder position in either extrusion mode); `Feedrate`
+///   (standalone F) updates the running feedrate. Both are in-segment state —
+///   no split.
 /// - `IgnoredMCode`/`SetVelocityLimit`/`InputShaper` close the open segment
 ///   (emitting a segment only when it holds ≥1 waypoint). The running position
-///   persists across the split.
+///   persists across the split. `M82`/`M83` additionally select the
+///   [`ExtrusionMode`] that resolves later `E` words.
 ///
 /// Waypoints are move targets (a segment does not re-record its starting
 /// position — see [`MotionSegment`]). The trailing open segment is flushed at
@@ -324,41 +342,47 @@ fn lower_commands(commands: &[GcodeCommand]) -> GcodeImportResult {
             GcodeCommand::Feedrate(f) => {
                 cur.feedrate = Some(f.value);
             }
-            // Non-motion commands close the current motion segment (PRD §7.2):
-            // emit a segment only when the open segment holds at least one
-            // motion waypoint, so back-to-back splitters never produce empty
-            // segments. The running position persists across the split.
-            //
+            // Non-motion commands close the current motion segment (PRD §7.2);
+            // see `close_segment`. An M-code first selects the extrusion mode
+            // when it is `M82`/`M83`.
+            GcodeCommand::IgnoredMCode(m) => {
+                if let Some(mode) = ExtrusionMode::selected_by(m.code) {
+                    cur.extrusion = mode;
+                }
+                close_segment(&mut segments, &mut open_segment);
+            }
+            GcodeCommand::SetVelocityLimit(_) => {
+                close_segment(&mut segments, &mut open_segment);
+            }
             // An `INPUT_SHAPER` directive additionally raises a ShaperConflict
             // warning: its presence signals a file-declared shaper that the
             // in-PRD shaper-design supersedes (PRD §10.1; the directive's
             // variant identity is the cross-task signal — see ast.rs).
-            GcodeCommand::IgnoredMCode(_)
-            | GcodeCommand::SetVelocityLimit(_)
-            | GcodeCommand::InputShaper(_) => {
-                if matches!(cmd, GcodeCommand::InputShaper(_)) {
-                    warnings.push(GcodeImportWarning::ShaperConflict);
-                }
-                if !open_segment.is_empty() {
-                    segments.push(MotionSegment {
-                        waypoints: std::mem::take(&mut open_segment),
-                    });
-                }
+            GcodeCommand::InputShaper(_) => {
+                warnings.push(GcodeImportWarning::ShaperConflict);
+                close_segment(&mut segments, &mut open_segment);
             }
         }
     }
 
     // Flush the trailing open segment at end-of-input.
-    if !open_segment.is_empty() {
-        segments.push(MotionSegment {
-            waypoints: open_segment,
-        });
-    }
+    close_segment(&mut segments, &mut open_segment);
 
     GcodeImportResult {
         segments,
         parse_error: None,
         warnings,
+    }
+}
+
+/// Emit the open run as a segment, only when it holds at least one waypoint, so
+/// back-to-back splitters never produce empty segments. The running position
+/// persists across the split.
+fn close_segment(segments: &mut Vec<MotionSegment>, open_segment: &mut Vec<Waypoint>) {
+    if !open_segment.is_empty() {
+        segments.push(MotionSegment {
+            waypoints: std::mem::take(open_segment),
+        });
     }
 }
 
@@ -377,10 +401,9 @@ fn lower_commands(commands: &[GcodeCommand]) -> GcodeImportResult {
 ///   an empty list).
 ///
 /// A parse error short-circuits to [`Value::Undef`]: the `eval_builtin` path has
-/// no diagnostic sink to carry an `E_GcodeParseError` (deferred per the
-/// `mechanism.rs` precedent), so a hard parse failure can only surface as the
-/// bad-value sentinel. On a clean parse each lowered segment becomes a
-/// registry-free `GcodeMotionSegment` instance (see [`segment_to_value`]) and
+/// no diagnostic sink to carry an `E_GcodeParseError` (owned by #9281), so a
+/// hard parse failure can only surface as the bad-value sentinel. On a clean
+/// parse each lowered segment becomes a registry-free `GcodeMotionSegment` instance (see [`segment_to_value`]) and
 /// the set is returned as a `Value::List`. Collected warnings are likewise undeliverable here and are
 /// dropped (they are asserted at the pure-function level instead).
 pub(crate) fn eval_gcode_import(args: &[Value]) -> Value {
@@ -768,6 +791,62 @@ mod tests {
         assert_eq!(wps[0].x, 10.0, "G1 X10");
         assert_eq!(wps[1].x, 20.0, "G1 X20");
     }
+
+    // ── Extrusion mode: M82/M83 select how E words resolve to absolute E ──
+
+    /// Lower a Marlin source and return each segment's waypoint `e` values
+    /// (native mm), asserting a clean parse.
+    fn waypoint_e_per_segment(src: &str) -> Vec<Vec<f64>> {
+        let result = lower_gcode(src, GcodeImportDialect::Marlin);
+        assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
+        result
+            .segments
+            .iter()
+            .map(|segment| segment.waypoints.iter().map(|wp| wp.e).collect())
+            .collect()
+    }
+
+    /// Under `M83` each E word is a per-move delta; the published waypoint `e`
+    /// is the accumulated absolute extruder position. A move with no E word
+    /// adds nothing. `M83` precedes every move, so its split emits no segment.
+    #[test]
+    fn m83_relative_e_words_accumulate_into_absolute_waypoint_e() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E1\nG1 X20 E2\nG1 X30\nG1 X40 E0.5");
+        assert_eq!(e, vec![vec![1.0, 3.0, 3.0, 3.5]]);
+    }
+
+    /// `M82` switches back to absolute E words, taken verbatim. Both mode
+    /// codes still split the motion run.
+    #[test]
+    fn m82_restores_absolute_e_after_m83() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E1\nG1 X20 E2\nM82\nG1 X30 E10\nG1 X40 E12");
+        assert_eq!(e, vec![vec![1.0, 3.0], vec![10.0, 12.0]]);
+    }
+
+    /// `G92 E` rebases the absolute extruder position in either mode; later
+    /// relative E words accumulate from the rebased value.
+    #[test]
+    fn g92_e_rebases_the_relative_e_accumulator() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E2\nG92 E5\nG1 X20 E1");
+        assert_eq!(e, vec![vec![2.0, 6.0]]);
+    }
+
+    /// A `G2`/`G3` arc resolves its E word through the same path as a linear
+    /// move, so relative E accumulates across a mixed linear/arc run.
+    #[test]
+    fn m83_arc_e_word_accumulates_like_a_linear_move() {
+        let e = waypoint_e_per_segment("M83\nG1 X0 Y0 E1\nG2 X10 Y0 I5 J0 E2");
+        assert_eq!(e, vec![vec![1.0, 3.0]]);
+    }
+
+    /// Without `M82`/`M83` the extruder is in absolute mode (the Marlin and
+    /// Klipper power-on default): E words are taken verbatim.
+    #[test]
+    fn absolute_e_is_the_default_without_m82_or_m83() {
+        let e = waypoint_e_per_segment("G1 X10 E1\nG1 X20 E2");
+        assert_eq!(e, vec![vec![1.0, 2.0]]);
+    }
+
     // ── Unit-regime contract: the DSL-visible payload is SI and dimensioned ──
 
     /// Build a `MarlinDialect` dialect value as the eval path receives it: a

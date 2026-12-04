@@ -189,8 +189,8 @@ pub enum BranchChoice {
     // Comparison
     Satisfied,
     Unsatisfied,
-    // Kleene: the short-circuit outcome, mirroring `eval_and`/`eval_or`/
-    // `eval_implies`.
+    // Kleene: the short-circuit outcome, as decided by
+    // `kleene::KleeneOp::left_absorbs`.
     /// The left operand was absorbing, so the right was never evaluated.
     LeftAbsorbing,
     /// Neither short-circuit fired; both operands were evaluated.

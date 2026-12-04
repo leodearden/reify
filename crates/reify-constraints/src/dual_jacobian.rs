@@ -32,8 +32,8 @@
 //! every `CompiledExpr`.
 //!
 //! The trial point is materialised by the solver's own
-//! [`crate::solver::build_trial_values`] and the context by
-//! [`crate::solver::ctx_with`], so the Jacobian is taken at *the same point the
+//! [`crate::trial::build_trial_values`] and the context by
+//! [`crate::trial::ctx_with`], so the Jacobian is taken at *the same point the
 //! solver is standing on* rather than at a reconstruction of it that could
 //! drift.
 
@@ -44,7 +44,7 @@ use reify_expr::{
 use reify_core::ValueCellId;
 use reify_ir::{AutoParam, CompiledExpr, ValueMap};
 
-use crate::solver::{TrialModel, build_trial_values, ctx_with};
+use crate::trial::{TrialModel, build_trial_values, ctx_with};
 
 /// A Jacobian evaluated at one trial point.
 ///
@@ -209,7 +209,7 @@ pub fn residual_jacobian(
     // "smooth" for a point sitting on a clamp bound one hop away.
     //
     // Colliding ids come back reported rather than asserted on: the drift alarm
-    // is `solver::fold_dependent_cells`', which `build_trial_values` has just
+    // is `trial::fold_dependent_cells`', which `build_trial_values` has just
     // run over this same slice with this same predicate.  The SKIP is the half
     // that matters here, and it is asserted directly in `mod tests`.
     let (env, dependent_prelude, _collisions) = fold_dependent_duals(&values, model);
@@ -259,7 +259,7 @@ fn repeated_auto_id(auto_params: &[AutoParam]) -> Option<&ValueCellId> {
         .map(|(_, p)| &p.id)
 }
 
-/// The derivative sibling of [`crate::solver::fold_dependent_cells`]: that fold
+/// The derivative sibling of [`crate::trial::fold_dependent_cells`]: that fold
 /// has already put the dependent cells' VALUES into `values`, and this
 /// recomputes the same cells' TANGENTS into a [`DualEnv`] overlay, so a
 /// residual that reads a derived cell resolves to that cell's real derivative
@@ -267,7 +267,7 @@ fn repeated_auto_id(auto_params: &[AutoParam]) -> Option<&ValueCellId> {
 ///
 /// Membership, consumption in STORED topological order, and the rule that a
 /// cell colliding with an auto param is skipped are the value fold's contract,
-/// stated once on [`crate::solver::fold_dependent_cells`] and consumed here
+/// stated once on [`crate::trial::fold_dependent_cells`] and consumed here
 /// over the same slice.  Colliding ids are RETURNED rather than asserted on:
 /// that fold's `debug_assert!` has already run over this slice under the same
 /// predicate, so a second alarm would be unreachable, while the skip stays
@@ -404,7 +404,7 @@ mod tests {
     }
 
     fn auto(name: &str) -> AutoParam {
-        AutoParam { id: cell(name), param_type: ty(), bounds: None, free: false }
+        AutoParam { id: cell(name), param_type: ty(), free: false }
     }
 
     fn dref(name: &str) -> CompiledExpr {

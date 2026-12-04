@@ -1,48 +1,80 @@
 //! A session a host holds with one core over a family: paths asked one
-//! after the other, each alone in a request run to rest and then ended,
-//! each on a snapshot of the family the host makes by editing the one it
-//! asked on before.
+//! after the other, each alone in a request run to rest, each on a
+//! snapshot of the family the host makes by editing the one it asked on
+//! before.
 
 use std::collections::BTreeMap;
 
-use reify_eval_core::{Budget, Core, Demand, Kind, Snapshot, Store, StoredResult};
+use reify_eval_core::{Core, Kind, Request, Snapshot, Store, StoredResult};
 
 use super::family::{Ask, Family, State};
+use super::probe::{Probed, asked};
 use crate::toy;
+
+/// When the host ends each ask's request.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ending {
+    /// Once the ask has run to rest. The host holds every snapshot it
+    /// made, so going back to one finds its index.
+    AtRest,
+    /// Once the next ask has run to rest, so that a snapshot edited from
+    /// the last one inherits what that one kept (contract 4.4). The host
+    /// holds only the snapshot it last asked on, so going back to another
+    /// makes it again by an edit.
+    AtTheNextAsk,
+}
 
 pub struct Session {
     core: Core,
-    /// Each snapshot made so far, held, by its state.
+    ending: Ending,
+    /// Each snapshot the host holds, by its state.
     snapshots: BTreeMap<State, Snapshot>,
     /// The state last asked on.
     last: Option<State>,
+    /// The request of the last ask, while it is left live.
+    live: Option<Request>,
 }
 
 impl Session {
-    /// The session that made `asks` in order of `core`.
-    pub fn held(family: &Family, core: Core, asks: &[Ask]) -> Self {
-        let mut session = Self {
+    pub fn new(core: Core, ending: Ending) -> Self {
+        Self {
             core,
+            ending,
             snapshots: BTreeMap::new(),
             last: None,
-        };
+            live: None,
+        }
+    }
+
+    /// The session that made `asks` in order of `core`, ending each
+    /// request as `ending` says.
+    pub fn held(family: &Family, core: Core, ending: Ending, asks: &[Ask]) -> Self {
+        let mut session = Self::new(core, ending);
         for ask in asks {
             session.ask(family, ask);
         }
         session
     }
 
-    fn ask(&mut self, family: &Family, ask: &Ask) {
+    /// Asks for `ask`'s path alone in a request on its snapshot, run to
+    /// rest; what it came to.
+    pub fn ask(&mut self, family: &Family, ask: &Ask) -> Probed {
         let snapshot = self.snapshot(family, &ask.state);
-        let demand = Demand::of([ask.path.clone()]);
-        let request = self.core.evaluate(&snapshot, demand, Budget::unlimited());
-        self.core.run();
-        self.core.take_events();
-        self.core.end(request);
+        let (probed, request) = asked(&mut self.core, &snapshot, &ask.path);
+        match self.ending {
+            Ending::AtRest => self.core.end(request),
+            Ending::AtTheNextAsk => {
+                if let Some(before) = self.live.replace(request) {
+                    self.core.end(before);
+                }
+                self.snapshots.retain(|state, _| *state == ask.state);
+            }
+        }
         self.last = Some(ask.state.clone());
+        probed
     }
 
-    /// The snapshot `state` is: the one made for it before, or else the
+    /// The snapshot `state` is: the one the host holds for it, or else the
     /// snapshot last asked on, edited; the first is made whole.
     fn snapshot(&mut self, family: &Family, state: &State) -> Snapshot {
         if let Some(made) = self.snapshots.get(state) {

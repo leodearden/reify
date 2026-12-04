@@ -468,6 +468,10 @@ mod tests {
         1 => every_candidate_of_gate_shard_1_is_smaller_and_well_formed,
         2 => every_candidate_of_gate_shard_2_is_smaller_and_well_formed,
         3 => every_candidate_of_gate_shard_3_is_smaller_and_well_formed,
+        4 => every_candidate_of_gate_shard_4_is_smaller_and_well_formed,
+        5 => every_candidate_of_gate_shard_5_is_smaller_and_well_formed,
+        6 => every_candidate_of_gate_shard_6_is_smaller_and_well_formed,
+        7 => every_candidate_of_gate_shard_7_is_smaller_and_well_formed,
     }
 
     /// Every candidate the gate case of each of `seeds` shrinks to is

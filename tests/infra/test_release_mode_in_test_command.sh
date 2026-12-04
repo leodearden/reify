@@ -16,16 +16,18 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== release-mode test_command tests ==="
 
 # Canonical command lists from verify.sh --print-plan (the oracle the
 # orchestrator calls since task 3766), not dark-factory-orchestrator.yaml directly. --scope
-# all forces the full plan; env lines are stripped via `grep -v '^#'`. Both
-# runner spellings (cargo test / cargo nextest run) are accepted — under nextest
-# the UNGATED tail drops `-- --test-threads=1` (nextest isolates per test), while
-# the GATED OCCT passes keep it. So Test 3 below pins single-threaded release to
-# the gated pass, where the OCCT serialization actually matters.
+# all forces the full plan. Both runner spellings (cargo test / cargo nextest
+# run) are accepted — under nextest the UNGATED tail drops `-- --test-threads=1`
+# (nextest isolates per test), while the GATED OCCT passes keep it. So Test 3
+# below pins single-threaded release to the gated pass, where the OCCT
+# serialization actually matters.
 #
 # NEXTEST-LESS HOST AUDIT (task 5604): this suite needs NO change. Every grep
 # that names the test pass already uses the `cargo (test|nextest run)`
@@ -45,9 +47,21 @@ echo "=== release-mode test_command tests ==="
 # passes for free once the runner changes.)
 #
 # Pinned mechanically by S8 in test_verify_nextest_absent_suites.sh (floor 9).
-TEST_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --print-plan | grep -v '^#')"
-LINT_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --print-plan | grep -v '^#')"
+TEST_PLAN_FULL=""
+LINT_PLAN_FULL=""
+capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --print-plan || true
+capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --print-plan || true
+TEST_PLAN_SEGS="$(plan_strip_comments "$TEST_PLAN_FULL")"
+LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"
 export TEST_PLAN_SEGS LINT_PLAN_SEGS
+
+# -- Test 0: the captures are COMPLETE, before any check consumes them ---------
+echo ""
+echo "--- Test 0: the verify.sh plan captures are complete ---"
+assert "test plan capture is complete" plan_capture_complete "$TEST_PLAN_FULL"
+assert "lint plan capture is complete" plan_capture_complete "$LINT_PLAN_FULL"
 
 # -- Test 1: release pass exists -----------------------------------------------
 echo ""

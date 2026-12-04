@@ -1260,7 +1260,7 @@ fn edit_param_count_change_invalidates_prior_forall_connect_constraint_cache() {
 /// Re-runs the existing Constraint-arm `FORALL_FIXTURE_SRC` fixture through
 /// the full Undef → 3 → 1 → 0 → 2 lifecycle and asserts the exact
 /// `forall@v[i]` label set + `forall_emitted` ledger shape are unchanged
-/// from task 2629's behaviour after task 2690 lands the Connect arm.
+/// from task 2629's behaviour now that task 2690 has landed the Connect arm.
 ///
 /// This duplicates partial coverage from existing 2629 tests
 /// (`edit_param_count_decrease_removes_stale_forall_constraints_and_changes_fingerprint`,

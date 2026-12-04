@@ -37,6 +37,7 @@ mod cmd;
 mod constraint_report;
 mod dev;
 mod diagnostic_line;
+mod geometry_routing;
 mod help;
 mod module_capabilities;
 mod sigpipe;
@@ -301,12 +302,10 @@ const EVAL_FAMILY_POSTURE: reify_eval::SolverPosture =
 /// This mirrors the GUI's `EngineSession::with_registered_kernel` solver so that
 /// CLI and GUI resolve auto-params identically.
 ///
-/// Both the geometry branch (`with_registered_kernel + build()`) and the plain
-/// branch (`Engine::new(None) + eval()`) share this setup; only the constructor
-/// and the terminal `build()`/`eval()` call differ.  Factoring the shared setup
-/// here keeps the posture, [`register_compute_trampolines`] and the
-/// persistent-cache attach together, so no caller can pair the cache with a
-/// different posture.
+/// [`geometry_routing::geometry_routed_front_end`] picks the constructor this
+/// function is handed. Keeping the posture, [`register_compute_trampolines`] and
+/// the persistent-cache attach together here means no caller can pair the cache
+/// with a different posture.
 ///
 /// Both the FEA/buckling/modal trampolines and the shell-extract trampoline are
 /// registered here via [`register_compute_trampolines`], mirroring the GUI's call

@@ -29,15 +29,10 @@
 //!
 //! The PRD's parts (d) (`thickness=auto` vs `max_von_mises`, per-probe
 //! `target_accuracy`) and (e) (morph slides / cache-hits / refine-now /
-//! morph-reestablish) are deliberately NOT covered here. Both require
-//! DSL/eval/morph-cache infrastructure that is verified absent from `main`:
-//! `reify-eval`'s `elastic_static` compute target returns a hardcoded
-//! non-adaptive `Converged{0.0}` and never calls [`run_adaptive_refinement`];
-//! there is no per-probe `target_accuracy` (0.01 near / 0.10 far)
-//! classification anywhere; and there is no morph-cache-invalidation-on-
-//! refinement. These are pending task 3000's deliverables (not a declared dep
-//! of this task) — see escalation esc-3002-72 for the recommended
-//! 3000-gated follow-up.
+//! morph-reestablish) are deliberately NOT covered here: both need
+//! DSL/eval/morph-cache machinery this kernel-crate test file cannot reach.
+//! Their integration tests belong in `reify-eval` and are owned by #4904
+//! (split out of this suite by escalation esc-3002-72).
 //!
 //! # Gmsh gating: runtime `GMSH_AVAILABLE`, NOT `cfg(has_gmsh)`
 //!

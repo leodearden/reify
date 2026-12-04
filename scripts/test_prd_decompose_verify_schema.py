@@ -189,6 +189,10 @@ class TestAggregateSchemas(unittest.TestCase):
     def test_leaf_disposition_enum(self):
         self.assertEqual(self.row["properties"]["disposition"]["enum"], _values(pdv.LeafDisposition))
 
+    def test_report_kind_enum_is_the_leaf_result_status_vocabulary(self):
+        self.assertEqual(self.row["properties"]["report_kind"]["enum"],
+                         _values(pdv.LeafResultStatus))
+
     def test_leaf_result_statuses(self):
         statuses = [
             option["properties"]["status"]["const"]
@@ -205,6 +209,7 @@ class TestAggregateSchemas(unittest.TestCase):
         row = pdv.LeafDispositionRow(
             label="leaf", disposition=pdv.LeafDisposition.VERIFIED, blocks=False,
             blocking=(), executed=1, total=1, malformed=(), fixture_absent=(),
+            report_kind=pdv.LeafResultStatus.SYNTHESIZED,
         )
         verdict = pdv.WorkflowVerdict(
             disposition=pdv.BatchDisposition.PASS, blocks=False, blocking=(),

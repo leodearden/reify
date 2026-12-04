@@ -27,8 +27,9 @@
 //! status — closed vocabulary + decompose-close stamp". This module consumes
 //! that list and does not define it. Task status and `prd` come from
 //! `ctx.task_metadata()` (the fused-memory live loader, or `--tasks-file`),
-//! never from a direct task-DB read. PRD membership comes from `ls_files()`,
-//! and PRD text from the working tree. Capability manifests are excluded:
+//! never from a direct task-DB read. PRD membership comes from the
+//! [`TrackedFiles`] the caller hands [`check`], and PRD text from the working
+//! tree. Capability manifests are excluded:
 //! they are decompose-time gate artifacts with no Status header.
 //!
 //! # Why opt-in, and not a merge gate
@@ -55,13 +56,12 @@
 //! - Terminal-header PRDs: frozen AS-AUTHORED records.
 
 use crate::ptodo::canonical_cite_occurrences;
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity, TaskMetadata};
+use crate::kind::{Kind, PprdStatusKind};
+use crate::{AuditContext, Finding, Severity, TaskMetadata, TrackedFiles};
 use std::collections::{BTreeMap, HashMap};
 
 const PRDS_PREFIX: &str = "docs/prds/";
 const CAPABILITY_MANIFEST_SUFFIX: &str = ".capability-manifest.md";
-const STALE_STATUS_HEADER: &str = "stale-status-header";
-const CITE_STATUS_CONTRADICTION: &str = "cite-status-contradiction";
 const TERMINAL_STATUS_SECTION: &str = ".claude/skills/prd/project.md \
      \"PRD terminal status — closed vocabulary + decompose-close stamp\"";
 
@@ -178,16 +178,16 @@ struct PrdDoc {
     text: String,
 }
 
-/// Every tracked, readable PRD, keyed and so sorted by path.
-fn tracked_prds(ctx: &AuditContext) -> BTreeMap<String, PrdDoc> {
-    ctx.git()
-        .ls_files()
-        .into_iter()
+/// Every PRD in `tracked` that is readable, keyed and so sorted by path.
+fn tracked_prds(ctx: &AuditContext, tracked: &TrackedFiles) -> BTreeMap<String, PrdDoc> {
+    tracked
+        .paths()
+        .iter()
         .filter(|path| is_prd_path(path))
         .filter_map(|path| {
-            let text = ctx.read_relative(&path)?;
+            let text = ctx.read_relative(path)?;
             let header = read_status_header(&text);
-            Some((path, PrdDoc { header, text }))
+            Some((path.clone(), PrdDoc { header, text }))
         })
         .collect()
 }
@@ -310,8 +310,8 @@ fn stale_status_finding(path: &str, tally: &LeafTally, header: &StatusHeader) ->
         .map(|id| format!("#{id}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let summary = format!(
-        "{STALE_STATUS_HEADER}: {path} — all {total} decomposition leaves are terminal \
+    let detail = format!(
+        "{path} — all {total} decomposition leaves are terminal \
          ({done} done, {cancelled} cancelled: {leaf_ids}) but its Status header \
          {header_reading}; stamp {stamp} (or SUPERSEDED naming the successor) with the \
          freeze header per {TERMINAL_STATUS_SECTION}",
@@ -320,19 +320,12 @@ fn stale_status_finding(path: &str, tally: &LeafTally, header: &StatusHeader) ->
         cancelled = tally.cancelled.len(),
         stamp = recommended_stamp(tally).as_str(),
     );
-    Some(prd_finding(path, summary))
-}
-
-fn prd_finding(path: &str, summary: String) -> Finding {
-    Finding {
-        pattern: Pattern::PPrdStatus,
-        severity: Severity::High,
-        task_id: path.to_string(),
-        summary,
-        evidence: vec![EvidenceRef::File {
-            path: path.to_string(),
-        }],
-    }
+    Some(Finding::at_path(
+        Kind::PPrdStatus(PprdStatusKind::StaleStatusHeader),
+        Severity::High,
+        path,
+        detail,
+    ))
 }
 
 /// The status a parenthetical asserts: its first token (a run of ASCII
@@ -430,14 +423,21 @@ fn contradiction_finding(
     id: u32,
     contradiction: &Contradiction,
 ) -> Finding {
-    let summary = format!(
-        "{CITE_STATUS_CONTRADICTION}: {path} line {line}: #{id} is asserted '{asserted}' but the \
+    let detail = format!(
+        "{path} line {line}: #{id} is asserted '{asserted}' but the \
          task is {real}; cite the task id without a status word (.claude/skills/prd/project.md \
          \"PRD terminal status\" → \"Cite task IDs, never task status\")",
         asserted = contradiction.asserted,
         real = contradiction.real,
     );
-    prd_finding(path, summary)
+    Finding::at_line(
+        Kind::PPrdStatus(PprdStatusKind::CiteStatusContradiction),
+        Severity::High,
+        path,
+        line,
+        None,
+        detail,
+    )
 }
 
 /// Lane 2, sorted by (path, line, id). A terminal-header PRD is skipped: its
@@ -453,14 +453,14 @@ fn cite_contradiction_findings(
         .collect()
 }
 
-/// Run PPRDSTATUS over the tracked PRDs against the loaded task corpus: lane-1
-/// findings, then lane-2 findings.
+/// Run PPRDSTATUS over the PRDs in `tracked` against the loaded task corpus:
+/// lane-1 findings, then lane-2 findings.
 ///
 /// An empty corpus yields no findings, which means "not checked", never
 /// "clean", so a caller must not report it as clean. The CLI skips this
 /// detector on an empty corpus and prints a breadcrumb instead.
-pub fn check(ctx: &AuditContext) -> Vec<Finding> {
-    let prds = tracked_prds(ctx);
+pub fn check(ctx: &AuditContext, tracked: &TrackedFiles) -> Vec<Finding> {
+    let prds = tracked_prds(ctx, tracked);
     let mut findings = stale_status_findings(ctx.task_metadata(), &prds);
     findings.extend(cite_contradiction_findings(ctx.task_metadata(), &prds));
     findings

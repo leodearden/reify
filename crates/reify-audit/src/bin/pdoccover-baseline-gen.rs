@@ -18,8 +18,7 @@
 //! `pdoccover_baseline::render_baseline`. Argv, the stdout/stderr split and
 //! the exit-code contract are the shared `ratchet_ledger::regenerator`
 //! driver's. Its refusal (exit `3`, nothing rendered) here also covers a
-//! degenerate tree — an empty registry census or no readable chunk, which is
-//! also what any git failure degrades to.
+//! degenerate tree — an empty registry census or no readable chunk.
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;

@@ -906,7 +906,8 @@ fn first_realization_id_and_hash(engine: &Engine) -> (RealizationNodeId, Content
 /// bridge that lets the gate confirm the `has_openvdb` realization arm is
 /// exercised with a REAL mesh→openvdb pipeline, distinct from the hand-crafted
 /// `slab_field()` fallback.  A fully end-to-end path where the box's own SDF
-/// feeds shell-extract is deferred to task 4091 (full user-level routing).
+/// feeds shell-extract is owned by #5119 (the shell route still feeds a
+/// synthetic slab).
 ///
 /// Under `cfg(not(has_openvdb))` honest degradation: slab fallback Completes
 /// (no panic, no fabricated value).

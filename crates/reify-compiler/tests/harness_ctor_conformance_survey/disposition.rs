@@ -284,6 +284,14 @@ pub(crate) const CTOR_CONFORMANCE_CORPUS_RESIDUAL: &[(&str, &str, &str, &str)] =
          (docs/prds/v0_6/builtin-registry-migration-and-interception-classifier.md); \
          \"fixing\" the call site deletes η's recorded pre-state",
     ),
+    (
+        "tests/prd-gate/fixtures/s8_geometry_ctor_conformance_inline.ri",
+        "origin",
+        "#8898",
+        "S8 leaf η's §5 row 9 before-image \
+         (docs/prds/v0_6/builtin-registry-migration-and-interception-classifier.md); \
+         \"fixing\" the call site deletes η's recorded pre-state",
+    ),
 ];
 
 /// The repo-relative prefix of the `examples/` corpus.
@@ -531,6 +539,33 @@ const CTOR_CONFORMANCE_REJECTION_FIXTURES: &[(&str, Option<&str>, &str)] = &[
          module line corrected; asserted to exit 1 by the `check` probe for this file in \
          tests/prd-gate/struct-ctor-conformance-probe-set.json, whose `absent` twin pins that \
          no E_MODULE_PATH_MISMATCH shares the exit",
+    ),
+    (
+        "tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri",
+        Some("face"),
+        "the naming-convergence P4 PRD's §5 π signal \
+         (docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md): a coordinate \
+         pose at PressureLoad's `face : Option<FaceSelector>` FEA region target, the ctor \
+         ArgTypeMismatch with the pose-vs-set hint; asserted to exit 1 by the `check` probe for \
+         this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri",
+        Some("point"),
+        "the naming-convergence P4 PRD's §5 π signal \
+         (docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md): a coordinate \
+         pose at PointLoad's `point : VertexSelector` FEA region target, the ctor \
+         ArgTypeMismatch with the pose-vs-set hint; asserted to exit 1 by the `check` probe for \
+         this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
+    ),
+    (
+        "tests/prd-gate/fixtures/fea_region_target_pose_rejected.ri",
+        Some("target"),
+        "the naming-convergence P4 PRD's §5 π signal \
+         (docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md): a coordinate \
+         pose at FixedSupport's `target : Selector` FEA region target, the ctor \
+         ArgTypeMismatch with the pose-vs-set hint; asserted to exit 1 by the `check` probe for \
+         this file in tests/prd-gate/struct-ctor-conformance-probe-set.json",
     ),
     (
         "tests/prd-gate/fixtures/migration_v0_2_ctor_field_type_before.ri",

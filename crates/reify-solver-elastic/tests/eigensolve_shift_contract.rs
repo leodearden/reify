@@ -17,11 +17,12 @@
 //! agreement, C3 order, C5 provenance). Adding β's σ≠0 coverage is a one-line
 //! instantiation of the latter, not a new harness.
 //!
-//! BT2 has no test of its own in leaf α. Its definition is "dense and Lanczos at
-//! the same σ≠0 return the same eigenvalue multiset", and α cannot instantiate
-//! that — the Lanczos path does not honor σ until β. Its σ=0 arm therefore runs
+//! BT2 had no test of its own in leaf α. Its definition is "dense and Lanczos at
+//! the same σ≠0 return the same eigenvalue multiset", and α could not instantiate
+//! that — the Lanczos path did not honor σ until β. Its σ=0 arm therefore runs
 //! inside BT1, on the two results BT1 has already solved, rather than under a
-//! name that promises a shift it does not apply.
+//! name that promises a shift it does not apply. β's σ≠0 arm is
+//! `dense_and_lanczos_agree_at_nonzero_sigma`.
 //!
 //! # Which solver path each fixture exercises (PRD §5.5 trap)
 //!
@@ -423,17 +424,13 @@ fn sigma_zero_is_the_identity_on_both_implementations() {
 
     // BT2 at σ=0, on the two results already in hand.
     //
-    // BT2 proper is "dense and Lanczos at the same σ≠0 return the same
-    // eigenvalue multiset", and no σ≠0 arm can exist in leaf α: the Lanczos path
-    // does not honor σ until β (#7259) lands the `K − σB` assembly and the
-    // Cholesky-then-LU dispatch. Its σ=0 arm belongs here rather than in a test
-    // of its own named for a shift it does not apply — and re-solving this
-    // 80-DOF pencil both ways a second time to assert a strict superset of what
-    // is already asserted above would be pure gate cost.
-    //
-    // β adds the real BT2 by calling `assert_implementations_agree` with a
-    // non-zero σ. The acceptance criterion is that function, not a new one
-    // written there. The 1e-8 tolerance is the one the landed
+    // BT2 proper ("dense and Lanczos at the same σ≠0 return the same
+    // eigenvalue multiset") is `dense_and_lanczos_agree_at_nonzero_sigma`, added
+    // by #7259 with the `K − σB` assembly and the Cholesky-then-LU dispatch. Its
+    // σ=0 arm belongs here rather than in a test of its own named for a shift it
+    // does not apply — and re-solving this 80-DOF pencil both ways a second time
+    // to assert a strict superset of what is already asserted above would be pure
+    // gate cost. The 1e-8 tolerance is the one the landed
     // `shift_invert_and_dense_agree_on_80dof_synthetic_pair` already measures
     // for this exact pair.
     assert_implementations_agree(&dense_c, &lanczos_c, 1e-8, "BT2 fixture C at σ=0");

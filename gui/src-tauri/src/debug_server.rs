@@ -1353,6 +1353,12 @@ impl JsonRpcResponse {
 
 // --- Server state ---
 
+/// Points the GUI's file watcher at a file; main.rs hands in its `watch_file`.
+pub type WatchFileFn<'a> = dyn Fn(&std::path::Path) + Send + Sync + 'a;
+
+/// The shared handle to [`WatchFileFn`] the debug server holds.
+pub type WatchFile = Arc<WatchFileFn<'static>>;
+
 #[derive(Clone)]
 struct DebugServerState {
     engine: Arc<Mutex<EngineSession>>,
@@ -1368,6 +1374,7 @@ struct DebugServerState {
     /// The GUI's evaluation queue, read-only here: its `progress()` feeds
     /// `engine_activity`. Routing debug writes through it is #7854.
     evals: Arc<crate::eval_queue::EvalQueue>,
+    watch_file: WatchFile,
 }
 
 fn is_image_tool(name: &str) -> bool {
@@ -1743,9 +1750,13 @@ async fn open_path_into_engine(
     // against S1 while the frontend is still at S0. Safe only because debug
     // sessions (the e2e visual-regression harness) run serially and never
     // overlap a debug op with a normal command; see PRD §4 D7.
-    let gui_state =
-        open_source_into_engine_and_refresh_baseline(&state.engine, &state.last_state, &path)
-            .await?;
+    let gui_state = open_source_into_engine_and_refresh_baseline(
+        &state.engine,
+        &state.last_state,
+        state.watch_file.as_ref(),
+        &path,
+    )
+    .await?;
 
     // Debug-only canary for the serial-debug-ops assumption the double-read
     // above relies on: if `path`'s contents changed between the `content`
@@ -1823,10 +1834,12 @@ async fn open_path_into_engine(
 /// (#5193). On failure, the underlying `load_file_into_engine`
 /// error is wrapped with an "open funnel failed to load {path}" prefix so
 /// debug-harness failure triage can tell the error came from this open
-/// funnel rather than a normal command.
+/// funnel rather than a normal command. On a successful load the file watcher
+/// is pointed at `path`, the canonical path the session now holds.
 pub async fn open_source_into_engine_and_refresh_baseline(
     engine: &Arc<Mutex<EngineSession>>,
     last_state: &std::sync::Mutex<Option<crate::types::GuiState>>,
+    watch_file: &WatchFileFn<'_>,
     path: &str,
 ) -> Result<crate::types::GuiState, String> {
     let path = path.to_owned();
@@ -1836,6 +1849,7 @@ pub async fn open_source_into_engine_and_refresh_baseline(
     })
     .await
     .map_err(|e| format!("open funnel failed to load {path}: {e}"))?;
+    watch_file(std::path::Path::new(&path));
     let gui_state = unresolved.resolve(std::path::Path::new(&path));
     crate::diff::compute_delta(last_state, &gui_state);
     Ok(gui_state)
@@ -2524,8 +2538,7 @@ async fn handle_reify_set_parameter(
 /// [`EngineSession::update_source`] DELIBERATELY IGNORES the caller's `path`
 /// whenever a prior `load_file` set `self.file_path`: it derives
 /// `module_name` from the session's own entry path and commits with
-/// `FilePathUpdate::Preserve` (engine.rs, task 3370). That is right for the
-/// editor, which only ever edits the active buffer — but this surface takes
+/// `FilePathUpdate::Preserve` (engine.rs, task 3370). This surface takes
 /// `file_path` from an AI client, and on a multi-file project
 /// (the file-backed compile resolves imports) `reify_update_source(file_path =
 /// "…/lib.ri")` would silently overwrite the ACTIVE buffer with lib.ri's text
@@ -2535,13 +2548,15 @@ async fn handle_reify_set_parameter(
 /// to the ACTIVE path on disk — destroying the user's canonical document.
 ///
 /// So the mismatch is REFUSED here rather than redirected, keeping the
-/// single-file model the tool actually implements honest. Multi-file editing
-/// is §11 out of scope: Claude edits a non-active file with its own native
-/// Write/Edit tools and the FS-watcher reloads it.
+/// single-file model the tool actually implements honest. The editor/watcher
+/// door refuses it too, with the same predicate
+/// ([`crate::commands::reload_for_watch_impl`] returns `Err`), so no GUI entry
+/// point evaluates an edit for a file that is not the entry. Multi-file editing
+/// is §11 out of scope.
 ///
 /// # Why the guard runs OUTSIDE the engine lock
 ///
-/// [`update_source_target_matches_active`] can do up to two
+/// [`crate::commands::update_source_target_matches_active`] can do up to two
 /// `std::fs::canonicalize` syscalls, and #5193 established that the engine
 /// mutex must not be held across filesystem I/O — it is the very constraint
 /// point (d) of [`write_on_engine_and_refresh_baseline`] cites for keeping
@@ -2570,7 +2585,7 @@ pub async fn reify_update_source_on_engine_and_refresh_baseline(
     // Refuse BEFORE the seam, so a mismatched call mutates nothing and never
     // reaches the baseline refresh — the same no-half-advance shape a compile
     // rejection already has.
-    if !update_source_target_matches_active(active.as_deref(), path) {
+    if !crate::commands::update_source_target_matches_active(active.as_deref(), path) {
         let active = active
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -2588,61 +2603,10 @@ pub async fn reify_update_source_on_engine_and_refresh_baseline(
     .await
 }
 
-/// Does the caller's `requested` path name the session's `active` file?
-///
-/// Pure (bar the `canonicalize` probe): the same headless-testability
-/// contract as [`filter_diagnostics_for_file`], so the discrimination is
-/// pinned directly over path literals.
-///
-/// Accepts three spellings of the SAME file and nothing else:
-///  * the active path verbatim;
-///  * the stem-only `"<stem>.ri"` module key — the spelling
-///    `EngineSession::get_diagnostics` stamps and therefore the one an AI
-///    client is most likely to echo back — via
-///    [`crate::engine::source_key_matches_path`], which lives beside the
-///    `module_key` that MINTS it so the two can never drift. That predicate is
-///    ASYMMETRIC and is called here `(requested, active)`: the caller's
-///    spelling is its LOOSE side (a real path or the stem-only key), the
-///    session's entry path its STRICT side (the one whose stem is taken). That
-///    is the same argument order `filter_diagnostics_for_file` uses, and both
-///    directions are pinned by `source_key_matches_path_is_directional`;
-///  * any other on-disk spelling (relative, `..`, symlink) that
-///    `canonicalize`s to the active file.
-///
-/// `active == None` means no prior `load_file`, i.e. the `load_from_source`
-/// single-file flow where `update_source` DOES honour the caller's path.
-/// There is nothing to redirect, so anything is accepted.
-///
-/// **Call this with NO engine lock held.** The `canonicalize` fallback is
-/// filesystem I/O, and #5193 forbids holding the engine mutex across it; the
-/// sole caller reads `canonical_file_path()` in a short lock of its own and
-/// then evaluates this outside it.
-pub(crate) fn update_source_target_matches_active(
-    active: Option<&std::path::Path>,
-    requested: &str,
-) -> bool {
-    let Some(active) = active else {
-        return true;
-    };
-    let active_str = active.to_string_lossy();
-    if crate::engine::source_key_matches_path(requested, &active_str) {
-        return true;
-    }
-    // Fall back to the filesystem only for the spellings the string
-    // comparison cannot see through. Both sides must resolve, or this is a
-    // `false` — never an accidental accept.
-    match (
-        std::fs::canonicalize(requested),
-        std::fs::canonicalize(active),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Which spelling of the updated file goes ON THE WIRE to the frontend?
 ///
-/// The push-side counterpart of [`update_source_target_matches_active`]: that
+/// The push-side counterpart of
+/// [`crate::commands::update_source_target_matches_active`]: that
 /// function decides WHETHER the caller's spelling names the active file, this
 /// one decides WHICH spelling the `apply_gui_state` push carries. The guard's
 /// deliberate tolerance of non-canonical spellings — the stem-only module key
@@ -3311,6 +3275,7 @@ pub async fn spawn_debug_server(
     debug_bridge: Arc<DebugBridge>,
     last_state: Arc<Mutex<Option<crate::types::GuiState>>>,
     evals: Arc<crate::eval_queue::EvalQueue>,
+    watch_file: WatchFile,
 ) -> Result<(), String> {
     // Initialize the measurement-window clock at server spawn so
     // session_start_unix_ms reports the true debug-server start time
@@ -3323,6 +3288,7 @@ pub async fn spawn_debug_server(
         debug_bridge,
         last_state,
         evals,
+        watch_file,
     };
 
     let app = Router::new()
@@ -3336,16 +3302,7 @@ pub async fn spawn_debug_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Process-global lock serializing the tests IN THIS MODULE against each
-    // other when they touch the process-global mesh-morph counters in
-    // reify_mesh_morph::diagnostics (eight AtomicU64). Acquire this before
-    // reset_for_test() + handler call. Scope: private to `debug_server::tests`.
-    // Any test elsewhere in this binary that evaluates a morphing design
-    // would reach `reify_mesh_morph::compose_morph` via the producer
-    // `EngineSession::from_engine` registers and perturb these counters
-    // unserialized; none does today.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use reify_mesh_morph::diagnostics::TEST_LOCK;
 
     #[tokio::test]
     async fn run_on_engine_does_not_poison_mutex_when_closure_panics() {
@@ -5174,6 +5131,7 @@ mod tests {
         let s1 = open_source_into_engine_and_refresh_baseline(
             &engine,
             &last_state,
+            &|_: &std::path::Path| {},
             &bracket_canonical,
         )
         .await
@@ -5224,6 +5182,9 @@ mod tests {
     // ── Task 6752: on-demand real-kernel measurement of the write seam's
     // rebuild cost (docs/debug-mcp-contract.md). ──
     mod rebuild_cost;
+
+    // ── Task 10940: a debug-door open re-points the file watcher. ──
+    mod open_funnel_watch;
 
     // ── Task 5193 step-1: regression — the debug open funnel must adopt the
     // newly-opened file's identity, not the previously-loaded file's ──
@@ -5283,10 +5244,14 @@ mod tests {
             std::sync::Mutex::new(None);
 
         // Debug-driven open of a DIFFERENT file (deck.ri) through the helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &deck_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &deck_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.files.is_empty(),
@@ -5334,10 +5299,14 @@ mod tests {
 
         // Debug-driven open of a DIFFERENT file (warn.ri, the
         // fixture-after-launch variant of load_fixture) through the helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &warn_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &warn_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.compile_diagnostics.is_empty(),
@@ -5417,10 +5386,14 @@ mod tests {
 
         // Debug-driven RE-open of the SAME file (warn.ri again) through the
         // helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &warn_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &warn_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.files.is_empty(),
@@ -5474,9 +5447,14 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        let err = open_source_into_engine_and_refresh_baseline(&engine, &last_state, &missing_path)
-            .await
-            .expect_err("opening a nonexistent path must return Err");
+        let err = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &missing_path,
+        )
+        .await
+        .expect_err("opening a nonexistent path must return Err");
 
         assert!(
             err.contains("open funnel") && err.contains("load"),

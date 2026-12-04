@@ -18,8 +18,8 @@ use crate::engine::{CompileFailure, CompileFailureKind, CoreState, EngineSession
 use crate::mcp_context::TauriToolContext;
 use crate::tests::test_helpers::{
     UNPARSEABLE_SRC, assert_rigid_mass_props_determined, bounded_bracket_source,
-    find_moi_principal_constraint, rigid_mass_props_fixture_path, rigid_mass_props_session,
-    visible_realization_keys,
+    find_moi_principal_constraint, loaded_helper_session, rigid_mass_props_fixture_path,
+    rigid_mass_props_session, visible_realization_keys,
 };
 use crate::types::EntityTreeNode;
 
@@ -8083,60 +8083,6 @@ fn load_file_unresolved_import_returns_clear_err() {
     );
 }
 
-// ── update_source multi-file fixture ─────────────────────────────────────────
-
-/// Multi-file project fixture used by `update_source` regression tests.
-///
-/// Creates a [`tempfile::TempDir`] containing:
-/// - `helper.ri`: `pub structure Helper { param x: Length = 10mm }`
-/// - `main.ri`: `import helper\nstructure Top { sub h = Helper() }`
-///
-/// Calls `load_file` on `main.ri`, asserts the baseline `Helper.x` value cell
-/// is present, and returns `(dir, session, main_path, main_content)` so the
-/// caller can proceed directly to the scenario under test without
-/// copy-pasting the scaffold.
-///
-/// The fourth field `main_content` is the exact string written to `main.ri`,
-/// so callers that pass it to `update_source` (e.g. for a round-trip or
-/// rollback-recovery call) are guaranteed to use the same literal the helper
-/// wrote to disk — preventing silent divergence if either copy is edited
-/// without updating the other.
-///
-/// The [`TempDir`](tempfile::TempDir) is returned to keep the temporary
-/// directory alive for the duration of the test; dropping it early would
-/// delete the files before any follow-up `update_source` calls that re-read
-/// from disk.
-fn loaded_helper_session() -> (tempfile::TempDir, EngineSession, std::path::PathBuf, String) {
-    let checker = SimpleConstraintChecker;
-    let kernel = MockGeometryKernel::new();
-    let mut session = EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
-
-    let dir = tempfile::tempdir().expect("tempdir should be created");
-
-    std::fs::write(
-        dir.path().join("helper.ri"),
-        "pub structure Helper { param x: Length = 10mm }\n",
-    )
-    .expect("write helper.ri");
-
-    let main_content = "import helper\nstructure Top { sub h = Helper() }\n";
-    std::fs::write(dir.path().join("main.ri"), main_content).expect("write main.ri");
-
-    let main_path = dir.path().join("main.ri");
-    let load_state = session
-        .load_file(&main_path)
-        .expect("load_file should succeed with resolved import");
-    assert!(
-        load_state
-            .values
-            .iter()
-            .any(|v| v.name == "x" && v.entity_path == "Helper"),
-        "loaded_helper_session: load_file should produce Helper.x value cell (baseline)"
-    );
-
-    (dir, session, main_path, main_content.to_string())
-}
-
 // ── update_source multi-file regression (task 3318) ──────────────────────────
 
 /// Driver (RED → GREEN): after `load_file` resolves a multi-file project,
@@ -14922,7 +14868,7 @@ fn staleness_api_record_reload_error_appends_diagnostic() {
     let good_mesh_count = good_state.meshes.len();
     let good_value_count = good_state.values.len();
 
-    // Inject a reload error (simulates what commands::update_source_impl will do on Err).
+    // Inject a reload error (simulates what commands::reload_recording_failure does on Err).
     session.record_reload_error("boom".to_string());
 
     assert!(session.is_stale(), "session must be stale after record_reload_error");
@@ -22758,16 +22704,15 @@ fn whole_file_reload_resets_geometry_kernel_once_per_reload_slider_does_not() {
 
 /// `source_key_matches_path` is DIRECTIONAL, and both of its live call sites
 /// depend on that. `debug_server::filter_diagnostics_for_file` calls it
-/// `(stamped_key, caller_path)`; `update_source_target_matches_active` calls
-/// it `(caller_spelling, active_path)`. Both put the possibly-stem-only
+/// `(stamped_key, caller_path)`; `commands::update_source_target_matches_active`
+/// calls it `(caller_spelling, active_path)`. Both put the possibly-stem-only
 /// spelling first and the real filesystem path second — but only the second
 /// argument's stem is ever taken, so swapping them changes the answer.
 ///
-/// Pinned here (rather than only through the two debug_server predicates that
-/// consume it) so a future tightening — rejecting an absolute first argument,
-/// or taking stems on BOTH sides — cannot silently break the active-file guard
-/// while the diagnostics filter stays green (task #5097 δ, review finding).
-#[cfg(feature = "gui")]
+/// Pinned here (rather than only through the two predicates that consume it)
+/// so a future tightening — rejecting an absolute first argument, or taking
+/// stems on BOTH sides — cannot silently break the active-file guard while the
+/// diagnostics filter stays green (task #5097 δ, review finding).
 #[test]
 fn source_key_matches_path_is_directional() {
     use crate::engine::source_key_matches_path;

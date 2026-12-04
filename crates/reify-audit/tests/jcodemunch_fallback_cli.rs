@@ -78,6 +78,13 @@ impl Sandbox {
         std::fs::write(&self.tasks_file, json).expect("write tasks.json");
     }
 
+    /// Make the project root a one-commit git repo holding none of the tasks'
+    /// work, so every P5 rescue question is ANSWERED "no": a root git cannot
+    /// answer in would only make a phantom-done verdict uncorroborated.
+    fn commit(&self) {
+        index_fixture::init_git_repo_with_one_commit(&self.root);
+    }
+
     /// Make the project root a one-commit git repo (committing `seed.rs`,
     /// declaring `pub fn seed`) and index it as of `indexed_head`, or as of
     /// its own HEAD when `None`, i.e. fresh. Returns the live HEAD.
@@ -240,7 +247,7 @@ fn assert_one_run_level_unexamined(findings: &[Value], pattern: &str, reason: &s
     let finding = matching[0];
     assert_eq!(finding["severity"].as_str(), Some("Low"), "{finding:#}");
     assert_eq!(
-        finding["task_id"].as_str(),
+        finding["subject_key"].as_str(),
         Some(""),
         "the start-of-run record is run-level, not about one task: {finding:#}"
     );
@@ -342,7 +349,7 @@ fn assert_phantom_done_reported(findings: &[Value], task_id: &str) {
     assert!(
         findings.iter().any(|f| f["pattern"] == "P5PhantomDone"
             && f["severity"] == "High"
-            && f["task_id"] == task_id),
+            && f["subject_key"] == task_id),
         "P5's provenance pass must still report the phantom-done task: {:#}",
         Value::Array(findings.to_vec())
     );
@@ -374,6 +381,7 @@ fn findings_of_an_unrefused_run(out: &Output) -> Vec<Value> {
 #[test]
 fn p5_records_h2_unexamined_once_when_the_endpoint_never_answered() {
     let s = sandbox(&phantom_done_tasks());
+    s.commit();
     let url = common::net::unreachable_mcp_url();
     let out = s.run(&["--pattern", "P5", "--jcodemunch-url", &url]);
     let findings = findings_of_an_unrefused_run(&out);
@@ -390,6 +398,7 @@ fn p5_records_h2_unexamined_once_when_the_endpoint_never_answered() {
 #[test]
 fn p5_records_nothing_unexamined_when_no_swept_task_reaches_h2() {
     let s = sandbox(&[phantom_done_task("3243", &["crates/a/src/lib.rs"])]);
+    s.commit();
     let url = common::net::unreachable_mcp_url();
     let out = s.run(&["--pattern", "P5", "--jcodemunch-url", &url]);
     let findings = findings_of_an_unrefused_run(&out);
@@ -405,6 +414,7 @@ fn a_p5_spot_check_records_h2_unexamined_only_for_a_task_h2_examines() {
         spanning_two_crates(phantom_done_task("3242", &[])),
         phantom_done_task("3243", &["crates/a/src/lib.rs"]),
     ]);
+    s.commit();
     let url = common::net::unreachable_mcp_url();
     let reason = format!("jcodemunch unreachable at '{url}'");
 

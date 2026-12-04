@@ -46,6 +46,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
     exit 1
 }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 # The shared lib + the gate script under test. Deliberately NOT sourced at the
 # top level: this file is RED (lib absent) before the impl step, and a top-level
@@ -674,8 +676,16 @@ echo ""
 echo "--- Section O: verify.sh emits the gate early under RUN_RUST=1 (plan-shape) ---"
 
 O_GATE_LINE='./scripts/check-harness-baseline-registration.sh --from-git'
-O_TASK_ALL_PLAN="$(bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan | grep -v '^#')"
-O_MERGE_ALL_PLAN="$(DF_VERIFY_ROLE=merge bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan | grep -v '^#')"
+O_TASK_ALL_PLAN_FULL=""
+O_MERGE_ALL_PLAN_FULL=""
+capture_print_plan O_TASK_ALL_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan || true
+capture_print_plan O_MERGE_ALL_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    env DF_VERIFY_ROLE=merge bash "$REPO_ROOT/scripts/verify.sh" all --scope all --print-plan || true
+assert "O: task all plan capture is complete" plan_capture_complete "$O_TASK_ALL_PLAN_FULL"
+assert "O: merge all plan capture is complete" plan_capture_complete "$O_MERGE_ALL_PLAN_FULL"
+O_TASK_ALL_PLAN="$(plan_strip_comments "$O_TASK_ALL_PLAN_FULL")"
+O_MERGE_ALL_PLAN="$(plan_strip_comments "$O_MERGE_ALL_PLAN_FULL")"
 
 assert "O: task all plan contains the gate line ($O_GATE_LINE)" \
     bash -c 'printf "%s\n" "$2" | grep -qF -- "$1"' _ "$O_GATE_LINE" "$O_TASK_ALL_PLAN"

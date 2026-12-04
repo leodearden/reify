@@ -862,7 +862,19 @@ fn edges_parallel_to(solid: Solid, axis: Direction, tol: Angle) -> List<Curve>
 fn faces_perpendicular_to(solid: Solid, axis: Direction, tol: Angle) -> List<Surface>
 fn edges_perpendicular_to(solid: Solid, axis: Direction, tol: Angle) -> List<Curve>
 fn edges_at_height(solid: Solid, height: Length, tolerance: Length) -> List<Curve>
+fn top_edges(solid: Solid, tol: Angle = 1deg) -> List<Curve>
+fn bottom_edges(solid: Solid, tol: Angle = 1deg) -> List<Curve>
+fn vertical_edges(solid: Solid, tol: Angle = 1deg) -> List<Curve>
+fn concave_edges(solid: Solid, tol: Angle = 1deg) -> List<Curve>
+fn convex_edges(solid: Solid, tol: Angle = 1deg) -> List<Curve>
 ```
+
+The edge-class selectors: `top_edges` / `bottom_edges` select the edges
+bounding every face whose normal is within `tol` of +Z / −Z (a pocket floor
+counts); `vertical_edges` is `edges_parallel_to(solid, dir(0, 0, 1), tol)`;
+`concave_edges` / `convex_edges` select the edges whose two faces meet at a
+reflex / salient angle, with an edge flatter than `tol` in neither class
+(solid parents only).
 
 **Feature provenance:**
 

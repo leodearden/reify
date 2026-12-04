@@ -351,7 +351,7 @@ tasks:
         delivered_check:
           kind: "grep"
           pattern: "const ALL_PRODUCTION_COMPUTE_TARGETS"
-          paths: ["crates/reify-lsp/src/diagnostics.rs"]
+          paths: ["crates/reify-lsp/src"]
           expect: "absent"
       - name: "internal-result-register"
         binding: "producer:η"

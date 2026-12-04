@@ -143,7 +143,7 @@
 //!
 //! ## Finding categories
 //!
-//! All ride at [`Severity::High`] under the single [`Pattern::PDocCover`]
+//! All ride at [`Severity::High`] under the single [`Pattern::PDocCover`](crate::Pattern::PDocCover)
 //! variant, carried as a stable summary prefix (PTODO's `kind`-as-prefix
 //! convention, `lib.rs` §PTodo):
 //!
@@ -171,7 +171,7 @@
 //!
 //! ## Scope
 //!
-//! Working-tree reads only — `ls_files()` + `std::fs`, never jcodemunch, and
+//! Working-tree reads only — the handed listing + `std::fs`, never jcodemunch, and
 //! deliberately no `reify-compiler` dependency (the audit crate stays a pure
 //! text scanner, PRD §(b)). No regex crate: the audit crate has none and must
 //! not gain one.
@@ -242,7 +242,8 @@ use crate::ratchet_ledger::{Ledger, committed_rows};
 use crate::scan_util::{
     allow_marker_body, contains_word, find_word_boundary_token, is_identifier_shaped, is_word_byte,
 };
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PdocCoverKind};
+use crate::{AuditContext, Finding, Severity, TrackedFiles};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1264,8 +1265,8 @@ fn census_names(registries: &[Registry]) -> Vec<CensusName> {
 /// census names against it, and the fabrication lane extracts call-shaped
 /// mentions from the same strings.
 struct Inputs {
-    /// Sorted tracked-path list, retained so the fabrication lane's oracle read
-    /// does not have to re-run `ls_files()`.
+    /// Sorted tracked-path list, retained for the fabrication lane's oracle
+    /// read.
     tracked: Vec<String>,
     /// `*_NAMES` registries from `units.rs`; empty when it is untracked or
     /// unreadable — [`DegenerateInputs::EmptyCensus`], one finding rather
@@ -1282,14 +1283,15 @@ fn is_chunk_path(path: &str) -> bool {
 
 /// Gather the inputs BOTH lanes need — deliberately not the oracle sources.
 ///
-/// Path membership comes from `ctx.git().ls_files()` — content from `std::fs`,
-/// mirroring `pdssentinel::check`. Only tracked files participate, so a stray
-/// untracked `units.rs.orig` or a scratch chunk never perturbs the census.
+/// Path membership comes from the `tracked` listing the caller hands in —
+/// content from `std::fs`, mirroring `pdssentinel::check`. Only tracked files
+/// participate, so a stray untracked `units.rs.orig` or a scratch chunk never
+/// perturbs the census.
 ///
 /// The committed ledger is deliberately NOT an input: both lanes are blind to
 /// it, and only [`audit`] reads it, via [`committed_rows`].
-fn load_inputs(ctx: &AuditContext<'_>) -> Inputs {
-    let mut tracked: Vec<String> = ctx.git().ls_files();
+fn load_inputs(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Inputs {
+    let mut tracked: Vec<String> = tracked.paths().to_vec();
     tracked.sort();
 
     let registries = if tracked.iter().any(|p| p == UNITS_PATH) {
@@ -1320,8 +1322,8 @@ fn load_inputs(ctx: &AuditContext<'_>) -> Inputs {
 /// `crates/reify-stdlib/src/` plus the bundled `.ri` stdlib, ~8MB on the real
 /// tree — and the omission lane never touches it.
 ///
-/// Reuses `inputs.tracked` rather than re-running `ls_files()`, so the split
-/// costs no extra git call.
+/// Reuses `inputs.tracked`, so the split costs no second walk of the listing's
+/// membership.
 fn load_oracle_sources(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<(String, String)> {
     inputs
         .tracked
@@ -1335,7 +1337,7 @@ fn load_oracle_sources(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<(String, 
 // Finding emission
 // -----------------------------------------------------------------------
 
-/// A finding plus its `(category, name, path)` sort key.
+/// A finding plus its `(kind token, name, path)` sort key.
 ///
 /// The key is carried alongside rather than re-parsed out of the summary so
 /// the ordering contract cannot silently drift if a summary is ever reworded.
@@ -1343,27 +1345,24 @@ fn load_oracle_sources(ctx: &AuditContext<'_>, inputs: &Inputs) -> Vec<(String, 
 /// both lanes — an `allow-missing-reason` in `units.rs` and another in a chunk
 /// are two distinct defects in two distinct files.
 struct Keyed {
-    category: &'static str,
+    kind: PdocCoverKind,
     name: String,
     path: String,
     finding: Finding,
 }
 
-/// Build one PDOCCOVER finding. `detail` is appended after `<category>: <name>`.
-fn keyed(category: &'static str, name: &str, path: &str, detail: String) -> Keyed {
+/// Build one PDOCCOVER finding. `detail` is appended after `<kind token>: <name>`.
+fn keyed(kind: PdocCoverKind, name: &str, path: &str, detail: String) -> Keyed {
     Keyed {
-        category,
+        kind,
         name: name.to_string(),
         path: path.to_string(),
-        finding: Finding {
-            pattern: Pattern::PDocCover,
-            severity: Severity::High,
-            task_id: path.to_string(),
-            summary: format!("{category}: {name} {detail}"),
-            evidence: vec![EvidenceRef::File {
-                path: path.to_string(),
-            }],
-        },
+        finding: Finding::at_path(
+            Kind::PDocCover(kind),
+            Severity::High,
+            path,
+            format!("{name} {detail}"),
+        ),
     }
 }
 
@@ -1452,7 +1451,7 @@ fn omission_findings(inputs: &Inputs) -> LaneResults {
         match disposition {
             Disposition::Clean | Disposition::Allowed => {}
             Disposition::AllowMissingReason => out.findings.push(keyed(
-                "allow-missing-reason",
+                PdocCoverKind::AllowMissingReason,
                 name,
                 UNITS_PATH,
                 format!(
@@ -1462,7 +1461,7 @@ fn omission_findings(inputs: &Inputs) -> LaneResults {
                 ),
             )),
             Disposition::StaleAllow(reason) => out.findings.push(keyed(
-                "stale-allow-entry",
+                PdocCoverKind::StaleAllowEntry,
                 name,
                 UNITS_PATH,
                 format!(
@@ -1474,7 +1473,7 @@ fn omission_findings(inputs: &Inputs) -> LaneResults {
                 out.debt.insert(
                     BaselineRow::Undocumented(c.name.clone()),
                     keyed(
-                        "undocumented-name",
+                        PdocCoverKind::UndocumentedName,
                         name,
                         UNITS_PATH,
                         format!(
@@ -1609,7 +1608,7 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> LaneResults 
         // does not fix the reported order.
         for (marker_line, name) in &reasonless_lines {
             out.findings.push(keyed(
-                "allow-missing-reason",
+                PdocCoverKind::AllowMissingReason,
                 name,
                 path,
                 format!(
@@ -1635,7 +1634,7 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> LaneResults 
             };
             out.debt.entry(row).or_insert_with(|| {
                 keyed(
-                    "fabricated-name",
+                    PdocCoverKind::FabricatedName,
                     &name,
                     path,
                     format!(
@@ -1655,12 +1654,13 @@ fn fabrication_findings(ctx: &AuditContext<'_>, inputs: &Inputs) -> LaneResults 
 // check() — entry point
 // -----------------------------------------------------------------------
 
-/// Why the tree cannot be audited. Either enumeration coming back empty makes
-/// every committed row of one kind read as stale — so a shrink-only
-/// regeneration would silently wipe the file — and a failed `git ls-files`
-/// empties both, so a quiet [`check`] would be an all-clear from a run that
-/// scanned nothing. [`baseline_ledger`] refuses the tree; [`check`] reports it
-/// as its only finding.
+/// Why the tree cannot be audited: a corpus floor. Either input coming back
+/// empty from a tracked tree makes every committed row of one kind read as
+/// stale — so a shrink-only regeneration would silently wipe the file — and a
+/// quiet [`check`] would be an all-clear from a run that read nothing it could
+/// judge. [`baseline_ledger`] refuses the tree; [`check`] reports it as its
+/// only finding. A tree git cannot list never reaches here: the caller holds
+/// no listing to hand in.
 ///
 /// There is no empty-oracle variant: `units.rs` is itself in oracle scope, so
 /// a non-empty census always seeds a non-empty oracle.
@@ -1681,8 +1681,8 @@ impl fmt::Display for DegenerateInputs {
         write!(
             f,
             "{empty}, so {BASELINE_PATH} cannot be settled — every committed row \
-             would read as stale. Check that the run is inside the git worktree, \
-             that --project-root points at it, and that `git ls-files` succeeds there."
+             would read as stale. Check that --project-root points at the reify \
+             worktree and that the input is tracked and readable there."
         )
     }
 }
@@ -1695,8 +1695,8 @@ struct Audit {
     ledger: Ledger<BaselineRow>,
 }
 
-fn audit(ctx: &AuditContext<'_>) -> Result<Audit, DegenerateInputs> {
-    let inputs = load_inputs(ctx);
+fn audit(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Result<Audit, DegenerateInputs> {
+    let inputs = load_inputs(ctx, tracked);
     if census_names(&inputs.registries).is_empty() {
         return Err(DegenerateInputs::EmptyCensus);
     }
@@ -1709,7 +1709,7 @@ fn audit(ctx: &AuditContext<'_>) -> Result<Audit, DegenerateInputs> {
     lanes.debt.extend(fabrication.debt);
     let ledger = Ledger {
         live: lanes.debt.keys().cloned().collect(),
-        committed: committed_rows(ctx, &inputs.tracked, BASELINE_PATH, parse_baseline),
+        committed: committed_rows(ctx, tracked, BASELINE_PATH, parse_baseline),
     };
     Ok(Audit { lanes, ledger })
 }
@@ -1717,18 +1717,18 @@ fn audit(ctx: &AuditContext<'_>) -> Result<Audit, DegenerateInputs> {
 /// [`check`]'s whole answer for a degenerate tree: one finding naming the
 /// empty input, instead of verdicts settled against inputs it never read.
 fn degenerate_inputs_finding(degenerate: DegenerateInputs) -> Keyed {
-    let (category, input) = match degenerate {
-        DegenerateInputs::EmptyCensus => ("census-empty", UNITS_PATH),
-        DegenerateInputs::NoChunks => ("no-chunks", CHUNKS_PREFIX),
+    let (kind, input) = match degenerate {
+        DegenerateInputs::EmptyCensus => (PdocCoverKind::CensusEmpty, UNITS_PATH),
+        DegenerateInputs::NoChunks => (PdocCoverKind::NoChunks, CHUNKS_PREFIX),
     };
-    keyed(category, input, input, format!("— {degenerate}"))
+    keyed(kind, input, input, format!("— {degenerate}"))
 }
 
 /// The finding for a committed row that absorbs nothing, named by the row's
 /// own text so the line to delete is the one quoted.
 fn stale_baseline_entry(row: &BaselineRow) -> Keyed {
     keyed(
-        "stale-baseline-entry",
+        PdocCoverKind::StaleBaselineEntry,
         &row.to_string(),
         BASELINE_PATH,
         format!(
@@ -1748,16 +1748,16 @@ fn stale_baseline_entry(row: &BaselineRow) -> Keyed {
 /// it would change no other finding.**
 ///
 /// A degenerate tree ([`DegenerateInputs`]) yields exactly one
-/// `census-empty:` or `no-chunks:` finding instead, so a failed `git ls-files`
-/// reds the gate rather than passing it.
+/// `census-empty:` or `no-chunks:` finding instead, so a tree missing either
+/// input reds the gate rather than passing it.
 ///
 /// Findings are deterministically ordered by `(category, name, path)` — the
 /// category prefixes sort lexicographically, so the emitted list is
 /// byte-identical between runs over an unchanged tree and diffs cleanly
 /// between runs over a changed one. An unreadable file is skipped (no
 /// finding, no panic).
-pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
-    let Audit { lanes, ledger } = match audit(ctx) {
+pub fn check(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Vec<Finding> {
+    let Audit { lanes, ledger } = match audit(ctx, tracked) {
         Ok(audit) => audit,
         Err(degenerate) => return vec![degenerate_inputs_finding(degenerate).finding],
     };
@@ -1768,8 +1768,9 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
     findings.extend(ledger.new_debt().iter().filter_map(|row| debt.remove(row)));
     findings.extend(ledger.stale().iter().map(stale_baseline_entry));
     findings.sort_by(|a, b| {
-        a.category
-            .cmp(b.category)
+        a.kind
+            .token()
+            .cmp(b.kind.token())
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.path.cmp(&b.path))
     });
@@ -1780,8 +1781,11 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
 /// derivation [`check`] settles, so a regenerated ledger is by construction
 /// one the ratchet accepts. Refuses a degenerate tree rather than deriving a
 /// ledger that would wipe the committed one.
-pub fn baseline_ledger(ctx: &AuditContext<'_>) -> Result<Ledger<BaselineRow>, DegenerateInputs> {
-    audit(ctx).map(|audit| audit.ledger)
+pub fn baseline_ledger(
+    ctx: &AuditContext<'_>,
+    tracked: &TrackedFiles,
+) -> Result<Ledger<BaselineRow>, DegenerateInputs> {
+    audit(ctx, tracked).map(|audit| audit.ledger)
 }
 
 // -----------------------------------------------------------------------

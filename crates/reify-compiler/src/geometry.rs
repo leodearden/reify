@@ -1,27 +1,29 @@
 //! Geometry function dispatch for the Reify compiler.
 //!
-//! # Silent-fallback vs. labelled-per-arg policy
+//! # Geometry slots: typed acceptance, anti-cascade fallback
 //!
-//! When a positional argument to a geometry call is **not** a geometry expression,
-//! two policies apply depending on the function family:
+//! Every geometry position — a boolean operand or a geometry slot of any other
+//! op — is typed by `geometry_operand` (task #5425, PRD
+//! `docs/prds/v0_6/uniform-member-access.md` C2): a statically non-Geometry
+//! operand is a coded `GeometryOperandNotGeometry` naming its type, and a
+//! Geometry-typed operand with no lowering yet is a coded
+//! `GeometryOperandUnsupported`, in every op family. A role-labelled slot (see
+//! `geometry_slot_role`) names its role in the message.
 //!
-//! - **sweep / sweep_guided** → labelled per-arg diagnostic via `resolve_named_geom_arg`.
-//!   Arity is fixed and each slot is individually meaningful (profile, path, guide), so
-//!   one actionable error per slot is the right UX.
+//! A reported or unresolved slot still gets a fallback `GeomRef::Step` so the
+//! op lowers and later diagnostics stay meaningful (anti-cascade):
+//! `step_offset + idx` for ops with several geometry slots
+//! (`per_slot_geom_ref`, unique per slot), `step_offset` for single-target ops
+//! (the `geom_ref` closure). The fallback reports nothing itself: an operand
+//! with no static verdict that lowered to nothing is reported by the slot loop
+//! in the untyped form, at every slot
+//! (`GeometryOperand::has_no_static_verdict`), and every other unresolved
+//! operand has its own reporter (a nested consumer, the declaring let, or the
+//! value-level compile).
 //!
-//! - **loft / loft_guided** → silent fallback to `GeomRef::Step(step_offset + i)` via
-//!   `resolve_loft_like_args`. The loft family is variadic (≥ 2 profiles), so emitting
-//!   one diagnostic per profile slot would flood the user with N near-duplicate
-//!   "argument K must be a geometry expression" errors instead of one actionable signal.
-//!   The silent fallback also preserves per-profile index uniqueness for downstream
-//!   analysis.
-//!
-//! - **Single-geom-arg ops** (extrude, revolve, translate, …) → silent fallback via the
-//!   local `geom_ref` closure. Same rationale as loft: one geometry slot, no actionable
-//!   per-slot error needed.
-//!
-//! See `loft_guided_compiler_non_geom_args_silent_fallback` and
-//! `loft_non_geom_args_fallback_uses_step_offset` for the behavioural tests that pin
+//! See `loft_guided_compiler_non_geom_args_are_typed_and_still_lowered`,
+//! `loft_non_geom_args_fallback_uses_step_offset` and
+//! `every_geometry_slot_types_its_operand` for the behavioural tests that pin
 //! this policy.
 
 use super::*;
@@ -180,6 +182,9 @@ pub(crate) fn is_selector_expr(
                 | "edges_by_curve_kind"
                 | "extremal_by_bbox"
                 | "extremal_by_centroid" => true,
+                // ── Edge-class sugar (task 5202) ────────────────────────────────────
+                "top_edges" | "bottom_edges" | "vertical_edges" | "concave_edges"
+                | "convex_edges" => true,
                 // ── Selector composition (recursive) ────────────────────────────────
                 // "union" and "difference" are also CSG names, so we recurse to check
                 // that at least one operand is itself a selector expr before committing.
@@ -306,55 +311,57 @@ fn geometry_arg_indices(name: &str) -> &'static [usize] {
     }
 }
 
-/// Resolve the geometry ref for a named positional argument of a sweep-family
-/// dispatch arm, emitting a per-argument diagnostic when the arg is not a
-/// geometry expression and falling back to `GeomRef::Step(step_offset + idx)`.
-///
-/// Used by `sweep` and `sweep_guided`. Centralising here keeps the diagnostic
-/// wording (`"{name}() {label} (argument {n}) must be a geometry expression"`)
-/// and the fallback step index in sync across arms.
-///
-/// For the loft family (silent fallback, no diagnostic), see
-/// `resolve_loft_like_args` and the module-level note on
-/// silent-fallback vs. labelled-per-arg policy.
-fn resolve_named_geom_arg(
+/// The role label of an individually meaningful geometry slot (the sweep
+/// family's profile / path / guide, a tolerance zone's axis); `None` for a
+/// slot known only by position.
+fn geometry_slot_role(op: &str, idx: usize) -> Option<&'static str> {
+    match (op, idx) {
+        ("sweep" | "sweep_guided", 0) => Some("profile"),
+        ("sweep" | "sweep_guided", 1) | ("pipe", 0) => Some("path"),
+        ("sweep_guided", 2) => Some("guide"),
+        ("zone_cylinder" | "zone_annulus", 0) => Some("axis"),
+        _ => None,
+    }
+}
+
+/// The geometry position `arg` occupies as argument `idx` of `op`.
+fn geometry_slot<'s>(
+    op: &'s str,
     idx: usize,
-    fn_name: &str,
-    arg_label: &str,
-    args: &[reify_ast::Expr],
+    arg: &reify_ast::Expr,
+) -> geometry_operand::GeometrySlot<'s> {
+    geometry_operand::GeometrySlot {
+        op,
+        position: idx + 1,
+        role: geometry_slot_role(op, idx),
+        span: arg.span,
+    }
+}
+
+/// The geometry ref of slot `idx`, or the anti-cascade fallback
+/// `GeomRef::Step(step_offset + idx)`, unique per slot, for an unresolved one
+/// (the slot loop reported it, or left it to its own reporter).
+fn per_slot_geom_ref(
+    idx: usize,
     geom_refs: &HashMap<usize, GeomRef>,
-    diagnostics: &mut Vec<Diagnostic>,
     step_offset: usize,
 ) -> GeomRef {
-    if let Some(r) = geom_refs.get(&idx).cloned() {
-        return r;
-    }
-    diagnostics.push(
-        Diagnostic::error(format!(
-            "{}() {} (argument {}) must be a geometry expression",
-            fn_name,
-            arg_label,
-            idx + 1,
-        ))
-        .with_label(DiagnosticLabel::new(
-            args[idx].span,
-            "not a geometry expression",
-        )),
-    );
-    GeomRef::Step(step_offset + idx)
+    geom_refs
+        .get(&idx)
+        .cloned()
+        .unwrap_or(GeomRef::Step(step_offset + idx))
 }
 
 /// Build the `(profiles, named_args)` pair for a loft-family dispatch arm.
 ///
 /// For each arg slot `0..n` (where `n = compiled_args.len()`):
-/// - `profiles[i]` is `geom_refs[i]` when present, otherwise silently
-///   `GeomRef::Step(step_offset + i)`.
+/// - `profiles[i]` is [`per_slot_geom_ref`].
 /// - `named_args[i].0` is `"profile_{i}"` for all slots; when
 ///   `guide_suffix` is `true` the last slot's key is `"guide"` instead.
 ///
 /// `compiled_args` is consumed by value.
 ///
-/// See the module-level "Silent-fallback vs. labelled-per-arg policy" note for rationale.
+/// See the module-level note on geometry slots for rationale.
 fn resolve_loft_like_args(
     compiled_args: Vec<CompiledExpr>,
     geom_refs: &HashMap<usize, GeomRef>,
@@ -371,12 +378,7 @@ fn resolve_loft_like_args(
         "loft_guided requires at least 2 args: profiles + guide"
     );
     let profiles: Vec<GeomRef> = (0..n)
-        .map(|i| {
-            geom_refs
-                .get(&i)
-                .cloned()
-                .unwrap_or(GeomRef::Step(step_offset + i))
-        })
+        .map(|i| per_slot_geom_ref(i, geom_refs, step_offset))
         .collect();
     let named_args: Vec<(String, CompiledExpr)> = compiled_args
         .into_iter()
@@ -393,69 +395,6 @@ fn resolve_loft_like_args(
     (profiles, named_args)
 }
 
-/// Recognise the cross-sub geometry pattern `self.<sub>.<member>` where
-/// `<sub>` is a non-collection sub of the current entity AND `<member>` is a
-/// geometry realisation on the sub's child template (per
-/// `scope.sub_realization_names[sub].contains(member)`).
-///
-/// On a match, returns `Some(GeomRef::Sub(format!("{}.{}", sub, member)))`.
-/// The compound key `"<sub>.<member>"` is the eval-side handshake: the engine
-/// populates `named_steps["<sub>.<member>"]` with the child template's named
-/// realisation handle before processing the parent's ops (see
-/// `engine_build.rs` cross-template threading, task 3441).
-///
-/// Returns `None` for every other shape — the caller falls through to its
-/// existing recursive `compile_geometry_call(...)` path.
-///
-/// Collection-sub accesses (e.g. `bolts[0].body`, `self.bolts.body`) are
-/// **not** recognised here; collection-sub geometry composition is deferred
-/// past v0.1 because per-instance handles would require per-element realisation.
-/// The parallel value-level diagnostic continues to fire in `expr.rs` at the
-/// two collection-sub call sites.
-/// Match the two-level `self.<sub>.<member>` MemberAccess AST shape.
-///
-/// Returns `Some((sub_name, member))` when `expr` is exactly
-/// `MemberAccess { object: MemberAccess { object: Ident("self"), member: sub }, member }`,
-/// i.e. the cross-sub `self.<sub>.<member>` pattern.  Returns `None` for any
-/// other expression shape (bare ident, one-level member access, indexed
-/// access, etc.).
-///
-/// This is the **single source of truth** for detecting the `self.<sub>.<member>`
-/// AST shape.  Callers apply their own domain-specific filters on top (e.g. the
-/// `collection_sub_names` check in `try_resolve_cross_sub_geom_ref`, or the
-/// `try_emit_cross_sub_geometry` call in `geometry_boolean.rs`).
-pub(crate) fn match_self_sub_member(expr: &reify_ast::Expr) -> Option<(&str, &str)> {
-    if let reify_ast::ExprKind::MemberAccess { object, member } = &expr.kind
-        && let reify_ast::ExprKind::MemberAccess {
-            object: inner_obj,
-            member: sub_name,
-        } = &object.kind
-        && let reify_ast::ExprKind::Ident(self_name) = &inner_obj.kind
-        && self_name == "self"
-    {
-        Some((sub_name.as_str(), member.as_str()))
-    } else {
-        None
-    }
-}
-
-pub(crate) fn try_resolve_cross_sub_geom_ref(
-    expr: &reify_ast::Expr,
-    scope: &CompilationScope<'_>,
-) -> Option<GeomRef> {
-    if let Some((sub_name, member)) = match_self_sub_member(expr)
-        && !scope.collection_sub_names.contains(sub_name)
-    {
-        // Single source of truth shared with
-        // `expr.rs::try_resolve_cross_sub_geometry_value_ref` (task 3455) — the
-        // value-ref / GeomRef::Sub handshake stays in lockstep by construction.
-        if scope.sub_member_is_cross_sub_geometry_or_forward_declared(sub_name, member) {
-            return Some(GeomRef::Sub(format!("{}.{}", sub_name, member)));
-        }
-    }
-    None
-}
-
 /// Returns `true` when `expr` is a bare `self.<sub>.<member>` cross-sub
 /// geometry reference that would be lowered to a synthetic identity-translate
 /// realization. Thin wrapper over `try_resolve_cross_sub_geom_ref` — single
@@ -464,7 +403,36 @@ pub(crate) fn is_bare_cross_sub_geometry_alias(
     expr: &reify_ast::Expr,
     scope: &CompilationScope<'_>,
 ) -> bool {
-    try_resolve_cross_sub_geom_ref(expr, scope).is_some()
+    geometry_operand::try_resolve_cross_sub_geom_ref(expr, scope).is_some()
+}
+
+/// A geometry-let identifier in a geometry slot that names an already-emitted
+/// realization lowers to a reference to it — `GeomRef::Sub(<name>)` — rather
+/// than re-inlining its initializer as fresh sub-ops. `None` means: inline it.
+///
+/// Two cases, which emit IDENTICAL output for a name they both match (a
+/// top-level cross-sub alias is in `geometry_lets` AND
+/// `geometry_realization_names`), so their order is immaterial:
+///
+/// - task 3891: a bare cross-sub alias (`let a = self.<sub>.<member>`), nested
+///   or aliased ones included. Its own realization runs in declaration order
+///   before any consumer, so `named_steps[<alias>]` is populated in time;
+///   inlining would emit a duplicate identity-translate and the wrong target
+///   chain.
+/// - task #4668: a sibling top-level geometry realization of this structure.
+///   One let = one realization = one canonical `named_steps` entry, so curated
+///   selectors (`edges_at_height`, …) belong to the same solid instance at
+///   eval time.
+fn sibling_realization_ref(
+    name: &str,
+    scope: &CompilationScope<'_>,
+    geometry_lets: &HashMap<&str, &reify_ast::Expr>,
+) -> Option<GeomRef> {
+    let is_cross_sub_alias = geometry_lets
+        .get(name)
+        .is_some_and(|init| is_bare_cross_sub_geometry_alias(init, scope));
+    (is_cross_sub_alias || scope.geometry_realization_names.contains(name))
+        .then(|| GeomRef::Sub(name.to_string()))
 }
 
 // ─── task-3815: scalar-arg hoisting for geometry-typed if-then-else ──────────
@@ -1566,7 +1534,7 @@ fn compile_geometry_call_inner(
     // the existing translate lowering verbatim.  The translate arg pre-check
     // (line ~998) resolves arg[0] to `GeomRef::Sub("<sub>.<member>")`, producing
     // an identity-transform op byte-identical to the user-written wrapped form.
-    if try_resolve_cross_sub_geom_ref(expr, scope).is_some() {
+    if geometry_operand::try_resolve_cross_sub_geom_ref(expr, scope).is_some() {
         let zero_mm = reify_ast::Expr {
             kind: reify_ast::ExprKind::QuantityLiteral {
                 value: 0.0,
@@ -1640,89 +1608,94 @@ fn compile_geometry_call_inner(
         } else {
             static_indices.to_vec()
         };
-        for idx in &effective_indices {
-            if *idx < args.len() {
-                // Cross-sub geometry pre-check (task 3441): when the arg is
-                // `self.<sub>.<member>` referring to a geometry realisation on a
-                // non-collection sub's child template, lower it to a
-                // GeomRef::Sub with compound key — no sub-op accumulation, no
-                // step_offset perturbation for sibling args.  The eval side
-                // populates the matching `named_steps["<sub>.<member>"]` entry
-                // before processing this template's ops.
-                if let Some(sub_ref) = try_resolve_cross_sub_geom_ref(&args[*idx], scope) {
-                    geom_refs.insert(*idx, sub_ref);
+        use geometry_operand::GeometryOperand;
+        for &idx in &effective_indices {
+            let Some(arg) = args.get(idx) else {
+                continue;
+            };
+            // `geometry_operand` is the acceptance authority; this loop owns
+            // the slot-position lowering policy.
+            let operand = geometry_operand::classify_geometry_operand(
+                arg,
+                scope,
+                enum_defs,
+                functions,
+                geometry_lets,
+            );
+            let no_static_verdict = operand.has_no_static_verdict();
+            match operand {
+                // A sub's realized member (task 3441) lowers to a compound-key
+                // reference — no sub-ops, no step_offset perturbation for
+                // sibling args. The eval side populates the matching
+                // `named_steps["<sub>.<member>"]` entry first.
+                GeometryOperand::SubMember(sub_ref) => {
+                    geom_refs.insert(idx, sub_ref);
                     continue;
                 }
-                // ── Two bare-Ident → GeomRef::Sub pre-checks, merged here
-                // (task-3891 ⨉ task #4668).  Both lower a bare ident geometry
-                // arg to a cross-realization GeomRef::Sub(<ident>) reference
-                // instead of re-inlining its initializer as a fresh sub-op, and
-                // both emit IDENTICAL output for any ident they BOTH match (a
-                // top-level cross-sub alias is in geometry_lets AND
-                // geometry_realization_names) — so their relative order is
-                // immaterial.  Each independently covers a case the other does
-                // not: 3891 catches nested/aliased cross-sub refs that live in
-                // geometry_lets but are NOT top-level realizations; 4668 catches
-                // same-structure top-level sibling realizations (e.g. a curated
-                // fillet's `let b = box(...)` target) that are not cross-sub
-                // aliases. ──
-                //
-                // task-3891: bare-alias ident arg — if the arg is an Ident
-                // naming a bare cross-sub alias (one that is in geometry_lets
-                // because collect_geometry_exprs added it), resolve it to
-                // GeomRef::Sub(alias_name) so that the translate targets the
-                // alias's own named realization step rather than re-evaluating
-                // the cross-sub expression as an inline sub-op (which would
-                // emit a duplicate identity-translate and produce the wrong
-                // target chain).  The alias realization runs in declaration
-                // order before any realization that consumes it, so
-                // named_steps[alias_name] is populated by the time this op
-                // executes.
-                if let reify_ast::ExprKind::Ident(alias_name) = &args[*idx].kind
-                    && let Some(alias_init) = geometry_lets.get(alias_name.as_str())
-                    && is_bare_cross_sub_geometry_alias(alias_init, scope)
-                {
-                    geom_refs.insert(*idx, GeomRef::Sub(alias_name.clone()));
+                GeometryOperand::InstanceMember(member) => {
+                    geom_refs.insert(idx, GeomRef::InstanceMember(member));
                     continue;
                 }
-                // Sibling-let pre-check (task #4668): when the arg is a bare Ident
-                // naming a sibling top-level geometry realization in this structure,
-                // emit GeomRef::Sub(name) — do NOT inline the initializer as a fresh
-                // sub-op.  One let = one realization = one canonical named_steps entry;
-                // curated selectors (edges_at_height, etc.) then belong to the same
-                // solid instance at eval time.
-                if let reify_ast::ExprKind::Ident(arg_name) = &args[*idx].kind
-                    && scope.geometry_realization_names.contains(arg_name.as_str())
-                {
-                    geom_refs.insert(*idx, GeomRef::Sub(arg_name.clone()));
+                GeometryOperand::GeometryLet { name } => {
+                    if let Some(sibling) = sibling_realization_ref(&name, scope, geometry_lets) {
+                        geom_refs.insert(idx, sibling);
+                        continue;
+                    }
+                }
+                // Reported here, typed; the slot is left unresolved so the
+                // family fallback still lowers the op (anti-cascade).
+                GeometryOperand::NotGeometry(found) => {
+                    diagnostics.push(geometry_operand::not_geometry_diagnostic(
+                        &geometry_slot(name, idx, arg),
+                        &found,
+                        scope,
+                    ));
                     continue;
                 }
-                let diag_len_before = diagnostics.len();
-                let inner_ops = compile_geometry_call(
-                    &args[*idx],
-                    scope,
-                    enum_defs,
-                    functions,
-                    diagnostics,
-                    current_offset,
-                    geometry_lets,
-                    visiting,
-                    &mut constraint_sink.reborrow(),
-                );
-                if let Some(ops) = inner_ops {
-                    let result_step = current_offset + ops.len() - 1;
-                    current_offset += ops.len();
-                    geom_refs.insert(*idx, GeomRef::Step(result_step));
-                    sub_ops.extend(ops);
-                } else if diagnostics.len() > diag_len_before {
-                    // A diagnostic was pushed during geometry-arg compilation
-                    // (e.g. an incompatible if-then-else inside a transform arg).
-                    // Propagate the failure so callers see None rather than ops
-                    // built from a silent GeomRef::Step fallback.
-                    return None;
+                GeometryOperand::Unsupported(operand) => {
+                    diagnostics.push(geometry_operand::unsupported_diagnostic(
+                        &geometry_slot(name, idx, arg),
+                        &operand,
+                    ));
+                    continue;
                 }
-                // else: silent fallback — arg is not a geometry expression and no
-                // diagnostic was pushed; existing behaviour for non-geometry args.
+                // Lowered inline below; a failure there is reported as the
+                // branch after the lowering says.
+                GeometryOperand::Constructed
+                | GeometryOperand::ControlFlow
+                | GeometryOperand::Deferred(_) => {}
+            }
+            let diag_len_before = diagnostics.len();
+            let inner_ops = compile_geometry_call(
+                arg,
+                scope,
+                enum_defs,
+                functions,
+                diagnostics,
+                current_offset,
+                geometry_lets,
+                visiting,
+                &mut constraint_sink.reborrow(),
+            );
+            if let Some(ops) = inner_ops {
+                let result_step = current_offset + ops.len() - 1;
+                current_offset += ops.len();
+                geom_refs.insert(idx, GeomRef::Step(result_step));
+                sub_ops.extend(ops);
+            } else if diagnostics.len() > diag_len_before {
+                // A diagnostic was pushed during geometry-arg compilation
+                // (e.g. an incompatible if-then-else inside a transform arg).
+                // Propagate the failure so callers see None rather than ops
+                // built from a GeomRef::Step fallback.
+                return None;
+            } else if no_static_verdict {
+                // Lowered to nothing, nothing said why, and no other reporter
+                // owns the operand: reported here, at every slot. Any other
+                // class is left to its own reporter (a nested consumer, the
+                // declaring let, or the value-level `compiled_args` pass).
+                diagnostics.push(geometry_operand::untyped_not_geometry_diagnostic(
+                    &geometry_slot(name, idx, arg),
+                ));
             }
         }
     }
@@ -1732,7 +1705,8 @@ fn compile_geometry_call_inner(
         .map(|arg| compile_expr(arg, scope, enum_defs, functions, diagnostics))
         .collect();
 
-    // Silent fallback for single-geom-arg ops — see module-level note on silent-fallback vs. labelled-per-arg.
+    // Anti-cascade fallback for an unresolved single-target slot — see the
+    // module-level note on geometry slots.
     let geom_ref = |idx: usize| -> GeomRef {
         geom_refs
             .get(&idx)
@@ -2196,7 +2170,8 @@ fn compile_geometry_call_inner(
                 )));
                 return None;
             }
-            // Silent fallback per profile slot — see module-level note on silent-fallback vs. labelled-per-arg.
+            // Anti-cascade fallback per unresolved profile slot — see the
+            // module-level note on geometry slots.
             let (profiles, loft_args) =
                 resolve_loft_like_args(compiled_args, &geom_refs, step_offset, false);
             let op = CompiledGeometryOp::Sweep {
@@ -2219,7 +2194,8 @@ fn compile_geometry_call_inner(
                 )));
                 return None;
             }
-            // Silent fallback per profile slot — see module-level note on silent-fallback vs. labelled-per-arg.
+            // Anti-cascade fallback per unresolved slot — see the module-level
+            // note on geometry slots.
             // Convention: last arg is the guide wire; preceding args are profiles.
             let (refs, loft_guided_args) =
                 resolve_loft_like_args(compiled_args, &geom_refs, step_offset, true);
@@ -2376,25 +2352,8 @@ fn compile_geometry_call_inner(
                 );
                 return None;
             }
-            // Labelled per-arg diagnostic — see module-level note on silent-fallback vs. labelled-per-arg.
-            let profile = resolve_named_geom_arg(
-                0,
-                "sweep",
-                "profile",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
-            let path = resolve_named_geom_arg(
-                1,
-                "sweep",
-                "path",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
+            let profile = per_slot_geom_ref(0, &geom_refs, step_offset);
+            let path = per_slot_geom_ref(1, &geom_refs, step_offset);
             // SweepKind::Sweep carries all geometry data in `profiles`;
             // `args` is intentionally empty (task-383 S6).
             let op = CompiledGeometryOp::Sweep {
@@ -2418,34 +2377,9 @@ fn compile_geometry_call_inner(
                 );
                 return None;
             }
-            // Labelled per-arg diagnostic — see module-level note on silent-fallback vs. labelled-per-arg.
-            let profile = resolve_named_geom_arg(
-                0,
-                "sweep_guided",
-                "profile",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
-            let path = resolve_named_geom_arg(
-                1,
-                "sweep_guided",
-                "path",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
-            let guide = resolve_named_geom_arg(
-                2,
-                "sweep_guided",
-                "guide",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
+            let profile = per_slot_geom_ref(0, &geom_refs, step_offset);
+            let path = per_slot_geom_ref(1, &geom_refs, step_offset);
+            let guide = per_slot_geom_ref(2, &geom_refs, step_offset);
             // SweepKind::SweepGuided carries all geometry data in `profiles`;
             // `args` is intentionally empty (task-2122, following task-383 S6).
             let op = CompiledGeometryOp::Sweep {
@@ -2468,16 +2402,8 @@ fn compile_geometry_call_inner(
                 );
                 return None;
             }
-            // Labelled per-arg diagnostic — path is the only geom arg; radius is scalar.
-            let path_ref = resolve_named_geom_arg(
-                0,
-                "pipe",
-                "path",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
+            // path is the only geom arg; radius is scalar.
+            let path_ref = per_slot_geom_ref(0, &geom_refs, step_offset);
             // SweepKind::Pipe: the path is resolved through `profiles[0]` (GeomRef);
             // only the scalar "radius" belongs in args (task-383 S6).
             // Use nth(1) to skip the first (path) expression cleanly.
@@ -2509,15 +2435,7 @@ fn compile_geometry_call_inner(
             ) {
                 return None;
             }
-            let path_ref = resolve_named_geom_arg(
-                0,
-                "zone_cylinder",
-                "axis",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
+            let path_ref = per_slot_geom_ref(0, &geom_refs, step_offset);
             // width is the Ø-zone DIAMETER; radius = width * 0.5
             let width = compiled_args.into_iter().nth(1).unwrap();
             let radius = CompiledExpr::binop(
@@ -2556,15 +2474,7 @@ fn compile_geometry_call_inner(
             ) {
                 return None;
             }
-            let path_ref = resolve_named_geom_arg(
-                0,
-                "zone_annulus",
-                "axis",
-                args,
-                &geom_refs,
-                diagnostics,
-                step_offset,
-            );
+            let path_ref = per_slot_geom_ref(0, &geom_refs, step_offset);
             let mut iter = compiled_args.into_iter();
             let _axis = iter.next().unwrap(); // arg0: axis (geometry; path_ref handles geometry side)
             let r = iter.next().unwrap(); // arg1: nominal_radius (Length)
@@ -2925,8 +2835,8 @@ fn compile_geometry_call_inner(
         // isosurface(grid) | isosurface(grid, iso) | isosurface(grid, iso, adaptive)
         // → CompiledGeometryOp::Isosurface { grid, args } — marching-cubes
         // extraction from a Voxel-repr grid operand (registered in
-        // geometry_arg_indices() at index 0, same silent-fallback convention
-        // as thicken/fillet/shell). `iso`/`adaptive` are optional named args
+        // geometry_arg_indices() at index 0, same fallback convention as
+        // thicken/fillet/shell). `iso`/`adaptive` are optional named args
         // forwarded positionally into `args`; their absence defers to
         // eval-lowering defaults (iso_level=0.0, adaptive=false) rather than
         // being defaulted here.
@@ -3327,6 +3237,87 @@ mod tests {
         }
     }
 
+    /// Registry cross-check, slot coverage (task #5425, PRD uniform-member-access
+    /// C2): every geometry slot of every dispatched op is typed by
+    /// `geometry_operand`, so a statically non-Geometry operand (`5mm`) is a
+    /// coded `GeometryOperandNotGeometry` — never a silent fallback, never the
+    /// `unsupported geometry function` wildcard.
+    ///
+    /// A boolean stops at its first rejected operand, so a `Pair` op must type
+    /// at least one slot; every other op must type each slot. Arity errors from
+    /// the deliberately short argument lists are expected and ignored: slots
+    /// are typed before the arity checks.
+    #[test]
+    fn every_geometry_slot_types_its_operand() {
+        use reify_ir::geometry::ParentRole;
+        let five_mm_at = |position: usize| reify_ast::Expr {
+            kind: reify_ast::ExprKind::QuantityLiteral {
+                value: 5.0,
+                unit: reify_ast::UnitExpr::Unit("mm".to_string()),
+            },
+            span: reify_core::SourceSpan::new(10 * position as u32, 10 * position as u32 + 3),
+        };
+        let descriptor_ops = reify_ir::geometry::GEOMETRY_OP_DESCRIPTORS
+            .iter()
+            .filter(|d| d.parent_role != ParentRole::TopologySelector)
+            .flat_map(|d| d.names.iter().map(move |&name| (name, Some(d.parent_role))));
+        let builder_routed_ops = BUILDER_ROUTED_NAMES.iter().map(|&name| (name, None));
+        for (name, role) in descriptor_ops.chain(builder_routed_ops) {
+            let slots: &[usize] = match role {
+                Some(ParentRole::Pair | ParentRole::VariadicProfiles) => &[0, 1],
+                _ => geometry_arg_indices(name),
+            };
+            let Some(&last_slot) = slots.iter().max() else {
+                continue;
+            };
+            let args: Vec<reify_ast::Expr> = (0..=last_slot).map(five_mm_at).collect();
+            let expr = reify_ast::Expr {
+                kind: reify_ast::ExprKind::FunctionCall {
+                    name: name.to_string(),
+                    arg_names: vec![None; args.len()],
+                    args,
+                },
+                span: reify_core::SourceSpan::new(0, 200),
+            };
+            let mut diagnostics: Vec<Diagnostic> = vec![];
+            compile_geometry_call_no_constraints(
+                &expr,
+                &CompilationScope::new("test"),
+                &[],
+                &[],
+                &mut diagnostics,
+                0,
+                &HashMap::new(),
+                &mut HashSet::new(),
+            );
+            let typed_slots: Vec<usize> = slots
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    diagnostics.iter().any(|d| {
+                        d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)
+                            && d.labels.iter().any(|l| l.span == five_mm_at(slot).span)
+                    })
+                })
+                .collect();
+            let all_typed = match role {
+                Some(ParentRole::Pair) => !typed_slots.is_empty(),
+                _ => typed_slots == slots,
+            };
+            assert!(
+                all_typed,
+                "{name}(): geometry slots {slots:?} given `5mm`, but only {typed_slots:?} \
+                 reported GeometryOperandNotGeometry; diagnostics: {:?}",
+                diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+            );
+            let wildcard = unsupported_geometry_fn_message(name);
+            assert!(
+                !diagnostics.iter().any(|d| d.message == wildcard),
+                "{name}(): a typed slot operand must not reach the wildcard arm"
+            );
+        }
+    }
+
     #[test]
     fn all_registry_names_reach_non_wildcard_arm() {
         // Verify that every surface function name in the descriptor table and every
@@ -3697,11 +3688,9 @@ mod tests {
             "expected Sweep(ExtrudeSymmetric), got {:?}",
             op
         );
-        assert!(
-            compiled.diagnostics.is_empty(),
-            "expected no diagnostics for extrude_symmetric(profile, dist), got: {:?}",
-            compiled.diagnostics
-        );
+        // Two args are accepted: no arity diagnostic. The scalar `profile` is
+        // rejected by type (task #5425) and still lowers (anti-cascade).
+        assert_only_typed_arg0_rejection("extrude_symmetric", "Scalar[m]", &compiled.diagnostics);
     }
 
     // ─── loft_guided (task-322 step-9) ──────────────────────────────────────
@@ -3849,11 +3838,12 @@ mod tests {
         );
     }
 
-    /// loft_guided() with non-geometry args should silently fall back like loft.
-    /// The op is still produced with GeomRef::Step fallbacks so downstream
-    /// analysis sees the structure.
+    /// loft_guided() with statically non-Geometry args reports each one as a
+    /// coded `GeometryOperandNotGeometry` (task #5425, PRD uniform-member-access
+    /// C2), and the op is still produced with `GeomRef::Step` fallbacks
+    /// (anti-cascade) so downstream analysis sees the structure.
     #[test]
-    fn loft_guided_compiler_non_geom_args_silent_fallback() {
+    fn loft_guided_compiler_non_geom_args_are_typed_and_still_lowered() {
         let source = r#"structure S {
     param a: Length = 1mm
     param b: Length = 1mm
@@ -3864,7 +3854,7 @@ mod tests {
         let compiled = crate::compile(&parsed);
         let template = &compiled.templates[0];
         // An op should still be produced with fallback GeomRef::Step refs
-        // (silent fallback mirroring loft's behavior).
+        // (anti-cascade, mirroring loft's behavior).
         let has_op = template.realizations.iter().any(|r| {
             r.operations.iter().any(|op| {
                 matches!(
@@ -3879,6 +3869,26 @@ mod tests {
         assert!(
             has_op,
             "expected Sweep(LoftGuided) op produced with fallback refs"
+        );
+        let typed: Vec<&str> = compiled
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Some(DiagnosticCode::GeometryOperandNotGeometry))
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            typed,
+            vec![
+                "loft_guided() argument 1 must be a geometry expression, found Scalar[m]",
+                "loft_guided() argument 2 must be a geometry expression, found Scalar[m]",
+                "loft_guided() argument 3 must be a geometry expression, found Scalar[m]",
+            ],
+            "every diagnostic: {:?}",
+            compiled
+                .diagnostics
+                .iter()
+                .map(|d| &d.message)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -3937,7 +3947,7 @@ mod tests {
             assert_eq!(
                 profiles,
                 vec![GeomRef::Step(10), GeomRef::Step(42), GeomRef::Step(12)],
-                "loft: expected silent fallback for missing indices 0 and 2"
+                "loft: expected the fallback for missing indices 0 and 2"
             );
             let keys: Vec<&str> = named_args.iter().map(|(k, _)| k.as_str()).collect();
             assert_eq!(
@@ -4124,7 +4134,14 @@ mod tests {
             }
             other => panic!("expected Sweep(Sweep), got {:?}", other),
         }
+        // One coded report per slot, each keeping its role label (task #5425).
         assert_eq!(diagnostics.len(), 2);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code == Some(DiagnosticCode::GeometryOperandNotGeometry)),
+            "both slot reports carry the typed code: {diagnostics:?}"
+        );
         assert!(diagnostics[0].message.contains("profile"));
         assert!(diagnostics[1].message.contains("path"));
     }
@@ -4137,9 +4154,10 @@ mod tests {
         //     profile, preserving loft's "distinct cross-sections" semantics in the
         //     fallback (consistent with sweep()'s profile=step_offset, path=step_offset+1
         //     convention applied per profile).
-        //   - The fallback is silent: no per-argument diagnostic is emitted, matching
-        //     the geom_ref convention used by extrude/revolve/translate/etc.
-        //   - Ops are still produced (fallback refs allow compilation to continue).
+        //   - Each profile is reported as a coded GeometryOperandNotGeometry naming
+        //     its type (task #5425, PRD uniform-member-access C2).
+        //   - Ops are still produced (anti-cascade: fallback refs let lowering
+        //     continue past the reported operands).
         let expr = reify_ast::Expr {
             kind: reify_ast::ExprKind::FunctionCall {
                 name: "loft".to_string(),
@@ -4211,19 +4229,22 @@ mod tests {
             other => panic!("expected Sweep(Loft), got {:?}", other),
         }
 
-        // No per-argument geometry-expression diagnostics should be emitted by the
-        // loft fallback path — silent fallback matches the geom_ref convention.
-        let geom_expr_diags: Vec<_> = diagnostics
+        // Each profile is typed (task #5425, PRD uniform-member-access C2): one
+        // coded rejection per statically non-Geometry profile, in order.
+        let typed: Vec<&str> = diagnostics
             .iter()
-            .filter(|d| d.message.contains("must be a geometry expression"))
+            .filter(|d| d.code == Some(DiagnosticCode::GeometryOperandNotGeometry))
+            .map(|d| d.message.as_str())
             .collect();
-        assert!(
-            geom_expr_diags.is_empty(),
-            "expected silent fallback (no per-arg diagnostics), got: {:?}",
-            geom_expr_diags
-                .iter()
-                .map(|d| &d.message)
-                .collect::<Vec<_>>()
+        assert_eq!(
+            typed,
+            vec![
+                "loft() argument 1 must be a geometry expression, found Int",
+                "loft() argument 2 must be a geometry expression, found Int",
+                "loft() argument 3 must be a geometry expression, found Int",
+            ],
+            "every diagnostic: {:?}",
+            diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
         );
     }
 
@@ -4871,6 +4892,12 @@ mod tests {
             ("edges_by_curve_kind", 2),
             ("extremal_by_bbox", 4),
             ("extremal_by_centroid", 4),
+            // Task 5202 edge-class sugar.
+            ("top_edges", 1),
+            ("bottom_edges", 1),
+            ("vertical_edges", 2),
+            ("concave_edges", 1),
+            ("convex_edges", 2),
         ] {
             let call = make_call_with_arity(name, arity);
             assert!(
@@ -6619,6 +6646,24 @@ mod tests {
         );
     }
 
+    /// The only diagnostics are the typed rejections of a statically
+    /// non-Geometry operand in `op`'s first geometry slot (task #5425, PRD
+    /// uniform-member-access C2), found to be `found`.
+    #[track_caller]
+    fn assert_only_typed_arg0_rejection(op: &str, found: &str, diagnostics: &[Diagnostic]) {
+        let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            vec![format!(
+                "{op}() argument 1 must be a geometry expression, found {found}"
+            )],
+        );
+        assert_eq!(
+            diagnostics[0].code,
+            Some(DiagnosticCode::GeometryOperandNotGeometry)
+        );
+    }
+
     /// Bare `isosurface(g)` (1 arg) must compile to a single
     /// `CompiledGeometryOp::Isosurface { grid, args }` whose `args` is empty —
     /// `iso`/`adaptive` are absent, deferring their defaults to eval-lowering.
@@ -6650,8 +6695,8 @@ mod tests {
         match &ops[0] {
             CompiledGeometryOp::Isosurface { grid, args } => {
                 // The lone arg is a bare NumberLiteral (not a nested geometry
-                // call), so it falls back to the silent-fallback convention
-                // shared by every single-geom-arg op (geom_ref(0) == Step(step_offset)).
+                // call), so it falls back to the convention shared by every
+                // single-geom-arg op (geom_ref(0) == Step(step_offset)).
                 assert_eq!(*grid, GeomRef::Step(0), "grid must resolve via geom_ref(0)");
                 assert!(
                     args.is_empty(),
@@ -6661,10 +6706,8 @@ mod tests {
             }
             other => panic!("expected Isosurface, got {:?}", other),
         }
-        assert!(
-            diagnostics.is_empty(),
-            "isosurface(g) must emit no diagnostics"
-        );
+        // The bare-number grid is rejected by type; lowering is unaffected.
+        assert_only_typed_arg0_rejection("isosurface", "Int", &diagnostics);
     }
 
     /// Named `isosurface(g, iso: 5mm, adaptive: true)` (3 args) must carry both
@@ -6705,10 +6748,8 @@ mod tests {
             }
             other => panic!("expected Isosurface, got {:?}", other),
         }
-        assert!(
-            diagnostics.is_empty(),
-            "isosurface(g, iso, adaptive) must emit no diagnostics"
-        );
+        // The bare-number grid is rejected by type; lowering is unaffected.
+        assert_only_typed_arg0_rejection("isosurface", "Int", &diagnostics);
     }
 
     /// `isosurface()` (0 args, missing the required grid operand) must emit an

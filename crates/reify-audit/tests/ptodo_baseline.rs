@@ -46,7 +46,7 @@
 //! Regenerating the baseline — use the canonical generator
 //! (`src/bin/ptodo-baseline-gen.rs`), DB-absent, in any worktree. It is the
 //! SINGLE source of truth: it maps `ptodo::check` findings through the SAME
-//! `ptodo::fingerprint` the ratchet uses, so generation and the ratchet check
+//! `Finding::fingerprint` the ratchet uses, so generation and the ratchet check
 //! can never drift (PRD §6.6). Do NOT hand-derive fingerprints with `sed`/`jq`.
 //!   ```text
 //!   REIFY_PTODO_TASKS_DB=/dev/null/tasks.db \
@@ -105,8 +105,8 @@ fn check_baseline_line(line: &str) -> Result<(), String> {
         return Err("empty kind field".to_string());
     }
     if fp_text.is_empty() {
-        // The no-colon fingerprint() branch emits exactly this shape; rejecting it
-        // here is what keeps such a finding out of the committed baseline.
+        // An all-whitespace detail fingerprints to exactly this shape; rejecting
+        // it here is what keeps such a finding out of the committed baseline.
         return Err("empty text field".to_string());
     }
     if !STRUCTURAL_KINDS.contains(&fp_kind) {
@@ -271,7 +271,7 @@ fn validate_rejects_wrong_field_count() {
 
 #[test]
 fn validate_rejects_empty_text_field() {
-    // Exactly the shape the no-colon fingerprint() branch emits — it must be
+    // Exactly the shape an all-whitespace detail fingerprints to — it must be
     // rejected so such a finding can never silently enter the baseline.
     assert!(validate_baseline_content("crates/x/y.rs :: untracked :: \n").is_err());
 }
@@ -584,6 +584,72 @@ fn generator_emits_scan_evidence_on_a_marker_free_repo() {
     assert_eq!(
         markers_examined, 0,
         "a marker-free repo examines no markers; stderr:\n{stderr}"
+    );
+}
+
+/// `--help` / `-h` render no baseline, so they must not report success: the
+/// documented `> ptodo-baseline.txt` redirect has already truncated the file
+/// by the time the generator runs, and exit 0 would bless that empty baseline.
+/// Usage stays on stderr, so nothing lands IN the redirect target.
+#[test]
+fn ptodo_baseline_gen_help_exits_2_with_empty_stdout() {
+    for flag in ["--help", "-h"] {
+        let mut cmd = Command::new(test_package::bin_exe("ptodo-baseline-gen"));
+        cmd.arg(flag);
+        reify_git_env::sanitize(&mut cmd);
+        let out = cmd.output().expect("ptodo-baseline-gen spawns");
+
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flag} renders no baseline, so it must exit 2; stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{flag} must keep usage text on stderr; got stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Usage:"),
+            "{flag} must still print its usage, on stderr"
+        );
+    }
+}
+
+/// A root git cannot enumerate renders no baseline: the generator exits 3
+/// before anything reaches stdout, names the enumeration failure, and emits
+/// no `@@PTODO_SCAN@@` line, since no scan ran.
+#[test]
+fn ptodo_baseline_gen_refuses_a_root_git_cannot_enumerate() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("ptodo_baseline: skipping enumeration-refusal test — git not available");
+        return;
+    }
+    let not_a_repo = tempfile::tempdir().expect("tempdir");
+    std::fs::write(not_a_repo.path().join("lib.rs"), "// TODO: wire this\n")
+        .expect("write fixture file");
+
+    let out = run_generator(not_a_repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a failed enumeration must exit 3, not report a baseline; stderr:\n{stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "nothing may reach the baseline stream; got stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("cannot enumerate the tree") && stderr.contains("ls-files"),
+        "stderr must name the enumeration failure; got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("@@PTODO_SCAN@@"),
+        "no scan ran, so no scan evidence may be emitted; got:\n{stderr}"
     );
 }
 

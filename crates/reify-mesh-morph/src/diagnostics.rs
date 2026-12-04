@@ -346,16 +346,16 @@ pub fn seed_for_test(outcome: MorphOutcome) {
     counter(outcome).fetch_add(1, Ordering::Relaxed);
 }
 
-/// Serializes test access to the process-global diagnostic counters across
-/// BOTH this module's own test suite and `lib.rs`'s `compose_morph` tests,
-/// which mutate the same [`COUNTERS`] statics via the recorders and
-/// [`reset_for_test`]. `pub(crate)` so `lib.rs`'s `#[cfg(test)]` tests can
-/// acquire this exact lock — a lock private to this module's `tests`
-/// submodule would only serialize this module's own tests against each
-/// other, leaving the cross-module race against `lib.rs`'s `compose_morph`
-/// tests (task 4744 step-9) open.
-#[cfg(test)]
-pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// THE lock for this crate's process-global `COUNTERS`. Every test that
+/// resets, seeds, records to, or asserts on them holds it for its whole body,
+/// whether the test lives in this crate or in any crate that enables the
+/// `testing` feature. That includes any test that drives a design through
+/// `compose_morph` via an engine with the morph producer installed. There is
+/// one instance per process, so it matters under threaded libtest and is moot
+/// under nextest's process-per-test. Acquire it poison-tolerantly:
+/// `TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())`.
+#[cfg(any(test, feature = "testing"))]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {

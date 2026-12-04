@@ -249,13 +249,21 @@ pub(crate) fn dependent_cell_auto_reads(
             autos: HashSet::new(),
             foldable: true,
         });
+        let reach = memo[i].take().unwrap_or_else(|| unfilled_memo_slot(i));
         // UNION across every occurrence of a duplicated id, matching the
         // all-occurrences child edges above; ANY unfoldable occurrence makes
         // the id unfoldable.
-        entry.autos.extend(memo[i].take().unwrap_or_default());
+        entry.autos.extend(reach);
         entry.foldable &= !incomplete[i];
     }
     DependentCellReads { cells }
+}
+
+/// Every memo slot is `Some` once the DFS outer loop has finished. A missing
+/// slot must stay noisy rather than degrade to "reads no autos": the fold
+/// filter would keep the cell and the bound guard would treat it as constant.
+fn unfilled_memo_slot(cell: usize) -> ! {
+    unreachable!("memo slot filled by the DFS: dependent cell {cell} has no memoised reach")
 }
 
 /// The exact transitive auto set of `start`, a cell the DFS left `incomplete`:
@@ -275,7 +283,10 @@ fn exact_reach(
     let mut stack = vec![start];
     while let Some(node) = stack.pop() {
         if !incomplete[node] {
-            reach.extend(memo[node].iter().flatten().cloned());
+            let memoised = memo[node]
+                .as_ref()
+                .unwrap_or_else(|| unfilled_memo_slot(node));
+            reach.extend(memoised.iter().cloned());
             continue;
         }
         reach.extend(direct_autos[node].iter().cloned());
@@ -375,7 +386,6 @@ mod tests {
         AutoParam {
             id: ValueCellId::new("P", name),
             param_type: Type::length(),
-            bounds: Some((0.0, 1.0)),
             free: true,
         }
     }

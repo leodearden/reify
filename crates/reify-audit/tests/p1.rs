@@ -22,9 +22,10 @@ mod p1 {
 
 use crate::common::mcp_mock::spawn_mock_mcp;
 use reify_audit::jcodemunch_client::RealJCodemunchOps;
+use reify_audit::kind::{Kind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeadSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding,
-    JCodemunchOps, LayerViolation, MockGitOps, MockJCodemunchOps, Pattern, Severity,
+    JCodemunchOps, LayerViolation, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject,
     SymbolReference, TaskMetadata, UntestedSymbol, p1_producer_orphan,
 };
 use rusqlite::Connection;
@@ -227,21 +228,23 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P1ProducerOrphan);
+        assert_eq!(f.pattern(), Pattern::P1ProducerOrphan);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Medium,
             "15 days > 14-day grace → Medium; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "7001");
+        assert_eq!(f.subject_key(), "7001");
+        assert_eq!(f.kind(), Kind::P1ProducerOrphan);
+        assert_eq!(f.subject(), &Subject::Task("7001".to_string()));
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-x/src/widget.rs"
             )),
             "expected EvidenceRef::File for widget.rs; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -304,22 +307,22 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P1ProducerOrphan);
+        assert_eq!(f.pattern(), Pattern::P1ProducerOrphan);
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-x/src/other.rs"
             )),
             "surviving finding must cite other.rs (test_only_widget); got {:?}",
-            f.evidence
+            f.evidence()
         );
         assert!(
-            !f.evidence.iter().any(|e| matches!(
+            !f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-x/src/widget.rs"
             )),
             "new_widget (real caller) must not appear; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -402,9 +405,9 @@ mod tests {
             "a symbol whose only importer is a test file is a producer-orphan; \
              got {control:?}",
         );
-        assert_eq!(control[0].pattern, Pattern::P1ProducerOrphan);
+        assert_eq!(control[0].pattern(), Pattern::P1ProducerOrphan);
         assert_eq!(
-            control[0].evidence,
+            control[0].evidence(),
             vec![EvidenceRef::File {
                 path: SEAM_DECLARING_FILE.to_string(),
             }],
@@ -447,17 +450,17 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P1ProducerOrphan);
+        assert_eq!(f.pattern(), Pattern::P1ProducerOrphan);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "5 days < 14-day grace → Low; got {:?}",
-            f.severity
+            f.severity()
         );
         assert!(
-            f.summary.to_lowercase().contains("grace window"),
+            f.summary().to_lowercase().contains("grace window"),
             "summary must mention the grace window for human readers; got {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -599,22 +602,22 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P1ProducerOrphan);
+        assert_eq!(f.pattern(), Pattern::P1ProducerOrphan);
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-x/src/blank.rs"
             )),
             "surviving finding must cite blank.rs; got {:?}",
-            f.evidence
+            f.evidence()
         );
         assert!(
-            !f.evidence.iter().any(|e| matches!(
+            !f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-x/src/marked.rs"
             )),
             "marked_widget (non-blank G-allow) must not appear; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -680,14 +683,14 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P1ProducerOrphan);
+        assert_eq!(f.pattern(), Pattern::P1ProducerOrphan);
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-x/src/live.rs"
             )),
             "surviving finding must cite live.rs; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -740,9 +743,9 @@ mod tests {
                 findings
             );
             assert_eq!(
-                findings[0].severity, expected,
+                findings[0].severity(), expected,
                 "{}: age {}s vs window {}s → expected {:?}; got {:?}",
-                name, age, WINDOW, expected, findings[0].severity
+                name, age, WINDOW, expected, findings[0].severity()
             );
         }
     }
@@ -809,7 +812,7 @@ mod tests {
             findings
         );
         assert_eq!(
-            findings[0].task_id, "task_A",
+            findings[0].subject_key(), "task_A",
             "finding must belong to task_A, not task_B; got {:?}",
             findings[0]
         );
@@ -850,7 +853,7 @@ mod tests {
         let findings = p1_producer_orphan::check(&ctx);
         let unexamined: Vec<&Finding> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P1TaskUnexamined)
+            .filter(|f| f.pattern() == Pattern::P1TaskUnexamined)
             .collect();
         assert_eq!(
             unexamined.len(),
@@ -858,26 +861,28 @@ mod tests {
             "the failed query must yield exactly one P1TaskUnexamined; got {findings:?}"
         );
         let f = unexamined[0];
-        assert_eq!(f.task_id, "task_A", "it must name the failed task; got {f:?}");
+        assert_eq!(f.subject_key(), "task_A", "it must name the failed task; got {f:?}");
+        assert_eq!(f.kind(), Kind::P1TaskUnexamined(UnexaminedScope::Task));
+        assert_eq!(f.subject(), &Subject::Task("task_A".to_string()));
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "an optional substrate's failure must never move the exit code; got {f:?}"
         );
         assert!(
-            f.summary.contains(&sha_a),
+            f.summary().contains(&sha_a),
             "the summary must name the range that went unexamined; got {:?}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains(TIMEOUT),
+            f.summary().contains(TIMEOUT),
             "the summary must carry the failure itself; got {:?}",
-            f.summary
+            f.summary()
         );
 
         assert!(
-            findings.iter().any(|f| f.pattern == Pattern::P1ProducerOrphan
-                && f.task_id == "task_B"),
+            findings.iter().any(|f| f.pattern() == Pattern::P1ProducerOrphan
+                && f.subject_key() == "task_B"),
             "one failed call must not abort the sweep: task_B's orphan must still \
              be reported; got {findings:?}"
         );
@@ -922,10 +927,10 @@ mod tests {
         let findings = p1_producer_orphan::check(&ctx);
         let orphans: Vec<&Finding> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P1ProducerOrphan)
+            .filter(|f| f.pattern() == Pattern::P1ProducerOrphan)
             .collect();
         assert!(
-            !orphans.iter().any(|f| f.summary.contains("`alpha`")),
+            !orphans.iter().any(|f| f.summary().contains("`alpha`")),
             "a failed lookup proves nothing about callers, so `alpha` must not \
              be reported as an orphan; got {findings:?}"
         );
@@ -936,14 +941,14 @@ mod tests {
              must be reported; got {findings:?}"
         );
         assert!(
-            orphans[0].summary.contains("`beta`"),
+            orphans[0].summary().contains("`beta`"),
             "the surviving orphan must be `beta`'s; got {:?}",
             orphans[0]
         );
 
         let unexamined: Vec<&Finding> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P1TaskUnexamined)
+            .filter(|f| f.pattern() == Pattern::P1TaskUnexamined)
             .collect();
         assert_eq!(
             unexamined.len(),
@@ -952,28 +957,28 @@ mod tests {
              got {findings:?}"
         );
         let f = unexamined[0];
-        assert_eq!(f.task_id, "task_A", "it must name the task; got {f:?}");
+        assert_eq!(f.subject_key(), "task_A", "it must name the task; got {f:?}");
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "an optional substrate's failure must never move the exit code; got {f:?}"
         );
         for needle in ["`alpha`", sha_a.as_str(), TIMEOUT] {
             assert!(
-                f.summary.contains(needle),
+                f.summary().contains(needle),
                 "the summary must carry {needle:?} (the skipped symbol, the \
                  range and the failure); got {:?}",
-                f.summary
+                f.summary()
             );
         }
         assert!(
-            !f.summary.contains("`beta`"),
+            !f.summary().contains("`beta`"),
             "`beta` was examined, so the unexamined finding must not name it; \
              got {:?}",
-            f.summary
+            f.summary()
         );
         assert_eq!(
-            f.evidence,
+            f.evidence(),
             vec![EvidenceRef::FileLine {
                 path: "crates/reify-x/src/a.rs".to_string(),
                 line: 42,
@@ -1019,12 +1024,12 @@ mod tests {
         assert!(
             !findings
                 .iter()
-                .any(|f| f.pattern == Pattern::P1ProducerOrphan),
+                .any(|f| f.pattern() == Pattern::P1ProducerOrphan),
             "no lookup answered, so no symbol can be an orphan; got {findings:?}"
         );
         let unexamined: Vec<&Finding> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P1TaskUnexamined)
+            .filter(|f| f.pattern() == Pattern::P1TaskUnexamined)
             .collect();
         assert_eq!(
             unexamined.len(),
@@ -1034,12 +1039,12 @@ mod tests {
         );
         let f = unexamined[0];
         assert!(
-            f.summary.contains("`alpha`") && f.summary.contains("`gamma`"),
+            f.summary().contains("`alpha`") && f.summary().contains("`gamma`"),
             "the one finding must name every skipped symbol; got {:?}",
-            f.summary
+            f.summary()
         );
         assert_eq!(
-            f.evidence,
+            f.evidence(),
             vec![
                 EvidenceRef::FileLine {
                     path: "crates/reify-x/src/a.rs".to_string(),
@@ -1054,6 +1059,19 @@ mod tests {
             ],
             "one FileLine per skipped symbol, in the order they were examined"
         );
+    }
+
+    /// A run with no usable jcodemunch session examined no task, so its one
+    /// unexamined finding is about the whole run: no task id, no path.
+    #[test]
+    fn the_run_level_unexamined_finding_is_about_no_task_and_no_path() {
+        let f = p1_producer_orphan::run_unexamined("E_JC_INDEX_STALE");
+        assert_eq!(f.pattern(), Pattern::P1TaskUnexamined);
+        assert_eq!(f.severity(), Severity::Low);
+        assert_eq!(f.subject_key(), "", "got {f:?}");
+        assert_eq!(f.kind(), Kind::P1TaskUnexamined(UnexaminedScope::Run));
+        assert_eq!(f.subject(), &Subject::Run);
+        assert_eq!(f.evidence(), [], "the run cites nothing");
     }
 
     /// The other half of the distinction: a range jcodemunch answered with no
@@ -1208,12 +1226,12 @@ mod tests {
             findings
         );
         assert!(
-            findings[0].evidence.iter().any(|e| matches!(
+            findings[0].evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/x/src/widget.rs"
             )),
             "surviving finding must cite crates/x/src/widget.rs; got {:?}",
-            findings[0].evidence
+            findings[0].evidence()
         );
     }
 
@@ -1332,12 +1350,14 @@ mod tests {
             symbol_id: _,
             name: _,
             file: _,
+            line: _,
             reached: _,
             confidence: _,
         } = UntestedSymbol {
             symbol_id: "sym_2".to_string(),
             name: "untested_fn".to_string(),
             file: "crates/y/src/lib.rs".to_string(),
+            line: 20,
             reached: false,
             confidence: 0.8,
         };
@@ -1431,6 +1451,7 @@ mod tests {
                 symbol_id: "u1".to_string(),
                 name: "below_threshold".to_string(),
                 file: "crates/y/src/a.rs".to_string(),
+                line: 1,
                 reached: false,
                 confidence: 0.3,
             },
@@ -1438,6 +1459,7 @@ mod tests {
                 symbol_id: "u2".to_string(),
                 name: "at_threshold".to_string(),
                 file: "crates/y/src/b.rs".to_string(),
+                line: 2,
                 reached: false,
                 confidence: 0.5,
             },
@@ -1445,6 +1467,7 @@ mod tests {
                 symbol_id: "u3".to_string(),
                 name: "above_threshold".to_string(),
                 file: "crates/y/src/c.rs".to_string(),
+                line: 3,
                 reached: false,
                 confidence: 0.9,
             },
@@ -1620,23 +1643,23 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P1ProducerOrphan);
+        assert_eq!(f.pattern(), Pattern::P1ProducerOrphan);
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path }
                     if path == "crates/reify-stdlib/src/dynamics/closed_chain.rs"
             )),
             "surviving finding must cite closed_chain.rs; got {:?}",
-            f.evidence
+            f.evidence()
         );
         // Pin the exact symbol so a regression that flags a different stdlib
         // symbol (and silently drops solve_closed_chain) is caught, not just
         // the count.
         assert!(
-            f.summary.contains("solve_closed_chain"),
+            f.summary().contains("solve_closed_chain"),
             "surviving finding must name solve_closed_chain; got summary: {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -1696,24 +1719,24 @@ mod tests {
              must not; got {findings:?}",
         );
         let f = &findings[0];
-        assert_eq!(f.severity, Severity::Medium, "15 days > 14-day grace → Medium");
+        assert_eq!(f.severity(), Severity::Medium, "15 days > 14-day grace → Medium");
         assert!(
-            f.summary.contains("located_widget"),
+            f.summary().contains("located_widget"),
             "the surviving finding must be the LOCATED symbol's; got summary: {:?}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.evidence.iter().any(|e| matches!(
+            f.evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::File { path } if path == "crates/reify-x/src/located.rs"
             )),
             "surviving finding must cite located.rs; got {:?}",
-            f.evidence
+            f.evidence()
         );
         assert!(
             !findings
                 .iter()
-                .any(|f| f.summary.contains("unlocatable_widget")),
+                .any(|f| f.summary().contains("unlocatable_widget")),
             "a symbol whose declaration was never located must not be reported \
              — its author may well have written `#[allow(dead_code)]`; got \
              {findings:?}",
@@ -1773,15 +1796,15 @@ mod tests {
         );
         let f = &findings[0];
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "1 day is inside the 14-day grace window; got {:?}",
-            f.severity
+            f.severity()
         );
         assert!(
-            f.summary.contains("located_widget"),
+            f.summary().contains("located_widget"),
             "the surviving finding must be the LOCATED symbol's; got summary: {:?}",
-            f.summary
+            f.summary()
         );
     }
 }

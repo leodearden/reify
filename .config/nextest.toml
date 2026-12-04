@@ -49,7 +49,7 @@ occt = { max-threads = 24 }
 #   - gate-resident: 1800s = 120s x 15, on the one block that DOES run on the
 #     merge gate — representation_within_assertion (LPT tier 50). It must stay
 #     strictly under the 3600s pass-level wall.
-#   - heavy: 2160s = 120s x 18, on all 8 members of
+#   - heavy: 2160s = 120s x 18, on every member of
 #     REIFY_HEAVY_NEXTEST_FILTER (scripts/heavy-test-filter-lib.sh). Was 43200s
 #     (12h) until task 7552, which measured the heavy set for the first time and
 #     re-sized the tier from that measurement: worst per-test cost 545.2s in
@@ -309,14 +309,16 @@ test-group = 'occt'
 [[profile.default.overrides]]
 filter = 'package(reify-eval) & binary(tensegrity_t0a)'
 priority = 100
-# Heavy-tier slow-timeout ceiling: 120s x 18 = 2160s, shared by all 8 members of
+# Heavy-tier slow-timeout ceiling: 120s x 18 = 2160s, shared by every member of
 # REIFY_HEAVY_NEXTEST_FILTER (task 7552; was 43200s/12h, task 6485; 1800s/30min
 # before that, task 5141).
 #
 # TWO ROLES run these binaries, not one. The offline deep lane is the path this
 # tier was originally sized for, but DF_VERIFY_ROLE=background — dark-factory's
 # main-tip cadence sweep — runs `--profile both --scope all` outside verify.sh's
-# task|merge heavy-exclusion and so runs all 8 of them too. The claim this
+# task|merge heavy-exclusion and so runs every member that is not #[ignore]d
+# too (the store_validity_wider tests are, and only offline passes
+# --run-ignored all). The claim this
 # comment carried until task 7552, that offline "is the only path that runs these
 # binaries — no gate path does", was false, and the 43200s ceiling it justified
 # was 12x background's binding 3600s debug wall: a hang there degraded to a bare
@@ -421,6 +423,12 @@ slow-timeout = { period = "120s", terminate-after = 18 }
 
 [[profile.default.overrides]]
 filter = 'package(reify-eval) & binary(harness_fea_solver_e2e) & test(/^fea_bracket_minimize_mass_e2e::/)'
+slow-timeout = { period = "120s", terminate-after = 18 }
+
+# The wider store-validity walk: TEST-scoped for the same reason, since it
+# shares the eval_core binary with the rest of the evaluation core's tests.
+[[profile.default.overrides]]
+filter = 'package(reify-eval-core) & binary(eval_core) & test(/^store_validity_wider::/)'
 slow-timeout = { period = "120s", terminate-after = 18 }
 
 # solve_elastic_static_body_e2e (reify-eval): NO override. It inherits

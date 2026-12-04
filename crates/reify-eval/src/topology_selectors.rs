@@ -1183,6 +1183,14 @@ fn resolve_leaf<K: GeometryKernel + ?Sized>(
         LeafQuery::ByParallel { axis, tol_rad } => {
             edges_parallel_to(kernel, handle, *axis, *tol_rad)
         }
+        LeafQuery::BoundaryOfFacesByNormal { dir, tol_rad } => {
+            crate::selector_vocabulary_v2::edges_bounding_faces_by_normal(
+                kernel, handle, *dir, *tol_rad,
+            )
+        }
+        LeafQuery::ByConvexity { convexity, tol_rad } => {
+            crate::selector_vocabulary_v2::edges_by_convexity(kernel, handle, *convexity, *tol_rad)
+        }
         LeafQuery::All => match kind {
             SelectorKind::Face => kernel.extract_faces(handle),
             SelectorKind::Edge => kernel.extract_edges(handle),
@@ -1633,6 +1641,8 @@ pub(crate) fn region_query_capability(
         | LeafQuery::ByLength { .. }
         | LeafQuery::ByHeight { .. }
         | LeafQuery::ByParallel { .. }
+        | LeafQuery::BoundaryOfFacesByNormal { .. }
+        | LeafQuery::ByConvexity { .. }
         | LeafQuery::ByPerpendicular { .. }
         | LeafQuery::BySurfaceKind(_)
         | LeafQuery::ByCurveKind(_)
@@ -1682,6 +1692,13 @@ pub(crate) fn region_selector_display_name(sv: &reify_ir::value::SelectorValue) 
         LeafQuery::ByLength { .. } => format!("{kind_str}_by_length"),
         LeafQuery::ByHeight { .. } => format!("{kind_str}_at_height"),
         LeafQuery::ByParallel { .. } => format!("{kind_str}_parallel_to"),
+        LeafQuery::BoundaryOfFacesByNormal { dir, .. } => {
+            crate::selector_vocabulary_v2::boundary_of_faces_selector_name(*dir).to_string()
+        }
+        LeafQuery::ByConvexity { convexity, .. } => match convexity {
+            reify_ir::value::EdgeConvexity::Convex => "convex_edges".to_string(),
+            reify_ir::value::EdgeConvexity::Concave => "concave_edges".to_string(),
+        },
         LeafQuery::ByPerpendicular { .. } => format!("{kind_str}_perpendicular_to"),
         LeafQuery::BySurfaceKind(_) => format!("{kind_str}_by_surface_kind"),
         LeafQuery::ByCurveKind(_) => format!("{kind_str}_by_curve_kind"),
@@ -4203,6 +4220,20 @@ mod tests {
             Some(QueryCapability::BRepOnly),
             "SplitByFeature is history-dependent; resolves on BRep only (PRD §3 D3)"
         );
+    }
+
+    #[test]
+    fn region_selector_display_name_names_the_edge_class_sugar_the_user_wrote() {
+        let boundary = |dir| {
+            let sv = body_sv(
+                SelectorKind::Edge,
+                LeafQuery::BoundaryOfFacesByNormal { dir, tol_rad: 0.01 },
+            );
+            super::region_selector_display_name(&sv)
+        };
+        assert_eq!(boundary([0.0, 0.0, 1.0]), "top_edges");
+        assert_eq!(boundary([0.0, 0.0, -1.0]), "bottom_edges");
+        assert_eq!(boundary([1.0, 0.0, 0.0]), "edges_bounding_faces_by_normal");
     }
 
     #[test]

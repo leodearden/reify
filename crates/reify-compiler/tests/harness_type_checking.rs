@@ -63,6 +63,8 @@ mod comparison_operand_guard_tests;
 mod dimension_overflow_compile_tests;
 #[path = "harness_type_checking/direction_operator_table_tests.rs"]
 mod direction_operator_table_tests;
+#[path = "harness_type_checking/edge_class_selector_typing_tests.rs"]
+mod edge_class_selector_typing_tests;
 #[path = "harness_type_checking/expr_error_sentinel_tests.rs"]
 mod expr_error_sentinel_tests;
 #[path = "harness_type_checking/field_op_typing_tests.rs"]
@@ -71,6 +73,8 @@ mod field_op_typing_tests;
 mod fn_body_prelude_resolution_tests;
 #[path = "harness_type_checking/frame_at_direction_slot_tests.rs"]
 mod frame_at_direction_slot_tests;
+#[path = "harness_type_checking/geometry_position_acceptance_tests.rs"]
+mod geometry_position_acceptance_tests;
 #[path = "harness_type_checking/implies_type_check_tests.rs"]
 mod implies_type_check_tests;
 #[path = "harness_type_checking/joint_flexure_direction_slot_tests.rs"]

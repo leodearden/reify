@@ -10,7 +10,7 @@
 //!
 //! Driven through the public seam only — `SolverRegistry::production()` (PRD
 //! I2) and `DimensionalSolver` — on hand-built `ResolutionProblem`s in the
-//! production shape (`AutoParam::bounds: None`, `objective: None`).
+//! production shape (`objective: None`).
 
 use reify_constraints::{DimensionalSolver, SolverRegistry};
 use reify_core::{ConstraintNodeId, DiagnosticCode, DimensionVector, Severity, Type, ValueCellId};
@@ -51,7 +51,6 @@ fn strict_length_auto(id: &ValueCellId) -> AutoParam {
     AutoParam {
         id: id.clone(),
         param_type: length_type(),
-        bounds: None,
         free: false,
     }
 }

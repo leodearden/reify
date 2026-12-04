@@ -344,21 +344,6 @@ class TestUsage(unittest.TestCase):
         )
 
 
-class TestNotPortedActions(unittest.TestCase):
-    """α never reports success for an action it does not run."""
-
-    def test_actions_refuse(self):
-        env = base_env()
-        for argv in (["lint"], ["test"]):
-            with self.subTest(argv=argv):
-                py = run_py(argv, env)
-                self.assertNotEqual(py.returncode, 0)
-                self.assertEqual(py.stdout, "")
-                lines = py.stderr.splitlines()
-                self.assertEqual(len(lines), 1, py.stderr)
-                self.assertTrue(lines[0].startswith(ERROR_PREFIX), lines[0])
-
-
 class TestKnobRegistry(unittest.TestCase):
     """`--print-knobs` record shape, the six duration knobs against bash's walls,
     one sampled knob per other parser, and the doc. It does not check that the
@@ -953,6 +938,169 @@ class TestPrioDegradedTools(unittest.TestCase):
                     self.assertEqual(plan.prio(), resolved["prio_prefix"])
                     warnings = [line for line in stderr.splitlines() if "not found;" in line]
                     self.assertEqual(warnings, [resolved["prio_warning"]] if resolved["prio_warning"] else [])
+
+
+CPU_ADMIT = REPO_ROOT / "scripts" / "cpu-admit.sh"
+CPU_ADMIT_DRIVER = (
+    'source "$1"; shift; for a; do declare -g -- "$a"; done; cpu_admit requeue'
+)
+
+
+class TestCpuAdmitExemption(unittest.TestCase):
+    """cpu_admit's exemption: the role decides unless the caller passes _ca_exempt (PRD D3 Q3, §5 B5)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._scratch = tempfile.TemporaryDirectory()
+        cls.missing = str(Path(cls._scratch.name) / "no-such-pressure-file")
+        cls.roles, _ = python_roles(base_env())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._scratch.cleanup()
+
+    def fail_open(self, prefix):
+        return f"{prefix}: WARNING — fail-open — kernel lacks {self.missing}"
+
+    def run_cli(self, role, **extra):
+        env = base_env(DF_VERIFY_ROLE=role, REIFY_CPU_ADMIT_PROC_PATH=self.missing, **extra)
+        return _run([str(CPU_ADMIT), "requeue"], env, REPO_ROOT)
+
+    def run_explicit(self, role, exempt=None):
+        """cpu_admit sourced, with every _ca_* of the caller contract assigned explicitly."""
+        params = {
+            "_ca_threshold": "50",
+            "_ca_max_wait": "0",
+            "_ca_poll": "1",
+            "_ca_proc_path": self.missing,
+            "_ca_disable": "",
+            "_ca_window": "",
+            "_ca_dispatch": "",
+            "_ca_log_prefix": "probe",
+            "_ca_gate_name": "",
+            "_ca_failopen_txt": "fail-open",
+            "_ca_clock_reason": "",
+            "_ca_mem_proc_path": self.missing,
+            "_ca_mem_full_threshold": "",
+            "_ca_mem_some_threshold": "",
+        }
+        if exempt is not None:
+            params["_ca_exempt"] = exempt
+        argv = [BASH, "-c", CPU_ADMIT_DRIVER, "_", str(CPU_ADMIT)]
+        argv += [f"{name}={value}" for name, value in params.items()]
+        return _run(argv, base_env(DF_VERIFY_ROLE=role), REPO_ROOT)
+
+    def test_standalone_role_contract(self):
+        self.assertEqual(set(self.roles), set(ROLES))
+        for role in ROLES:
+            with self.subTest(role=role):
+                outcome = self.run_cli(role)
+                self.assertEqual(outcome.returncode, 0, outcome.stderr)
+                exempt = self.roles[role]["policy"]["admission_exempt"]
+                expected = "cpu-admit: bypass (role=merge)" if exempt else self.fail_open("cpu-admit")
+                self.assertEqual(outcome.stderr.splitlines(), [expected])
+
+    def test_explicit_exemption_overrides_the_role(self):
+        outcome = self.run_explicit("task", exempt="1")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(outcome.stderr.splitlines(), ["probe: bypass (role=task)"])
+
+    def test_explicit_non_exemption_overrides_the_role(self):
+        outcome = self.run_explicit("merge", exempt="0")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(outcome.stderr.splitlines(), [self.fail_open("probe")])
+
+    def test_an_invalid_exemption_is_a_usage_error(self):
+        outcome = self.run_explicit("task", exempt="2")
+        self.assertEqual(outcome.returncode, 64, outcome.stderr)
+        self.assertEqual(
+            outcome.stderr.splitlines(), ["probe: ERROR — invalid _ca_exempt '2' (want 0|1)"]
+        )
+
+    def test_an_absent_or_empty_exemption_keeps_the_role_comparison(self):
+        for exempt in (None, ""):
+            for role, expected in (
+                ("merge", "probe: bypass (role=merge)"),
+                ("task", self.fail_open("probe")),
+            ):
+                with self.subTest(exempt=exempt, role=role):
+                    outcome = self.run_explicit(role, exempt=exempt)
+                    self.assertEqual(outcome.returncode, 0, outcome.stderr)
+                    self.assertEqual(outcome.stderr.splitlines(), [expected])
+
+    def test_no_ambient_flag_exempts_the_cli(self):
+        outcome = self.run_cli("task", _ca_exempt="1")
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(outcome.stderr.splitlines(), [self.fail_open("cpu-admit")])
+
+
+SEMAPHORE_LIB = REPO_ROOT / "scripts" / "lib_test_semaphore.sh"
+ACQUIRED = "acquired test slot"
+
+
+def semaphore_bypass(role):
+    return f"lib_test_semaphore.sh: bypass (role={role}) — no slot acquired"
+
+
+class TestSemaphoreExemption(unittest.TestCase):
+    """The test-slot exemption: the role decides unless --hold passes --admission-exempt (§5 B5)."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.lock = str(Path(scratch.name) / "semaphore.lock")
+
+    def run_lib(self, role, *argv):
+        env = base_env(
+            DF_VERIFY_ROLE=role, REIFY_TEST_SEMAPHORE_LOCK=self.lock, REIFY_TEST_SEMAPHORE_WAIT="0"
+        )
+        return _run([BASH, str(SEMAPHORE_LIB), *argv], env, REPO_ROOT)
+
+    def test_standalone_role_contract(self):
+        roles, _ = python_roles(base_env())
+        self.assertEqual(set(roles), set(ROLES))
+        for role in ROLES:
+            with self.subTest(role=role):
+                outcome = self.run_lib(role, "true")
+                self.assertEqual(outcome.returncode, 0, outcome.stderr)
+                if roles[role]["policy"]["admission_exempt"]:
+                    self.assertIn(semaphore_bypass("merge"), outcome.stderr.splitlines())
+                    self.assertNotIn(ACQUIRED, outcome.stderr)
+                else:
+                    self.assertIn(ACQUIRED, outcome.stderr)
+                    self.assertNotIn("bypass", outcome.stderr)
+
+    def assert_held(self, outcome):
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+        self.assertEqual(outcome.stdout, "held\n")
+
+    def test_explicit_exemption_overrides_the_role(self):
+        outcome = self.run_lib("task", "--hold", "--admission-exempt", "1")
+        self.assert_held(outcome)
+        self.assertIn(semaphore_bypass("task"), outcome.stderr.splitlines())
+        self.assertNotIn(ACQUIRED, outcome.stderr)
+
+    def test_explicit_non_exemption_overrides_the_role(self):
+        outcome = self.run_lib("merge", "--hold", "--admission-exempt", "0")
+        self.assert_held(outcome)
+        self.assertIn(ACQUIRED, outcome.stderr)
+        self.assertNotIn("bypass", outcome.stderr)
+
+    def test_bare_hold_keeps_the_role_contract(self):
+        outcome = self.run_lib("merge", "--hold")
+        self.assert_held(outcome)
+        self.assertIn(semaphore_bypass("merge"), outcome.stderr.splitlines())
+
+    def test_usage_errors(self):
+        for argv in (
+            ("--hold", "--admission-exempt", "2"),
+            ("--hold", "--admission-exempt"),
+            ("--hold", "--bogus"),
+        ):
+            with self.subTest(argv=argv):
+                outcome = self.run_lib("task", *argv)
+                self.assertEqual(outcome.returncode, 64, outcome.stderr)
+                self.assertEqual(outcome.stdout, "")
 
 
 INFRA_MAP = REPO_ROOT / "scripts" / "verify-pipeline-infra-tests.txt"

@@ -10,6 +10,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 [ -f "$SCRIPT_DIR/test_helpers.sh" ] || { echo "ERROR: test_helpers.sh not found at $SCRIPT_DIR/test_helpers.sh"; exit 1; }
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/plan_capture_lib.sh" ] || { echo "ERROR: plan_capture_lib.sh not found at $SCRIPT_DIR/plan_capture_lib.sh"; exit 1; }
+source "$SCRIPT_DIR/plan_capture_lib.sh"
 
 echo "=== typecheck invocation alignment tests ==="
 
@@ -19,9 +21,17 @@ PKG="$REPO_ROOT/gui/package.json"
 # the typecheck invocation is asserted against verify.sh --print-plan (the
 # single source), not the hook/orchestrator literals. These assertions are
 # invariant across the hook/orchestrator flip — they reference only verify.sh.
-# --scope all forces the full plan; env lines stripped via `grep -v '^#'`.
-LINT_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan | grep -v '^#')"
-TEST_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" test --profile debug --scope all --include-infra --print-plan | grep -v '^#')"
+# --scope all forces the full plan.
+LINT_PLAN_FULL=""
+TEST_PLAN_FULL=""
+capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan || true
+capture_print_plan TEST_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \
+    bash "$REPO_ROOT/scripts/verify.sh" test --profile debug --scope all --include-infra --print-plan || true
+assert "lint plan capture is complete" plan_capture_complete "$LINT_PLAN_FULL"
+assert "test plan capture is complete" plan_capture_complete "$TEST_PLAN_FULL"
+LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"
+TEST_PLAN_SEGS="$(plan_strip_comments "$TEST_PLAN_FULL")"
 export LINT_PLAN_SEGS TEST_PLAN_SEGS
 
 # -- Test 1: typecheck uses 'npm run typecheck', not raw 'npx tsc --noEmit' ----

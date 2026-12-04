@@ -283,7 +283,8 @@ fn set_position(line_no: usize, params: &[&str]) -> Result<SetPosition, ParseErr
 /// Shared `<letter><number>` parameter walker.
 ///
 /// For each token, splits the leading letter from the numeric body,
-/// parses the body as `f64`, then invokes `assign(letter, value)`.
+/// parses the body via `parse_value` (a finite `f64`), then invokes
+/// `assign(letter, value)`.
 /// `assign` returns `Err(letter)` to reject a letter it does not handle
 /// for this command; the walker maps that into an `InvalidParameter`
 /// error preserving the original raw value.
@@ -330,14 +331,22 @@ fn split_param(line_no: usize, tok: &str) -> Result<(char, &str), ParseError> {
     Ok((letter.to_ascii_uppercase(), value))
 }
 
-/// Parse a parameter's numeric body as `f64`, translating failures into
-/// `InvalidParameter` with the offending letter + raw value preserved.
+/// Parse a parameter's numeric body as a finite `f64`, translating failures
+/// into `InvalidParameter` with the offending letter + raw value preserved.
+/// NaN/inf/infinity spellings and overflowing literals such as `1e999`, all
+/// of which `f64::from_str` accepts, are rejected: the grammar is
+/// `<letter><number>`, and display.rs round-trip rule 3 holds only for
+/// finite values.
 fn parse_value(line_no: usize, letter: char, value: &str) -> Result<f64, ParseError> {
-    value.parse::<f64>().map_err(|_| ParseError {
-        line: line_no,
-        kind: ParseErrorKind::InvalidParameter {
-            letter,
-            value: value.to_string(),
-        },
-    })
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| ParseError {
+            line: line_no,
+            kind: ParseErrorKind::InvalidParameter {
+                letter,
+                value: value.to_string(),
+            },
+        })
 }

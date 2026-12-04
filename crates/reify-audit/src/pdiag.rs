@@ -198,7 +198,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::comment_lex::{self, BlockDepth};
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PdiagKind};
+use crate::{AuditContext, Finding, Severity, TrackedFiles};
 
 /// One `Diagnostic::error(...)` / `Diagnostic::warning(...)` construction site.
 ///
@@ -1152,38 +1153,31 @@ impl RatchetVerdict {
         let severity = self.severity();
         let path = self.path().to_string();
         let at = format_site_lines(lines);
-        let summary = match &self {
-            Self::Exceeded { path, live, baseline } => format!(
-                "pdiag-ratchet: {path} has {live} code-less Diagnostic::error/warning site(s){at}, \
+        let (kind, detail) = match &self {
+            Self::Exceeded { path, live, baseline } => (PdiagKind::Ratchet, format!(
+                "{path} has {live} code-less Diagnostic::error/warning site(s){at}, \
                  baseline allows {baseline} — attach a DiagnosticCode (see {SEVERITY_POLICY_DOC}) \
                  or add a trailing `// {PDIAG_ALLOW} — reason`"
-            ),
-            Self::NewFile { path, live } => format!(
-                "pdiag-ratchet: {path} is new to the baseline and has {live} code-less \
+            )),
+            Self::NewFile { path, live } => (PdiagKind::Ratchet, format!(
+                "{path} is new to the baseline and has {live} code-less \
                  Diagnostic::error/warning site(s){at} — attach a DiagnosticCode (see \
                  {SEVERITY_POLICY_DOC}) or add a trailing `// {PDIAG_ALLOW} — reason`; \
                  if this file was MOVED or RENAMED, regenerate instead \
                  ({SEVERITY_POLICY_DOC} §3(d))"
-            ),
-            Self::Stale { path, live, baseline } => format!(
-                "pdiag-baseline-stale: {path} is down to {live} code-less site(s) from a baseline \
+            )),
+            Self::Stale { path, live, baseline } => (PdiagKind::BaselineStale, format!(
+                "{path} is down to {live} code-less site(s) from a baseline \
                  of {baseline} — exit-neutral; tighten the ratchet with `{BASELINE_GEN_BIN}`"
-            ),
-            Self::OrphanRow { path, baseline } => format!(
-                "pdiag-baseline-stale: {path} has no code-less sites left but still holds a \
+            )),
+            Self::OrphanRow { path, baseline } => (PdiagKind::BaselineStale, format!(
+                "{path} has no code-less sites left but still holds a \
                  baseline row allowing {baseline} — exit-neutral; drop the row with \
                  `{BASELINE_GEN_BIN}`"
-            ),
+            )),
         };
-        Finding {
-            pattern: Pattern::PDiag,
-            severity,
-            // Structural detectors key `task_id` by path (`ptodo.rs::check`) —
-            // there is no task to attribute a source-shape finding to.
-            task_id: path.clone(),
-            summary,
-            evidence: vec![EvidenceRef::File { path }],
-        }
+        // About the file: there is no task to attribute a source-shape finding to.
+        Finding::at_path(Kind::PDiag(kind), severity, path, detail)
     }
 }
 
@@ -1227,53 +1221,47 @@ fn ratchet(
 /// failure mode `scripts/check-infra-classification-manifest.sh` was written
 /// to forbid, so the corrupt manifest is itself the finding.
 fn malformed_baseline_finding(err: &str) -> Finding {
-    Finding {
-        pattern: Pattern::PDiag,
-        severity: Severity::High,
-        // Path-keyed like every other PDIAG finding (`ptodo.rs::check`).
-        task_id: BASELINE_PATH.to_string(),
-        summary: format!(
-            "pdiag-baseline-unreadable: {BASELINE_PATH} does not parse — {err}. The ratchet \
+    Finding::at_path(
+        Kind::PDiag(PdiagKind::BaselineUnreadable),
+        Severity::High,
+        BASELINE_PATH,
+        format!(
+            "{BASELINE_PATH} does not parse — {err}. The ratchet \
              cannot run against a manifest it cannot read, so this is a hard gate rather \
              than a silent pass; regenerate with `{BASELINE_GEN_BIN}`"
         ),
-        evidence: vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }],
-    }
+    )
 }
 
-/// The finding a DEGENERATE census produces — the enumeration reached zero
-/// swept files while the manifest still holds rows.
+/// The finding a DEGENERATE census produces — the tracked tree holds no swept
+/// file while the manifest still holds rows.
 ///
 /// High, and returned INSTEAD of the ratchet's verdicts, for the same reason
 /// [`malformed_baseline_finding`] is: the ratchet has two inputs, and losing
 /// either one must fail loud rather than resolve to a permissive comparison.
-/// [`crate::RealGitOps::ls_files`] degrades to an empty list on ANY git failure
-/// — spawn error, non-zero exit, non-UTF-8 output — so without this branch a
-/// PDIAG run outside a worktree (or against a broken `git`) would report every
-/// committed row as an exit-neutral Medium `OrphanRow` advisory and exit 0.
-/// That is an all-clear from a run that scanned nothing, which is precisely the
-/// vacuous pass the baseline branch exists to prevent.
+/// Without this branch a tree whose swept files all vanished — the scope
+/// predicate narrowed, a crate moved out of `crates/<name>/src/` — would report
+/// every committed row as an exit-neutral Medium `OrphanRow` advisory and exit
+/// 0: an all-clear from a run that scanned nothing it could judge, which is
+/// precisely the vacuous pass the baseline branch exists to prevent.
 ///
 /// Deliberately NOT fired when the baseline is empty too: a hermetic fixture
-/// tree that legitimately tracks nothing has no rows to orphan and nothing to
+/// tree that legitimately sweeps nothing has no rows to orphan and nothing to
 /// be wrong about, and a false RED there would be its own kind of noise.
 fn empty_census_finding(rows: usize) -> Finding {
-    Finding {
-        pattern: Pattern::PDiag,
-        severity: Severity::High,
-        // Path-keyed like every other PDIAG finding — the manifest is the
-        // artifact whose enforcement just became unverifiable.
-        task_id: BASELINE_PATH.to_string(),
-        summary: format!(
-            "pdiag-census-empty: git enumeration returned no swept files, yet {BASELINE_PATH} \
-             holds {rows} row(s). The ratchet cannot compare a manifest against a census it \
-             never took, so this is a hard gate rather than {rows} silent orphan-row \
-             advisories and a clean exit. Check that the run is inside the git worktree and \
-             that `git ls-files` succeeds there; regenerate with `{BASELINE_GEN_BIN}` only \
-             once enumeration works again"
+    // About the manifest: the artifact whose enforcement just became unverifiable.
+    Finding::at_path(
+        Kind::PDiag(PdiagKind::CensusEmpty),
+        Severity::High,
+        BASELINE_PATH,
+        format!(
+            "the tracked tree holds no swept file, yet {BASELINE_PATH} \
+             holds {rows} row(s). The ratchet cannot compare a manifest against a census that \
+             reached nothing, so this is a hard gate rather than {rows} silent orphan-row \
+             advisories and a clean exit. Check that the swept scope still matches the tree; \
+             regenerate with `{BASELINE_GEN_BIN}` only once it does"
         ),
-        evidence: vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }],
-    }
+    )
 }
 
 /// Census the working tree: `swept path -> code-less site count`, for every
@@ -1285,7 +1273,7 @@ fn empty_census_finding(rows: usize) -> Finding {
 /// it verbatim as that manifest. Keeping generation and enforcement on the same
 /// scan is what makes a regenerated baseline necessarily agreeable to the
 /// ratchet that checks it — the PRD §6.6 invariant, mirroring how
-/// `ptodo-baseline-gen` calls `ptodo::fingerprint` rather than re-deriving.
+/// `ptodo-baseline-gen` calls `Finding::fingerprint` rather than re-deriving.
 ///
 /// The generator cannot be built on [`check`] instead: a file sitting exactly
 /// at its baseline row produces no finding at all, and the four verdict
@@ -1297,42 +1285,44 @@ fn empty_census_finding(rows: usize) -> Finding {
 ///   [`ratchet`] reads presence here as "has a backlog", and [`parse_baseline`]
 ///   rejects a `0` row outright — a clean file has no row.
 /// - An unreadable source file (absent from the working tree, non-UTF-8) is
-///   skipped, contributing nothing. `ls_files()` and the tree can legitimately
+///   skipped, contributing nothing. The listing and the tree can legitimately
 ///   disagree mid-rebase, and inventing a count there would be a false RED
-///   (`ptodo.rs::check`'s `read_to_string` arm takes the same line).
+///   (`ptodo.rs::check` takes the same line through the same
+///   [`AuditContext::read_relative`]).
 ///
 /// Deliberately blind to the manifest: the census must be reconstructible from
 /// the tree alone, or the generator could never regenerate from scratch.
 ///
 /// The count-only face of [`census_summary`], which is what the generator now
 /// calls: it needs the swept-file total as well, to refuse rather than render
-/// over the manifest when the enumeration comes back empty.
+/// over the manifest when the census reaches no swept file.
 // G-allow: the census seam's count-only face — consumed by tests/pdiag_baseline.rs (seam + on-demand byte-identity checks) and pdiag::test_support::Fixture::counts; the generator takes census_summary, whose swept total its degenerate-census refusal needs
-pub fn live_counts(ctx: &AuditContext) -> BTreeMap<String, u32> {
-    census_summary(ctx).1
+pub fn live_counts(ctx: &AuditContext, tracked: &TrackedFiles) -> BTreeMap<String, u32> {
+    census_summary(ctx, tracked).1
 }
 
-/// [`live_counts`], plus the number of swept files the enumeration actually
+/// [`live_counts`], plus the number of swept files the census actually
 /// reached — the fact that tells "the tree is clean" apart from "the census
-/// never happened".
+/// reached nothing it could judge".
 ///
 /// Exists because BOTH halves of the ratchet have to fail loud on a vanished
-/// census, not just [`check`]. [`crate::RealGitOps::ls_files`] degrades to
-/// `vec![]` on any git failure, and the generator's documented recipe redirects
+/// census, not just [`check`]. The generator's documented recipe redirects
 /// stdout straight over the committed manifest
-/// (`… > crates/reify-audit/pdiag-baseline.txt`) — so a run outside the
-/// worktree, with a mistyped `--project-root`, or against a broken `git` would
-/// otherwise render a header-only file over the ratchet's own manifest and exit
-/// 0. `src/bin/pdiag-baseline-gen.rs` refuses on `swept == 0` for exactly the
-/// reason [`empty_census_finding`] is a High rather than a pile of orphan-row
-/// advisories.
+/// (`… > crates/reify-audit/pdiag-baseline.txt`), so a tree holding no swept
+/// file would otherwise render a header-only file over the ratchet's own
+/// manifest and exit 0. `src/bin/pdiag-baseline-gen.rs` refuses on
+/// `swept == 0` for exactly the reason [`empty_census_finding`] is a High
+/// rather than a pile of orphan-row advisories.
 ///
 /// The count is swept files, not counted ones: a tree whose every diagnostic
 /// already carries a code is clean and yields an empty map with a non-zero
 /// sweep, which is a legitimate manifest (the end state the ratchet is aimed
 /// at) and must stay writable.
-pub fn census_summary(ctx: &AuditContext) -> (usize, BTreeMap<String, u32>) {
-    let Census { swept, sites } = census(ctx);
+pub fn census_summary(
+    ctx: &AuditContext,
+    tracked: &TrackedFiles,
+) -> (usize, BTreeMap<String, u32>) {
+    let Census { swept, sites } = census(ctx, tracked);
     (swept, counts_of(&sites))
 }
 
@@ -1364,12 +1354,12 @@ pub fn render_baseline(counts: &BTreeMap<String, u32>) -> String {
 }
 
 /// One census pass: the per-file code-less SITE LINES, plus how many swept
-/// files the enumeration actually reached.
+/// files the census actually reached.
 struct Census {
-    /// Swept paths `ls_files()` yielded — INCLUDING clean ones, which
-    /// contribute no `sites` entry. Zero here means the enumeration itself
-    /// came back empty, which is a different fact from "the tree is clean";
-    /// [`check`] is the consumer that has to tell those two apart.
+    /// Swept paths the listing held — INCLUDING clean ones, which contribute
+    /// no `sites` entry. Zero here means the tracked tree holds no swept file,
+    /// which is a different fact from "the tree is clean"; [`check`] is the
+    /// consumer that has to tell those two apart.
     swept: usize,
     /// `swept path -> 1-based line of each code-less site`, ascending, files
     /// with zero sites omitted.
@@ -1393,30 +1383,27 @@ fn counts_of(sites: &BTreeMap<String, Vec<usize>>) -> BTreeMap<String, u32> {
     sites.iter().map(|(path, lines)| (path.clone(), lines.len() as u32)).collect()
 }
 
-/// The single working-tree pass behind BOTH [`live_counts`] and [`check`].
+/// The single working-tree pass behind BOTH [`live_counts`] and [`check`],
+/// over the listing the caller hands in.
 ///
-/// Split out purely so `check` can see `swept` without a second `ls_files()`
-/// call — [`crate::RealGitOps`] shells out to `git` per call, and two
-/// enumerations could disagree with each other mid-rebase, which would be a
-/// worse foundation for a hard gate than one possibly-stale answer.
-fn census(ctx: &AuditContext) -> Census {
+/// Split out purely so `check` can see `swept` without a second pass.
+fn census(ctx: &AuditContext, tracked: &TrackedFiles) -> Census {
     let mut swept = 0usize;
     let mut sites: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for path in ctx.git().ls_files() {
-        if !is_swept_path(&path) {
+    for path in tracked.paths() {
+        if !is_swept_path(path) {
             continue;
         }
         swept += 1;
-        let content = match std::fs::read_to_string(ctx.project_root().join(&path)) {
-            Ok(content) => content,
-            Err(_) => continue,
+        let Some(content) = ctx.read_relative(path) else {
+            continue;
         };
         // Source order, which `scan_file` already guarantees — the order a
         // reader will walk the file in.
         let codeless: Vec<usize> =
             scan_file(&content).iter().filter(|site| !site.coded).map(|site| site.line).collect();
         if !codeless.is_empty() {
-            sites.insert(path, codeless);
+            sites.insert(path.clone(), codeless);
         }
     }
     Census { swept, sites }
@@ -1424,11 +1411,11 @@ fn census(ctx: &AuditContext) -> Census {
 
 /// PDIAG entry point — see the module header for the heuristic and scope.
 ///
-/// Purely structural: censuses the tree through [`live_counts`] (the
-/// `ls_files()` git seam plus working-tree reads) and diffs it against the
-/// committed manifest. Never touches jcodemunch or the task DB (the posture
-/// `pdssentinel.rs` documents). That is what keeps the detector's verdict a
-/// function of the tree alone.
+/// Purely structural: censuses the `tracked` listing the dispatcher hands in
+/// (plus working-tree reads) and diffs it against the committed manifest.
+/// Never touches jcodemunch or the task DB (the posture `pdssentinel.rs`
+/// documents), and never enumerates the tree itself. That is what keeps the
+/// detector's verdict a function of the tree alone.
 ///
 /// The IO fail-safes are *permissive on individual inputs, loud whenever a
 /// whole side of the comparison goes missing*:
@@ -1441,25 +1428,27 @@ fn census(ctx: &AuditContext) -> Census {
 ///   manifest as "nothing to check" — is the vacuous pass this gate exists to
 ///   prevent. A baseline that will not PARSE is a High of its own
 ///   ([`malformed_baseline_finding`]).
-/// - An **empty census** against a populated manifest is a High of its own
-///   ([`empty_census_finding`]) rather than a pile of orphan-row advisories:
-///   `ls_files()` fails soft to `vec![]`, and the ratchet reads that as "every
-///   baselined file was deleted" — an exit-0 all-clear from a run that scanned
-///   nothing. Symmetry matters here: BOTH inputs to the ratchet now fail loud
-///   when they vanish wholesale, so a green PDIAG means the detector looked.
-pub fn check(ctx: &AuditContext) -> Vec<Finding> {
-    let Census { swept, sites } = census(ctx);
+/// - An **empty census** — a tracked tree holding no swept file — against a
+///   populated manifest is a High of its own ([`empty_census_finding`]) rather
+///   than a pile of orphan-row advisories: the ratchet would read it as "every
+///   baselined file was deleted", an exit-0 all-clear from a run that scanned
+///   nothing it could judge. Symmetry matters here: BOTH inputs to the ratchet
+///   fail loud when they vanish wholesale, so a green PDIAG means the detector
+///   looked. A tree git could not list never reaches here: the dispatcher
+///   records that itself.
+pub fn check(ctx: &AuditContext, tracked: &TrackedFiles) -> Vec<Finding> {
+    let Census { swept, sites } = census(ctx, tracked);
     let live = counts_of(&sites);
 
     // Resolved under `ctx.project_root()`, never `CARGO_MANIFEST_DIR`, so the
     // CLI-level fixture trees can point the whole detector at a tempdir —
     // exactly how ptodo resolves its task DB.
-    let baseline = match std::fs::read_to_string(ctx.project_root().join(BASELINE_PATH)) {
-        Ok(content) => match parse_baseline(&content) {
+    let baseline = match ctx.read_relative(BASELINE_PATH) {
+        Some(content) => match parse_baseline(&content) {
             Ok(baseline) => baseline,
             Err(err) => return vec![malformed_baseline_finding(&err)],
         },
-        Err(_) => BTreeMap::new(),
+        None => BTreeMap::new(),
     };
 
     // Guard on the ENUMERATION, not on `live`: a tree whose every diagnostic
@@ -1502,19 +1491,19 @@ pub fn check(ctx: &AuditContext) -> Vec<Finding> {
 /// library is compiled as an ordinary dependency (where dev-deps are not in
 /// scope) when an integration test pulls the crate in. Each caller therefore
 /// owns the tempdir and passes `tmp.path()`. That is also why the fixture reads
-/// real files: the enumeration seam is `ls_files()`, but content comes from the
-/// working tree (the `ptodo.rs::check` posture), so the missing-file and non-UTF-8
-/// fail-safe branches stay reachable rather than mocked away.
+/// real files: the listing is the fixture's tracked set, but content comes from
+/// the working tree (the `ptodo.rs::check` posture), so the missing-file and
+/// non-UTF-8 fail-safe branches stay reachable rather than mocked away.
 #[cfg(any(test, feature = "test-support"))]
 // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
 pub mod test_support {
     use super::{BASELINE_PATH, census_summary, check, live_counts};
-    use crate::{AuditContext, Finding, MockGitOps, MockJCodemunchOps, Severity};
+    use crate::{AuditContext, Finding, MockGitOps, MockJCodemunchOps, Severity, TrackedFiles};
     use rusqlite::Connection;
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    /// A working tree at `root` plus the exact set of paths `ls_files()` reports.
+    /// A working tree at `root` plus the exact listing the detector is handed.
     // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
     pub struct Fixture<'a> {
         root: &'a Path,
@@ -1556,7 +1545,7 @@ pub mod test_support {
             self
         }
 
-        /// Track a path WITHOUT creating it — the `ls_files`/working-tree skew
+        /// Track a path WITHOUT creating it — the listing/working-tree skew
         /// a mid-rebase or just-deleted file produces.
         // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
         pub fn track_only(&mut self, path: &str) -> &mut Self {
@@ -1593,7 +1582,7 @@ pub mod test_support {
         /// `(task_id, severity)` per finding, in emission order.
         // G-allow: test-support fixture (feature = "test-support"); not consumed in production builds
         pub fn keys(&self) -> Vec<(String, Severity)> {
-            self.run().into_iter().map(|f| (f.task_id, f.severity)).collect()
+            self.run().into_iter().map(|f| (f.subject_key().to_string(), f.severity())).collect()
         }
 
         fn put(&self, path: &str, bytes: &[u8]) {
@@ -1602,16 +1591,20 @@ pub mod test_support {
             std::fs::write(&full, bytes).expect("write");
         }
 
-        /// The nine-field `AuditContext` literal, spelled ONCE. Everything
-        /// except `project_root` and `git` is inert for PDIAG — the detector is
-        /// purely structural and never reads the DB or the jcodemunch seam.
-        fn with_ctx<R>(&self, f: impl FnOnce(&AuditContext) -> R) -> R {
+        /// The `AuditContext` and the listing, spelled ONCE. Everything except
+        /// `project_root` is inert for PDIAG — the detector is purely
+        /// structural, reads the listing it is handed, and never reads git,
+        /// the DB or the jcodemunch seam.
+        fn with_ctx<R>(&self, f: impl FnOnce(&AuditContext, &TrackedFiles) -> R) -> R {
             let conn = Connection::open_in_memory().expect("in-memory db");
             let jc = MockJCodemunchOps::new();
-            let mut git = MockGitOps::new();
-            git.set_ls_files(self.tracked.clone());
+            let git = MockGitOps::new();
+            let tracked = TrackedFiles::new(self.tracked.clone()).expect(
+                "a listing is never empty: track a non-swept file (e.g. README.md) to model \
+                 a census that reaches no swept file",
+            );
             let ctx = AuditContext::new(self.root.to_path_buf(), &conn, &git, &jc);
-            f(&ctx)
+            f(&ctx, &tracked)
         }
     }
 
@@ -1637,6 +1630,7 @@ pub mod test_support {
 mod tests {
     use super::test_support::{Fixture, codeless_src};
     use super::*;
+    use crate::{EvidenceRef, Pattern};
 
     /// Terse view of a scan: one `(line, coded)` pair per site, in scan order.
     fn sites(content: &str) -> Vec<(usize, bool)> {
@@ -2857,15 +2851,15 @@ mod tests {
             RatchetVerdict::NewFile { path: GEOM.to_string(), live: 2 },
         ] {
             let finding = high.into_finding(&[118, 204]);
-            assert_eq!(finding.severity, Severity::High);
-            assert_eq!(finding.pattern, Pattern::PDiag);
-            assert_eq!(finding.task_id, GEOM);
-            assert_eq!(finding.evidence, vec![EvidenceRef::File { path: GEOM.to_string() }]);
+            assert_eq!(finding.severity(), Severity::High);
+            assert_eq!(finding.pattern(), Pattern::PDiag);
+            assert_eq!(finding.subject_key(), GEOM);
+            assert_eq!(finding.evidence(), vec![EvidenceRef::File { path: GEOM.to_string() }]);
             for needle in [GEOM, SEVERITY_POLICY_DOC, PDIAG_ALLOW, "at lines 118, 204"] {
                 assert!(
-                    finding.summary.contains(needle),
+                    finding.summary().contains(needle),
                     "{needle} missing from {:?}",
-                    finding.summary
+                    finding.summary()
                 );
             }
         }
@@ -2905,21 +2899,21 @@ mod tests {
             RatchetVerdict::OrphanRow { path: GEOM.to_string(), baseline: 3 },
         ] {
             let finding = medium.into_finding(&[118, 204]);
-            assert_eq!(finding.severity, Severity::Medium);
-            assert_eq!(finding.task_id, GEOM);
+            assert_eq!(finding.severity(), Severity::Medium);
+            assert_eq!(finding.subject_key(), GEOM);
             for needle in [GEOM, BASELINE_GEN_BIN] {
                 assert!(
-                    finding.summary.contains(needle),
+                    finding.summary().contains(needle),
                     "{needle} missing from {:?}",
-                    finding.summary
+                    finding.summary()
                 );
             }
             // The slack verdicts are cleared by REGENERATING, not by editing a
             // site, so listing lines there would be a pointer to nowhere.
             assert!(
-                !finding.summary.contains("at line"),
+                !finding.summary().contains("at line"),
                 "a Medium advisory must not list site lines: {:?}",
-                finding.summary
+                finding.summary()
             );
         }
     }
@@ -2962,10 +2956,10 @@ mod tests {
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDiag);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.task_id, GEOM);
-        assert_eq!(f.evidence, vec![EvidenceRef::File { path: GEOM.to_string() }]);
+        assert_eq!(f.pattern(), Pattern::PDiag);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.subject_key(), GEOM);
+        assert_eq!(f.evidence(), vec![EvidenceRef::File { path: GEOM.to_string() }]);
     }
 
     #[test]
@@ -2997,11 +2991,11 @@ mod tests {
             fx.write(GEOM, src).baseline(&baseline);
             let findings = fx.run();
             assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
-            assert_eq!(findings[0].severity, Severity::High);
+            assert_eq!(findings[0].severity(), Severity::High);
             assert!(
-                findings[0].summary.contains(needle),
+                findings[0].summary().contains(needle),
                 "{needle:?} missing from {:?}",
-                findings[0].summary
+                findings[0].summary()
             );
         }
     }
@@ -3109,34 +3103,33 @@ mod tests {
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDiag);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.evidence, vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
+        assert_eq!(f.pattern(), Pattern::PDiag);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.evidence(), vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
         for needle in [BASELINE_PATH, BASELINE_GEN_BIN] {
-            assert!(f.summary.contains(needle), "{needle} missing from {:?}", f.summary);
+            assert!(f.summary().contains(needle), "{needle} missing from {:?}", f.summary());
         }
         // The parse error itself must survive into the summary — a bare "the
         // baseline is malformed" would leave the reader to bisect the file.
         let err = parse_baseline("this row has three fields\n").unwrap_err();
         assert!(
-            f.summary.contains(&err),
+            f.summary().contains(&err),
             "parse error {err:?} missing from {:?}",
-            f.summary
+            f.summary()
         );
     }
 
     #[test]
-    fn an_empty_census_against_a_populated_baseline_is_a_single_high_finding() {
-        // The mirror of the malformed-baseline branch, on the OTHER input.
-        // `RealGitOps::ls_files()` fails soft to `vec![]` on any git failure
-        // (lib.rs `run_or_warn`), and an empty census makes every committed row
-        // an exit-neutral Medium OrphanRow — the ratchet would report "all
-        // clear" from a run that scanned nothing at all.
+    fn pdiag_census_empty_fires_when_tracked_paths_include_no_swept_file() {
+        // The mirror of the malformed-baseline branch, on the OTHER input. A
+        // census that reached no swept file makes every committed row an
+        // exit-neutral Medium OrphanRow — the ratchet would report "all clear"
+        // from a run that scanned nothing it could judge.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut fx = Fixture::new(tmp.path());
         let gone = "crates/reify-stdlib/src/dfm.rs";
-        // No tracked files whatsoever: the degenerate enumeration.
-        fx.baseline(&format!("{GEOM} 2\n{gone} 1\n"));
+        fx.write("README.md", "# not a swept file\n")
+            .baseline(&format!("{GEOM} 2\n{gone} 1\n"));
         let findings = fx.run();
         assert_eq!(
             findings.len(),
@@ -3145,24 +3138,30 @@ mod tests {
              orphaned row; got {findings:?}"
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::PDiag);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.task_id, BASELINE_PATH);
-        assert_eq!(f.evidence, vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
+        assert_eq!(f.pattern(), Pattern::PDiag);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.subject_key(), BASELINE_PATH);
+        assert_eq!(f.evidence(), vec![EvidenceRef::File { path: BASELINE_PATH.to_string() }]);
         // Names the manifest, the row count it could not verify, and the way
         // back — a bare "census empty" would leave the reader guessing whether
         // the tree or the tool is at fault.
         for needle in [BASELINE_PATH, BASELINE_GEN_BIN, "2 row(s)"] {
-            assert!(f.summary.contains(needle), "{needle} missing from {:?}", f.summary);
+            assert!(f.summary().contains(needle), "{needle} missing from {:?}", f.summary());
         }
+        // The tree was enumerated — a failed `git ls-files` never reaches the
+        // detector — so the finding must not send the reader to debug git.
+        assert!(
+            !f.summary().contains("git ls-files"),
+            "a census over a listed tree is not a git failure: {:?}",
+            f.summary()
+        );
     }
 
     #[test]
     fn tracked_files_all_out_of_scope_still_count_as_an_empty_census() {
         // "Swept" is post-`is_swept_path`. A run that enumerated only the
         // detector's own crate and a shell script reached zero files it could
-        // ever have a verdict about, so the manifest is just as unverified as
-        // if `ls_files()` had returned nothing.
+        // ever have a verdict about, so the manifest is unverified.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut fx = Fixture::new(tmp.path());
         fx.write("crates/reify-audit/src/pdiag.rs", &codeless_src(3))
@@ -3170,8 +3169,8 @@ mod tests {
             .baseline(&format!("{GEOM} 2\n"));
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected the census guard, got {findings:?}");
-        assert_eq!(findings[0].severity, Severity::High);
-        assert!(findings[0].summary.contains("pdiag-census-empty"));
+        assert_eq!(findings[0].severity(), Severity::High);
+        assert!(findings[0].summary().contains("pdiag-census-empty"));
     }
 
     #[test]
@@ -3191,12 +3190,12 @@ mod tests {
 
     #[test]
     fn an_empty_census_against_an_empty_baseline_stays_silent() {
-        // Nothing tracked AND nothing baselined: there is no row whose
+        // No swept file AND nothing baselined: there is no row whose
         // enforcement just went unverified, so the guard must not manufacture
         // a finding. Hermetic fixture trees rely on this staying quiet.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut fx = Fixture::new(tmp.path());
-        fx.baseline("");
+        fx.write("README.md", "# not a swept file\n").baseline("");
         assert_eq!(fx.run(), Vec::new());
     }
 
@@ -3204,18 +3203,47 @@ mod tests {
     fn a_malformed_baseline_outranks_an_empty_census() {
         // Both inputs are broken at once. The parse error is the more
         // actionable of the two — it names a line — and reporting the census
-        // guard instead would send the reader looking at `git` when the file
-        // in front of them will not parse.
+        // guard instead would send the reader looking at the tree when the
+        // file in front of them will not parse.
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut fx = Fixture::new(tmp.path());
-        fx.baseline("this row has three fields\n");
+        fx.write("README.md", "# not a swept file\n")
+            .baseline("this row has three fields\n");
         let findings = fx.run();
         assert_eq!(findings.len(), 1, "expected exactly one finding, got {findings:?}");
         assert!(
-            findings[0].summary.contains("pdiag-baseline-unreadable"),
+            findings[0].summary().contains("pdiag-baseline-unreadable"),
             "expected the parse error, got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
+    }
+
+    #[test]
+    fn pdiag_reads_the_enumeration_it_is_handed() {
+        // The dispatcher enumerates once and hands the listing over; the
+        // detector must census THAT listing, never re-ask `ctx.git()`. The
+        // context's git fails `ls_files` outright, so any re-enumeration
+        // would lose the seeded code-less site.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut fx = Fixture::new(tmp.path());
+        fx.write(GEOM, &codeless_src(1)).baseline("");
+
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory db");
+        let jc = crate::MockJCodemunchOps::new();
+        let mut git = crate::MockGitOps::new();
+        git.fail(crate::GitMethod::LsFiles);
+        let ctx = AuditContext::new(fx.root().to_path_buf(), &conn, &git, &jc);
+        let tracked =
+            crate::TrackedFiles::new(vec![GEOM.to_string()]).expect("a non-empty listing");
+
+        assert_eq!(live_counts(&ctx, &tracked), BTreeMap::from([(GEOM.to_string(), 1)]));
+        assert_eq!(census_summary(&ctx, &tracked).0, 1, "the handed swept file was swept");
+        let keys: Vec<(String, Severity)> = check(&ctx, &tracked)
+            .into_iter()
+            .map(|f| (f.subject_key().to_string(), f.severity()))
+            .collect();
+        assert_eq!(keys, vec![(GEOM.to_string(), Severity::High)]);
+        assert_eq!(git.ls_files_calls(), 0, "the detector must not enumerate the tree itself");
     }
 
     #[test]
@@ -3232,7 +3260,7 @@ mod tests {
             .write(a, &codeless_src(1))
             .write(b, &codeless_src(1))
             .baseline("");
-        let paths: Vec<String> = fx.run().into_iter().map(|f| f.task_id).collect();
+        let paths: Vec<String> = fx.run().iter().map(|f| f.subject_key().to_string()).collect();
         assert_eq!(paths, vec![a, b, c]);
     }
 

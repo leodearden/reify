@@ -291,8 +291,8 @@ fn propagate_poison() -> CompiledExpr {
 /// documented for ports/subs at the `member_known` note below. Trading today's
 /// loud `StructureMemberNotFound` for a silent undef is what PRD decision D9
 /// forbids, so the widening waits on the constructor/eval materialization half
-/// (#5935). #5425 (β) and #5430 (η) convert this site to the resolver; neither
-/// may widen acceptance before #5935 lands.
+/// (#5935). #5430 (η) converts this site to the resolver; it may not widen
+/// acceptance before #5935 lands.
 ///
 /// Used at both the purpose-subject concrete-subject validation path (task-2200)
 /// and the SIR-α entity-scope StructureRef member-access path (task-3540 /
@@ -943,7 +943,7 @@ pub(crate) fn try_emit_cross_sub_geometry(
 ///   `ValueCellDecl` into the parent template once all entities are compiled, and
 ///   the M3 solver resolves it against the parent's constraints.
 ///
-/// Note: `geometry.rs::try_resolve_cross_sub_geom_ref` still uses the combined
+/// Note: `geometry_operand.rs::try_resolve_cross_sub_geom_ref` still uses the combined
 /// `sub_member_is_cross_sub_geometry_or_forward_declared` predicate for GeomRef::Sub
 /// resolution; only the value-ref path (this function) distinguishes the two cases.
 fn try_resolve_cross_sub_geometry_value_ref(
@@ -4820,7 +4820,7 @@ fn compile_expr_guarded_with_expected_inner(
                             // (engine_build.rs) populates the matching
                             // compound-key `named_steps["<sub>.<member>"]`
                             // entry, and the parallel `GeomRef::Sub` produced
-                            // by `geometry.rs::try_resolve_cross_sub_geom_ref`
+                            // by `geometry_operand.rs::try_resolve_cross_sub_geom_ref`
                             // resolves through it.
                             if let Some(e) =
                                 try_resolve_cross_sub_geometry_value_ref(scope, sub_name, member)
@@ -5916,7 +5916,7 @@ fn compile_expr_guarded_with_expected_inner(
                         reify_ast::TypeExprKind::DimensionalOp { .. } => None,
                         reify_ast::TypeExprKind::IntegerLiteral(_) => None,
                         // Auto type-args cannot be used as lambda param types;
-                        // resolution semantics are deferred to task 3477/3558.
+                        // they are resolved only at sub-component call-sites (auto_type_param_phase.rs).
                         reify_ast::TypeExprKind::Auto { .. } => None,
                         // Qualified assoc-type refs cannot be used as lambda param types here;
                         // resolution deferred to task ιₑ.

@@ -3,6 +3,10 @@
 plan_invocation runs the planning stages and returns either the Plan and the
 diagnostics bash prints on its way there, in bash's order, or a refusal: the
 lines bash would print instead and the exit code. It prints nothing itself.
+plan_or_refused is the same call with a planning seam that failed turned into
+the refusal verify prints, so --print-plan and the executor share one error
+path.
+
 Each stage returns its value with the diagnostics it adds, or a Refused, and
 plan_invocation joins the diagnostics in stage order:
 
@@ -21,14 +25,14 @@ plan_invocation joins the diagnostics in stage order:
 The steps come from EMITTERS, in bash's phase order. Each emitter declares
 the gate paths its steps may name, and build_steps refuses a step whose
 gate_path its emitter did not declare, so the declarations stay the complete
-list a later --print-gates reads (PRD D12).
+list --print-gates reads (PRD D12).
 """
 
 import os
 import re
 import shutil
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from reify_verify import (
@@ -42,7 +46,7 @@ from reify_verify import (
     selection,
     testregion,
 )
-from reify_verify.bashcall import BashCall, BashExport
+from reify_verify.bashcall import BashCall, BashExport, PlannerInput
 from reify_verify.diagnostics import ERROR, WARNING, error_prefix
 from reify_verify.environment import (
     NextestAvailable,
@@ -53,6 +57,7 @@ from reify_verify.environment import (
 from reify_verify.gatepaths import COMPILE_GATE, GUI_CRATE_GUARD, RUN_ALL
 from reify_verify.invocation import Action, Invocation
 from reify_verify.narrowing import Narrowing
+from reify_verify.nextest import NextestConfig
 from reify_verify.plan import (
     ArtifactAssertion,
     Cargo,
@@ -120,11 +125,15 @@ LIB_SLOT_ACQUIRE = RequiredLibNotFound("lib_slot_acquire.sh")
 
 
 @dataclass(frozen=True)
-class LoadTimeLib:
+class LoadTimeLib(PlannerInput):
     """A file verify.sh's load needs, and the bash guard that finds it missing first."""
 
     path: str
     guard: NotFoundNextTo | RequiredLibNotFound = VERIFY_SH
+
+    @property
+    def repo_path(self) -> str:
+        return self.path
 
     def refusal(self, repo_root: Path) -> Refused:
         return Refused((self.guard.line(self.path, repo_root),), self.guard.exit_code)
@@ -145,6 +154,16 @@ LOAD_TIME_LIBS = (
     LoadTimeLib("scripts/heavy-test-filter-lib.sh"),
     LoadTimeLib("scripts/lib_git_env_scrub.sh"),
 )
+
+
+def load_time_refusal(repo_root: Path) -> Refused | None:
+    """The refusal of the first LOAD_TIME_LIBS file missing, as its bash guard prints it; None when all are there."""
+    for lib in LOAD_TIME_LIBS:
+        if not os.path.isfile(repo_root / lib.path):
+            return lib.refusal(repo_root)
+    return None
+
+
 EMPTY_HEAVY_FILTER = (
     f"{ERROR}{HEAVY_FILTER.name} empty after sourcing {Path(HEAVY_FILTER.lib).name}"
 )
@@ -152,8 +171,30 @@ EMPTY_HEAVY_FILTER = (
 
 @dataclass(frozen=True)
 class Planned:
+    """The plan, the diagnostics printed on the way to it, and the facts executing it needs
+    that the plan's projections do not show: the step environment, the nextest config
+    the region names (None: it names none) and the release-delta decision."""
+
     plan: Plan
     diagnostics: tuple[str, ...]
+    step_env: StepEnvironment
+    nextest_config: NextestConfig | None
+    release_delta_skips: bool
+
+
+def plan_or_refused(
+    invocation: Invocation, env: Mapping[str, str], repo_root: Path
+) -> Planned | Refused:
+    """plan_invocation, with a planning seam that failed turned into the refusal verify prints."""
+    try:
+        return plan_invocation(invocation, env, repo_root)
+    except bashcall.BashCallError as err:
+        return seam_refusal(err)
+
+
+def seam_refusal(err: bashcall.BashCallError) -> Refused:
+    """The refusal verify prints for a planning seam that failed."""
+    return Refused((f"{ERROR}{err}",), 1)
 
 
 def plan_invocation(
@@ -175,7 +216,7 @@ def plan_invocation(
     composed = _compose(invocation, action, started, decided, nextest, env, repo_root)
     if isinstance(composed, Refused):
         return Refused((*diagnostics, *composed.lines), composed.exit_code)
-    return Planned(composed.plan, (*diagnostics, *composed.diagnostics))
+    return replace(composed, diagnostics=(*diagnostics, *composed.diagnostics))
 
 
 @dataclass(frozen=True)
@@ -205,9 +246,9 @@ class Decided:
 
 def _start(invocation: Invocation, env: Mapping[str, str], repo_root: Path) -> Started | Refused:
     """bash's load-time checks, then the timeout knobs and the priority, under the raw env."""
-    for lib in LOAD_TIME_LIBS:
-        if not os.path.isfile(repo_root / lib.path):
-            return lib.refusal(repo_root)
+    missing = load_time_refusal(repo_root)
+    if missing is not None:
+        return missing
     heavy_filter = bashcall.read_export(HEAVY_FILTER, repo_root, env)
     if not heavy_filter:
         return Refused((EMPTY_HEAVY_FILTER,), 1)
@@ -307,7 +348,13 @@ def _compose(
         if region is not None:
             region.discard_config()
         raise
-    return Planned(plan, (*vitest_warnings, *(region.diagnostics if region else ())))
+    return Planned(
+        plan,
+        (*vitest_warnings, *(region.diagnostics if region else ())),
+        decided.step_env,
+        region.runner.config if region else None,
+        decided.release_delta_skips,
+    )
 
 
 def _assemble(

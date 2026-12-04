@@ -2405,10 +2405,9 @@ fn displacement_time_history_part_is_part_type() {
 /// diagnostic with code `TypeNotConformingToStructureRef`.
 ///
 /// Previously pinned as `string_arg_to_part_param_silently_accepted` with an
-/// `errors.is_empty()` assertion; flipped intentionally as required by that
-/// test's own contract ("update intentionally when task 4584 lands nominal
-/// StructureRef arg-rejection"). Task 4584 is the deliberate owner of this
-/// behaviour change.
+/// `errors.is_empty()` assertion, whose contract asked for an intentional
+/// update once nominal StructureRef arg-rejection arrived; task 4584 landed it
+/// and deliberately flipped the pin here.
 ///
 /// RED until step-4 (entities_phase): `check_expr_struct_ctor_args` still
 /// `continue`-skips every param that is not `List<TraitObject>`, so the walker
@@ -2499,7 +2498,7 @@ structure PartDefaultSmoke {
 /// NO-FALSE-POSITIVE GUARD (task 4584 step-9).
 ///
 /// `param part : Part = Part()` — a StructureRef param with a valid StructureRef
-/// default — must produce ZERO Error-severity diagnostics after task 4584 lands.
+/// default — must produce ZERO Error-severity diagnostics (task 4584's guard).
 ///
 /// The `check_param_default_conformance` StructureRef branch calls
 /// `walk_param_against_arg`, which promotes `Part()` (FunctionCall with scalar

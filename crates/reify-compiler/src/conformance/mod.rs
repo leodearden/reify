@@ -1173,6 +1173,7 @@ fn emit_arg_type_mismatch(param_type: &Type, arg_ty: &Type, ctx: &mut WalkCtx<'_
 }
 
 /// The fix hint an [`emit_arg_type_mismatch`] rejection appends, if any.
+/// [`emit_quantity_conflict`] asks it too, for a rank-0 `Tensor`'s quantity slot.
 ///
 /// Gated per family, never appended unconditionally: the emitter is shared with
 /// the `Bool` / `Int` / `String` / dimensionless `Real` families task 5465
@@ -1368,6 +1369,9 @@ fn emit_wrapper_shape_mismatch(param_type: &Type, arg_type: &Type, ctx: &mut Wal
 
 /// Emit [`DiagnosticCode::ArgTypeMismatch`] for an [`ArgVerdict::QuantityConflict`]. The
 /// message names "the compared shape": under wrapper recursion that is the inner type.
+///
+/// A rank-0 `Tensor` is a single scalar slot, so there the message appends the hint
+/// [`arg_type_mismatch_hint`] gives that scalar slot.
 fn emit_quantity_conflict(
     param_type: &Type,
     arg_ty: &Type,
@@ -1375,21 +1379,27 @@ fn emit_quantity_conflict(
     arg_quantity: &Type,
     ctx: &mut WalkCtx<'_>,
 ) {
+    let mut message = format!(
+        "argument '{}' has quantity '{}' but param '{}' requires quantity '{}' \
+         (the compared shape '{}' is otherwise accepted at '{}'; only the quantity \
+         slot disagrees)",
+        ctx.arg_name, arg_quantity, ctx.arg_name, param_quantity, arg_ty, param_type,
+    );
+    let hint = match param_type {
+        Type::Tensor { rank: 0, .. } => arg_type_mismatch_hint(param_quantity, arg_ty),
+        _ => None,
+    };
+    if let Some(hint) = hint {
+        message.push_str("; ");
+        message.push_str(&hint);
+    }
     ctx.diagnostics.push(
-        diag_at(
-            ctx.severity,
-            format!(
-                "argument '{}' has quantity '{}' but param '{}' requires quantity '{}' \
-                 (the compared shape '{}' is otherwise accepted at '{}'; only the quantity \
-                 slot disagrees)",
-                ctx.arg_name, arg_quantity, ctx.arg_name, param_quantity, arg_ty, param_type,
-            ),
-        )
-        .with_code(DiagnosticCode::ArgTypeMismatch)
-        .with_label(DiagnosticLabel::new(
-            ctx.span,
-            format!("quantity mismatch: expected '{param_quantity}', got '{arg_quantity}'"),
-        )),
+        diag_at(ctx.severity, message)
+            .with_code(DiagnosticCode::ArgTypeMismatch)
+            .with_label(DiagnosticLabel::new(
+                ctx.span,
+                format!("quantity mismatch: expected '{param_quantity}', got '{arg_quantity}'"),
+            )),
     );
 }
 
@@ -4160,7 +4170,7 @@ mod tests {
     /// Pinned separately from (a-i) because a rule that compared only one side
     /// against `None` would pass (a-i) and fail here. Together they pin that
     /// [`crate::type_acceptance::quantity_verdict`] requires BOTH sides to name a dimension —
-    /// which is also how the `is_numeric_placeholder_leaf` unknown-ness fence
+    /// which is also how the `is_numeric_scalar_leaf` unknown-ness fence
     /// (D4-5) survives at these arms.
     #[test]
     fn dimensioned_quantity_param_accepts_generic_vector_arg() {

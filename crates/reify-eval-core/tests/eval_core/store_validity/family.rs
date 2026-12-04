@@ -22,6 +22,17 @@ pub struct Family {
     pub never_asked: Vec<Path>,
     /// The places one source of members is instantiated at, if at several.
     pub places: Vec<Path>,
+    pub holds: Holds,
+}
+
+/// What a family holds that a stored result can be of.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Holds {
+    NoSolve,
+    /// A solve whose result the core files nowhere.
+    ASolveNeverFiled,
+    ASolve,
+    ASolveAtEachOfTwoPlaces,
 }
 
 /// One snapshot of a family: for each varied input in order, which of its
@@ -146,7 +157,7 @@ fn shown_key(key: &InputKey) -> String {
 }
 
 mod tests {
-    use super::{Family, Varied};
+    use super::{Family, Holds, Varied};
     use crate::toy;
 
     fn two_by_two() -> Family {
@@ -167,6 +178,7 @@ mod tests {
             asked: Vec::new(),
             never_asked: Vec::new(),
             places: Vec::new(),
+            holds: Holds::NoSolve,
         }
     }
 

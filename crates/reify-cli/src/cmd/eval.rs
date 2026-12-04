@@ -2,14 +2,13 @@
 
 use std::process::ExitCode;
 
-use reify_constraints::SimpleConstraintChecker;
 use reify_core::Severity;
 
 use crate::args::split_cfg_args_or_usage;
 use crate::check_verdict::has_error_diagnostic;
 use crate::constraint_report::format_undef_cause;
+use crate::geometry_routing::{FrontEnd, geometry_routed_front_end};
 use crate::help::EVAL_USAGE;
-use crate::module_capabilities::module_has_geometry;
 use crate::{configured_eval_engine, parse_and_prepare_program};
 
 /// `reify eval <file>` — compile the entry as a program (its `#cfg`-satisfied
@@ -29,15 +28,15 @@ use crate::{configured_eval_engine, parse_and_prepare_program};
 ///
 /// ## Geometry modules
 ///
-/// When [`module_has_geometry`] detects geometry (realization ops or
-/// `Geometry`-typed value cells), the engine is constructed with
-/// [`reify_eval::Engine::with_registered_kernel`] and evaluation is routed
-/// through [`reify_eval::Engine::realize_for_check`] (realization without the
-/// Phase-B product-export walk) so that
-/// `run_post_processes`/`post_process_geometry_queries` fires and lands
-/// geometry-query value cells (e.g. `mass`, `centroid`) into `BuildResult.values`
-/// (task 4145).  No product export is run — `reify eval` is a value-cell
-/// inspector, not an exporter.
+/// [`geometry_routed_front_end`] picks the engine and the evaluation, and its
+/// doc gives the reasons: a module with geometry is realized on a kernel-backed
+/// engine, so geometry-query value cells (e.g. `mass`, `centroid`) resolve
+/// (task 4145). No product export is run — `reify eval` is a value-cell
+/// inspector, not an exporter. That the realization resolves every cell
+/// `build()` did is pinned by
+/// `cli_gdt_integration_gate::b5_oracle_inside_oracles_agree`, which asserts
+/// the `dev` and `pokeout` oracle CELLS parsed from this command's stdout
+/// rather than merely its exit code.
 ///
 /// When the OCCT kernel is absent (`cfg(has_occt)` unset), the registered kernel
 /// inventory is empty; `with_registered_kernel` returns a None-kernel engine and
@@ -50,9 +49,6 @@ use crate::{configured_eval_engine, parse_and_prepare_program};
 /// and those errors **do** propagate to `cmd_eval`'s exit code.  This widening is
 /// intentional: a file whose geometry is fundamentally broken should not silently
 /// exit 0 with all geometry-query cells reported as `undef`.
-///
-/// Non-geometry modules use the existing
-/// `Engine::new(None) + eval()` path unchanged.
 pub(crate) fn cmd_eval(args: &[String]) -> ExitCode {
     let (cfg, rest) = match split_cfg_args_or_usage(args, EVAL_USAGE) {
         Ok(v) => v,
@@ -121,64 +117,24 @@ pub(crate) fn cmd_eval(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // Normalise both branches to (values, diagnostics, engine) for the shared
-    // print loop.  The engine is hoisted into a binding so:
-    //   (a) set_capture_undef_causes(true) fires before eval/build (A1-safe), and
-    //   (b) trace_undef_causes can be called post-eval with the engine still alive.
-    //
-    // Both `eval` and `build` take `&mut self`, so the engine survives the call.
-    let (values, diagnostics, engine) = if module_has_geometry(program.evaluated()) {
-        // Geometry-bearing module: route through the kernel-backed realization
-        // path so that run_post_processes/post_process_geometry_queries fires and
-        // resolves geometry-query value cells (mass, centroid, volume, …).
-        // No geometry is emitted — reify eval is a value inspector only.
-        //
-        // `realize_for_check`, NOT `build()` (task 5318) — the same esc-5748-6
-        // reason `cmd_check` gives at its two sites in cmd/check.rs: `build()` also runs
-        // the Phase-B product-export walk, and `eval` writes no artifact, so
-        // that walk's EXPORT-ONLY diagnostics are false errors here, and a false
-        // EXIT — the tail of this function returns FAILURE on any
-        // `Severity::Error`. The argument had simply never been carried across
-        // to the other command that discards the artifact.
-        //
-        // Every value cell `build()` resolved here still resolves:
-        // `realize_for_check` differs from `build` in the export walk and in
-        // nothing else (both delegate to `build_with_geometry_output`, which
-        // takes the export as a flag). Pinned, not assumed, by
-        // `cli_gdt_integration_gate::b5_oracle_inside_oracles_agree`, which
-        // asserts the `dev` and `pokeout` oracle CELLS parsed from this
-        // command's stdout rather than merely its exit code.
-        let mut engine = configured_eval_engine(|posture| {
-            reify_eval::Engine::with_registered_kernel(posture, Box::new(SimpleConstraintChecker))
-        });
-        // Apply --cache-dir flag override (highest precedence over env/defaults set
-        // by configured_eval_engine).
-        if let Some(ref override_dir) = cache_dir_override {
+    // The engine outlives the evaluation so `trace_undef_causes` and the
+    // persistent-cache counters below can still read it.
+    let FrontEnd {
+        values,
+        diagnostics,
+        engine,
+        ..
+    } = geometry_routed_front_end(program, |construct| {
+        let mut engine = configured_eval_engine(construct);
+        // `--cache-dir` outranks the directory `configured_eval_engine` resolved
+        // from the environment and defaults.
+        if let Some(override_dir) = &cache_dir_override {
             engine.set_persistent_cache_dir(Some(override_dir.clone()));
         }
+        // Before evaluation, so `trace_undef_causes` can explain undef cells.
         engine.set_capture_undef_causes(true);
-        let evaluated = engine.load(program);
-        let result = engine.realize_for_check(&evaluated);
-        (result.values, result.diagnostics, engine)
-    } else {
-        // Plain numeric module: keep the existing lightweight eval() path so
-        // non-geometry eval tests (cli_eval_auto_resolve, cli_stackup_eval,
-        // cli_integration_smoke) remain on the exact unchanged code path.
-        // Note: register_compute_fns is still required so `@optimized` targets
-        // dispatch to their solver kernels (task 3794 / esc-3794-183).
-        let mut engine = configured_eval_engine(|posture| {
-            reify_eval::Engine::new(posture, Box::new(SimpleConstraintChecker), None)
-        });
-        // Apply --cache-dir flag override (highest precedence over env/defaults set
-        // by configured_eval_engine).
-        if let Some(ref override_dir) = cache_dir_override {
-            engine.set_persistent_cache_dir(Some(override_dir.clone()));
-        }
-        engine.set_capture_undef_causes(true);
-        let evaluated = engine.load(program);
-        let result = engine.eval(&evaluated);
-        (result.values, result.diagnostics, engine)
-    };
+        engine
+    });
 
     let mut cells: Vec<(String, String)> = values
         .iter()

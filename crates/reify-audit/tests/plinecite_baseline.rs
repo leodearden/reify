@@ -10,7 +10,7 @@
 //! needs `--admit-new`.
 
 use reify_audit::plinecite_baseline::{BASELINE_PATH, CiteRow, render_baseline};
-use reify_audit::{AuditContext, Finding, MockJCodemunchOps, RealGitOps};
+use reify_audit::{AuditContext, Finding, GitOps, MockJCodemunchOps, RealGitOps};
 use reify_test_support::test_package;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
@@ -60,15 +60,18 @@ fn staged_fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-/// `plinecite::check` over `root` through `RealGitOps` — PLINECITE reads only
-/// `ls_files` and the working tree, so the sqlite and jcodemunch seams are
-/// inert.
+/// `plinecite::check` over `root` through `RealGitOps` and its `git ls-files`
+/// listing — PLINECITE reads only the listing and the working tree, so the
+/// sqlite and jcodemunch seams are inert.
 fn check_real(root: &Path) -> Vec<Finding> {
     let git = RealGitOps::new(root.to_path_buf());
+    let tracked = git
+        .ls_files()
+        .unwrap_or_else(|e| panic!("the fixture must be a tree git can list: {e}"));
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
     let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
-    reify_audit::plinecite::check(&ctx)
+    reify_audit::plinecite::check(&ctx, &tracked)
 }
 
 /// The real generator aimed at `root`. Sanitized directly: the program is a
@@ -151,10 +154,9 @@ fn the_generator_rejects_an_unknown_argument() {
     }
 }
 
-/// An empty scope is what any git failure degrades to, so it must exit 3
-/// with NOTHING on stdout: the documented `… > plinecite-baseline.txt` recipe
-/// has already truncated the ledger, and even a header-only render IS the
-/// wipe.
+/// A tree with no tracked file in scope must exit 3 with NOTHING on stdout:
+/// the documented `… > plinecite-baseline.txt` recipe has already truncated
+/// the ledger, and even a header-only render IS the wipe.
 #[test]
 fn the_generator_refuses_a_tree_with_nothing_in_scope() {
     if !git_available("the_generator_refuses_a_tree_with_nothing_in_scope") {
@@ -165,19 +167,45 @@ fn the_generator_refuses_a_tree_with_nothing_in_scope() {
         ("docs/notes/n.md", "// see kept.rs:1\n"),
         (BASELINE_PATH, &committed),
     ]);
-    let not_a_repo = tempfile::tempdir().expect("tempdir");
 
-    for root in [staged.path(), not_a_repo.path()] {
-        let out = run_generator(root, &[]);
+    let out = run_generator(staged.path(), &[]);
 
-        assert_eq!(out.status.code(), Some(3), "{root:?}: {}", stderr_of(&out));
-        assert!(out.stdout.is_empty(), "{root:?}: got:\n{}", stdout_of(&out));
-        assert!(
-            stderr_of(&out).contains(BASELINE_PATH),
-            "the refusal must name the ledger it declined to overwrite; got:\n{}",
-            stderr_of(&out)
-        );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    assert!(out.stdout.is_empty(), "got:\n{}", stdout_of(&out));
+    assert!(
+        stderr_of(&out).contains(BASELINE_PATH),
+        "the refusal must name the ledger it declined to overwrite; got:\n{}",
+        stderr_of(&out)
+    );
+}
+
+/// A root git cannot enumerate exits 3 with NOTHING on stdout, and says so:
+/// the failure is the enumeration, not an empty scope.
+#[test]
+fn the_generator_refuses_a_root_git_cannot_enumerate() {
+    if !git_available("the_generator_refuses_a_root_git_cannot_enumerate") {
+        return;
     }
+    let not_a_repo = tempfile::tempdir().expect("tempdir");
+    write_file(
+        not_a_repo.path(),
+        "crates/reify-compiler/stdlib/a.ri",
+        "// see kept.rs:1\n",
+    );
+
+    let out = run_generator(not_a_repo.path(), &[]);
+    let stderr = stderr_of(&out);
+
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
+    assert!(out.stdout.is_empty(), "got:\n{}", stdout_of(&out));
+    assert!(
+        stderr.contains("cannot enumerate the tree") && stderr.contains("ls-files"),
+        "stderr must name the enumeration failure; got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("no tracked file is in PLINECITE's scope"),
+        "a tree git could not list is not an empty scope; got:\n{stderr}"
+    );
 }
 
 /// The default regeneration writes `Ledger::kept()`: the stale row goes, and

@@ -1254,6 +1254,13 @@ entries:
     manifested_phase: unknown
     note: Same mechanism as the entry title (a background-task ID that is no longer in the live registry is polled), but via mcp__t3-code__t3_background_wait rather than TaskOutput.
     evidence_quote: None of these IDs is running background work on this thread, so this request registers no wait for them.
+  - date: '2026-12-03'
+    project: reify
+    session: def69c30-92b9-45c5-8053-67bf7b16d8d2
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A background-wait call was issued with task IDs that are no longer in the live background registry, the same mechanism as the TaskOutput entry. The tool here is mcp__t3-code__t3_background_wait, not TaskOutput.
+    evidence_quote: None of these IDs is running background work on this thread, so this request registers no wait for them. If the task already finished, read its output now.
   last_seen_runs:
   - census-reify-20261106
 - id: entry-cand-20260731-1
@@ -1756,6 +1763,13 @@ entries:
     manifested_phase: unknown
     note: The agent chained `sleep 60` with `cat` to poll a background task's output file, and the anti-chaining sleep guard blocked the call.
     evidence_quote: 'Blocked: sleep 60 followed by: cat /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-18/1df25dcf-dfaf-4c0a-934b-9faf2d51de46/tasks/bayn5wko2.output'
+  - date: '2026-12-03'
+    project: reify
+    session: df86d5c1-feab-4e36-9ae2-6bc2ae845d4e
+    origin_phase: verify
+    manifested_phase: verify
+    note: The agent chained sleep 60 with tail on a background task's output file to wait for test progress. The guard blocked it and directed the agent to Monitor or run_in_background. This matches the sleep-chain polling pattern the entry names.
+    evidence_quote: 'Blocked: sleep 60 followed by: tail -20 /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-18/df86d5c1-feab-4e36-9ae2-6bc2ae845d4e/tasks/bf2g9az5i.output. To wait for a condition, use Monitor with an until-loop'
 - id: entry-cand-20260728-5
   title: grep with 2>/dev/null conflates 'no matches' with a real path/argument error
   severity: medium
@@ -4525,6 +4539,13 @@ entries:
     manifested_phase: ops
     note: The watcher session starts with DARK_FACTORY_ROOT empty, and a python3 lookup then fails against a /orchestrator path. The agent only sets the variable later, in its watcher-rearm calls.
     evidence_quote: DFR= CLAUDE_PID=2496223 SID=59b1e101-7ef4-49d9-a4dc-d5136fb10cfc
+  - date: '2026-12-03'
+    project: reify
+    session: 3f1277cc-c3b7-4920-9a47-a3998df9862f
+    origin_phase: ops
+    manifested_phase: ops
+    note: The escalation-watcher session ran with DARK_FACTORY_ROOT empty (echoed as DFR=), so the orchestrator path resolved to /orchestrator/... and Python failed to open session_registry.py. This is the missing-DARK_FACTORY_ROOT mechanism for a cross-project target (reify).
+    evidence_quote: 'python3: can''t open file ''/orchestrator/src/orchestrator/session_registry.py'': [Errno 2] No such file or directory'
 - id: entry-cand-20260719-4
   title: Bounded rearm wait re-issued identically after hitting its own ceiling
   severity: medium
@@ -5068,6 +5089,13 @@ entries:
     manifested_phase: ops
     note: The watcher re-issues the same bounded rearm command (--timeout 3600) after each CEILING exit 124 with no change in approach, matching the entry's mechanism.
     evidence_quote: '{"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/reify/data/escalations --level 1 --timeout 3600" ... WATCHER_REARM_OUTCOME: CEILING exit=124 (record 178)'
+  - date: '2026-12-03'
+    project: reify
+    session: 1790ca51-a4e9-4fcc-9fc9-335ed79e2fec
+    origin_phase: ops
+    manifested_phase: ops
+    note: The same bounded watcher-rearm command (--timeout 3600) was re-issued identically after hitting its own CEILING (exit 124), at records 267 and 280.
+    evidence_quote: 'Bash x6 (2 designed-outcome results: [exit 124] [watcher-rearm-declared])'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261030
@@ -9546,6 +9574,13 @@ entries:
     manifested_phase: unknown
     note: Background-task wait was written as a chained sleep followed by tail on the task output file, and the anti-chaining guard blocked it. The guard message points to Monitor or run_in_background instead.
     evidence_quote: 'Blocked: sleep 240 followed by: tail -5 /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-2/203220b3-c92c-4ecd-b63a-ef0f7e1cdf35/tasks/b8ubz07qp.output. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-03'
+    project: reify
+    session: 74ef9cf7-fcd7-4834-ae19-901ee535724e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent chained a 240-second sleep with a tail check, and the anti-chaining guard blocked it. The digest shows the guard rejecting a sleep chained with a status check.
+    evidence_quote: 'Blocked: sleep 240 followed by: tail -2 /tmp/t5802-s2fea.log. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.'
   last_seen_runs:
   - census-reify-20261022
 - id: entry-cand-20260719-7
@@ -9884,6 +9919,13 @@ entries:
     manifested_phase: unknown
     note: Read of the warm-lane task's .task/plan.json at the lane root returns 'File does not exist', matching the title's missing-plan.json-at-bootstrap mechanism. Phase is not supported by the digest.
     evidence_quote: 'Read({"file_path": "/home/leo/src/warm-lanes/worktrees/_lane-39/.task/plan.json"}) -> File does not exist. Note: your current working directory is /home/leo/src/warm-lanes/worktrees/_lane-39.'
+  - date: '2026-12-03'
+    project: reify
+    session: b70e1d59-68cb-4080-bb0f-6f4c3a334a9b
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Warm-lane worktree session reads .task/plan.json and gets 'File does not exist'. The digest shows the missing plan.json in a warm-lane worktree, which is the mechanism this entry names. The digest does not show whether the failure happens at bootstrap or which phase produced it, so both phases are unknown.
+    evidence_quote: 'Read({"file_path": "/home/leo/src/warm-lanes/worktrees/_iact-store-validity-sync-1203/.task/plan.json"}) -> File does not exist. Note: your current working directory is /home/leo/src/warm-lanes/worktrees/_iact-store-validity-sync-1203.'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261106
@@ -14095,6 +14137,13 @@ entries:
     manifested_phase: unknown
     note: 'git grep was given the -A25 and -A12 context flags after the pattern and pathspec, and git exited 128 with a fatal option-ordering error. This is the mechanism the entry names: a context flag placed after the pathspec.'
     evidence_quote: 'fatal: option ''-A25'' must come before non-option arguments'
+  - date: '2026-12-03'
+    project: reify
+    session: 146eafa1-728a-4192-8663-62c1acf07a97
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A git grep call exits 128 with the context flag (-A12) parsed as a revision, the same mechanism the entry names. The digest truncates the full command, so the flag's exact position is inferred from the error text rather than shown directly. The second exit-128 call is truncated and shows no mechanism, so it is not matched.
+    evidence_quote: 'fatal: unable to resolve revision: -A12'
   filing: withheld
 - id: entry-cand-20261106-1
   title: Ratchet failure points to a --help diagnostic the agent cannot run under don't-ask permission mode
@@ -33900,6 +33949,19 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: 'It said a selector used anywhere other than three places gives a silent wrong answer. That was untrue for the selector argument of `fillet`, `chamfer`, `chamfer_asymmetric`, `draft` and `shell_open`: those operations resolve it against the built body, and spec §3.3.3 lists them.'
+- id: cand-20261203-1
+  title: Test fixture field names assumed as x/y when the fixture defines width/height, so tests reference unknown cells
+  cause: The agent assumed the fixture's autos use x/y coordinate fields without checking the fixture's actual schema, so box rows named cells the fixture does not define. Both the tests and a probe message had to be rewritten after the failure surfaced.
+  area: tests/fixtures
+  first_seen: '2026-12-03'
+  disposition: pending
+  sightings:
+  - date: '2026-12-03'
+    project: reify
+    session: 75daa198-9609-4210-81a4-c9626fdf3aae
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'My mistake: this fixture''s autos are `width`/`height`, not `x`/`y`, so the box rows named unknown cells. Fixing both tests and restoring the probe message.'
 historical_backfill:
   run_id: census-reify-20261022
   unmatched_task_ids:

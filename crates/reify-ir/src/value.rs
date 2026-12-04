@@ -458,7 +458,8 @@ impl GeometryHandleRef {
 ///
 /// `Named` / `All` accept any [`SelectorKind`].
 /// `ByNormal` / `ByArea` require [`SelectorKind::Face`].
-/// `ByLength` / `ByHeight` / `ByParallel` require [`SelectorKind::Edge`].
+/// `ByLength` / `ByHeight` / `ByParallel` / `BoundaryOfFacesByNormal` /
+/// `ByConvexity` require [`SelectorKind::Edge`].
 /// `ByRole` requires the kind implied by its [`Role`] (MidSurfaceFace → Face,
 /// MidSurfaceEdge → Edge; any other role accepts any kind).
 #[derive(Clone, Debug, PartialEq)]
@@ -477,6 +478,15 @@ pub enum LeafQuery {
     ByHeight { z_m: f64, tol_m: f64 },
     /// Select edges parallel to `axis` within `tol_rad`.
     ByParallel { axis: [f64; 3], tol_rad: f64 },
+    /// Select the edges bounding the region of faces whose outward normal is
+    /// within `tol_rad` of `dir` (task 5202: `top_edges` / `bottom_edges`):
+    /// every edge with an ancestor face in that region, unless it has two or
+    /// more ancestors and all lie in the region (it is then interior to it).
+    BoundaryOfFacesByNormal { dir: [f64; 3], tol_rad: f64 },
+    /// Select the edges of a solid whose dihedral class is `convexity`
+    /// (task 5202: `convex_edges` / `concave_edges`). Edges whose two faces
+    /// meet within `tol_rad` of tangent belong to neither class.
+    ByConvexity { convexity: EdgeConvexity, tol_rad: f64 },
     /// Select elements carrying a derived-geometry [`Role`] attribute in the
     /// realized body's `TopologyAttributeTable` (task 4536). The motivating
     /// case is `mid_surface(body)` → `ByRole(Role::MidSurfaceFace)`, which
@@ -532,6 +542,27 @@ pub enum LeafQuery {
     SplitByFeature(FeatureId),
 }
 
+/// Dihedral class of an edge between two faces of a solid (task 5202):
+/// convex where the solid's interior angle at the edge is below π, concave
+/// where it is above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeConvexity {
+    Convex,
+    Concave,
+}
+
+impl EdgeConvexity {
+    /// Frozen content-hash byte — an explicit per-variant discriminant, never
+    /// derived from `Debug` or declaration order, so a rename cannot change a
+    /// cached selector's hash (same contract as `Role::content_hash_bytes`).
+    fn content_hash_byte(self) -> u8 {
+        match self {
+            EdgeConvexity::Convex => 0,
+            EdgeConvexity::Concave => 1,
+        }
+    }
+}
+
 impl LeafQuery {
     /// The [`SelectorKind`] this query requires, or `None` if it accepts any kind.
     pub fn required_kind(&self) -> Option<SelectorKind> {
@@ -543,6 +574,8 @@ impl LeafQuery {
             LeafQuery::ByLength { .. }
             | LeafQuery::ByHeight { .. }
             | LeafQuery::ByParallel { .. }
+            | LeafQuery::BoundaryOfFacesByNormal { .. }
+            | LeafQuery::ByConvexity { .. }
             | LeafQuery::ByCurveKind(_) => Some(SelectorKind::Edge),
             // Attribute-role leaf (task 4536): the role implies the kind so
             // K1 kind-closure rejects e.g. an Edge selector carrying a
@@ -905,6 +938,25 @@ impl SelectorValue {
                 }
                 LeafQuery::SplitByFeature(fid) => {
                     ContentHash::of(&[14u8]).combine(ContentHash::of(&fid.content_hash_bytes()))
+                }
+                // Task 5202: fresh tag byte 15 (0–14 taken above). FROZEN —
+                // never renumber. Same payload layout as ByParallel.
+                LeafQuery::BoundaryOfFacesByNormal { dir, tol_rad } => {
+                    let mut buf = [0u8; 33]; // 1 + 4×8
+                    buf[0] = 15;
+                    buf[1..9].copy_from_slice(&nan_bits(dir[0]).to_le_bytes());
+                    buf[9..17].copy_from_slice(&nan_bits(dir[1]).to_le_bytes());
+                    buf[17..25].copy_from_slice(&nan_bits(dir[2]).to_le_bytes());
+                    buf[25..33].copy_from_slice(&nan_bits(*tol_rad).to_le_bytes());
+                    ContentHash::of(&buf)
+                }
+                // Task 5202: fresh tag byte 16. FROZEN — never renumber.
+                LeafQuery::ByConvexity { convexity, tol_rad } => {
+                    let mut buf = [0u8; 10]; // 1 + 1 + 8
+                    buf[0] = 16;
+                    buf[1] = convexity.content_hash_byte();
+                    buf[2..10].copy_from_slice(&nan_bits(*tol_rad).to_le_bytes());
+                    ContentHash::of(&buf)
                 }
             }
         }
@@ -13420,6 +13472,93 @@ mod tests {
             assert!(SelectorValue::leaf(SelectorKind::Body, t1, LeafQuery::All).is_ok());
             assert!(SelectorValue::leaf(SelectorKind::Face, t2, LeafQuery::Named("top".into())).is_ok());
             assert!(SelectorValue::leaf(SelectorKind::Edge, t3, LeafQuery::Named("rim".into())).is_ok());
+        }
+
+        // ── Task 5202: BoundaryOfFacesByNormal (top_edges / bottom_edges) ─────
+
+        // K1 leaf↔query: BoundaryOfFacesByNormal requires Edge.
+        #[test]
+        fn k1_leaf_boundary_of_faces_by_normal_requires_edge() {
+            let q = LeafQuery::BoundaryOfFacesByNormal { dir: [0., 0., 1.], tol_rad: 0.01 };
+            assert_eq!(q.required_kind(), Some(SelectorKind::Edge));
+            assert_eq!(
+                SelectorValue::leaf(SelectorKind::Face, ghr("B", 0, [0u8; 32], 1), q.clone()),
+                Err(SelectorError::KindMismatch {
+                    expected: SelectorKind::Edge,
+                    found: SelectorKind::Face,
+                })
+            );
+            assert!(SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).is_ok());
+        }
+
+        // content_hash: the payload (dir, tol) and the variant tag both count —
+        // ByParallel shares the payload layout, so equal payloads must still
+        // hash apart through the tag byte alone.
+        #[test]
+        fn boundary_of_faces_by_normal_content_hash_distinguishes_payload_and_variant() {
+            let edge_leaf = |q: LeafQuery| {
+                SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).unwrap()
+            };
+            let up = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.01,
+            });
+            let down = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., -1.],
+                tol_rad: 0.01,
+            });
+            let up_wider = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.02,
+            });
+            let parallel = edge_leaf(LeafQuery::ByParallel { axis: [0., 0., 1.], tol_rad: 0.01 });
+            assert_ne!(up.content_hash(), down.content_hash(), "+Z and -Z must hash apart");
+            assert_ne!(up.content_hash(), up_wider.content_hash(), "tol must enter the hash");
+            assert_ne!(
+                up.content_hash(),
+                parallel.content_hash(),
+                "BoundaryOfFacesByNormal must not hash equal to ByParallel on the same payload"
+            );
+        }
+
+        // ── Task 5202: ByConvexity (concave_edges / convex_edges) ─────────────
+
+        // K1 leaf↔query: ByConvexity requires Edge.
+        #[test]
+        fn k1_leaf_by_convexity_requires_edge() {
+            use crate::value::EdgeConvexity;
+            let q = LeafQuery::ByConvexity { convexity: EdgeConvexity::Concave, tol_rad: 0.01 };
+            assert_eq!(q.required_kind(), Some(SelectorKind::Edge));
+            assert_eq!(
+                SelectorValue::leaf(SelectorKind::Face, ghr("B", 0, [0u8; 32], 1), q.clone()),
+                Err(SelectorError::KindMismatch {
+                    expected: SelectorKind::Edge,
+                    found: SelectorKind::Face,
+                })
+            );
+            assert!(SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).is_ok());
+        }
+
+        #[test]
+        fn by_convexity_content_hash_distinguishes_class_tol_and_variant() {
+            use crate::value::EdgeConvexity;
+            let edge_leaf = |q: LeafQuery| {
+                SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).unwrap()
+            };
+            let convex =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Convex, tol_rad: 0.01 });
+            let concave =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Concave, tol_rad: 0.01 });
+            let convex_wider =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Convex, tol_rad: 0.02 });
+            let boundary = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.01,
+            });
+            assert_ne!(convex.content_hash(), concave.content_hash(), "the class must enter the hash");
+            assert_ne!(convex.content_hash(), convex_wider.content_hash(), "tol must enter the hash");
+            assert_ne!(convex.content_hash(), boundary.content_hash());
+            assert_ne!(concave.content_hash(), boundary.content_hash());
         }
 
         // ── Task 4536: ByRole(Role) attribute-role leaf query (step-5 RED) ─────

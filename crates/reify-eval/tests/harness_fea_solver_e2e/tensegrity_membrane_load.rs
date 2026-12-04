@@ -512,7 +512,7 @@ fn trampoline_surface_prestress_count_mismatch_is_failed() {
 }
 
 /// (c) A support index past the node array is rejected by the trampoline's own
-/// range check (`crack_supports` → `check_index`), with "out of range" located
+/// range check (`crack_supports` → `crack_node_index`), with "out of range" located
 /// in the message — never an out-of-bounds kernel index.
 #[test]
 fn trampoline_out_of_range_support_is_failed() {

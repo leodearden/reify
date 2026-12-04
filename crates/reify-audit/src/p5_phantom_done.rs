@@ -10,8 +10,9 @@
 //! (D-1 dependency row).
 
 use crate::caller_lookup::CallerLookups;
+use crate::kind::{Kind, UnexaminedScope};
 use crate::{
-    AuditContext, ChangedSymbol, EvidenceRef, Finding, GitCommit, JCodemunchCallFailed, Pattern,
+    AuditContext, ChangedSymbol, EvidenceRef, Finding, GitCommit, GitError, JCodemunchCallFailed,
     Severity, TaskMetadata,
 };
 use std::collections::{HashMap, HashSet};
@@ -313,8 +314,9 @@ fn check_with_target(ctx: &AuditContext, target_task_id: Option<&str>) -> Vec<Fi
 /// never a correctness premise.
 struct SweepPrefetch {
     /// `git check-ignore` answers for the declared paths of every audited
-    /// task. Only answered questions are kept, so an unanswered one is asked
-    /// again per call, exactly as a sweep without the prefetch would.
+    /// task, or none when git left the batch unanswered. A path it does not
+    /// hold is asked again per call, exactly as a sweep without the prefetch
+    /// would.
     gitignored: HashMap<String, bool>,
     /// Every task id runs.db holds a `task_completed` event for, or `None`
     /// when that was not asked or runs.db could not answer; each merged task
@@ -334,7 +336,8 @@ impl SweepPrefetch {
     }
 
     /// One batched gitignore probe over the unique union of the audited tasks'
-    /// declared files.
+    /// declared files. A batch git leaves unanswered prefetches nothing, so
+    /// every path is then asked on its own.
     fn gather(ctx: &AuditContext, audited: &[&TaskMetadata]) -> Self {
         let mut seen: HashSet<&str> = HashSet::new();
         let union: Vec<String> = audited
@@ -343,24 +346,22 @@ impl SweepPrefetch {
             .filter(|p| seen.insert(p.as_str()))
             .cloned()
             .collect();
-        let answers = ctx.git().try_is_gitignored_each(&union);
-        let gitignored = union
-            .into_iter()
-            .zip(answers)
-            .filter_map(|(path, answer)| answer.ok().map(|ignored| (path, ignored)))
-            .collect();
+        let gitignored = match ctx.git().is_gitignored_each(&union) {
+            Ok(answers) => union.into_iter().zip(answers).collect(),
+            Err(_) => HashMap::new(),
+        };
         Self {
             gitignored,
             completed_tasks: completed_task_ids(ctx).ok(),
         }
     }
 
-    /// [`crate::GitOps::try_is_gitignored`], answered from the prefetch when
-    /// it holds `path`.
-    fn is_gitignored(&self, ctx: &AuditContext, path: &str) -> Result<bool, String> {
+    /// [`crate::GitOps::is_gitignored`], answered from the prefetch when it
+    /// holds `path`.
+    fn is_gitignored(&self, ctx: &AuditContext, path: &str) -> Result<bool, GitError> {
         match self.gitignored.get(path) {
             Some(&ignored) => Ok(ignored),
-            None => ctx.git().try_is_gitignored(path),
+            None => ctx.git().is_gitignored(path),
         }
     }
 
@@ -472,10 +473,11 @@ fn check_task(
 /// Skipped when `done_provenance.commit` is absent (no commit to diff).
 ///
 /// Prefiltered: one superset of the added lines over all the task's test paths
-/// ([`crate::GitOps::try_added_lines_in_commit_superset`]) holds every
+/// ([`crate::GitOps::added_lines_in_commit_superset`]) holds every
 /// line any per-path diff adds, so when none of its lines declares a fn that
 /// [`arms_h1`], no per-path walk can fire and none is run. A failed superset
-/// query answers nothing, and the per-path walk decides as before.
+/// query answers nothing, and the per-path walk decides as before; a per-path
+/// diff git did not give has no lines to fire on.
 ///
 /// # Known limitation
 ///
@@ -502,7 +504,7 @@ fn check_tests_assert_empty(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
     }
     if let Ok(union) = ctx
         .git()
-        .try_added_lines_in_commit_superset(commit, &test_paths)
+        .added_lines_in_commit_superset(commit, &test_paths)
         && !union
             .iter()
             .any(|(_, line)| extract_fn_name(line).is_some_and(|name| arms_h1(&name)))
@@ -512,7 +514,10 @@ fn check_tests_assert_empty(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
 
     let mut findings = Vec::new();
     for path in &test_paths {
-        let added = ctx.git().diff_added_lines_in_commit(commit, path);
+        let added = ctx
+            .git()
+            .diff_added_lines_in_commit(commit, path)
+            .unwrap_or_default();
         // Walk added lines tracking the current fn name.
         // State machine: once we see an anchored fn declaration, we record the
         // lowercased fn name until the next declaration, accumulating the fn's
@@ -549,18 +554,18 @@ fn check_tests_assert_empty(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
         }
 
         if found_in_file {
-            findings.push(Finding {
-                pattern: Pattern::P5TestsAssertEmpty,
-                severity: Severity::Medium,
-                task_id: meta.task_id.clone(),
-                summary: format!(
+            findings.push(Finding::for_task(
+                Kind::P5TestsAssertEmpty,
+                Severity::Medium,
+                &meta.task_id,
+                format!(
                     "added test in {} carries a placeholder fn name AND empty-intent token \
                      AND asserts an empty/vacuous result — possible placeholder test masking \
                      a not-yet-implemented capability (task 4141 H1 three-signal gate)",
                     path
                 ),
-                evidence: vec![EvidenceRef::File { path: path.clone() }],
-            });
+            )
+            .with_evidence(EvidenceRef::File { path: path.clone() }));
         }
     }
     findings
@@ -587,7 +592,7 @@ struct GitignoreProbe {
     unprobed: Vec<String>,
 }
 
-/// Ask `git check-ignore` about each declared entry, through the fallible seam.
+/// Ask `git check-ignore` about each declared entry.
 ///
 /// `path_tracked_on`'s error arm sets the precedent this mirrors
 /// ([`check_pre_done_landing`]): keep the entry in the set the refusal rests
@@ -600,11 +605,11 @@ struct GitignoreProbe {
 /// and silences every later one, so stderr names at most one entry for the
 /// whole task and cannot be the consumer's per-entry record.
 ///
-/// `is_gitignored` answers one entry as [`crate::GitOps::try_is_gitignored`]
+/// `is_gitignored` answers one entry as [`crate::GitOps::is_gitignored`]
 /// does; [`check_task`] supplies it from its [`SweepPrefetch`].
 fn probe_gitignored(
     meta: &TaskMetadata,
-    mut is_gitignored: impl FnMut(&str) -> Result<bool, String>,
+    mut is_gitignored: impl FnMut(&str) -> Result<bool, GitError>,
 ) -> GitignoreProbe {
     let mut ignored = Vec::new();
     let mut unprobed = Vec::new();
@@ -632,29 +637,40 @@ fn check_gitignored(meta: &TaskMetadata, ignored: &[String]) -> Option<Finding> 
     if ignored.is_empty() {
         return None;
     }
-    Some(Finding {
-        pattern: Pattern::P5MetadataFilesGitignored,
-        severity: Severity::Medium,
-        task_id: meta.task_id.clone(),
-        summary:
-            "metadata.files contains gitignored entry — strip per \
-             project_steward_metadata_files_gitignore_falsepositive.md"
-                .to_string(),
-        evidence: vec![EvidenceRef::MetadataFiles {
-            entries: ignored.to_vec(),
-        }],
-    })
+    Some(Finding::for_task(
+        Kind::P5MetadataFilesGitignored,
+        Severity::Medium,
+        &meta.task_id,
+        "metadata.files contains gitignored entry — strip per \
+         project_steward_metadata_files_gitignore_falsepositive.md",
+    )
+    .with_evidence(EvidenceRef::MetadataFiles {
+        entries: ignored.to_vec(),
+    }))
 }
 
-/// Returns `true` when every `meta.files` entry is tracked on `MAIN_BASE`
-/// (via [`crate::GitOps::path_tracked_on`]) AND the files list is non-empty.
+/// `Ok(true)` when the files list is non-empty AND every `meta.files` entry is
+/// tracked on `MAIN_BASE` (via [`crate::GitOps::path_tracked_on`]); `Ok(false)`
+/// as soon as git answers that one is not; `Err` for the first entry git left
+/// unanswered before that.
 ///
 /// The non-empty guard prevents false-low downgrades for tasks with no declared
 /// deliverables. Used by both the merged-arm (b) rescue and the git-diff-leg
 /// deliverable-presence rescue so the corroboration predicate lives in one place
 /// and cannot drift between the two sites.
-fn all_files_tracked_on_main(ctx: &AuditContext, meta: &TaskMetadata) -> bool {
-    !meta.files.is_empty() && meta.files.iter().all(|p| ctx.git().path_tracked_on(MAIN_BASE, p))
+fn try_all_files_tracked_on_main(
+    ctx: &AuditContext,
+    meta: &TaskMetadata,
+) -> Result<bool, GitError> {
+    if meta.files.is_empty() {
+        return Ok(false);
+    }
+    for p in &meta.files {
+        if !ctx.git().path_tracked_on(MAIN_BASE, p)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Verdict of the substring-collision filter for ONE `log_grep` hit.
@@ -740,25 +756,17 @@ fn hit_references_task(subject: &str, task_id: &str) -> bool {
 /// `git log <MAIN_BASE> --grep=<task_id>`, with substring collisions removed.
 ///
 /// The single entry point for every `log_grep`-based rescue, so the sites
-/// cannot drift on what counts as a task-referencing commit.
-///
-/// Fail-safe: an empty vec on a git error, which in the SWEEP simply means no
-/// rescue is available. The pre-done gate must call
-/// [`try_task_referencing_commits`] instead — there, an empty candidate list is
-/// the first half of a blocking refusal.
-fn task_referencing_commits(ctx: &AuditContext, task_id: &str) -> Vec<GitCommit> {
-    try_task_referencing_commits(ctx, task_id).unwrap_or_default()
-}
-
-/// [`task_referencing_commits`] preserving the git error, for callers that
-/// must not read "git failed" as "no commit references this task".
+/// cannot drift on what counts as a task-referencing commit. `Err` when git
+/// did not answer, which no caller may read as "no commit references this
+/// task": in the sweep that would turn a missing rescue into a High, and at
+/// the pre-done gate into the first half of a blocking refusal.
 fn try_task_referencing_commits(
     ctx: &AuditContext,
     task_id: &str,
-) -> Result<Vec<GitCommit>, String> {
+) -> Result<Vec<GitCommit>, GitError> {
     Ok(ctx
         .git()
-        .try_log_grep(MAIN_BASE, task_id)?
+        .log_grep(MAIN_BASE, task_id)?
         .into_iter()
         .filter(|c| hit_references_task(&c.subject, task_id))
         .collect())
@@ -783,8 +791,12 @@ fn try_task_referencing_commits(
 /// invariant LOCALLY asserts it via [`AncestryCache::prime`]; the only such
 /// caller is [`check_pre_done_landing`], where the whole candidate list is
 /// `log_grep`-derived and the fork cost is paid inside a held write lock.
+///
+/// An unanswered fork is cached as unanswered, so each consumer states its own
+/// policy for it: [`AncestryCache::is_ancestor_of_main`] reads it as
+/// not-an-ancestor, and [`changed_paths_for_claim`] as a delta git did not give.
 #[derive(Default)]
-struct AncestryCache(HashMap<String, bool>);
+struct AncestryCache(HashMap<String, Result<bool, GitError>>);
 
 impl AncestryCache {
     /// Record a known ancestry answer without forking.
@@ -795,16 +807,26 @@ impl AncestryCache {
     /// for a commit that is not on main. See the invariant named at the one
     /// call site in [`check_pre_done_landing`].
     fn prime(&mut self, commit: &str, is_ancestor: bool) {
-        self.0.insert(commit.to_string(), is_ancestor);
+        self.0.insert(commit.to_string(), Ok(is_ancestor));
     }
 
+    /// Whether `commit` is an ancestor of [`MAIN_BASE`], `Err` when git did not
+    /// answer.
+    fn try_is_ancestor_of_main(
+        &mut self,
+        ctx: &AuditContext,
+        commit: &str,
+    ) -> Result<bool, GitError> {
+        self.0
+            .entry(commit.to_string())
+            .or_insert_with(|| ctx.git().is_ancestor(commit, MAIN_BASE))
+            .clone()
+    }
+
+    /// An unanswered fork reads as not-an-ancestor: the claimed commit being
+    /// unreachable is the premise of a High, not a degraded read of one.
     fn is_ancestor_of_main(&mut self, ctx: &AuditContext, commit: &str) -> bool {
-        if let Some(&known) = self.0.get(commit) {
-            return known;
-        }
-        let answer = ctx.git().is_ancestor(commit, MAIN_BASE);
-        self.0.insert(commit.to_string(), answer);
-        answer
+        self.try_is_ancestor_of_main(ctx, commit) == Ok(true)
     }
 }
 
@@ -822,13 +844,17 @@ impl AncestryCache {
 ///
 /// The ancestry answer goes through `ancestry` ([`AncestryCache`]) so a SHA
 /// tested by an earlier leg of the same `check_one` costs a map lookup rather
-/// than a second `git merge-base` fork.
+/// than a second `git merge-base` fork. `Err` is the delta git did not give:
+/// either the diff failed, or the ancestry question went unanswered and so
+/// neither diff is known to be the right one — reading that as not-an-ancestor
+/// would hand an ancestor's caller the degenerate reverse delta above. Each
+/// caller states what `Err` means for its own verdict.
 fn changed_paths_for_claim(
     ctx: &AuditContext,
     commit: &str,
     ancestry: &mut AncestryCache,
-) -> Vec<String> {
-    if ancestry.is_ancestor_of_main(ctx, commit) {
+) -> Result<Vec<String>, GitError> {
+    if ancestry.try_is_ancestor_of_main(ctx, commit)? {
         ctx.git().changed_paths_in_commit(commit)
     } else {
         // Pre-merge D-1 case: `<commit>` is an un-landed branch tip, so
@@ -866,41 +892,35 @@ fn changed_paths_for_claim(
 ///
 /// # Refuse only on evidence actually gathered
 ///
-/// Every git leg in this crate fail-safes to `false` / empty on error. In the
-/// sweep that converges on "no finding"; HERE it converges on a High that
-/// BLOCKS a state transition, so an infrastructure hiccup would be
-/// indistinguishable from a genuine phantom-done. Five guards invert that:
-/// [`main_base_resolves`] probes the repo once before any refusal; a sibling
-/// scan truncated at [`PRE_DONE_SIBLING_SCAN_CAP`] is treated as incomplete;
-/// and the three legs the refusal actually RESTS on are consulted through
-/// their fallible variants ([`crate::GitOps::try_is_gitignored`], which builds
-/// `declared`; [`crate::GitOps::try_path_tracked_on`]; and
-/// [`try_task_referencing_commits`]) so a per-call git failure is recorded as
-/// an unanswered question rather than silently read as evidence. Every one of
-/// them still EMITS the finding, but as an advisory `Low` that cannot block
-/// the flip.
+/// A refusal here is a High that BLOCKS a state transition, so an
+/// infrastructure hiccup must not read as a genuine phantom-done. Six guards
+/// ensure that: [`main_base_resolves`] probes the repo once before any
+/// refusal; a sibling scan truncated at [`PRE_DONE_SIBLING_SCAN_CAP`] is
+/// treated as incomplete; and on the four legs the refusal actually RESTS on
+/// ([`crate::GitOps::is_gitignored`], which builds `declared`;
+/// [`crate::GitOps::path_tracked_on`]; [`try_task_referencing_commits`]; and
+/// each sibling's delta through [`changed_paths_for_claim`]) a per-call git
+/// failure is recorded as an unanswered question rather than read as evidence.
+/// Every one of them still EMITS the finding, but as an advisory `Low` that
+/// cannot block the flip. The sweep's High verdicts follow the same rule
+/// through [`phantom_done_or_uncorroborated`].
+///
+/// A sibling's delta asks git one question here, its diff: the ancestry half
+/// is primed from the `log_grep` reachability invariant (see the call site
+/// below), so no `merge-base` fork is issued for a sibling. Were that priming
+/// dropped, an unanswered ancestry fork would still surface as
+/// [`changed_paths_for_claim`]'s `Err` and arm the advisory, never as the
+/// degenerate tree diff.
 ///
 /// The whole-repo [`main_base_resolves`] probe alone was not sufficient: it
 /// cannot distinguish a per-call failure from a genuine observation, so with
 /// `main` still resolving, one transient `ls-tree` error plus an empty
 /// `log_grep` produced a blocking High against a legitimate done-flip.
 ///
-/// # Known residual
-///
-/// The per-sibling delta seams reached through [`changed_paths_for_claim`]
-/// (`changed_paths_in_commit` / `diff_changed_paths` / `is_ancestor`) still
-/// fail-safe to empty/false, so a git failure there can leave an entry in
-/// `still_absent` that a healthy read would have cleared. That is the same
-/// failure direction and is deliberately left open here: those seams are on
-/// the RESCUE leg, which can only clear a refusal, never create one, and
-/// widening them means four more fallible trait methods threaded through the
-/// sweep's two call sites as well.
-///
-/// The gitignore filter is NOT in that residual, and reading it as a mere
-/// pre-pass was the bug: subtracting the ignored subset is what CONSTRUCTS
-/// `declared`, so a failed probe silently supplied the first half of a
-/// blocking refusal. It is consulted through [`probe_gitignored`] for that
-/// reason.
+/// The gitignore filter is not a mere pre-pass: subtracting the ignored subset
+/// is what CONSTRUCTS `declared`, so a failed probe would silently supply the
+/// first half of a blocking refusal. It is consulted through
+/// [`probe_gitignored`] for that reason.
 ///
 /// `probe` is the task's `git check-ignore` pass, run once by [`check_task`],
 /// so this leg costs no forks of its own.
@@ -933,17 +953,16 @@ fn check_pre_done_landing(
     // all — and, on this path, nothing else: the probe and the sibling scan
     // below run only once something is genuinely absent.
     //
-    // `try_path_tracked_on`, not `path_tracked_on`: the infallible seam
-    // fail-safes an ls-tree ERROR to `false`, which here reads as "the
-    // declared deliverable is absent from main" — evidence this leg never
-    // actually gathered. An errored entry is still carried into the refusal
-    // set (the rescue leg below may yet account for it, and if it clears
-    // everything the finding disappears entirely), but it arms `degraded` so
-    // any SURVIVING refusal is emitted as a non-blocking advisory Low.
+    // An ls-tree ERROR is not "the declared deliverable is absent from main":
+    // that would be evidence this leg never actually gathered. An errored
+    // entry is still carried into the refusal set (the rescue leg below may
+    // yet account for it, and if it clears everything the finding disappears
+    // entirely), but it arms `degraded` so any SURVIVING refusal is emitted as
+    // a non-blocking advisory Low.
     let mut degraded: Option<String> = None;
     let mut absent: Vec<String> = Vec::new();
     for p in &declared {
-        match ctx.git().try_path_tracked_on(MAIN_BASE, p) {
+        match ctx.git().path_tracked_on(MAIN_BASE, p) {
             Ok(true) => {}
             Ok(false) => absent.push(p.clone()),
             Err(_) => {
@@ -987,10 +1006,9 @@ fn check_pre_done_landing(
     // If that flag is ever dropped, this leg silently degrades to
     // deletion-only and the rename case regresses without a compile error.
     let mut still_absent = absent.clone();
-    // `try_…`, for the same reason the presence leg above uses the fallible
-    // seam: an empty candidate list from a FAILED `git log --grep` is not
-    // evidence that no commit references this task, and reading it as such is
-    // the second half of a wrongful refusal.
+    // As in the presence leg above, an empty candidate list from a FAILED
+    // `git log --grep` is not evidence that no commit references this task,
+    // and reading it as such is the second half of a wrongful refusal.
     let siblings = match try_task_referencing_commits(ctx, &meta.task_id) {
         Ok(s) => s,
         Err(_) => {
@@ -1037,7 +1055,11 @@ fn check_pre_done_landing(
             );
             break;
         }
-        let covered = changed_paths_for_claim(ctx, &c.sha, &mut ancestry);
+        let covered = changed_paths_for_claim(ctx, &c.sha, &mut ancestry).unwrap_or_else(|_| {
+            degraded
+                .get_or_insert_with(|| format!("git degraded: diff errored for sibling {}", c.sha));
+            Vec::new()
+        });
         let before = still_absent.len();
         // Prefix-aware, mirroring `path_tracked_on`'s directory handling
         // (`git ls-tree main -- <dir>` resolves a directory entry). A declared
@@ -1119,13 +1141,13 @@ fn covers_path(changed: &str, declared: &str) -> bool {
 
 /// One-fork probe that `MAIN_BASE` resolves in this repository:
 /// `git merge-base --is-ancestor main main` is exit-0 iff `main` names a
-/// commit, and exit-128 (mapped to `false` by [`crate::GitOps::is_ancestor`]'s
-/// fail-safe) when the ref, the repo, or `git` itself is unavailable.
+/// commit, and an `Err` from [`crate::GitOps::is_ancestor`] when the ref, the
+/// repo, or `git` itself is unavailable.
 ///
 /// Used only on the pre-done refusal road — see the "refuse only on evidence
 /// actually gathered" section of [`check_pre_done_landing`].
 fn main_base_resolves(ctx: &AuditContext) -> bool {
-    ctx.git().is_ancestor(MAIN_BASE, MAIN_BASE)
+    matches!(ctx.git().is_ancestor(MAIN_BASE, MAIN_BASE), Ok(true))
 }
 
 /// Build the pre-done refusal finding.
@@ -1172,11 +1194,11 @@ fn pre_done_refusal(
         }
     };
 
-    Finding {
-        pattern: Pattern::P5PhantomDone,
+    Finding::for_task(
+        Kind::P5PhantomDone,
         severity,
-        task_id: meta.task_id.clone(),
-        summary: format!(
+        &meta.task_id,
+        format!(
             "{}pre-done gate: {} declared metadata.files entr{} neither tracked on main \
              nor covered by a task-referencing commit's own delta — refusing the \
              done-flip for task {}",
@@ -1185,8 +1207,8 @@ fn pre_done_refusal(
             if still_absent.len() == 1 { "y is" } else { "ies are" },
             meta.task_id
         ),
-        evidence,
-    }
+    )
+    .with_all_evidence(evidence)
 }
 
 /// How many task-referencing commits the pre-done landing scan will inspect.
@@ -1258,6 +1280,13 @@ fn check_one(
     // One ancestry answer per SHA for the whole invocation: the merged-arm
     // rescue and the primary git-diff leg below both test `prov.commit`.
     let mut ancestry = AncestryCache::default();
+    // The first rescue-leg question git left unanswered. A High verdict rests
+    // on every rescue having answered "no", so once one went unanswered the
+    // verdict is uncorroborated (see [`phantom_done_or_uncorroborated`]).
+    // Only the rescue legs arm it: an ancestry or primary-diff failure on the
+    // CLAIMED commit reads as not-ancestor / covers-nothing, which the rescue
+    // legs exist to second-guess.
+    let mut degraded: Option<String> = None;
     let Some(prov) = meta.done_provenance.as_ref() else {
         return match mode {
             // Sweep: unchanged (guard A1). A provenance-less `done` row is the
@@ -1303,33 +1332,29 @@ fn check_one(
                 if let Some(commit) = prov.commit.as_deref()
                     && ancestry.is_ancestor_of_main(ctx, commit)
                 {
-                    return Some(Finding {
-                        pattern: Pattern::P5PhantomDone,
-                        severity: Severity::Low,
-                        task_id: meta.task_id.clone(),
-                        summary:
-                            "deliverable present (claimed commit is an ancestor of main); \
-                             no task_completed event in runs.db — stale/rebuilt provenance, \
-                             not phantom-done"
-                                .to_string(),
-                        // Cite both the missing-event RunsDb row and the
-                        // corroborating ancestor commit. Subject left empty
-                        // to avoid an extra `git log` round-trip; the sha
-                        // alone is the inspectable corroboration locator.
-                        evidence: vec![
-                            EvidenceRef::RunsDb {
-                                table: "events".to_string(),
-                                key: format!(
-                                    "task_id={} AND event_type=task_completed",
-                                    meta.task_id
-                                ),
-                            },
-                            EvidenceRef::Commit {
-                                sha: commit.to_string(),
-                                subject: String::new(),
-                            },
-                        ],
-                    });
+                    return Some(Finding::for_task(
+                        Kind::P5PhantomDone,
+                        Severity::Low,
+                        &meta.task_id,
+                        "deliverable present (claimed commit is an ancestor of main); \
+                         no task_completed event in runs.db — stale/rebuilt provenance, \
+                         not phantom-done",
+                    )
+                    // Cite both the missing-event RunsDb row and the
+                    // corroborating ancestor commit. Subject left empty
+                    // to avoid an extra `git log` round-trip; the sha
+                    // alone is the inspectable corroboration locator.
+                    .with_evidence(EvidenceRef::RunsDb {
+                        table: "events".to_string(),
+                        key: format!(
+                            "task_id={} AND event_type=task_completed",
+                            meta.task_id
+                        ),
+                    })
+                    .with_evidence(EvidenceRef::Commit {
+                        sha: commit.to_string(),
+                        subject: String::new(),
+                    }));
                 }
 
                 // (a) Task-id-referencing commit reachable on main rescue.
@@ -1349,9 +1374,9 @@ fn check_one(
                 // phantom-done silently downgraded to Low. The criterion is a
                 // non-ASCII-digit boundary (see `hit_references_task`), so
                 // "Merge task/5937 into main" no longer rescues task 593.
-                {
-                    let siblings = task_referencing_commits(ctx, &meta.task_id);
-                    if !siblings.is_empty() {
+                match try_task_referencing_commits(ctx, &meta.task_id) {
+                    Err(e) => note_git_failure(&mut degraded, &e),
+                    Ok(siblings) if !siblings.is_empty() => {
                         let mut evidence: Vec<EvidenceRef> = siblings
                             .iter()
                             .map(|c| EvidenceRef::Commit {
@@ -1366,67 +1391,67 @@ fn check_one(
                                 meta.task_id
                             ),
                         });
-                        return Some(Finding {
-                            pattern: Pattern::P5PhantomDone,
-                            severity: Severity::Low,
-                            task_id: meta.task_id.clone(),
-                            summary: format!(
-                                "task-id-referencing commit reachable on main (landed, not \
-                                 phantom-done); no task_completed event in runs.db — \
-                                 stale/rebuilt provenance or reaped branch (task {})",
-                                meta.task_id
-                            ),
-                            evidence,
-                        });
+                        return Some(
+                            Finding::for_task(
+                                Kind::P5PhantomDone,
+                                Severity::Low,
+                                &meta.task_id,
+                                format!(
+                                    "task-id-referencing commit reachable on main (landed, not \
+                                     phantom-done); no task_completed event in runs.db — \
+                                     stale/rebuilt provenance or reaped branch (task {})",
+                                    meta.task_id
+                                ),
+                            )
+                            .with_all_evidence(evidence),
+                        );
                     }
+                    Ok(_) => {}
                 }
 
                 // (b) Deliverable-presence rescue for the merged Ok(false) arm.
-                // Uses all_files_tracked_on_main (shared with the git-diff leg)
-                // so the two sites cannot drift: if every metadata.files entry
-                // resolves to a tracked path on main, the work landed even
-                // though the runs.db row is missing (stale or rebuilt
+                // Uses try_all_files_tracked_on_main (shared with the git-diff
+                // leg) so the two sites cannot drift: if every metadata.files
+                // entry resolves to a tracked path on main, the work landed
+                // even though the runs.db row is missing (stale or rebuilt
                 // provenance). Downgrade to Low.
-                if all_files_tracked_on_main(ctx, meta) {
-                    return Some(Finding {
-                        pattern: Pattern::P5PhantomDone,
-                        severity: Severity::Low,
-                        task_id: meta.task_id.clone(),
-                        summary: format!(
+                let all_present = try_all_files_tracked_on_main(ctx, meta).unwrap_or_else(|e| {
+                    note_git_failure(&mut degraded, &e);
+                    false
+                });
+                if all_present {
+                    return Some(Finding::for_task(
+                        Kind::P5PhantomDone,
+                        Severity::Low,
+                        &meta.task_id,
+                        format!(
                             "deliverable present on main (every metadata.files entry \
                              resolves to a tracked path); no task_completed event in \
                              runs.db — stale/rebuilt provenance, not phantom-done (task {})",
                             meta.task_id
                         ),
-                        evidence: vec![
-                            EvidenceRef::MetadataFiles {
-                                entries: meta.files.clone(),
-                            },
-                            EvidenceRef::RunsDb {
-                                table: "events".to_string(),
-                                key: format!(
-                                    "task_id={} AND event_type=task_completed",
-                                    meta.task_id
-                                ),
-                            },
-                        ],
-                    });
-                }
-
-                return Some(Finding {
-                    pattern: Pattern::P5PhantomDone,
-                    severity: Severity::High,
-                    task_id: meta.task_id.clone(),
-                    summary:
-                        "metadata.status=done but no task_completed event in runs.db".to_string(),
-                    evidence: vec![EvidenceRef::RunsDb {
+                    )
+                    .with_evidence(EvidenceRef::MetadataFiles {
+                        entries: meta.files.clone(),
+                    })
+                    .with_evidence(EvidenceRef::RunsDb {
                         table: "events".to_string(),
                         key: format!(
                             "task_id={} AND event_type=task_completed",
                             meta.task_id
                         ),
+                    }));
+                }
+
+                return Some(phantom_done_or_uncorroborated(
+                    meta,
+                    degraded,
+                    "metadata.status=done but no task_completed event in runs.db",
+                    vec![EvidenceRef::RunsDb {
+                        table: "events".to_string(),
+                        key: format!("task_id={} AND event_type=task_completed", meta.task_id),
                     }],
-                });
+                ));
             }
             Err(e) => {
                 // Surface a low-noise breadcrumb so operators aren't left
@@ -1436,22 +1461,22 @@ fn check_one(
                     "reify-audit: runs.db unreadable while checking task {}: {}",
                     meta.task_id, e
                 );
-                return Some(Finding {
-                    pattern: Pattern::P5PhantomDone,
-                    severity: Severity::Medium,
-                    task_id: meta.task_id.clone(),
-                    summary: format!(
+                return Some(Finding::for_task(
+                    Kind::P5PhantomDone,
+                    Severity::Medium,
+                    &meta.task_id,
+                    format!(
                         "runs.db unreadable — cannot corroborate merged provenance for task {}: {}",
                         meta.task_id, e
                     ),
-                    evidence: vec![EvidenceRef::RunsDb {
-                        table: "events".to_string(),
-                        key: format!(
-                            "task_id={} AND event_type=task_completed",
-                            meta.task_id
-                        ),
-                    }],
-                });
+                )
+                .with_evidence(EvidenceRef::RunsDb {
+                    table: "events".to_string(),
+                    key: format!(
+                        "task_id={} AND event_type=task_completed",
+                        meta.task_id
+                    ),
+                }));
             }
         }
     }
@@ -1470,8 +1495,11 @@ fn check_one(
     // kind="found_on_main" with no `commit` field (the work was discovered
     // on main rather than merged through), the primary check yields
     // "everything missing" and the sibling-rescue path takes over.
+    // A delta git did not give (the diff, or the ancestry question choosing
+    // it) covers nothing: the claim is uncorroborated, which is this leg's
+    // premise rather than a degraded read of it.
     let primary_covered = match prov.commit.as_deref() {
-        Some(commit) => changed_paths_for_claim(ctx, commit, &mut ancestry),
+        Some(commit) => changed_paths_for_claim(ctx, commit, &mut ancestry).unwrap_or_default(),
         None => Vec::new(),
     };
     let missing = files_missing_from(&meta.files, &primary_covered);
@@ -1490,18 +1518,16 @@ fn check_one(
     // operator visibility for an unverifiable claim).
     // Memory: project_post_merge_equivalence_false_positive_cargo_lock.md.
     if is_cargo_lock_only(&missing, meta.files.len()) {
-        return Some(Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: meta.task_id.clone(),
-            summary:
-                "Cargo.lock-only divergence: every other metadata.files entry corroborates; \
-                 main absorbed an unrelated lockfile change after this task merged"
-                    .to_string(),
-            evidence: vec![EvidenceRef::MetadataFiles {
-                entries: missing.clone(),
-            }],
-        });
+        return Some(Finding::for_task(
+            Kind::P5PhantomDone,
+            Severity::Low,
+            &meta.task_id,
+            "Cargo.lock-only divergence: every other metadata.files entry corroborates; \
+             main absorbed an unrelated lockfile change after this task merged",
+        )
+        .with_evidence(EvidenceRef::MetadataFiles {
+            entries: missing.clone(),
+        }));
     }
 
     // Convergent fast-forward / sibling-absorbed rescue. The task's branch
@@ -1518,7 +1544,10 @@ fn check_one(
     // FILTERED, because the failure it produces is a false NEGATIVE. The
     // criterion is a non-ASCII-digit boundary (see `hit_references_task`),
     // so "Merge task/5937 into main" no longer rescues task 593.
-    let siblings = task_referencing_commits(ctx, &meta.task_id);
+    let siblings = try_task_referencing_commits(ctx, &meta.task_id).unwrap_or_else(|e| {
+        note_git_failure(&mut degraded, &e);
+        Vec::new()
+    });
     if !siblings.is_empty() {
         let mut sibling_covered: Vec<String> = Vec::new();
         let mut contributing: Vec<&GitCommit> = Vec::new();
@@ -1527,7 +1556,9 @@ fn check_one(
             // directly: log_grep(main, …) only ever returns ancestors of main, but
             // stating that as an unwritten invariant at this call site would make
             // the code silently wrong the day a caller passes a non-ancestor.
-            let diff = changed_paths_for_claim(ctx, &c.sha, &mut ancestry);
+            // A sibling diff git did not give covers nothing; with siblings
+            // present every outcome below is Low, so it degrades no High.
+            let diff = changed_paths_for_claim(ctx, &c.sha, &mut ancestry).unwrap_or_default();
             // Only cite siblings that contribute to closing the missing set.
             if diff.iter().any(|p| missing.contains(p)) {
                 contributing.push(c);
@@ -1546,16 +1577,16 @@ fn check_one(
             evidence.push(EvidenceRef::MetadataFiles {
                 entries: missing.clone(),
             });
-            return Some(Finding {
-                pattern: Pattern::P5PhantomDone,
-                severity: Severity::Low,
-                task_id: meta.task_id.clone(),
-                summary:
+            return Some(
+                Finding::for_task(
+                    Kind::P5PhantomDone,
+                    Severity::Low,
+                    &meta.task_id,
                     "convergent fast-forward: claimed commit not reachable but sibling commit(s) \
-                     on main cover every missing metadata.files entry"
-                        .to_string(),
-                evidence,
-            });
+                     on main cover every missing metadata.files entry",
+                )
+                .with_all_evidence(evidence),
+            );
         }
 
         // Pure-reachability fallback: coverage check failed (still_missing
@@ -1585,19 +1616,21 @@ fn check_one(
         evidence.push(EvidenceRef::MetadataFiles {
             entries: still_missing.clone(),
         });
-        return Some(Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: meta.task_id.clone(),
-            summary: format!(
-                "task-id-referencing commit reachable on main (not phantom-done); \
-                 claimed commit unresolvable / diff unreliable — {} metadata.files \
-                 entries not confirmed in sibling diffs (task {})",
-                still_missing.len(),
-                meta.task_id
-            ),
-            evidence,
-        });
+        return Some(
+            Finding::for_task(
+                Kind::P5PhantomDone,
+                Severity::Low,
+                &meta.task_id,
+                format!(
+                    "task-id-referencing commit reachable on main (not phantom-done); \
+                     claimed commit unresolvable / diff unreliable — {} metadata.files \
+                     entries not confirmed in sibling diffs (task {})",
+                    still_missing.len(),
+                    meta.task_id
+                ),
+            )
+            .with_all_evidence(evidence),
+        );
     }
 
     // Deliverable-presence rescue. If every metadata.files entry resolves to a
@@ -1623,41 +1656,61 @@ fn check_one(
     // missing file happens to be gitignored (check_gitignored handles the
     // separate Medium breadcrumb for the gitignored aspect).
     //
-    // all_files_tracked_on_main is called first so genuinely_absent is only
-    // computed (and path_tracked_on called per-file a second time) on the High
-    // path, where the absent list is needed as evidence.
-    if all_files_tracked_on_main(ctx, meta) {
-        return Some(Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: meta.task_id.clone(),
-            summary:
-                "deliverable present on main (every metadata.files entry resolves to a tracked \
-                 file or directory) but claimed provenance commit not reachable — \
-                 stale-provenance, not phantom-done"
-                    .to_string(),
-            // Cite `missing` (files not in the claimed commit's diff, all
-            // verified present on main via path_tracked_on) as the stale-
-            // provenance locator; `genuinely_absent` is empty here so citing
-            // it would produce an uninformative empty list.
-            evidence: vec![EvidenceRef::MetadataFiles {
-                entries: missing.clone(),
-            }],
-        });
+    // try_all_files_tracked_on_main is called first so genuinely_absent is
+    // only computed (and path_tracked_on called per-file a second time) on the
+    // High path, where the absent list is needed as evidence.
+    let all_present = try_all_files_tracked_on_main(ctx, meta).unwrap_or_else(|e| {
+        note_git_failure(&mut degraded, &e);
+        false
+    });
+    if all_present {
+        return Some(Finding::for_task(
+            Kind::P5PhantomDone,
+            Severity::Low,
+            &meta.task_id,
+            "deliverable present on main (every metadata.files entry resolves to a tracked \
+             file or directory) but claimed provenance commit not reachable — \
+             stale-provenance, not phantom-done",
+        )
+        // Cite `missing` (files not in the claimed commit's diff, all
+        // verified present on main via path_tracked_on) as the stale-
+        // provenance locator; `genuinely_absent` is empty here so citing
+        // it would produce an uninformative empty list.
+        .with_evidence(EvidenceRef::MetadataFiles {
+            entries: missing.clone(),
+        }));
     }
 
-    let genuinely_absent: Vec<String> = meta
-        .files
-        .iter()
-        .filter(|p| !ctx.git().path_tracked_on(MAIN_BASE, p))
-        .cloned()
-        .collect();
+    // An entry git left unanswered stays listed: it was not shown present.
+    let mut genuinely_absent: Vec<String> = Vec::new();
+    for p in &meta.files {
+        let present = ctx.git().path_tracked_on(MAIN_BASE, p).unwrap_or_else(|e| {
+            note_git_failure(&mut degraded, &e);
+            false
+        });
+        if !present {
+            genuinely_absent.push(p.clone());
+        }
+    }
 
-    Some(build_high_finding(
+    Some(phantom_done_or_uncorroborated(
         meta,
-        &genuinely_absent,
+        degraded,
         "metadata.files mismatch / commit not reachable from main",
+        vec![EvidenceRef::MetadataFiles {
+            entries: genuinely_absent,
+        }],
     ))
+}
+
+/// Record `e` as the reason a verdict is uncorroborated, unless an earlier
+/// failure already is: the first names one concrete question an operator can
+/// re-ask by hand, and `RealGitOps` prints a breadcrumb for each.
+fn note_git_failure(degraded: &mut Option<String>, e: &GitError) {
+    degraded.get_or_insert_with(|| {
+        let why = e.stderr.lines().next().unwrap_or_default();
+        format!("{}: {why}", e.command)
+    });
 }
 
 /// Run the runs.db existence query: returns `Ok(true)` if at least one
@@ -1715,18 +1768,29 @@ fn is_cargo_lock_only(missing: &[String], total_files: usize) -> bool {
             == Some(std::ffi::OsStr::new("Cargo.lock"))
 }
 
-/// Construct a `Severity::High` phantom-done finding listing the missing
-/// metadata.files entries as the primary evidence.
-fn build_high_finding(meta: &TaskMetadata, missing: &[String], summary: &str) -> Finding {
-    Finding {
-        pattern: Pattern::P5PhantomDone,
-        severity: Severity::High,
-        task_id: meta.task_id.clone(),
-        summary: summary.to_string(),
-        evidence: vec![EvidenceRef::MetadataFiles {
-            entries: missing.to_vec(),
-        }],
-    }
+/// The sweep's phantom-done verdict for `meta`: `High` when every rescue
+/// question was answered, or, when `degraded` names one git left unanswered,
+/// a `Low` whose detail is `detail` behind `[uncorroborated: git failed —
+/// <reason>] `. The evidence is the same either way.
+///
+/// The sweep's counterpart of [`pre_done_refusal`]'s advisory downgrade: a
+/// High must rest on evidence actually gathered, not on a rescue that could
+/// not run.
+fn phantom_done_or_uncorroborated(
+    meta: &TaskMetadata,
+    degraded: Option<String>,
+    detail: &str,
+    evidence: Vec<EvidenceRef>,
+) -> Finding {
+    let (severity, detail) = match degraded {
+        None => (Severity::High, detail.to_string()),
+        Some(reason) => (
+            Severity::Low,
+            format!("[uncorroborated: git failed — {reason}] {detail}"),
+        ),
+    };
+    Finding::for_task(Kind::P5PhantomDone, severity, &meta.task_id, detail)
+        .with_all_evidence(evidence)
 }
 
 /// H2 — live-path-stranded pass (with cross-crate gate + suppression guards, step-10).
@@ -1762,14 +1826,14 @@ fn build_high_finding(meta: &TaskMetadata, missing: &[String], summary: &str) ->
 /// zero-finding H2 sweep was **vacuous**. A `--pattern P5` run (and a default
 /// sweep) now handshakes for H2 (the bin's `needs_jcodemunch`), and a run
 /// whose seam is unavailable, and which sweeps a task H2 would examine,
-/// records H2 as one run-level [`Pattern::P5LivePathUnexamined`]
+/// records H2 as one run-level [`Pattern::P5LivePathUnexamined`](crate::Pattern::P5LivePathUnexamined)
 /// ([`live_path_run_unexamined`]) rather than reading as clean. `--pre-done` and `--no-jcodemunch` still bind the
 /// stub. H2 stays `Severity::Medium` (non-blocking for the D-1 hook) until a
 /// promotion meets `docs/prds/p5-h1-h2-live-corpus-fp-validation.md` §6: a
 /// non-vacuous live sweep with a measured FP rate ≤ 5%.
 ///
 /// A FAILED `get_changed_symbols` query yields one Low
-/// [`Pattern::P5LivePathUnexamined`] ([`live_path_unexamined`]), as P1 does.
+/// [`Pattern::P5LivePathUnexamined`](crate::Pattern::P5LivePathUnexamined) ([`live_path_unexamined`]), as P1 does.
 /// So does a task with one or more FAILED `find_references` lookups
 /// ([`live_path_symbols_unexamined`]): one finding naming every skipped
 /// symbol, while the task's other symbols are still examined. An answered
@@ -1834,20 +1898,20 @@ fn check_live_path_stranded(ctx: &AuditContext, meta: &TaskMetadata) -> Vec<Find
 /// The Medium `P5LivePathStranded` finding for a changed `symbol` of done
 /// task `task_id` that has no non-test workspace caller.
 fn stranded_finding(task_id: &str, symbol: &ChangedSymbol) -> Finding {
-    Finding {
-        pattern: Pattern::P5LivePathStranded,
-        severity: Severity::Medium,
-        task_id: task_id.to_string(),
-        summary: format!(
+    Finding::for_task(
+        Kind::P5LivePathStranded,
+        Severity::Medium,
+        task_id,
+        format!(
             "changed symbol `{}` at {}:{} has no non-test workspace caller — \
              possible live-path stranding from a cross-crate relocation \
              (task 4140 H2)",
             symbol.name, symbol.file, symbol.line
         ),
-        evidence: vec![EvidenceRef::File {
-            path: symbol.file.clone(),
-        }],
-    }
+    )
+    .with_evidence(EvidenceRef::File {
+        path: symbol.file.clone(),
+    })
 }
 
 /// The `get_changed_symbols` range `(since, until)` H2 queries for `meta`, or
@@ -1873,18 +1937,17 @@ fn live_path_unexamined(
     until_sha: &str,
     failure: &JCodemunchCallFailed,
 ) -> Finding {
-    Finding {
-        pattern: Pattern::P5LivePathUnexamined,
-        severity: Severity::Low,
-        task_id: task_id.to_string(),
-        summary: format!(
-            "live-path-unexamined: H2 could not examine done task {task_id}: \
+    Finding::for_task(
+        Kind::P5LivePathUnexamined(UnexaminedScope::Task),
+        Severity::Low,
+        task_id,
+        format!(
+            "H2 could not examine done task {task_id}: \
              the {since_sha}..{until_sha} query failed ({failure}); zero \
              live-path-stranded findings for this task are not a clean result \
              — re-run once jcodemunch answers"
         ),
-        evidence: vec![],
-    }
+    )
 }
 
 /// The finding for a cross-crate done task some of whose symbols H2 could
@@ -1904,27 +1967,29 @@ fn live_path_symbols_unexamined(
     lookups: &CallerLookups,
 ) -> Option<Finding> {
     let skipped = lookups.skipped()?;
-    Some(Finding {
-        pattern: Pattern::P5LivePathUnexamined,
-        severity: Severity::Low,
-        task_id: task_id.to_string(),
-        summary: format!(
-            "live-path-unexamined: H2 could not examine {count} symbol(s) of \
-             done task {task_id} from {since_sha}..{until_sha} ({names}): \
-             {first_failure}; zero live-path-stranded findings for them are \
-             not a clean result — re-run once jcodemunch answers",
-            count = skipped.count,
-            names = skipped.names,
-            first_failure = skipped.first_failure,
-        ),
-        evidence: skipped.evidence,
-    })
+    Some(
+        Finding::for_task(
+            Kind::P5LivePathUnexamined(UnexaminedScope::Task),
+            Severity::Low,
+            task_id,
+            format!(
+                "H2 could not examine {count} symbol(s) of \
+                 done task {task_id} from {since_sha}..{until_sha} ({names}): \
+                 {first_failure}; zero live-path-stranded findings for them are \
+                 not a clean result — re-run once jcodemunch answers",
+                count = skipped.count,
+                names = skipped.names,
+                first_failure = skipped.first_failure,
+            ),
+        )
+        .with_all_evidence(skipped.evidence),
+    )
 }
 
 /// The finding for a sweep in which H2 had no usable jcodemunch session at
-/// all, so it examined no task: `reason` says why. Low, run-level (empty
-/// `task_id`), and worded so that the run's lack of `P5LivePathStranded`
-/// findings cannot be read as a clean result.
+/// all, so it examined no task: `reason` says why. Low, about the whole run,
+/// and worded so that the run's lack of `P5LivePathStranded` findings cannot
+/// be read as a clean result.
 ///
 /// `None` when no task [`check`] sweeps is one H2 would have queried
 /// jcodemunch for (done, with an `h2_range`): its zero H2 findings are then
@@ -1933,16 +1998,16 @@ fn live_path_symbols_unexamined(
 pub fn live_path_run_unexamined(ctx: &AuditContext, reason: &str) -> Option<Finding> {
     let reaches_h2 = swept_tasks(ctx, ctx.target_task_id())
         .any(|meta| CheckMode::Sweep.audits(meta) && h2_range(meta).is_some());
-    reaches_h2.then(|| Finding {
-        pattern: Pattern::P5LivePathUnexamined,
-        severity: Severity::Low,
-        task_id: String::new(),
-        summary: format!(
-            "live-path-unexamined: H2 ran without jcodemunch this run ({reason}); \
-             zero live-path-stranded findings are not a clean result — re-run \
-             once jcodemunch answers"
-        ),
-        evidence: vec![],
+    reaches_h2.then(|| {
+        Finding::run_level(
+            Kind::P5LivePathUnexamined(UnexaminedScope::Run),
+            Severity::Low,
+            format!(
+                "H2 ran without jcodemunch this run ({reason}); \
+                 zero live-path-stranded findings are not a clean result — re-run \
+                 once jcodemunch answers"
+            ),
+        )
     })
 }
 
