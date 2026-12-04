@@ -15,7 +15,8 @@
 //! on, as a braces cell does. The verdict on an instance's arguments binds
 //! that instance and the parameters given an argument; the summary binds it
 //! and the steps it reads, which the instance hands it, so neither reads
-//! the instance's own result. Every member an instance declares, a guard
+//! the instance's own result. An instance's value binds it and, handed as a
+//! constant, its definition and its parameters. Every member an instance declares, a guard
 //! cell included, is declared under the guards it is written under
 //! ([`under_guards`]): it binds its declarer and their guard cells' steps,
 //! outermost first, and reads them before anything else.
@@ -89,6 +90,8 @@ pub(crate) const BRACES: &str = "braces";
 pub(crate) const GIVEN: &str = "given";
 /// What a summary reads.
 pub(crate) const READS: &str = "reads";
+/// What an instance's value reads: its definition and its parameters.
+pub(crate) const PARAMETERS: &str = "parameters";
 /// The instance that declares a guarded member, whose guard cells it reads.
 pub(crate) const DECLARER: &str = "declarer";
 /// The step of each guard cell a member is under, outermost first.
@@ -278,6 +281,24 @@ pub(crate) fn summary(reads: &SummaryReads) -> Declaration {
         .bind(INSTANCE, Binding::Declarer(Vec::new()))
         .bind(
             READS,
+            Binding::Constant(Input::of(reads.clone(), content_of(reads))),
+        )
+}
+
+/// What an instance's value is handed: its definition, and the name of each
+/// of its parameters, in table order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct AsValueReads {
+    pub(crate) definition: DefinitionName,
+    pub(crate) parameters: Vec<PathName>,
+}
+
+/// The value of its declarer, reading what `reads` says.
+pub(crate) fn as_value(reads: &AsValueReads) -> Declaration {
+    Declaration::new(kind_ids::AS_VALUE)
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
+        .bind(
+            PARAMETERS,
             Binding::Constant(Input::of(reads.clone(), content_of(reads))),
         )
 }

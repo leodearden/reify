@@ -49,6 +49,10 @@ pub struct Member {
     /// those of the groups it is written in.
     pub guard: Option<Guard>,
     pub visibility: Visibility,
+    /// Whether the member is a `param`: an instance read as a value carries
+    /// its parameters, and neither kind nor visibility tells a `param` from a
+    /// `pub let`.
+    pub parameter: bool,
     /// The member's own expression: a param's default, a let's value or a
     /// constraint's verdict; `None` for a form with none, or one this output
     /// builds no unit for.
@@ -615,6 +619,7 @@ impl Lowering<'_> {
             origin: written.origin.clone(),
             guard,
             visibility: visibility(decl),
+            parameter: matches!(decl, MemberDecl::Param(_)),
             unit,
             arguments,
             collection,

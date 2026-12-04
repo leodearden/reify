@@ -3,6 +3,7 @@
 
 mod adapter;
 mod arguments_verdict;
+mod as_value;
 mod cause;
 mod cell;
 mod cell_result;

@@ -25,6 +25,7 @@ use reify_eval_core::{
 };
 
 use crate::arguments_verdict::ArgumentsVerdictKind;
+use crate::as_value::AsValueKind;
 use crate::cell::CellKind;
 use crate::collection::CollectionKind;
 use crate::constraint::ConstraintKind;
@@ -69,6 +70,7 @@ impl OnCore {
     pub(crate) fn new() -> Self {
         let registered = Registered::default()
             .kind::<ArgumentsVerdictKind>()
+            .and_then(Registered::kind::<AsValueKind>)
             .and_then(Registered::kind::<CellKind>)
             .and_then(Registered::kind::<CollectionKind>)
             .and_then(Registered::kind::<ConstraintKind>)

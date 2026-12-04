@@ -69,11 +69,13 @@
 //! collection: a count written there is an ordinary constraint. They do
 //! declare forall blocks, numbered among the braces' constraints.
 //!
-//! Every instance declares `summary` and `arguments`, the built-in verdict
-//! on its arguments, which is given the parameters its declarer wrote an
-//! argument for, each with its argument's braces guard and whether the
-//! instance's table declares it. The summary is handed what it reads: each
-//! constraint, each forall block, each member that is an instance or a
+//! Every instance declares `summary`, `arguments`, the built-in verdict on
+//! its arguments, and `as-value`, itself read as a value. The verdict is
+//! given the parameters its declarer wrote an argument for, each with its
+//! argument's braces guard and whether the instance's table declares it.
+//! The value is given the definition and each name of its table whose
+//! deciding declaration is a `param`. The summary is handed what it reads:
+//! each constraint, each forall block, each member that is an instance or a
 //! collection, every other named member, and each guard and count cell; it
 //! reads the verdict on arguments, a fixed child, untold.
 
@@ -87,9 +89,9 @@ use reify_eval_source::{
 use crate::content::content_of;
 use crate::core_seam;
 use crate::declarations::{
-    self, ARGUMENTS, AT_ROOT, AtRoot, BRACES, CellSource, Collection, CollectionAt, CollectionBy,
-    ConstraintSource, DEFINITION, Given, Instantiation, MEMBER_KINDS, SummaryReads, TABLE,
-    WrittenEntry,
+    self, ARGUMENTS, AT_ROOT, AsValueReads, AtRoot, BRACES, CellSource, Collection, CollectionAt,
+    CollectionBy, ConstraintSource, DEFINITION, Given, Instantiation, MEMBER_KINDS, SummaryReads,
+    TABLE, WrittenEntry,
 };
 use crate::failure::{CountFailure, InstanceFailure, Unbuilt};
 use crate::guards;
@@ -105,14 +107,15 @@ pub(crate) struct InstanceKind;
 
 /// An instance: whether it is a root, what its definition's table
 /// declares, what the table written in its braces declares, the guard
-/// cells of its arguments among the braces', and the parameters its
-/// declarer gave an argument.
+/// cells of its arguments among the braces', the parameters its declarer
+/// gave an argument, and what its value reads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresentInstance {
     at_root: bool,
     own: Declared,
     braces: Declared,
     given: Vec<Given>,
+    as_value: AsValueReads,
 }
 
 /// What one table declares: its members, its constraints, the `k`th at
@@ -126,13 +129,15 @@ struct Declared {
     guards: Vec<DeclaredGuard>,
 }
 
-/// A named member, how it is evaluated, and the guard cells it is declared
-/// under, outermost first.
+/// A named member, how it is evaluated, the guard cells it is declared
+/// under, outermost first, and whether its deciding declaration is a
+/// `param`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeclaredMember {
     name: PathName,
     evaluated_by: Evaluation,
     guards: Vec<Step>,
+    parameter: bool,
 }
 
 /// A constraint, and the guard cells it is declared under.
@@ -200,7 +205,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 10;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -222,6 +227,9 @@ impl Kind for InstanceKind {
         }
         if *step == step_map::arguments() {
             return Some(declarations::arguments_verdict(&out.given));
+        }
+        if *step == step_map::as_value() {
+            return Some(declarations::as_value(&out.as_value));
         }
         if let Some(k) = step_map::constraint_index(step) {
             return out.own.constraint(k);
@@ -249,7 +257,11 @@ impl Kind for InstanceKind {
         let defs = out.at_root.then(step_map::defs);
         let members = out.member_steps().map(|(step, _)| step);
         let constraints = out.constraint_steps().map(|(step, _)| step);
-        let fixed = [step_map::summary(), step_map::arguments()];
+        let fixed = [
+            step_map::summary(),
+            step_map::arguments(),
+            step_map::as_value(),
+        ];
         defs.into_iter()
             .chain(members)
             .chain(constraints)
@@ -462,6 +474,15 @@ impl Written<'_> {
                 .arguments
                 .map(|arguments| given(arguments, &own.members))
                 .unwrap_or_default(),
+            as_value: AsValueReads {
+                definition: self.definition.clone(),
+                parameters: own
+                    .members
+                    .iter()
+                    .filter(|member| member.parameter)
+                    .map(|member| member.name.clone())
+                    .collect(),
+            },
             own,
             braces,
         }
@@ -639,7 +660,12 @@ fn declared_members(
         .map(|written| {
             let (evaluated_by, guards) =
                 evaluation(&written.name, &written.declarations, member_kinds, scope);
+            let (deciding, _) = written
+                .declarations
+                .last()
+                .expect("a written name has a declaration");
             DeclaredMember {
+                parameter: deciding.parameter,
                 name: written.name,
                 evaluated_by,
                 guards,

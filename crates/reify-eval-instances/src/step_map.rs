@@ -14,9 +14,10 @@
 //! position as an index and a key as a name (a collection is a list or
 //! keyed, never both); and a list collection's count cell, by the
 //! collection's name, in space `count`, apart from the members, so a member
-//! and a count of one name never collide. There is no `/braces` node: a
-//! typed `/braces` and the step after it are one core step, so the typed
-//! steps are mapped as a list.
+//! and a count of one name never collide. An instance's value, `/as-value`,
+//! is a fixed child, apart from a member called `as_value`. There is no
+//! `/braces` node: a typed `/braces` and the step after it are one core
+//! step, so the typed steps are mapped as a list.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
 //! `definition:Name`. A kind reads a core step back to a typed name here,
 //! never by matching its text.
@@ -48,6 +49,8 @@ const DEFS_WORD: &str = "defs";
 const SUMMARY_WORD: &str = "summary";
 /// The fixed child holding the built-in verdict on an instance's arguments.
 const ARGUMENTS_WORD: &str = "arguments";
+/// The fixed child holding an instance read as a value.
+const AS_VALUE_WORD: &str = "as-value";
 
 /// The member called `name`.
 pub(crate) fn member(name: &PathName) -> Step {
@@ -75,6 +78,11 @@ pub(crate) fn summary() -> Step {
 /// The fixed child holding the built-in verdict on an instance's arguments.
 pub(crate) fn arguments() -> Step {
     Step::new(FIXED, StepKey::Name(ARGUMENTS_WORD.into()))
+}
+
+/// The fixed child holding an instance read as a value.
+pub(crate) fn as_value() -> Step {
+    Step::new(FIXED, StepKey::Name(AS_VALUE_WORD.into()))
 }
 
 /// The member table of `definition`, below `defs`.
@@ -271,8 +279,8 @@ fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
         PathStep::Guard(k) => Some(vec![guard(*k)]),
         PathStep::Element(e) => Some(vec![element(e)]),
         PathStep::Count(collection) => Some(vec![count(collection)]),
-        PathStep::AsValue
-        | PathStep::Braces
+        PathStep::AsValue => Some(vec![as_value()]),
+        PathStep::Braces
         | PathStep::Purpose(_)
         | PathStep::At(_)
         | PathStep::Auto(_)
