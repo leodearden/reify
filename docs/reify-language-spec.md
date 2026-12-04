@@ -979,6 +979,7 @@ Semantics:
 - **Pure** -- no side effects, no state.
 - **Block body** -- `{ }` block containing `let` bindings, each terminated by `;`, and a final expression (the return value). No `return` keyword. A body with no bindings may instead be written `= expr` (as `as_percent` shows).
 - **Type annotations mandatory** on parameters and return type.
+- **Parameter defaults** -- a parameter may declare a default, `name : Type = expr`. A call may leave off trailing arguments when every parameter left off has a default, and each takes its default. A default sees module-level names (other functions, structures) but no parameter of the same `fn`, so `fn f(a : Real, b : Real = a)` is an unresolved-name error. The default's type must equal the parameter's declared type exactly: `x : Real = 1` is `E_FN_PARAM_DEFAULT_TYPE_MISMATCH`.
 - **Can be `pub`** for cross-module reuse.
 - **Supports type parameters:** `fn gap<Q: Dimension>(a : Point3<Q>, b : Point3<Q>) -> Scalar<Q> { ... }`
 - **`@optimized` hook available** for built-in fast paths.
