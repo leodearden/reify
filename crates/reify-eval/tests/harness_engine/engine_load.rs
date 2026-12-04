@@ -16,7 +16,7 @@ use reify_compiler::{CompiledModule, TopologyTemplate};
 use reify_core::{Diagnostic, Severity, Type, ValueCellId};
 use reify_eval::{DefEnv, Engine, EvalResult, LoadedProgram, SolverPosture};
 use reify_ir::{CompiledFunction, EnumDef, Satisfaction, Value};
-use reify_test_support::helpers::make_engine;
+use reify_test_support::make_engine;
 use reify_test_support::mocks::MockConstraintChecker;
 
 /// A template only the stdlib declares (std.io).

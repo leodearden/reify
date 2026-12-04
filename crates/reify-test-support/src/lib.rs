@@ -78,6 +78,8 @@ pub use compile::*;
 pub use ctor_conformance::*;
 pub use declaration_diagnostics::*;
 pub use diagnostics::*;
+#[cfg(feature = "eval-helpers")]
+pub use eval_helpers::*;
 pub use fixtures::*;
 pub use helpers::*;
 pub use lsp_fixtures::*;
