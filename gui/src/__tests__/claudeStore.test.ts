@@ -330,6 +330,29 @@ describe('claudeStore', () => {
     });
   });
 
+  describe('clearSession, then a late delta from the aborted turn', () => {
+    withSynchronousRAF();
+
+    it('drops the late delta instead of prepending it to the next reply', () => {
+      const store = makeStore();
+      store.sendMessage('first', {});
+      const abortedId = store.state.currentMessageId!;
+      store.handleOutboundMessage({ type: 'text_delta', id: abortedId, content: 'Hel' } as OutboundMessage);
+      store.claudeAbort();
+      store.clearSession();
+
+      store.handleOutboundMessage({ type: 'text_delta', id: abortedId, content: 'STALE' } as OutboundMessage);
+      store.handleOutboundMessage({ type: 'done', id: abortedId } as OutboundMessage);
+
+      store.sendMessage('second', {});
+      const freshId = store.state.currentMessageId!;
+      store.handleOutboundMessage({ type: 'text_delta', id: freshId, content: 'fresh' } as OutboundMessage);
+
+      const reply = store.state.messages.find((m) => m.role === 'assistant' && m.id === freshId) as AssistantMessage;
+      expect(reply.responseText).toBe('fresh');
+    });
+  });
+
   describe('tool_result FIFO matching', () => {
     it('resolves sequential same-tool calls in order', () => {
       const { state, sendMessage, handleOutboundMessage } = makeStore();

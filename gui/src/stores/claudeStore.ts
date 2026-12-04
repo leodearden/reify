@@ -100,15 +100,13 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
 
   function flushBuffers() {
     rafHandle = null;
-    const currentId = state.currentMessageId;
-    if (!currentId) return;
-
     const textChunk = textBuffer.join('');
     const thinkingChunk = thinkingBuffer.join('');
     textBuffer = [];
     thinkingBuffer = [];
 
-    if (!textChunk && !thinkingChunk) return;
+    const currentId = state.currentMessageId;
+    if (!currentId || (!textChunk && !thinkingChunk)) return;
 
     setState(
       'messages',
