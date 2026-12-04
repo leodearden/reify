@@ -110,41 +110,151 @@ fn build_gui_command(gui_path: &std::path::Path, file: &str, debug: bool) -> std
 mod tests {
     use super::*;
 
-    #[test]
-    fn build_gui_command_sets_reify_debug_when_debug_true() {
-        // Verifies that `build_gui_command(.., debug=true)` sets REIFY_DEBUG=1
-        // in the child Command's env, without spawning a subprocess.
-        let path = std::path::Path::new("/tmp/fake-reify-gui");
-        let cmd = build_gui_command(path, "x.ri", true);
-        let envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = cmd
-            .get_envs()
+    fn argv(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|t| t.to_string()).collect()
+    }
+
+    fn gui_args(file: &str, debug: bool) -> GuiArgs {
+        GuiArgs {
+            file: file.to_string(),
+            debug,
+        }
+    }
+
+    fn child_envs(
+        cmd: &std::process::Command,
+    ) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
+        cmd.get_envs()
             .map(|(k, v)| (k.to_os_string(), v.map(|val| val.to_os_string())))
-            .collect();
-        let reify_debug_set = envs.iter().any(|(k, v)| {
+            .collect()
+    }
+
+    fn sets_reify_debug(cmd: &std::process::Command) -> bool {
+        child_envs(cmd).iter().any(|(k, v)| {
             k == std::ffi::OsStr::new("REIFY_DEBUG")
                 && v.as_deref() == Some(std::ffi::OsStr::new("1"))
-        });
+        })
+    }
+
+    #[test]
+    fn parse_gui_args_plain_file_is_debug_off() {
+        assert_eq!(
+            parse_gui_args(&argv(&["x.ri"])),
+            Ok(gui_args("x.ri", false))
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_debug_flag_sets_debug() {
+        assert_eq!(
+            parse_gui_args(&argv(&["--debug", "x.ri"])),
+            Ok(gui_args("x.ri", true))
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_mcp_flag_is_debug_alias() {
+        assert_eq!(
+            parse_gui_args(&argv(&["--mcp", "x.ri"])),
+            Ok(gui_args("x.ri", true))
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_flag_after_file_still_sets_debug() {
+        assert_eq!(
+            parse_gui_args(&argv(&["x.ri", "--debug"])),
+            Ok(gui_args("x.ri", true))
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_rejects_unknown_flag() {
+        assert_eq!(
+            parse_gui_args(&argv(&["--debugg", "x.ri"])),
+            Err(GuiArgsError::UnknownFlag("--debugg".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_unknown_flag_wins_over_bad_extension() {
+        assert_eq!(
+            parse_gui_args(&argv(&["x.txt", "--bogus"])),
+            Err(GuiArgsError::UnknownFlag("--bogus".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_requires_a_file() {
+        assert_eq!(parse_gui_args(&argv(&[])), Err(GuiArgsError::MissingFile));
+        assert_eq!(
+            parse_gui_args(&argv(&["--debug"])),
+            Err(GuiArgsError::MissingFile)
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_rejects_non_ri_extension() {
+        assert_eq!(
+            parse_gui_args(&argv(&["x.txt"])),
+            Err(GuiArgsError::NotRiFile("x.txt".to_string()))
+        );
+        assert_eq!(
+            parse_gui_args(&argv(&["noext"])),
+            Err(GuiArgsError::NotRiFile("noext".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_gui_args_does_not_touch_the_filesystem() {
+        assert_eq!(
+            parse_gui_args(&argv(&["definitely/not/here.ri"])),
+            Ok(gui_args("definitely/not/here.ri", false))
+        );
+    }
+
+    #[test]
+    fn build_gui_command_sets_reify_debug_when_debug_true() {
+        let path = std::path::Path::new("/tmp/fake-reify-gui");
+        let cmd = build_gui_command(path, &gui_args("x.ri", true));
         assert!(
-            reify_debug_set,
+            sets_reify_debug(&cmd),
             "REIFY_DEBUG=1 must be set in Command env when debug=true; got envs: {:?}",
-            envs
+            child_envs(&cmd)
         );
     }
 
     #[test]
     fn build_gui_command_does_not_set_reify_debug_when_debug_false() {
-        // Verifies that `build_gui_command(.., debug=false)` does NOT add
-        // REIFY_DEBUG to the child Command's env (parent env is inherited
-        // automatically by the OS spawn machinery; we only assert that we
-        // don't *override* it here).
+        // The child inherits the parent env through the OS spawn; this only
+        // asserts that build_gui_command does not add an override of its own.
         let path = std::path::Path::new("/tmp/fake-reify-gui");
-        let cmd = build_gui_command(path, "x.ri", false);
+        let cmd = build_gui_command(path, &gui_args("x.ri", false));
         let has_reify_debug = cmd
             .get_envs()
             .any(|(k, _)| k == std::ffi::OsStr::new("REIFY_DEBUG"));
         assert!(
             !has_reify_debug,
             "REIFY_DEBUG must NOT be set in Command env when debug=false"
+        );
+    }
+
+    #[test]
+    fn build_gui_command_passes_file_as_sole_argument() {
+        let path = std::path::Path::new("/tmp/fake-reify-gui");
+        let cmd = build_gui_command(path, &gui_args("x.ri", true));
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec![std::ffi::OsStr::new("x.ri")]);
+    }
+
+    #[test]
+    fn parsed_mcp_flag_sets_reify_debug_on_child() {
+        let parsed = parse_gui_args(&argv(&["--mcp", "x.ri"])).expect("--mcp x.ri must parse");
+        let cmd = build_gui_command(std::path::Path::new("/tmp/fake-reify-gui"), &parsed);
+        assert!(
+            sets_reify_debug(&cmd),
+            "--mcp must reach the child as REIFY_DEBUG=1; got envs: {:?}",
+            child_envs(&cmd)
         );
     }
 }
