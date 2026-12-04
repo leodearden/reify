@@ -96,7 +96,8 @@ impl PendingReader for Reader<'_> {
 ///
 /// A unit's reference holds only member, element, count, open and braces
 /// steps (reify-eval-source's reference walk), and a braces step only
-/// before a member's; any other step is a broken table.
+/// before a member's, and may end in `/as-value`, a value read of an
+/// instance or a collection; any other step is a broken table.
 fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
     match &reference.read {
         ReferenceRead::Value | ReferenceRead::Presence => {}
@@ -129,8 +130,8 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
                 step_map::braces_member(name)
             }
             PathStep::Open(_) => return Err(Unbuilt::OpeningAValue),
+            PathStep::AsValue => step_map::as_value(),
             PathStep::Summary
-            | PathStep::AsValue
             | PathStep::Defs(_)
             | PathStep::Constraint(_)
             | PathStep::Purpose(_)
@@ -142,8 +143,8 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
             | PathStep::Made(_)
             | PathStep::Problem
             | PathStep::Solves => panic!(
-                "a unit's reference holds only member, element, count, open and braces \
-                 steps, not {step:?}"
+                "a unit's reference holds only member, element, count, open, braces and \
+                 as-value steps, not {step:?}"
             ),
         });
     }

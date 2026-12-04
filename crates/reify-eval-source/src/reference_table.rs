@@ -237,15 +237,27 @@ pub(crate) fn typed(
                     tables,
                     reports,
                 );
+                let mut steps = walk.steps;
+                if reads_as_value(&reference.read, &walk.standing) {
+                    steps.push(PathStep::AsValue);
+                }
                 Reference {
                     id: reference.id.clone(),
                     root,
-                    steps: walk.steps,
+                    steps,
                     read: read(&reference.read),
                 }
             })
             .collect(),
     }
+}
+
+/// Whether a reference read as `read`, whose walk ends at `standing`, reads
+/// the `as-value` there: a value read of an instance or a collection does
+/// (decision 11, PRD 5.4).
+fn reads_as_value(read: &WrittenRead, standing: &Standing) -> bool {
+    matches!(read, WrittenRead::Value)
+        && matches!(standing, Standing::Instance(_) | Standing::Collection(_))
 }
 
 /// Report each of `missing`, the members the paths of the unit `tree` found
