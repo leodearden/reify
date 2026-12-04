@@ -1188,10 +1188,9 @@ fn revolute_limit_half() -> ActuatorLimitHalf {
 /// Shared param-shape body for one actuator-limit half.
 ///
 /// Asserts, for `half.struct_name`:
-///   (a) it refines EXACTLY `["ActuatorLimit"]` — the family marker (task
-///       6096). Tight equality, not `contains`, so an accidental extra
-///       refinement is caught. `JointLimit` previously refined NO trait; that
-///       contract changed deliberately when 6096 introduced the duality.
+///   (a) it refines NO trait. The duality is carried by the param shapes
+///       (b)-(e) and by the ctor-conformance wrong-kind pins in
+///       crates/reify-compiler/tests/harness_structure_declarations/struct_ctor_field_conformance_tests.rs.
 ///   (b) exactly 2 params, in canonical order `(joint, max_force)`;
 ///   (c) `joint : Real` — the entity-handle placeholder, IDENTICAL across the
 ///       halves (the per-kind variation is confined to `max_force`);
@@ -1210,14 +1209,13 @@ fn assert_actuator_limit_param_shape(half: ActuatorLimitHalf) {
     } = half;
     let template = find_structure(struct_name);
 
-    // (a) refines exactly the ActuatorLimit family marker.
+    // (a) refines no trait.
     assert_eq!(
         template.trait_bounds,
-        vec!["ActuatorLimit".to_string()],
-        "{struct_name} must refine exactly the ActuatorLimit marker trait \
-         (task 6096: the {kind} half of the per-joint-kind actuator-limit \
-         duality) — not a Shaper, not a BoundaryCondition, not a Profile; \
-         got trait_bounds: {:?}",
+        Vec::<String>::new(),
+        "{struct_name} (the {kind} actuator-limit half) is a plain value \
+         structure: not a Shaper, BoundaryCondition or Profile variant, and not \
+         a member of a trait family; got trait_bounds: {:?}",
         template.trait_bounds
     );
 
