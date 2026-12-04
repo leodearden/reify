@@ -13,7 +13,6 @@
 #![cfg(has_occt)]
 
 use std::f64::consts::PI;
-use std::path::PathBuf;
 
 use reify_ir::{
     BooleanOpHistoryRecords, DeletedRecord, GeometryError, GeometryHandle, GeometryHandleId,
@@ -57,7 +56,7 @@ fn history_transport_records_match_the_golden() {
     }
     let corpus = corpus();
     let rendered = format!("{}\n", serde_json::to_string_pretty(&corpus).unwrap());
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = reify_test_support::test_package::manifest_dir()
         .join("tests/fixtures/history_transport_golden.json");
 
     if std::env::var_os("REIFY_UPDATE_GOLDEN").is_some() {
