@@ -517,4 +517,49 @@ describe('ChatPanel', () => {
       expect(textarea.getAttribute('aria-label')).toBe('Ask Claude');
     });
   });
+
+  describe('new conversation button', () => {
+    function newConversationButton(): HTMLButtonElement {
+      return screen.getByRole('button', { name: /new conversation/i }) as HTMLButtonElement;
+    }
+
+    it('after a completed turn it is enabled, and clicking it empties the transcript', () => {
+      const store = makeStore();
+      const msgId = sendTurn(store, 'hi');
+      store.handleOutboundMessage({ type: 'done', id: msgId });
+      render(() => <ChatPanel store={store} />);
+
+      const button = newConversationButton();
+      expect(button.getAttribute('data-testid')).toBe('new-conversation-button');
+      expect(button.disabled).toBe(false);
+
+      fireEvent.click(button);
+
+      expect(screen.queryByTestId('user-message')).toBeNull();
+      expect(screen.getByTestId('chat-panel').textContent).toContain('Start a conversation');
+    });
+
+    it('is disabled on an empty transcript', () => {
+      const store = makeStore();
+      render(() => <ChatPanel store={store} />);
+      expect(newConversationButton().disabled).toBe(true);
+    });
+
+    it('is disabled while a turn is in flight before its first delta', () => {
+      const store = makeStore();
+      sendTurn(store, 'hi');
+      expect(store.state.sessionStatus).toBe('idle');
+      render(() => <ChatPanel store={store} />);
+      expect(newConversationButton().disabled).toBe(true);
+    });
+
+    it('is disabled while the assistant is responding', () => {
+      const store = makeStore();
+      const msgId = sendTurn(store, 'hi');
+      store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'Hel' });
+      expect(store.state.sessionStatus).toBe('responding');
+      render(() => <ChatPanel store={store} />);
+      expect(newConversationButton().disabled).toBe(true);
+    });
+  });
 });
