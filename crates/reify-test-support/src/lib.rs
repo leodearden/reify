@@ -80,6 +80,7 @@ pub use fixtures::*;
 pub use helpers::*;
 pub use lsp_fixtures::*;
 pub use mocks::*;
+pub use module_lookup::*;
 pub use orphan_audit::*;
 pub use panic_capture::*;
 pub use skip_sets::*;
