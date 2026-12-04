@@ -37,6 +37,7 @@ use crate::host::answer::{self, AnswerFailure, HostAnswer};
 use crate::host::body_runs::BodyRuns;
 use crate::instance::InstanceKind;
 use crate::member_table::MemberTableKind;
+use crate::member_values::MemberValuesKind;
 use crate::presence::PresenceUndetermined;
 use crate::summary::SummaryKind;
 use crate::unsupplied::UnsuppliedKind;
@@ -79,6 +80,7 @@ impl OnCore {
             .and_then(Registered::kind::<ForallValuesKind>)
             .and_then(Registered::kind::<InstanceKind>)
             .and_then(Registered::kind::<MemberTableKind>)
+            .and_then(Registered::kind::<MemberValuesKind>)
             .and_then(Registered::kind::<SummaryKind>)
             .and_then(Registered::kind::<UnsuppliedKind>)
             .expect("this crate's kind ids are distinct");

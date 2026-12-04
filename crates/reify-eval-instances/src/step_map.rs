@@ -15,7 +15,11 @@
 //! keyed, never both); and a list collection's count cell, by the
 //! collection's name, in space `count`, apart from the members, so a member
 //! and a count of one name never collide. An instance's value, `/as-value`,
-//! is a fixed child, apart from a member called `as_value`. There is no
+//! is a fixed child, apart from a member called `as_value`. An instance's
+//! member lists, `children`, `members` and `descendants`, and a
+//! collection's `descendants`, are in space `query`, apart from members of
+//! those names; no typed step names them, so a host cannot ask for one, and
+//! the reader reaches them only through a structural query. There is no
 //! `/braces` node: a typed `/braces` and the step after it are one core
 //! step, so the typed steps are mapped as a list.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
@@ -30,6 +34,7 @@ use std::str::FromStr;
 
 use reify_core::{DefinitionName, InstancePath, PathElement, PathKey, PathName, PathStep};
 use reify_eval_core::{Root, Space, Step, StepKey};
+use reify_eval_source::InstanceQuery;
 
 const MEMBER: Space = Space::Named("member");
 const FIXED: Space = Space::Named("fixed");
@@ -41,6 +46,7 @@ const BRACES_CONSTRAINT: Space = Space::Named("braces-constraint");
 const BRACES_GUARD: Space = Space::Named("braces-guard");
 const ELEMENT: Space = Space::Named("element");
 const COUNT: Space = Space::Named("count");
+const QUERY: Space = Space::Named("query");
 
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
@@ -83,6 +89,17 @@ pub(crate) fn arguments() -> Step {
 /// The fixed child holding an instance read as a value.
 pub(crate) fn as_value() -> Step {
     Step::new(FIXED, StepKey::Name(AS_VALUE_WORD.into()))
+}
+
+/// The list a structural query `query` reads of an instance, or, for
+/// descendants, of a collection.
+pub(crate) fn structural_query(query: InstanceQuery) -> Step {
+    let word = match query {
+        InstanceQuery::Children => "children",
+        InstanceQuery::Members => "members",
+        InstanceQuery::Descendants => "descendants",
+    };
+    Step::new(QUERY, StepKey::Name(word.into()))
 }
 
 /// The member table of `definition`, below `defs`.

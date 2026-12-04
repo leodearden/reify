@@ -34,6 +34,13 @@
 //! run, and a reuse miss of it is the extra run the count shows. A counted
 //! path that reads a ring, a summary say, then finds it answered, and its
 //! zero-run check is about reuse alone.
+//!
+//! A cell below a sub that answers `cycle` answers its declarer's failure
+//! and runs no body, so it is no ring cell and is not asked first. A ring
+//! whose nodes are no member cells, a guard or count cell, a collection, an
+//! instance or a member list, is not looked for: no typed path names a
+//! member list, so its nodes cannot be counted, and its paths that answer
+//! `cycle` are excluded and compared alone.
 
 use reify_core::{DefinitionName, InstancePath, PathName, PathStep};
 use reify_eval_instances::{AnswerFailure, DemandError, Host, HostAnswer, MemberKinds, Settings};
@@ -163,7 +170,10 @@ fn two_places(entry: &LoadedEntry) -> Option<(Checked, Vec<Problem>)> {
     let ring: Vec<InstancePath> = held
         .iter()
         .flat_map(|held| cells_below(&definitions, &held.root, deepest(&paths, &held.root)))
-        .filter(|cell| is_cycle(&host.answer(&loaded, cell)))
+        .filter(|cell| {
+            is_cycle(&host.answer(&loaded, cell))
+                && !subs_above(cell).any(|sub| is_cycle(&host.answer(&loaded, &sub)))
+        })
         .collect();
     let before = host.body_runs();
     for cell in &ring {
@@ -274,6 +284,15 @@ fn cells_below(
         }
     }
     cells
+}
+
+/// The path of each sub `cell` lies below, outermost first: its proper
+/// prefixes below its root.
+fn subs_above(cell: &InstancePath) -> impl Iterator<Item = InstancePath> + '_ {
+    (1..cell.steps().len()).map(move |depth| {
+        InstancePath::from_steps(cell.root().clone(), cell.steps()[..depth].to_vec())
+            .unwrap_or_else(|error| panic!("a prefix of `{cell}` is a path: {error}"))
+    })
 }
 
 /// The most steps any of `paths` under `root` takes.

@@ -92,18 +92,19 @@ impl PendingReader for Reader<'_> {
 /// The core ref `reference` reads: its root's binding, then one core step
 /// per path step, a `let` written in a sub's braces being `/braces` and
 /// its name; or the part of it no kind builds yet. A `present` read reads
-/// the same ref as a value read of its path.
+/// the same ref as a value read of its path; a structural query reads the
+/// list it names below that ref.
 ///
 /// A unit's reference holds only member, element, count, open and braces
 /// steps (reify-eval-source's reference walk), and a braces step only
 /// before a member's, and may end in `/as-value`, a value read of an
 /// instance or a collection; any other step is a broken table.
 fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
-    match &reference.read {
-        ReferenceRead::Value | ReferenceRead::Presence => {}
-        ReferenceRead::Query(_) => return Err(Unbuilt::StructuralQuery),
+    let query = match &reference.read {
+        ReferenceRead::Value | ReferenceRead::Presence => None,
+        ReferenceRead::Query(query) => Some(*query),
         ReferenceRead::ArgumentUnknown { .. } => return Err(Unbuilt::ArgumentUnknown),
-    }
+    };
     let binding = match reference.root {
         ReferenceRoot::Instance => INSTANCE,
         ReferenceRoot::Writer => WRITER,
@@ -148,5 +149,8 @@ fn core_ref(reference: &Reference) -> Result<Ref, Unbuilt> {
             ),
         });
     }
-    Ok(at)
+    Ok(match query {
+        Some(query) => at.step(step_map::structural_query(query)),
+        None => at,
+    })
 }

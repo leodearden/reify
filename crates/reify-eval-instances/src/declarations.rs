@@ -16,7 +16,8 @@
 //! that instance and the parameters given an argument; the summary binds it
 //! and the steps it reads, which the instance hands it, so neither reads
 //! the instance's own result. An instance's value binds it and, handed as a
-//! constant, its definition and its parameters. Every member an instance declares, a guard
+//! constant, its definition and its parameters; a list of member values
+//! binds its declarer and, as a constant, what it lists. Every member an instance declares, a guard
 //! cell included, is declared under the guards it is written under
 //! ([`under_guards`]): it binds its declarer and their guard cells' steps,
 //! outermost first, and reads them before anything else.
@@ -44,6 +45,7 @@ use crate::cell_result::CellResult;
 use crate::content::content_of;
 use crate::failure::InstanceFailure;
 use crate::kind_ids;
+use crate::member_lists::MemberValues;
 use crate::step_map;
 use crate::written_arguments::WrittenArguments;
 use crate::written_braces::WrittenBraces;
@@ -92,6 +94,8 @@ pub(crate) const GIVEN: &str = "given";
 pub(crate) const READS: &str = "reads";
 /// What an instance's value reads: its definition and its parameters.
 pub(crate) const PARAMETERS: &str = "parameters";
+/// What a list of member values reads, below its declarer.
+pub(crate) const LISTED: &str = "listed";
 /// The instance that declares a guarded member, whose guard cells it reads.
 pub(crate) const DECLARER: &str = "declarer";
 /// The step of each guard cell a member is under, outermost first.
@@ -300,6 +304,16 @@ pub(crate) fn as_value(reads: &AsValueReads) -> Declaration {
         .bind(
             PARAMETERS,
             Binding::Constant(Input::of(reads.clone(), content_of(reads))),
+        )
+}
+
+/// A list of the values `values` names, below its declarer.
+pub(crate) fn member_values(values: &MemberValues) -> Declaration {
+    Declaration::new(kind_ids::MEMBER_VALUES)
+        .bind(INSTANCE, Binding::Declarer(Vec::new()))
+        .bind(
+            LISTED,
+            Binding::Constant(Input::of(values.clone(), content_of(values))),
         )
 }
 

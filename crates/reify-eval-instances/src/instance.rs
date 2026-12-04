@@ -74,7 +74,11 @@
 //! given the parameters its declarer wrote an argument for, each with its
 //! argument's braces guard and whether the instance's table declares it.
 //! The value is given the definition and each name of its table whose
-//! deciding declaration is a `param`. The summary is handed what it reads:
+//! deciding declaration is a `param`. Every instance also declares its
+//! member lists, `children`, `members` and `descendants`, each a list of
+//! member values ([`crate::member_lists`]) over the names of its table whose
+//! deciding declaration is a sub or a collection, in declaration order;
+//! braces declare neither. The summary is handed what it reads:
 //! each constraint, each forall block, each member that is an instance or a
 //! collection, every other named member, and each guard and count cell; it
 //! reads the verdict on arguments, a fixed child, untold.
@@ -82,8 +86,8 @@
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
 use reify_eval_source::{
-    ArgumentScope, CollectionMember, CollectionRoot, DeclaredType, ForallOver, Guard, KeyedEntry,
-    Member, MemberKind, MemberTable,
+    ArgumentScope, CollectionMember, CollectionRoot, DeclaredType, ForallOver, Guard,
+    InstanceQuery, KeyedEntry, Member, MemberKind, MemberTable,
 };
 
 use crate::content::content_of;
@@ -97,6 +101,7 @@ use crate::failure::{CountFailure, InstanceFailure, Unbuilt};
 use crate::guards;
 use crate::kind_ids;
 use crate::member_kinds::MemberKinds;
+use crate::member_lists::{self, Contained};
 use crate::step_map;
 use crate::table_site::TableSite;
 use crate::unit_key;
@@ -130,14 +135,16 @@ struct Declared {
 }
 
 /// A named member, how it is evaluated, the guard cells it is declared
-/// under, outermost first, and whether its deciding declaration is a
-/// `param`.
+/// under, outermost first, whether its deciding declaration is a `param`,
+/// and whether it is a sub or a collection, which its instance's member
+/// lists list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeclaredMember {
     name: PathName,
     evaluated_by: Evaluation,
     guards: Vec<Step>,
     parameter: bool,
+    contained: Option<Contained>,
 }
 
 /// A constraint, and the guard cells it is declared under.
@@ -205,7 +212,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 10;
+    const VERSION: u32 = 11;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -230,6 +237,12 @@ impl Kind for InstanceKind {
         }
         if *step == step_map::as_value() {
             return Some(declarations::as_value(&out.as_value));
+        }
+        if let Some(query) = STRUCTURAL_QUERIES
+            .into_iter()
+            .find(|query| *step == step_map::structural_query(*query))
+        {
+            return Some(declarations::member_values(&out.own.member_values(query)));
         }
         if let Some(k) = step_map::constraint_index(step) {
             return out.own.constraint(k);
@@ -262,14 +275,23 @@ impl Kind for InstanceKind {
             step_map::arguments(),
             step_map::as_value(),
         ];
+        let queries = STRUCTURAL_QUERIES.map(step_map::structural_query);
         defs.into_iter()
             .chain(members)
             .chain(constraints)
             .chain(out.count_steps())
             .chain(out.guard_steps())
             .chain(fixed)
+            .chain(queries)
     }
 }
+
+/// The structural queries every instance answers, each a member list.
+const STRUCTURAL_QUERIES: [InstanceQuery; 3] = [
+    InstanceQuery::Children,
+    InstanceQuery::Members,
+    InstanceQuery::Descendants,
+];
 
 impl PresentInstance {
     /// What the instance's summary reads.
@@ -526,6 +548,17 @@ impl Declared {
         Some(declarations::under_guards(declaration, &guard.guards))
     }
 
+    /// What `query` lists of these members: each sub and collection, in
+    /// declaration order.
+    fn member_values(&self, query: InstanceQuery) -> member_lists::MemberValues {
+        member_lists::of_members(
+            query,
+            self.members
+                .iter()
+                .filter_map(|member| member.contained.map(|contained| (&member.name, contained))),
+        )
+    }
+
     /// The member `name`, under its guards, declared by an instance that is
     /// a root or not.
     fn member(&self, name: &PathName, at_root: bool) -> Option<Declaration> {
@@ -666,6 +699,11 @@ fn declared_members(
                 .expect("a written name has a declaration");
             DeclaredMember {
                 parameter: deciding.parameter,
+                contained: match deciding.kind {
+                    MemberKind::Sub => Some(Contained::Sub),
+                    MemberKind::Collection => Some(Contained::Collection),
+                    _ => None,
+                },
                 name: written.name,
                 evaluated_by,
                 guards,

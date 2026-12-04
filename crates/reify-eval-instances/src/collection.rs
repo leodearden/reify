@@ -1,8 +1,11 @@
 //! The collection kind (PRD 5.4): a list or keyed collection answers its
 //! elements, each an instance of its element definition, and declares its
-//! `summary`, which reads them as instances. A guarded collection reads its
-//! guards first ([`guards::hold`]), so under a false guard it is absent, not
-//! empty.
+//! `summary`, which reads them as instances, and two lists of member values
+//! ([`crate::member_lists`]): `as-value`, each element's value, and
+//! `descendants`, each element's value then its descendants. A collection
+//! past the children limit answers that failure, so no list of it is read.
+//! A guarded collection reads its guards first ([`guards::hold`]), so under
+//! a false guard it is absent, not empty.
 //!
 //! A keyed collection has one element per entry its declaration binds. A
 //! list collection has as many as its count cell says: an undefined count
@@ -14,6 +17,7 @@
 
 use reify_core::DefinitionName;
 use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
+use reify_eval_source::InstanceQuery;
 
 use crate::cause::Class;
 use crate::content::content_of;
@@ -23,6 +27,7 @@ use crate::elements::{Elements, ElementsBy};
 use crate::failure::{CountFailure, InstanceFailure};
 use crate::guards;
 use crate::kind_ids;
+use crate::member_lists;
 use crate::presence::PresenceUndetermined;
 use crate::step_map;
 
@@ -31,7 +36,7 @@ pub(crate) struct CollectionKind;
 impl Kind for CollectionKind {
     type Out = Elements;
     const ID: KindId = kind_ids::COLLECTION;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     async fn run(cx: &Cx) -> Produced<Elements> {
         match elements(cx).await {
@@ -51,11 +56,25 @@ impl Kind for CollectionKind {
                 ..SummaryReads::default()
             }));
         }
-        out.declaration(step)
+        let listed = if *step == step_map::as_value() {
+            InstanceQuery::Children
+        } else if *step == step_map::structural_query(InstanceQuery::Descendants) {
+            InstanceQuery::Descendants
+        } else {
+            return out.declaration(step);
+        };
+        Some(declarations::member_values(&member_lists::of_elements(
+            listed,
+            out.steps(),
+        )))
     }
 
     fn steps(out: &Elements) -> impl Iterator<Item = Step> {
-        out.steps().chain([step_map::summary()])
+        out.steps().chain([
+            step_map::summary(),
+            step_map::as_value(),
+            step_map::structural_query(InstanceQuery::Descendants),
+        ])
     }
 }
 

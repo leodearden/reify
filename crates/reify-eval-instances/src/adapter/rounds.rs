@@ -444,13 +444,6 @@ mod tests {
                          let a0 = vents[0].area  \
                          let untaken = if flag then present(self.s) else false }\n";
 
-    /// How `R.<member>` ends, every read answered `true`.
-    fn read_end(member: &str) -> Next {
-        let definitions = compiled(READS);
-        let unit = member_unit(&definitions, "R", member).clone();
-        driven(&unit, |_| Answered::Value(Value::Bool(true))).0
-    }
-
     fn unsupplied(end: Next) -> Unbuilt {
         match end {
             Next::Unsupplied(unbuilt) => unbuilt,
