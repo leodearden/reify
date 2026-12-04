@@ -1068,14 +1068,14 @@ fn assert_homed_row(row: &HomedRow) {
 
 // ── row (iv): op-history decode ─────────────────────────────────────────────
 
-// One row per op-history type. A decode reads the record buffers and then
-// takes the result shape, so a re-inlined decode, whole or partial, names the
-// type's first buffer reader or its shape-taker.
+// One row per op-history type. A decode reads the type's records struct and
+// then takes the result shape, so a re-inlined decode, whole or partial, names
+// the type's records accessor or its shape-taker.
 
 const ROW_IV_BOOLEAN: HomedRow = HomedRow {
     id: "iv",
     idents: &[
-        "boolean_op_history_face_modified",
+        "boolean_op_history_records",
         "boolean_op_history_take_result_shape",
     ],
     receivers: None,
@@ -1087,7 +1087,7 @@ const ROW_IV_BOOLEAN: HomedRow = HomedRow {
 const ROW_IV_LOCAL_FEATURE: HomedRow = HomedRow {
     id: "iv",
     idents: &[
-        "local_feature_op_history_face_modified",
+        "local_feature_op_history_records",
         "local_feature_op_history_take_result_shape",
     ],
     receivers: None,
@@ -1099,7 +1099,7 @@ const ROW_IV_LOCAL_FEATURE: HomedRow = HomedRow {
 const ROW_IV_SWEEP: HomedRow = HomedRow {
     id: "iv",
     idents: &[
-        "sweep_op_history_face_modified",
+        "sweep_op_history_records",
         "sweep_op_history_take_result_shape",
     ],
     receivers: None,
@@ -1111,7 +1111,7 @@ const ROW_IV_SWEEP: HomedRow = HomedRow {
 const ROW_IV_LOFT: HomedRow = HomedRow {
     id: "iv",
     idents: &[
-        "loft_op_history_face_modified",
+        "loft_op_history_records",
         "loft_op_history_take_result_shape",
     ],
     receivers: None,
@@ -2027,8 +2027,8 @@ fn row_iv_flags_a_decode_outside_its_home_and_clears_at_home() {
     let copied = snippet(
         r#"
 fn extrude_with_history(&mut self) -> R {
-    let face_modified =
-        decode_history_records(ffi::ffi::sweep_op_history_face_modified(&history));
+    let records =
+        ffi::ffi::sweep_op_history_records(&history);
 }
 "#,
     );
@@ -2044,7 +2044,7 @@ fn extrude_with_history(&mut self) -> R {
 pub(crate) fn decode_sweep_history(
     mut history: cxx::UniquePtr<ffi::SweepOpHistory>,
 ) -> (cxx::UniquePtr<ffi::OcctShape>, SweepOpHistoryRecords) {
-    let face_modified = decode_history_records(ffi::sweep_op_history_face_modified(&history));
+    let records = ffi::sweep_op_history_records(&history);
 }
 "#,
     );
@@ -2063,9 +2063,9 @@ fn row_iv_does_not_count_the_ffi_declaration() {
 #[cxx::bridge]
 mod ffi {
     unsafe extern "C++" {
-        fn sweep_op_history_face_modified(history: &SweepOpHistory) -> Vec<u32>;
+        fn sweep_op_history_records(history: &SweepOpHistory) -> FfiSweepOpHistoryRecords;
         pub(crate) fn
-            sweep_op_history_face_modified(history: &SweepOpHistory) -> Vec<u32>;
+            sweep_op_history_records(history: &SweepOpHistory) -> FfiSweepOpHistoryRecords;
     }
 }
 "#,
@@ -2081,7 +2081,7 @@ fn row_iv_counts_a_fn_pointer_path_even_in_the_home_file() {
     let src = snippet(
         r#"
 const SWEEP_OP_ACCESSORS: Accessors<ffi::SweepOpHistory> = Accessors {
-    face_modified: ffi::sweep_op_history_face_modified,
+    records: ffi::sweep_op_history_records,
 };
 "#,
     );
@@ -2095,15 +2095,15 @@ const SWEEP_OP_ACCESSORS: Accessors<ffi::SweepOpHistory> = Accessors {
 fn row_iv_ignores_comments_strings_and_test_code() {
     let src = snippet(
         r#"
-/// Reads `sweep_op_history_face_modified` first.
+/// Reads `sweep_op_history_records` first.
 fn extrude_with_history() {
-    // ffi::ffi::sweep_op_history_face_modified(&history)
-    let _hint = "sweep_op_history_face_modified";
+    // ffi::ffi::sweep_op_history_records(&history)
+    let _hint = "sweep_op_history_records";
 }
 #[cfg(all(test, has_occt))]
 mod tests {
-    fn t(h: &SweepOpHistory) -> Vec<u32> {
-        ffi::ffi::sweep_op_history_face_modified(h)
+    fn t(h: &SweepOpHistory) -> FfiSweepOpHistoryRecords {
+        ffi::ffi::sweep_op_history_records(h)
     }
 }
 "#,
@@ -2119,8 +2119,8 @@ fn row_iv_counts_whole_tokens_only() {
     let src = snippet(
         r#"
 fn extrude_with_history() {
-    let _n = ffi::ffi::sweep_op_history_face_modified_count(&history);
-    let _m = my_sweep_op_history_face_modified(&history);
+    let _n = ffi::ffi::sweep_op_history_records_count(&history);
+    let _m = my_sweep_op_history_records(&history);
 }
 "#,
     );
@@ -2135,7 +2135,7 @@ fn row_iv_home_is_the_fn_in_history_decode_rs_only() {
     let src = snippet(
         r#"
 fn decode_sweep_history(history: UniquePtr<SweepOpHistory>) -> R {
-    decode_history_records(ffi::ffi::sweep_op_history_face_modified(&history))
+    ffi::ffi::sweep_op_history_records(&history)
 }
 "#,
     );
@@ -2165,17 +2165,14 @@ pub(crate) fn decode_sweep_history(history: UniquePtr<SweepOpHistory>) -> R {
 }
 
 #[test]
-fn row_iv_counts_a_readers_table_in_a_closure_of_its_decoder_as_at_home() {
+fn row_iv_counts_a_records_accessor_in_a_closure_of_its_decoder_as_at_home() {
     let src = snippet(
         r#"
 pub(crate) fn decode_loft_history(
     history: cxx::UniquePtr<ffi::LoftOpHistory>,
 ) -> (cxx::UniquePtr<ffi::OcctShape>, LoftOpHistoryRecords) {
     read_then_take(history, ffi::loft_op_history_take_result_shape, |h| {
-        let buffers = RecordBufferReaders {
-            face_modified: ffi::loft_op_history_face_modified,
-        }
-        .read(h);
+        let records = ffi::loft_op_history_records(h);
     })
 }
 "#,
@@ -2209,7 +2206,7 @@ fn row_iv_pairs_each_history_type_with_its_own_decoder() {
     let src = snippet(
         r#"
 pub(crate) fn decode_sweep_history(history: UniquePtr<SweepOpHistory>) -> R {
-    let boolean = ffi::boolean_op_history_face_modified(&other);
+    let boolean = ffi::boolean_op_history_records(&other);
 }
 "#,
     );

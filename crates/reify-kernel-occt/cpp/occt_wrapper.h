@@ -101,6 +101,12 @@ enum class StepReadStatus : ::std::uint8_t;
 enum class FfiShapeKind : ::std::uint8_t;
 /// Returned by `step_document_tree`; defined by the cxx bridge (ffi.rs).
 struct StepTreeRecords;
+/// Returned by the four `*_op_history_records` accessors; defined by the cxx bridge
+/// (ffi.rs), which documents each field.
+struct FfiBooleanOpHistoryRecords;
+struct FfiLocalFeatureOpHistoryRecords;
+struct FfiSweepOpHistoryRecords;
+struct FfiLoftOpHistoryRecords;
 struct TopologyCacheBuildCounts;
 struct InertiaTensor3x3;
 struct VolumeMeasurement;
@@ -308,20 +314,8 @@ std::unique_ptr<BooleanOpHistory> boolean_common_with_history(const OcctShape& l
 /// observe an empty `unique_ptr`.
 std::unique_ptr<OcctShape> boolean_op_history_take_result_shape(BooleanOpHistory& history);
 
-/// Six accessors returning the flat record buffers as `rust::Vec<uint32_t>`
-/// (deep-copied at the FFI boundary). Each Modified/Generated buffer holds
-/// flat groups of 3 `uint32_t`s `(parent_index, parent_subshape_index,
-/// result_subshape_index)`; Deleted buffers hold groups of 2
-/// `(parent_index, parent_subshape_index)`.
-rust::Vec<uint32_t> boolean_op_history_face_modified(const BooleanOpHistory& history);
-rust::Vec<uint32_t> boolean_op_history_face_generated(const BooleanOpHistory& history);
-rust::Vec<uint32_t> boolean_op_history_face_deleted(const BooleanOpHistory& history);
-rust::Vec<uint32_t> boolean_op_history_edge_modified(const BooleanOpHistory& history);
-rust::Vec<uint32_t> boolean_op_history_edge_generated(const BooleanOpHistory& history);
-rust::Vec<uint32_t> boolean_op_history_edge_deleted(const BooleanOpHistory& history);
-/// Count of Modified/Generated children silently dropped because they could
-/// not be found in the result map. Zero for a well-formed boolean operation.
-uint32_t boolean_op_history_silent_drop_count(const BooleanOpHistory& history);
+/// The history's records and counter, deep-copied at the FFI boundary.
+FfiBooleanOpHistoryRecords boolean_op_history_records(const BooleanOpHistory& history);
 
 // --- BRepPrimAPI sweep history (v0.2 persistent-naming-v2, task 2573) ---
 
@@ -583,50 +577,11 @@ std::unique_ptr<LoftOpHistory> make_loft_with_history(
 /// calls observe an empty `unique_ptr`.
 std::unique_ptr<OcctShape> loft_op_history_take_result_shape(LoftOpHistory& history);
 
-/// Eight accessors returning the flat record buffers as `rust::Vec<uint32_t>`
-/// (deep-copied at the FFI boundary). Modified/Generated buffers hold flat
-/// groups of 3 `uint32_t`s `(parent_index, parent_subshape_index,
-/// result_subshape_index)`; Deleted buffers hold groups of 2
-/// `(parent_index, parent_subshape_index)`. Cap-face buffers hold flat
-/// `uint32_t` indices into the result `face_map` (no grouping).
-///
-/// `face_modified` / `face_deleted` / `edge_modified` / `edge_deleted` are
-/// expected to be empty for `BRepOffsetAPI_ThruSections`; the accessors
-/// are provided for layout uniformity with `sweep_op_history_*`.
-rust::Vec<uint32_t> loft_op_history_face_modified(const LoftOpHistory& history);
-rust::Vec<uint32_t> loft_op_history_face_generated(const LoftOpHistory& history);
-rust::Vec<uint32_t> loft_op_history_face_deleted(const LoftOpHistory& history);
-rust::Vec<uint32_t> loft_op_history_edge_modified(const LoftOpHistory& history);
-rust::Vec<uint32_t> loft_op_history_edge_generated(const LoftOpHistory& history);
-rust::Vec<uint32_t> loft_op_history_edge_deleted(const LoftOpHistory& history);
-rust::Vec<uint32_t> loft_op_history_start_cap_face_indices(const LoftOpHistory& history);
-rust::Vec<uint32_t> loft_op_history_end_cap_face_indices(const LoftOpHistory& history);
+/// The history's records and cap lists, deep-copied at the FFI boundary.
+FfiLoftOpHistoryRecords loft_op_history_records(const LoftOpHistory& history);
 
-/// Eight accessors returning the flat record buffers as `rust::Vec<uint32_t>`
-/// (deep-copied at the FFI boundary). Modified/Generated buffers hold flat
-/// groups of 3 `uint32_t`s `(parent_index, parent_subshape_index,
-/// result_subshape_index)`; Deleted buffers hold groups of 2
-/// `(parent_index, parent_subshape_index)`. Cap-face buffers hold flat
-/// `uint32_t` indices into the result `face_map` (no grouping).
-rust::Vec<uint32_t> sweep_op_history_face_modified(const SweepOpHistory& history);
-rust::Vec<uint32_t> sweep_op_history_face_generated(const SweepOpHistory& history);
-rust::Vec<uint32_t> sweep_op_history_face_deleted(const SweepOpHistory& history);
-rust::Vec<uint32_t> sweep_op_history_edge_modified(const SweepOpHistory& history);
-rust::Vec<uint32_t> sweep_op_history_edge_generated(const SweepOpHistory& history);
-rust::Vec<uint32_t> sweep_op_history_edge_deleted(const SweepOpHistory& history);
-rust::Vec<uint32_t> sweep_op_history_start_cap_face_indices(const SweepOpHistory& history);
-rust::Vec<uint32_t> sweep_op_history_end_cap_face_indices(const SweepOpHistory& history);
-/// Count of non-degenerate, untracked profile edges that did not produce a
-/// face_generated record during the full-revolution synthesis post-pass.
-/// Always 0 for prism operations and for partial revolves.
-uint32_t sweep_op_history_unsynthesized_profile_edge_count(const SweepOpHistory& history);
-/// Count of face_generated records dropped by the post-sort dedup pass because
-/// their parent_subshape_index duplicated the preceding record (after stable-sort).
-/// Zero for a well-formed full revolve.
-uint32_t sweep_op_history_duplicate_parent_subshape_index_count(const SweepOpHistory& history);
-/// Count of Modified/Generated children silently dropped because they could not
-/// be found in the result face/edge map. Zero for a well-formed sweep.
-uint32_t sweep_op_history_silent_drop_count(const SweepOpHistory& history);
+/// The history's records, cap lists and counters, deep-copied at the FFI boundary.
+FfiSweepOpHistoryRecords sweep_op_history_records(const SweepOpHistory& history);
 
 /// Test fixture: run `revolve_synthesis_post_sort_and_dedup` on a synthetic flat
 /// `face_generated`-layout input (`parent_index, parent_subshape_index,
@@ -764,19 +719,9 @@ std::unique_ptr<LocalFeatureOpHistory> make_chamfer_asymmetric_edges_with_histor
 std::unique_ptr<OcctShape> local_feature_op_history_take_result_shape(
     LocalFeatureOpHistory& history);
 
-/// Six accessors returning the flat record buffers as `rust::Vec<uint32_t>`
-/// (deep-copied at the FFI boundary). Modified/Generated buffers hold flat groups
-/// of 3 `uint32_t`s `(parent_index, parent_subshape_index, result_subshape_index)`;
-/// Deleted buffers hold groups of 2 `(parent_index, parent_subshape_index)`.
-rust::Vec<uint32_t> local_feature_op_history_face_modified(const LocalFeatureOpHistory& history);
-rust::Vec<uint32_t> local_feature_op_history_face_generated(const LocalFeatureOpHistory& history);
-rust::Vec<uint32_t> local_feature_op_history_face_deleted(const LocalFeatureOpHistory& history);
-rust::Vec<uint32_t> local_feature_op_history_edge_modified(const LocalFeatureOpHistory& history);
-rust::Vec<uint32_t> local_feature_op_history_edge_generated(const LocalFeatureOpHistory& history);
-rust::Vec<uint32_t> local_feature_op_history_edge_deleted(const LocalFeatureOpHistory& history);
-/// Count of Modified/Generated children silently dropped because they could
-/// not be found in the result map. Zero for a well-formed fillet/chamfer.
-uint32_t local_feature_op_history_silent_drop_count(const LocalFeatureOpHistory& history);
+/// The history's records and counter, deep-copied at the FFI boundary.
+FfiLocalFeatureOpHistoryRecords local_feature_op_history_records(
+    const LocalFeatureOpHistory& history);
 
 // --- Transforms ---
 
