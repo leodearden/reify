@@ -134,7 +134,7 @@ mod tests {
     //
     // The Rust API contract — `eval_builtin("FixedSupport", ...)` returns
     // `Value::Undef` — is pinned by
-    // `fixed_support_eval_builtin_returns_undef_post_retirement` above. The
+    // `fixed_support_eval_builtin_returns_undef_post_retirement` below. The
     // former happy-path + per-argument validation tests are intentionally
     // removed: with the arm gone, every input collapses to `Undef`, so those
     // assertions no longer exercise distinct behaviour. The shell-aware 6-DOF
@@ -152,7 +152,7 @@ mod tests {
     //
     // The Rust API contract — `eval_builtin("PinnedSupport", ...)` returns
     // `Value::Undef` — is pinned by
-    // `pinned_support_eval_builtin_returns_undef_post_retirement` above. The
+    // `pinned_support_eval_builtin_returns_undef_post_retirement` below. The
     // former happy-path + per-argument validation tests are intentionally
     // removed: with the arm gone, every input collapses to `Undef`, so those
     // assertions no longer exercise distinct behaviour. The shell-aware 3-DOF
@@ -399,7 +399,7 @@ mod tests {
         );
     }
 
-    // ── task 3540 step-19 (RED): post-retirement contract ────────────────────
+    // ── task 3540 step-19: post-retirement contract ──────────────────────────
     //
     // After step-20 (SIR-α stdlib swap), `FixedSupport` is no longer a
     // name-dispatched builtin — its role is taken by the
@@ -423,7 +423,7 @@ mod tests {
         );
     }
 
-    // ── task 3546 step-3 (RED): PinnedSupport post-retirement contract ────────
+    // ── task 3546 step-3: PinnedSupport post-retirement contract ─────────────
     //
     // After step-4 (SIR-β-sup retirement), `PinnedSupport` is no longer a
     // name-dispatched builtin — its role is taken by the

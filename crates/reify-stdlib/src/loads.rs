@@ -164,7 +164,7 @@ mod tests {
     //
     // The Rust API contract — `eval_builtin("point_load", ...)` returns
     // `Value::Undef` — is pinned by
-    // `point_load_eval_builtin_returns_undef_post_retirement` above. The
+    // `point_load_eval_builtin_returns_undef_post_retirement` below. The
     // former happy-path + per-argument validation tests are intentionally
     // removed: with the arm gone, every input collapses to `Undef`, so those
     // assertions no longer exercise distinct behaviour. Selector / dimensioned-
@@ -190,7 +190,7 @@ mod tests {
     // scalar validation now lives on the structure-def's field contracts and
     // is exercised by the SIR-β-load boundary suite, not here.
 
-    // ── task 2881 step-3 (RED): post-retirement contract ─────────────────────
+    // ── task 2881 step-3: post-retirement contract ───────────────────────────
     //
     // After step-4 (FEA-2 stdlib swap), `traction_load` is no longer a
     // name-dispatched builtin — its role is taken by the
@@ -246,7 +246,7 @@ mod tests {
     //
     // The Rust API contract — `eval_builtin("body_force", ...)` returns
     // `Value::Undef` — is pinned by
-    // `body_force_eval_builtin_returns_undef_post_retirement` above. The
+    // `body_force_eval_builtin_returns_undef_post_retirement` below. The
     // former happy-path + per-argument validation tests are intentionally
     // removed: with the arm gone, every input collapses to `Undef`, so those
     // assertions no longer exercise distinct behaviour. Selector / dimensioned-
@@ -255,7 +255,7 @@ mod tests {
     // `BodySelector` (esc-2881-85); field-contract validation lands with the
     // type-alias wave (task 4092, solve-time).
 
-    // ── task 2881 step-7 (RED): post-retirement contract ─────────────────────
+    // ── task 2881 step-7: post-retirement contract ───────────────────────────
     //
     // After step-8 (FEA-2 stdlib swap), `body_force` is no longer a
     // name-dispatched builtin — its role is taken by the
@@ -478,7 +478,7 @@ mod tests {
         assert_vector3_approx!(Vector, accel.clone(), [0.0, 0.0, -9.81]);
     }
 
-    // ── task 3540 step-19 (RED): post-retirement contract ────────────────────
+    // ── task 3540 step-19: post-retirement contract ──────────────────────────
     //
     // After step-20 (SIR-α stdlib swap), `point_load` is no longer a
     // name-dispatched builtin — its role is taken by the
@@ -502,7 +502,7 @@ mod tests {
         );
     }
 
-    // ── task 3544 step-3 (RED): post-retirement contract ─────────────────────
+    // ── task 3544 step-3: post-retirement contract ───────────────────────────
     //
     // After step-4 (SIR-β-load stdlib swap), `pressure_load` is no longer a
     // name-dispatched builtin — its role is taken by the
