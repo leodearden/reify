@@ -1,5 +1,11 @@
 pub(super) mod checker;
-use checker::*;
+use checker::{
+    check_phase_build_available_defaults_map, check_phase_check_members_against_requirements,
+    check_phase_collect_trait_bounds, check_phase_inject_defaults,
+    check_phase_pre_register_default_types, check_phase_resolve_assoc_fns,
+    check_phase_resolve_assoc_types, check_phase_resolve_structure_members,
+    collect_structure_assoc_fn_sigs, collect_structure_assoc_type_bindings,
+};
 
 mod realization_let_env;
 use realization_let_env::RealizationLetEnv;
@@ -7,12 +13,26 @@ use realization_let_env::RealizationLetEnv;
 pub(super) mod sub_component_validation;
 pub(crate) use sub_component_validation::check_sub_structure_existence;
 
-use super::*;
+use std::collections::{HashMap, HashSet};
+
+use reify_core::direction::DIRECTION_MIGRATION_HINT;
+use reify_core::{
+    Diagnostic, DiagnosticCode, DiagnosticLabel, DimensionVector, Severity, SourceSpan, Type,
+};
+use reify_ir::{CompiledExpr, CompiledExprKind};
+
 use crate::ambient_defaults::AmbientDefaults;
+use crate::entity::{EntityDefRef, satisfies_trait_bound, trait_satisfies};
 use crate::geometry_traits_inference::{GeometryTrait, infer_traits_for_expr_in_env};
 use crate::rejected_param_defaults::RejectedParamDefaults;
+use crate::scope::CompilationScope;
 use crate::type_acceptance::{ArgVerdict, ParamFamily, conformance_accepts};
-use reify_core::direction::DIRECTION_MIGRATION_HINT;
+use crate::type_resolution::TypeAliasRegistry;
+use crate::types::{
+    CompiledAssocFn, CompiledAssocType, CompiledConstraint, CompiledTrait, DefaultKind,
+    RequirementKind, TopologyTemplate, ValueCellDecl, ValueCellKind,
+};
+use crate::units::is_geometry_function;
 
 /// Severity of struct-constructor field-conformance diagnostics: **`Error`**.
 ///
@@ -1742,6 +1762,12 @@ mod tests {
     use crate::compile_builder::names_phase::build_resolution_names;
     use crate::compile_builder::pre_pass::collect_decl_refs;
     use crate::compile_builder::traits_phase::phase_traits;
+
+    use reify_core::{ContentHash, ValueCellId};
+    use reify_ir::{CompiledFunction, ResolvedFunction, Value};
+
+    use super::checker::resolve_let_advertised_type;
+    use crate::types::{CompiledPort, EntityKind, Visibility};
 
     /// Everything one `check_trait_conformance` call produced for its conformer.
     ///

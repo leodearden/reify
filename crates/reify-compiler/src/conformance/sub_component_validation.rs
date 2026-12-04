@@ -12,8 +12,10 @@
 //! which restrict the prelude to `EntityKind::Structure` for trait-bound
 //! purposes only.
 
-use super::*;
+use reify_core::Diagnostic;
+
 use crate::name_env;
+use crate::types::{CompiledModule, TopologyTemplate};
 
 /// Validate that every `sub` declaration in every local template names a
 /// structure its module can see, pushing
