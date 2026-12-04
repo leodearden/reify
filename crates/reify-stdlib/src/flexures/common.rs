@@ -164,15 +164,14 @@ pub(super) fn length_arg(v: &Value, arg: &str) -> Result<f64, InputFault> {
         .ok_or(InputFault::Invalid)
 }
 
-/// An ANGLE argument in radians with [`crate::helpers::trig_input`]'s accept
-/// set: a bare number still reads as radians (retiring that is PRD 3's), and
-/// any other present value must be an ANGLE. A non-finite bare number is
-/// [`InputFault::Invalid`].
+/// An ANGLE argument in radians: a bare number still reads as radians, as
+/// [`crate::helpers::trig_input`] reads one (retiring that is PRD 3's), and
+/// any other present value must be an ANGLE. Finiteness is the caller's check
+/// ([`optional_motion`]).
 fn angle_arg(v: &Value, arg: &str) -> Result<Option<f64>, InputFault> {
     match v {
-        Value::Real(_) | Value::Int(_) => crate::helpers::trig_input(v)
-            .map(Some)
-            .ok_or(InputFault::Invalid),
+        Value::Real(r) => Ok(Some(*r)),
+        Value::Int(i) => Ok(Some(*i as f64)),
         other => positional(other, &angle_spec(), arg),
     }
 }
