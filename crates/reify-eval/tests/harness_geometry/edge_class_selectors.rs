@@ -4,7 +4,8 @@
 //! `reify_eval::selector_vocabulary_v2`. No OCCT runtime is needed; the
 //! real-kernel counts live in `edge_class_selectors_e2e.rs`.
 //!
-//! Handle convention (as in `topology_filtered_selectors_mock.rs`): id 1 is the
+//! Handle convention (as in
+//! `harness_topology_selector/topology_filtered_selectors_mock.rs`): id 1 is the
 //! parent solid, then the faces, then the edges.
 
 use reify_eval::selector_vocabulary_v2::{edges_bounding_faces_by_normal, edges_by_convexity};
