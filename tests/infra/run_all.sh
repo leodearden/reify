@@ -77,7 +77,11 @@
 # the concurrent pool within a single run_all.sh invocation. Per-test output
 # is buffered and replayed in discovered (sorted) order so the exact output
 # contract above (headers/RESULT/Summary/FAILED) is unaffected by which tests
-# finish first. The pool activates only when its substrate (slot-acquire lib,
+# finish first. The pool starts its members heaviest first, by the expected
+# durations in INFRA_DIR/run-all-spawn-weights.manifest
+# (run-all-spawn-order-lib.sh); unweighted members start after them, in
+# discovered order. Start order never changes a verdict or the replay order.
+# The pool activates only when its substrate (slot-acquire lib,
 # cpu-admit lib, load-tolerance lib, flock) is present; otherwise run_all.sh
 # falls back to the legacy fully-serial loop over the same members.
 #
@@ -1842,6 +1846,10 @@ _H2_CLASSIFICATION_LIB="$SCRIPT_DIR/run-all-classification-lib.sh"
 [ -f "$_H2_CLASSIFICATION_LIB" ] || { echo "ERROR: run_all.sh: discovery requires the classification lib at $_H2_CLASSIFICATION_LIB" >&2; exit 1; }
 # shellcheck source=tests/infra/run-all-classification-lib.sh
 source "$_H2_CLASSIFICATION_LIB"
+_H2_SPAWN_ORDER_LIB="$SCRIPT_DIR/run-all-spawn-order-lib.sh"
+[ -f "$_H2_SPAWN_ORDER_LIB" ] || { echo "ERROR: run_all.sh: the pool's start order requires the spawn-order lib at $_H2_SPAWN_ORDER_LIB" >&2; exit 1; }
+# shellcheck source=tests/infra/run-all-spawn-order-lib.sh
+source "$_H2_SPAWN_ORDER_LIB"
 _H2_SLOT_ACQUIRE_LIB="$_H2_REPO_ROOT/scripts/lib_slot_acquire.sh"
 _H2_CPU_ADMIT_LIB="$_H2_REPO_ROOT/scripts/cpu-admit.sh"
 _H2_LOAD_TOLERANCE_LIB="$SCRIPT_DIR/load_tolerance_lib.sh"
@@ -2303,6 +2311,8 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
             _h2_serial_members+=("$_h2_name")
         fi
     done
+    # Only Phase 1's start order follows this; every other phase keeps discovered order.
+    mapfile -t _h2_spawn_order < <(spawn_order "$INFRA_DIR" "${_h2_pool_members[@]+"${_h2_pool_members[@]}"}")
 
     discovered="${#_h2_discovered_list[@]}"
 
@@ -2460,7 +2470,7 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
     fi
 
     _ra_phase_begin pool "${#_h2_pool_members[@]}"
-    for _h2_name in "${_h2_pool_members[@]}"; do
+    for _h2_name in "${_h2_spawn_order[@]+"${_h2_spawn_order[@]}"}"; do
         _h2_i="${_h2_index_of[$_h2_name]}"
 
         # Fault-injection seam (test-only, esc-3848 class): degrade this ONE
