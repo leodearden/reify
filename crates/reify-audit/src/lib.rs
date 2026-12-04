@@ -90,7 +90,7 @@ pub use git_ops::{
 pub use git_ops::{GitMethod, MockGitOps};
 pub use jcodemunch_ops::{
     ChangedSymbol, DeadSymbol, DeclSuppression, JCodemunchCallFailed, JCodemunchOps,
-    LayerViolation, NoopJCodemunchOps, SymbolReference, UntestedSymbol,
+    NoopJCodemunchOps, SymbolReference, UntestedSymbol,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use jcodemunch_ops::MockJCodemunchOps;

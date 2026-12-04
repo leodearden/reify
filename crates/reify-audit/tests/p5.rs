@@ -3042,11 +3042,6 @@ mod tests {
         ) -> Result<Vec<reify_audit::UntestedSymbol>, reify_audit::JCodemunchCallFailed> {
             panic!("an inert seam was asked get_untested_symbols")
         }
-        fn get_layer_violations(
-            &self,
-        ) -> Result<Vec<reify_audit::LayerViolation>, reify_audit::JCodemunchCallFailed> {
-            panic!("an inert seam was asked get_layer_violations")
-        }
     }
 
     /// H2 skips an inert seam outright, in the sweep and at pre-done: a
