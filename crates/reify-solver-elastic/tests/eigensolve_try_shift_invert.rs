@@ -143,8 +143,8 @@ fn sigma_below_the_first_mode() -> f64 {
 /// A singular `K` (one zero-stiffness DOF) must return `Err(KNotSpd)`, not panic.
 ///
 /// This is the `LltError::Numeric` (non-positive pivot) arm — the ONLY one that
-/// maps to `Err(KNotSpd)`; see this file's module doc for why the `Generic` arm
-/// is unpinned.
+/// maps to `Err(KNotSpd)`. The `Generic` arm is pinned separately, by
+/// `a_resource_failure_factoring_k_panics_rather_than_reporting_k_not_spd`.
 ///
 /// `solve_eigen_shift_invert` on this same pair panics — that is its documented
 /// contract ("K is not SPD → panic with descriptive message"), and it is what

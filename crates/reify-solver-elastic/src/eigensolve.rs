@@ -1715,9 +1715,9 @@ fn solve_with_operator<O: PencilOperator>(
 /// problem, on the exact large-mesh path `DENSE_FALLBACK_MAX_DIM` exists to
 /// serve. A `Generic` failure is not a domain fact about the model, so it keeps
 /// the panicking contract.
-fn stiffness_factor_or_k_not_spd<F>(
-    factorization: Result<F, SparseLltError>,
-) -> Result<F, ShiftInvertFailure> {
+fn stiffness_factor_or_k_not_spd(
+    factorization: Result<SplitCholesky, SparseLltError>,
+) -> Result<SplitCholesky, ShiftInvertFailure> {
     match factorization {
         Ok(factor) => Ok(factor),
         // K is not SPD (a non-positive pivot) — the documented `Err(KNotSpd)`.
