@@ -1536,6 +1536,31 @@ mod tests {
         );
     }
 
+    /// A coating whose `process` is not a declared `CoatingProcess` variant is
+    /// out-of-contract exactly like a malformed coating: `coating_appearance` returns
+    /// `None` and `resolve_appearance_opt` falls through to the material layer.
+    ///
+    /// The colour is deliberately meaningful so the result cannot be explained by the
+    /// default-colour path.
+    #[test]
+    fn coating_appearance_unknown_variant_returns_none() {
+        let unknown_coating = coating("Galvanize", color("#3366CC", 0.0, 0.0, 0.0));
+
+        assert!(
+            coating_appearance(&unknown_coating).is_none(),
+            "an undeclared CoatingProcess variant must not invent a coated look"
+        );
+
+        let app = appearance_val(0.4, 0.4, 0.42);
+        let material = material_with_appearance(app.clone());
+        let body = body_with_surface(Some(material), Some(unknown_coating), None);
+        assert_eq!(
+            resolve_appearance_opt(&body),
+            Some(app),
+            "an unrecognised coating must fall through to the material layer"
+        );
+    }
+
     /// `finish_modulation` with a non-StructureInstance base → returns the value unchanged.
     ///
     /// Guards the `other => return other` arm in `finish_modulation` — a regression
