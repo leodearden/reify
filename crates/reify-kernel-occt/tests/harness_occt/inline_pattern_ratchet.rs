@@ -6,9 +6,10 @@
 //! one-directional: live ≤ baseline. A new instance needs a visible baseline
 //! edit in the same diff; there is no allow-comment escape hatch. Later leaves
 //! (γ2, ε, θ, δ) add rows here; ι's rows (viii)–(x) home each lib.rs
-//! partition's OCCT calls in history.rs, query.rs and execute.rs, and θ's row
+//! partition's OCCT calls in history.rs, query.rs and execute.rs, θ's row
 //! (xi) homes every channel send in handle.rs's `call` / `call_async` / `job`
-//! transport. Equal
+//! transport, and δ's row (xii) caps ffi.rs's `fn <type>_op_history_<x>`
+//! declarations at one records accessor and one take fn per history type. Equal
 //! validation messages across entry points are a behavioural property, guarded
 //! by `op_args_entry_point_parity.rs`, not a row here. γ2's rows (iv)–(vi) share one homed-uses mechanism: named
 //! identifiers used only inside their home fns, every home seen using one.
@@ -1444,6 +1445,69 @@ fn row_xi_channel_sends_only_in_the_handle_transport() {
     assert_homed_row(&ROW_XI);
 }
 
+// ── row (xii): op-history FFI declarations ──────────────────────────────────
+
+const ROW_XII_FILE: &str = "ffi.rs";
+/// One records accessor plus one take fn per op-history type.
+const ROW_XII_BASELINE: usize = 8;
+
+/// The task's `fn [a-z_]+_op_history_[a-z_]+` shape: a non-empty type prefix and suffix.
+fn is_op_history_accessor(name: &str) -> bool {
+    name.split_once("_op_history_")
+        .is_some_and(|(ty, rest)| !ty.is_empty() && !rest.is_empty())
+}
+
+/// One finding per `fn <type>_op_history_<x>` declaration in the production view of
+/// `ffi.rs`, on the line of its name.
+fn row_xii_scan(label: &str, src: &str) -> Vec<Finding> {
+    if basename(label) != ROW_XII_FILE {
+        return Vec::new();
+    }
+    let source_lines: Vec<&str> = src.lines().collect();
+    let text = production_view(src).skeleton_lines().join("\n");
+    let bytes = text.as_bytes();
+    let mut findings = Vec::new();
+    for at in ident_offsets(&text, "fn") {
+        let start = skip_ws(bytes, at + "fn".len());
+        let len = bytes[start..]
+            .iter()
+            .take_while(|&&b| is_ident_byte(b))
+            .count();
+        if is_op_history_accessor(&text[start..start + len]) {
+            let line = text[..start].matches('\n').count() + 1;
+            let text = source_lines[line - 1].trim().to_owned();
+            findings.push(Finding {
+                file: label.to_owned(),
+                line,
+                text,
+            });
+        }
+    }
+    findings
+}
+
+#[test]
+fn row_xii_op_history_ffi_declarations_within_baseline() {
+    let live: Vec<Finding> = production_sources(crate_sources())
+        .iter()
+        .flat_map(|(label, src)| row_xii_scan(label, src))
+        .collect();
+    assert!(
+        !live.is_empty(),
+        "row (xii): no `fn <type>_op_history_<x>` declaration in src/ffi.rs, so the row may be \
+         matching nothing; move or retire it in the same diff that moves or reshapes the history FFI"
+    );
+    assert!(
+        within_baseline(live.len(), ROW_XII_BASELINE),
+        "row (xii): {} op-history FFI declaration(s) in {ROW_XII_FILE} > baseline \
+         {ROW_XII_BASELINE}. Declare one `<type>_op_history_records` accessor returning a cxx \
+         shared struct per history type, plus its take fn; a new declaration needs a visible \
+         baseline edit:\n{}",
+        live.len(),
+        render(&live)
+    );
+}
+
 // ── self-tests: scanner ─────────────────────────────────────────────────────
 
 /// A synthetic source written as an indented raw string, minus its leading
@@ -2665,4 +2729,34 @@ mod tests {
         homed_live_lines(&ROW_XI, "src/handle.rs", src),
         Vec::<usize>::new()
     );
+}
+
+// ── self-tests: row (xii) ───────────────────────────────────────────────────
+
+#[test]
+fn row_xii_counts_only_production_op_history_declarations_in_ffi_rs() {
+    let src = snippet(
+        r#"
+/// `fn loft_op_history_records` is documented here.
+fn boolean_op_history_take_result_shape(history: Pin<&mut BooleanOpHistory>);
+fn
+        boolean_op_history_records(history: &BooleanOpHistory) -> FfiBooleanOpHistoryRecords;
+fn decode(h: &BooleanOpHistory) {
+    let records = ffi::boolean_op_history_records(h);
+    let label = "fn sweep_op_history_records";
+}
+fn op_history_x() {}
+fn boolean_op_history() {}
+#[cfg(test)]
+mod tests {
+    fn sweep_op_history_records() {}
+}
+"#,
+    );
+    let lines: Vec<usize> = row_xii_scan("src/ffi.rs", src)
+        .iter()
+        .map(|f| f.line)
+        .collect();
+    assert_eq!(lines, vec![2, 4]);
+    assert!(row_xii_scan("src/history_decode.rs", src).is_empty());
 }
