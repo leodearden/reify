@@ -12,7 +12,7 @@
 //! entry that is now Satisfied ALSO fails, as stale (the exemption must be
 //! deleted rather than linger and mask recovered coverage). This is
 //! deliberately NOT "every constraint is Satisfied" — the corpus is not
-//! uniformly green today, and both documented exceptions are intentional
+//! uniformly green today, and the documented exceptions are intentional
 //! (see `EXPECTED_INDETERMINATE`'s doc comment).
 //!
 //! # Why the seeded fire tests exist
@@ -316,13 +316,14 @@ fn audit_reports_stale_expected_indeterminate() {
 
 // ── corpus_files: flat corpus discovery (steps 5/6) ──────────────────────────
 
-/// Absolute path to `examples/best_practices/`, resolved at compile time from
-/// this crate's manifest directory (two levels up) — the same corpus root as
+/// Absolute path to `examples/best_practices/` — the corpus root
 /// `reify_test_support::examples_corpus::examples_dir()` (the shared root
 /// `crates/reify-compiler/tests/harness_compilation_surface/examples_smoke.rs`
 /// now walks), narrowed to the `best_practices/` subdirectory, and matching
 /// both sibling gates' `corpus_files`.
-const CORPUS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/best_practices");
+fn corpus_dir() -> std::path::PathBuf {
+    reify_test_support::examples_corpus::examples_dir().join("best_practices")
+}
 
 /// Basenames of the `*.ri` files directly inside `examples/best_practices/`,
 /// sorted for deterministic reporting.
@@ -335,7 +336,7 @@ const CORPUS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/be
 /// change that should be reviewed rather than silently absorbed by switching
 /// this to a recursive walk.
 fn corpus_files() -> Vec<std::path::PathBuf> {
-    let dir = std::path::Path::new(CORPUS_DIR);
+    let dir = &corpus_dir();
     let entries = std::fs::read_dir(dir).unwrap_or_else(|e| {
         panic!(
             "best_practices_constraint_gate: cannot read directory '{}': {e}",
@@ -449,8 +450,8 @@ fn corpus_discovery_finds_the_flat_best_practices_drawer() {
 /// `GateFailure::StaleExpectedIndeterminate`), so a resolved exemption can
 /// never linger as dead weight that masks recovered coverage.
 ///
-/// Seeded with exactly the three entries measured on this branch. They were
-/// originally verified two independent ways — `./target/release/reify check`
+/// Each entry is measured when it is added. The original entries were
+/// verified two independent ways — `./target/release/reify check`
 /// per file, and an in-process `check_source_with_stdlib` probe, which agreed
 /// at the time. They no longer do, and the CLI is NOT a valid cross-check for
 /// this const any more: since task 5748 (2026-08-28) `reify check` realizes
@@ -482,9 +483,45 @@ const EXPECTED_INDETERMINATE: &[(&str, u32, &str)] = &[
         "`constraint side * side == 1` — `DiscreteChoice.side` (an `auto(free)` param) is \
          undefined on this check surface. The SHARP EDGE paragraph of discrete_choice.ri \
          documents it: the solved root is only approximately +-1 (-0.9999999999999973, \
-         not -1.0), and `==` is exact float equality — accepted at solve time by the \
-         solver's own residual tolerance, which is why `reify eval` resolves this \
-         constraint cleanly even though this check surface cannot.",
+         not -1.0), and `==` on Real operands is toleranced, which is why `reify eval` \
+         (solver-wired) resolves this constraint cleanly even though this check surface \
+         cannot.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        0,
+        "`constraint volume(ring) == volume(ring_let)` — `volume` reads realized geometry, \
+         and this gate's engine has no kernel. Documented by the header of \
+         feature_datum_as_op_arg.ri: its geometry-reading constraints need a realized \
+         kernel, \"so a kernel-less engine reports them INDETERMINATE\". \
+         best_practices_feature_datum_as_op_arg.rs pins every one Satisfied on an OCCT \
+         build.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        1,
+        "`constraint volume(twin) == volume(twin_let)` — same class and same \
+         documentation as feature_datum_as_op_arg.ri constraint[0] above.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        2,
+        "`constraint not ring_fouls` — `ring_fouls` is the geometry-consumer builtin \
+         `intersects`, which needs a realized kernel. Same documentation as \
+         feature_datum_as_op_arg.ri constraint[0] above.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        3,
+        "`constraint seam_gap < 0.001mm` — `seam_gap` is the geometry-consumer builtin \
+         `distance`, which needs a realized kernel. Same documentation as \
+         feature_datum_as_op_arg.ri constraint[0] above.",
+    ),
+    (
+        "feature_datum_as_op_arg.ri",
+        4,
+        "`constraint seam_gap_inline < 0.001mm` — same class as constraint[3] above, with \
+         the same documentation as feature_datum_as_op_arg.ri constraint[0].",
     ),
 ];
 
@@ -634,11 +671,9 @@ fn run_corpus_gate() -> Vec<GateFailure> {
 /// `audit_file` against `EXPECTED_INDETERMINATE`. Asserts ZERO
 /// `GateFailure`s on the live corpus.
 ///
-/// This is expected GREEN on the measured baseline (8 files, 39 constraints:
-/// 36 Satisfied / 3 Indeterminate / 0 Violated, with all 3 Indeterminate
-/// listed in `EXPECTED_INDETERMINATE` above). Re-measured 2026-09-07 when
-/// `dimensioned_arguments.ri` (+8 constraints, all Satisfied) joined the
-/// corpus for task 5760.
+/// This is expected GREEN: no constraint is Violated, and every Indeterminate
+/// is listed in `EXPECTED_INDETERMINATE` above. The run prints the live
+/// counts (`constraints_checked` and the expected-Indeterminate entries).
 #[test]
 fn best_practices_corpus_satisfies_every_constraint() {
     let failures = run_corpus_gate();

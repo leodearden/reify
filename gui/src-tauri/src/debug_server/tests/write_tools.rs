@@ -569,60 +569,6 @@ async fn reify_update_source_refuses_a_non_active_file_path() {
     );
 }
 
-#[test]
-fn update_source_target_matches_active_accepts_only_the_active_file() {
-    let active = std::path::Path::new("/proj/main.ri");
-
-    // The active path verbatim.
-    assert!(update_source_target_matches_active(
-        Some(active),
-        "/proj/main.ri"
-    ));
-    // The stem-only module key `get_diagnostics` stamps — the spelling an
-    // AI client is most likely to echo back.
-    assert!(update_source_target_matches_active(Some(active), "main.ri"));
-
-    // A DIFFERENT file, in either spelling, is refused — this is the whole
-    // point of the guard.
-    assert!(!update_source_target_matches_active(
-        Some(active),
-        "/proj/lib.ri"
-    ));
-    assert!(!update_source_target_matches_active(Some(active), "lib.ri"));
-    // A same-stem file in another project is NOT the active file.
-    assert!(!update_source_target_matches_active(
-        Some(active),
-        "/elsewhere/main.ri"
-    ));
-
-    // No prior `load_file`: `update_source` honours the caller's path in
-    // that flow, so there is no redirect to guard against.
-    assert!(update_source_target_matches_active(None, "/anything.ri"));
-}
-
-#[test]
-fn update_source_target_matches_active_sees_through_on_disk_spellings() {
-    // The `canonicalize` arm: a relative spelling of the active file
-    // resolves to it, so it must be ACCEPTED rather than refused for
-    // failing the string comparison.
-    let dir = tempfile::tempdir().unwrap();
-    let active = write_and_canonicalize(dir.path(), "part.ri", ai_write_source());
-    let indirect = format!("{}/./sub/../part.ri", dir.path().display());
-    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
-
-    assert!(
-        update_source_target_matches_active(Some(std::path::Path::new(&active)), &indirect),
-        "a spelling that canonicalizes to the active file must be accepted"
-    );
-
-    // A path that does not exist cannot be proven equal, so it stays a
-    // refusal — the fallback never accepts on ambiguity.
-    assert!(!update_source_target_matches_active(
-        Some(std::path::Path::new(&active)),
-        &format!("{}/absent-elsewhere.txt", dir.path().display()),
-    ));
-}
-
 // ── Task 5097 δ step-23: RED — `reify_update_source`'s frontend push must
 // carry the SESSION'S canonical path, never the caller's raw spelling
 // (review finding, correctness) ──
@@ -911,9 +857,6 @@ fn filter_diagnostics_for_file_matches_either_spelling() {
 // Neither commits new engine state, but both still route through the
 // shared seam so §6.2 invariant (a) holds UNIFORMLY across all five tools
 // and θ's structural anchor has no exceptions to enumerate.
-//
-// FAILS TO COMPILE until step-14 adds the two seams and
-// `crate::commands::parse_export_format`.
 
 #[tokio::test]
 async fn reify_save_file_writes_the_session_buffer() {
@@ -998,6 +941,7 @@ async fn reify_save_file_errors_when_no_source_is_loaded() {
     // The message is the one the reify-mcp surface already uses for this
     // condition, so a client cannot meet two spellings of it.
     let engine = Arc::new(Mutex::new(EngineSession::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(reify_constraints::SimpleConstraintChecker),
         Some(Box::new(reify_test_support::MockGeometryKernel::new())),
     )));
@@ -1312,12 +1256,12 @@ async fn reify_export_rejects_an_unknown_format() {
     let last_state: std::sync::Mutex<Option<crate::types::GuiState>> =
         std::sync::Mutex::new(Some(s0.clone()));
 
-    let out = dir.path().join("part.obj").to_string_lossy().into_owned();
-    let err = reify_export_on_engine_and_refresh_baseline(&engine, &last_state, "obj", &out)
+    let out = dir.path().join("part.dxf").to_string_lossy().into_owned();
+    let err = reify_export_on_engine_and_refresh_baseline(&engine, &last_state, "dxf", &out)
         .await
-        .expect_err("an unsupported format must be REFUSED");
+        .expect_err("an unknown format must be REFUSED");
     assert!(
-        err.contains("obj"),
+        err.contains("dxf"),
         "the refusal must name the format it does not know, got: {err}"
     );
     assert!(
@@ -1331,21 +1275,49 @@ async fn reify_export_rejects_an_unknown_format() {
     );
 }
 
+/// The `reify_export` schema tells an AI client which `format` spellings
+/// exist; it must list exactly what `parse_export_format` accepts, or the
+/// advertisement lies about the tool.
 #[test]
-fn parse_export_format_maps_the_shipped_spellings() {
-    // ONE map, shared with `commands::export_impl`, so the AI write tool
-    // and the Tauri command cannot drift on which spellings are accepted.
-    use reify_ir::ExportFormat;
-    assert_eq!(crate::commands::parse_export_format("step"), Ok(ExportFormat::Step));
-    assert_eq!(crate::commands::parse_export_format("stp"), Ok(ExportFormat::Step));
-    assert_eq!(crate::commands::parse_export_format("stl"), Ok(ExportFormat::Stl));
+fn reify_export_advertises_exactly_the_spellings_parse_export_format_accepts() {
+    let defs = tool_defs();
+    let export = defs
+        .iter()
+        .find(|d| d.name == "reify_export")
+        .expect("reify_export must be advertised in tool_defs()");
+    let format = &export.input_schema["properties"]["format"];
 
-    let err = crate::commands::parse_export_format("obj")
-        .expect_err("an unshipped spelling must be refused");
-    assert!(
-        err.contains("obj"),
-        "the refusal must name the offending format, got: {err}"
+    assert_eq!(
+        format["type"].as_str(),
+        Some("string"),
+        "reify_export: properties.format.type must stay 'string'"
     );
+
+    let advertised: Vec<&str> = format["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("reify_export: properties.format.enum must be an array"))
+        .iter()
+        .map(|v| {
+            v.as_str().unwrap_or_else(|| {
+                panic!("reify_export: properties.format.enum must hold strings, got {v}")
+            })
+        })
+        .collect();
+    let accepted: Vec<&str> = crate::commands::EXPORT_FORMAT_SPELLINGS
+        .iter()
+        .map(|&(spelling, _)| spelling)
+        .collect();
+    assert_eq!(
+        advertised, accepted,
+        "reify_export: properties.format.enum must be EXPORT_FORMAT_SPELLINGS, in table order"
+    );
+
+    for spelling in advertised {
+        assert!(
+            crate::commands::parse_export_format(spelling).is_ok(),
+            "reify_export advertises {spelling:?}, which parse_export_format refuses"
+        );
+    }
 }
 
 // ── Task 5097 (δ) step-15: RED — the AI write-tool SURFACE ──

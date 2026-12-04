@@ -45,7 +45,8 @@ _REIFY_HEAVY_TEST_FILTER_LIB_SOURCED=1
 # reify-eval-fea-tests {buckling_smoke, fea_diagnostics_e2e} + reify-eval
 # {harness_fea_solver_e2e::fea_in_the_loop_producer, test-scoped -- task 6368}
 # + reify-eval {harness_fea_solver_e2e::fea_bracket_minimize_mass_e2e,
-# test-scoped -- task 2930}.
+# test-scoped -- task 2930} + reify-eval-core {eval_core::store_validity_wider,
+# test-scoped -- the wider store-validity walk}.
 # Positive expression only — the gate view derives
 # `not ($REIFY_HEAVY_NEXTEST_FILTER)` at the A4 consumer, so this is the one
 # place membership can ever change.
@@ -88,12 +89,24 @@ _REIFY_HEAVY_TEST_FILTER_LIB_SOURCED=1
 # a whole-binary atom would evict all of them to relieve one.
 #
 # MEASURED COST, stated plainly because it is smaller than the 7th atom's and
-# the difference matters: 66s / 93s / 105s across three runs on a contended
-# 32-core host -- roughly 5x cheaper than the producer's ~490s, but still ~30x
-# the harness's 2.25s per-test mean and consistently at or above nextest's 60s
-# SLOW threshold. It is the slowest test in the binary after the producer. The
+# the difference matters: 77s / 90s / 106s across three runs on a contended
+# 32-core host (1-min load average 47-93), measured for the explicit
+# field-reduction predicate `max(von_mises(.stress)) < yield_limit` (task #7333)
+# -- roughly 5x cheaper than the producer's ~490s, but still ~34-47x the
+# harness's 2.25s per-test mean and consistently above nextest's 60s SLOW
+# threshold. It is the slowest test in the binary after the producer. The
 # cost is irreducible rather than incidental: the assertion that earns the
 # runtime is that the auto thickness converges STRICTLY INTERIOR to its bounds,
 # which is what distinguishes a binding FEA stress constraint from a silent
 # no-op, and there is no cheaper way to observe it than running the loop.
-export REIFY_HEAVY_NEXTEST_FILTER='(package(reify-solver-elastic) & binary(determinism)) | (package(reify-solver-elastic) & binary(analytical_validation)) | (package(reify-solver-elastic) & binary(modal_benchmarks)) | (package(reify-eval-fea-tests) & binary(buckling_smoke)) | (package(reify-eval) & binary(tensegrity_t0a)) | (package(reify-eval-fea-tests) & binary(fea_diagnostics_e2e)) | (package(reify-eval) & binary(harness_fea_solver_e2e) & test(/^fea_in_the_loop_producer::/)) | (package(reify-eval) & binary(harness_fea_solver_e2e) & test(/^fea_bracket_minimize_mass_e2e::/))'
+#
+# The 9th atom is the wider walk of the evaluation core's store-validity check
+# (.claude/skills/eval-core-store-validity/SKILL.md): the same small design
+# families the gate walks over sessions of two asks, walked over every session
+# of up to three, the store walk at every setting of how many alternative
+# records the store keeps. Its tests are #[ignore]d, so only this lane's
+# `--run-ignored all` runs them, and they sit in a top-level module of the
+# eval_core binary, crates/reify-eval-core/tests/eval_core/store_validity_wider.rs,
+# so that the atom can name them by a one-step stem. eval_core is a directory
+# binary (tests/eval_core/main.rs); the guards resolve both root shapes.
+export REIFY_HEAVY_NEXTEST_FILTER='(package(reify-solver-elastic) & binary(determinism)) | (package(reify-solver-elastic) & binary(analytical_validation)) | (package(reify-solver-elastic) & binary(modal_benchmarks)) | (package(reify-eval-fea-tests) & binary(buckling_smoke)) | (package(reify-eval) & binary(tensegrity_t0a)) | (package(reify-eval-fea-tests) & binary(fea_diagnostics_e2e)) | (package(reify-eval) & binary(harness_fea_solver_e2e) & test(/^fea_in_the_loop_producer::/)) | (package(reify-eval) & binary(harness_fea_solver_e2e) & test(/^fea_bracket_minimize_mass_e2e::/)) | (package(reify-eval-core) & binary(eval_core) & test(/^store_validity_wider::/))'

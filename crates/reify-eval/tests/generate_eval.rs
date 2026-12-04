@@ -29,7 +29,7 @@ fn eval_source(source: &str) -> EvalResult {
     );
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     engine.eval(&compiled)
 }
 
@@ -184,12 +184,9 @@ fn point3_xyz(v: &Value) -> (f64, f64, f64) {
 /// RED today: `examples/generate_bolt_circle.ri` does not exist (step-12 creates it).
 #[test]
 fn generate_bolt_circle_example_golden() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/generate_bolt_circle.ri"
-    );
-    let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("example {} should exist (step-12): {}", path, e));
+    let path = reify_test_support::examples_corpus::examples_dir().join("generate_bolt_circle.ri");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("example {} should exist (step-12): {}", path.display(), e));
     let result = eval_source(&source);
 
     // (a) PRIMARY: count(positions) == Int(4), exact (FP-free).
@@ -394,7 +391,7 @@ fn geometry_list_element_k_is_the_realization_unrolled_at_index_k() {
         .collect();
 
     let checker = MockConstraintChecker::new();
-    let mut engine = Engine::new(Box::new(checker), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None);
     let result = engine.eval(&compiled);
     let actual = assert_geometry_handle_list(&result, "S", "holes", 3);
 

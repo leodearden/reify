@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use reify_core::diagnostics::Diagnostic;
 use crate::expr::{CompiledExpr, CompiledFunction};
-use crate::indeterminate::IndeterminateReason;
+use crate::indeterminate::{ComputeFailureKind, IndeterminateReason};
 use reify_core::dimension::DimensionVector;
 use reify_core::identity::{ConstraintNodeId, ValueCellId};
 use crate::persistent::PersistentMap;
@@ -165,13 +165,10 @@ impl ObjectiveSet {
 /// Extracts the `DimensionVector` from a `Type`, defaulting to `DIMENSIONLESS`
 /// for any non-`Scalar` type. STATIC (no eval) — reads only `Type::Scalar { dimension }`.
 ///
-/// Canonical shared home (PRD `docs/prds/v0_6/multi-aspect-objective-units-coherence.md`
-/// task α, #5018) for this extraction, reachable from reify-compiler (compile-time gate),
-/// reify-constraints / reify-eval (fold-site backstops), and any future solve-time
-/// consumer (e.g. #4785's merged cross-scope objective builder). The pre-existing
-/// private copy in `reify-constraints/src/solver.rs` (`dimension_of`, serving the hot
-/// `AutoParam.param_type` extraction path in `build_trial_values`) is intentionally left
-/// in place — de-duplicating that copy is out of scope for this task (see design notes).
+/// The single home (PRD `docs/prds/v0_6/multi-aspect-objective-units-coherence.md`
+/// task α, #5018) for this extraction: [`objective_terms_coherent`] below and
+/// reify-constraints' `solver` (e.g. the `AutoParam.param_type` path in
+/// `build_trial_values`) and `solvespace` all call it rather than restating the match.
 pub fn dimension_of(ty: &Type) -> DimensionVector {
     match ty {
         Type::Scalar { dimension } => *dimension,
@@ -307,10 +304,9 @@ pub struct ObjectiveProvenance {
 pub struct AutoParam {
     /// The value cell this auto param corresponds to.
     pub id: ValueCellId,
-    /// The declared type of the parameter.
+    /// The declared type of the parameter. Its feasible domain is not carried
+    /// here: the solver derives it from the problem's constraints.
     pub param_type: Type,
-    /// Optional lower and upper bounds for numeric resolution.
-    pub bounds: Option<(f64, f64)>,
     /// Whether this is an `auto(free)` parameter that skips uniqueness verification.
     /// When `true`, the solver skips the perturbation-based uniqueness check and
     /// returns `SolveResult::Solved { unique: false }` directly.
@@ -335,9 +331,13 @@ pub enum SolveResult {
         /// `false` for auto(free) parameters where uniqueness is skipped.
         unique: bool,
     },
-    /// The constraints are infeasible — no solution exists.
+    /// The solve failed with coded diagnostics. This is the coded-failure
+    /// carrier: the diagnostics' codes name the cause, which is not always an
+    /// infeasibility proof (e.g. `ConstraintNonUnique`, `SolverBudgetExhausted`),
+    /// because [`Self::NoProgress`] carries no code (PRD
+    /// `docs/prds/v0_6/geometry-algebra-solver-unification.md` §7.5).
     Infeasible {
-        /// Diagnostics explaining why the constraints are infeasible.
+        /// Diagnostics explaining why the solve failed.
         diagnostics: Vec<Diagnostic>,
     },
     /// The solver made no progress (e.g., iteration limit reached).
@@ -442,6 +442,25 @@ pub trait ConstraintChecker: Send + Sync {
     /// place of any guess) and **MUST NOT** set it on a definite one.
     fn check(&self, input: &ConstraintInput) -> Vec<ConstraintResult>;
 
+    /// `check`, but with a compute-dispatch hook available to the evaluator for
+    /// `@optimized` function calls reached inside a checked constraint (task 10033).
+    ///
+    /// # Default implementation
+    ///
+    /// Checkers that do not override this method ignore `dispatch` entirely and
+    /// delegate unchanged to [`Self::check`] — back-compat for every existing
+    /// `ConstraintChecker` implementation and mock (`MockConstraintChecker`,
+    /// `CompileTimeIndeterminateChecker`, test checkers). Only an overriding checker
+    /// (e.g. `SimpleConstraintChecker`) threads `dispatch` down into its evaluator.
+    fn check_with_dispatch(
+        &self,
+        input: &ConstraintInput,
+        dispatch: Option<&dyn ComputeDispatch>,
+    ) -> Vec<ConstraintResult> {
+        let _ = dispatch;
+        self.check(input)
+    }
+
     /// Returns `true` if this checker is the compile-time indeterminate stub
     /// (`CompileTimeIndeterminateChecker` in `reify-compiler`), `false` for all
     /// real or test-injected checkers.
@@ -525,7 +544,8 @@ pub trait OptimizedImpl: Send + Sync {
 
 /// Callback for dispatching an `@optimized`-annotated function call to its
 /// registered ComputeNode implementation from *inside* the constraint solver's
-/// cost/constraint/objective evaluator (task #4880).
+/// cost/constraint/objective evaluator (task #4880) or the constraint checker's
+/// evaluator (task 10033).
 ///
 /// Lives in reify-ir (alongside [`ConstraintSolver`]) for the same dependency-inversion
 /// reason as [`OptimizedImpl`]: reify-constraints' `DimensionalSolver` threads an
@@ -539,14 +559,63 @@ pub trait OptimizedImpl: Send + Sync {
 /// Distinct from [`OptimizedImpl`], which dispatches *checker*-path `constraint def`
 /// constraints. `ComputeDispatch` dispatches *function-call* expressions (i.e.
 /// `CompiledFunction::optimized_target`) reached while evaluating a constraint,
-/// objective, or bound expression inside the solver's per-candidate cost loop.
+/// objective, or bound expression inside the solver's per-candidate cost loop, or
+/// a constraint expression inside the checker's post-solve verdict
+/// ([`ConstraintChecker::check_with_dispatch`]).
 pub trait ComputeDispatch: Send + Sync {
     /// Attempt to resolve `target` (a `CompiledFunction::optimized_target` string,
     /// e.g. `"solver::elastic_static"`) against `args` (the function's already-evaluated,
-    /// determined arguments). Returns `None` when `target` has no registered
-    /// implementation, or when the underlying dispatch failed/was cancelled — callers
-    /// fall back to ordinary body evaluation in either case.
-    fn dispatch(&self, target: &str, args: &[Value]) -> Option<Value>;
+    /// determined arguments).
+    ///
+    /// Callers that only need a value use [`ComputeDispatchOutcome::resolved_value`]
+    /// and fall back to ordinary body evaluation otherwise. A caller that reports
+    /// WHY a verdict is indeterminate (the constraint checker) reads the
+    /// [`ComputeDispatchOutcome::Failed`] arm.
+    fn dispatch(&self, target: &str, args: &[Value]) -> ComputeDispatchOutcome;
+
+    /// Told by the evaluator that the `failure` this dispatcher returned for
+    /// `target` was recovered by evaluating the function's own body, which
+    /// produced `fallback`. A `fallback` that is itself `Undef` means the
+    /// failure left an undefined value in the evaluation. The default ignores
+    /// the report.
+    fn fell_back_after_failure(
+        &self,
+        _target: &str,
+        _failure: ComputeDispatchFailure,
+        _fallback: &Value,
+    ) {
+    }
+}
+
+/// What one [`ComputeDispatch::dispatch`] call produced.
+#[derive(Debug, Clone)]
+pub enum ComputeDispatchOutcome {
+    /// The registered implementation completed with this value.
+    Resolved(Value),
+    /// No implementation is registered for `target`; the caller evaluates the
+    /// function body.
+    Unregistered,
+    /// The registered implementation ran and produced no value.
+    Failed(ComputeDispatchFailure),
+}
+
+/// Why a registered `@optimized` implementation produced no value, with the
+/// diagnostics it emitted (a caught panic's diagnostic included).
+#[derive(Debug, Clone)]
+pub struct ComputeDispatchFailure {
+    pub kind: ComputeFailureKind,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl ComputeDispatchOutcome {
+    /// The value of a [`Resolved`](Self::Resolved) outcome; `None` for every
+    /// other arm.
+    pub fn resolved_value(self) -> Option<Value> {
+        match self {
+            ComputeDispatchOutcome::Resolved(value) => Some(value),
+            ComputeDispatchOutcome::Unregistered | ComputeDispatchOutcome::Failed(_) => None,
+        }
+    }
 }
 
 /// Trait for constraint solving. Lives in reify-types for dependency inversion —
@@ -698,22 +767,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_param_with_bounds() {
-        use reify_core::identity::ValueCellId;
-        use reify_core::ty::Type;
-
-        let ap = AutoParam {
-            id: ValueCellId::new("Bracket", "width"),
-            param_type: Type::length(),
-            bounds: Some((0.01, 1.0)),
-            free: false,
-        };
-        assert_eq!(ap.id, ValueCellId::new("Bracket", "width"));
-        assert_eq!(ap.param_type, Type::length());
-        assert_eq!(ap.bounds, Some((0.01, 1.0)));
-    }
-
-    #[test]
     fn auto_param_with_free_flag() {
         use reify_core::identity::ValueCellId;
         use reify_core::ty::Type;
@@ -721,7 +774,6 @@ mod tests {
         let strict = AutoParam {
             id: ValueCellId::new("Bracket", "width"),
             param_type: Type::length(),
-            bounds: Some((0.01, 1.0)),
             free: false,
         };
         assert!(!strict.free);
@@ -729,28 +781,9 @@ mod tests {
         let free = AutoParam {
             id: ValueCellId::new("Bracket", "height"),
             param_type: Type::length(),
-            bounds: Some((0.01, 1.0)),
             free: true,
         };
         assert!(free.free);
-    }
-
-    #[test]
-    fn auto_param_without_bounds() {
-        use reify_core::identity::ValueCellId;
-        use reify_core::ty::Type;
-
-        let ap = AutoParam {
-            id: ValueCellId::new("Bracket", "angle"),
-            param_type: Type::angle(),
-            bounds: None,
-            free: false,
-        };
-        assert!(ap.bounds.is_none());
-
-        // Debug works
-        let debug = format!("{:?}", ap);
-        assert!(debug.contains("AutoParam"));
     }
 
     fn make_literal_expr() -> CompiledExpr {
@@ -793,7 +826,6 @@ mod tests {
             auto_params: vec![AutoParam {
                 id: ValueCellId::new("Bracket", "width"),
                 param_type: Type::length(),
-                bounds: Some((0.01, 1.0)),
                 free: false,
             }],
             constraints: vec![(ConstraintNodeId::new("Bracket", 0), make_literal_expr())],
@@ -1265,9 +1297,27 @@ mod tests {
     struct NoopDispatch;
 
     impl ComputeDispatch for NoopDispatch {
-        fn dispatch(&self, _target: &str, _args: &[Value]) -> Option<Value> {
-            None
+        fn dispatch(&self, _target: &str, _args: &[Value]) -> ComputeDispatchOutcome {
+            ComputeDispatchOutcome::Unregistered
         }
+    }
+
+    #[test]
+    fn only_a_resolved_outcome_yields_a_value() {
+        let failure = ComputeDispatchFailure {
+            kind: ComputeFailureKind::Failed,
+            diagnostics: vec![Diagnostic::error("singular")],
+        };
+
+        assert_eq!(
+            ComputeDispatchOutcome::Resolved(Value::Int(7)).resolved_value(),
+            Some(Value::Int(7))
+        );
+        assert_eq!(ComputeDispatchOutcome::Unregistered.resolved_value(), None);
+        assert_eq!(
+            ComputeDispatchOutcome::Failed(failure).resolved_value(),
+            None
+        );
     }
 
     /// I1-style back-compat invariant (task #4880): adding the dispatch hook must not

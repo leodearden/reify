@@ -9,7 +9,7 @@
 //!
 //! The test calls `solve_buckling_trampoline` twice on an identical tiny geometry
 //! (lz=1mm, lx=ly=10mm):
-//!   - Run A: BucklingOptions with `element_order` field absent (defaults to P1)
+//!   - Run A: BucklingOptions with its declared `element_order` (P1)
 //!   - Run B: BucklingOptions with `element_order = Value::Enum{ElementOrder, P2}`
 //!
 //! For the P1 path (nx=8): n_nodes = (8+1)·(8+1)·(nz+1) = 9·9·2 = 162 (TINY_N_NODES).
@@ -39,6 +39,7 @@
 use reify_core::DimensionVector;
 use reify_eval::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -70,34 +71,49 @@ fn make_scalar_length(si_value: f64) -> Value {
     }
 }
 
-/// Build a BucklingOptions StructureInstance.
+/// One `PointLoad` of 1 N along −Z: the reference load λ scales, so λ reads
+/// as the critical load in newtons.
+fn unit_point_load_list() -> Value {
+    let fields: reify_ir::PersistentMap<String, Value> = [
+        (
+            "force".to_string(),
+            Value::Scalar {
+                si_value: 1.0,
+                dimension: DimensionVector::FORCE,
+            },
+        ),
+        (
+            "direction".to_string(),
+            reify_test_support::values::direction_val(0.0, 0.0, -1.0),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    Value::List(vec![Value::StructureInstance(Box::new(
+        reify_ir::StructureInstanceData {
+            type_id: reify_ir::StructureTypeId(u32::MAX),
+            type_name: "PointLoad".to_string(),
+            version: 1,
+            fields,
+        },
+    ))])
+}
+
+/// `BucklingOptions()` evaluated from the `.ri`, with `n_modes: 1`,
+/// `tol: 1e-4` and `max_iters: 500` for the tiny harness.
 ///
-/// `element_order_variant`: if `Some("P2")`, inserts
-/// `element_order: Value::Enum{type_name:"ElementOrder", variant:"P2"}`.
-/// If `None`, omits the field entirely (defaults to P1 in the trampoline).
+/// `element_order_variant`: if `Some("P2")`, sets `element_order` to
+/// `ElementOrder.P2`; if `None`, keeps the declared `ElementOrder.P1`.
 fn make_buckling_options(element_order_variant: Option<&str>) -> Value {
-    let mut map: Vec<(String, Value)> = vec![
-        ("n_modes".to_string(), Value::Int(1)),
-        ("tol".to_string(), Value::Real(1e-4)),
-        ("max_iters".to_string(), Value::Int(500)),
+    let mut overrides = vec![
+        ("n_modes", Value::Int(1)),
+        ("tol", Value::Real(1e-4)),
+        ("max_iters", Value::Int(500)),
     ];
     if let Some(variant) = element_order_variant {
-        map.push((
-            "element_order".to_string(),
-            Value::Enum {
-                type_name: "ElementOrder".to_string(),
-                variant: variant.to_string(),
-                payload: vec![],
-            },
-        ));
+        overrides.push(("element_order", Value::enum_unit("ElementOrder", variant)));
     }
-    let fields: PersistentMap<String, Value> = map.into_iter().collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "BucklingOptions".to_string(),
-        version: 1,
-        fields,
-    }))
+    with_fields(stdlib_default_instance("BucklingOptions"), &overrides)
 }
 
 fn extract_field(result: &Value, field: &str) -> Option<Value> {
@@ -111,7 +127,7 @@ fn extract_field(result: &Value, field: &str) -> Option<Value> {
 /// Run the trampoline on the tiny geometry (lz=1mm, lx=ly=10mm) with the
 /// given BucklingOptions value.
 ///
-/// Empty loads list triggers the 1.0 N sentinel default in the trampoline.
+/// The loads list is one 1 N PointLoad.
 fn run_trampoline_with_opts(opts: Value) -> ComputeOutcome {
     let no_realization: &[RealizationReadHandle] = &[];
     let no_warm_state: Option<&OpaqueState> = None;
@@ -121,7 +137,7 @@ fn run_trampoline_with_opts(opts: Value) -> ComputeOutcome {
         make_scalar_length(0.001), // length (lz) = 1 mm  (compression axis)
         make_scalar_length(0.01),  // width  (lx) = 10 mm
         make_scalar_length(0.01),  // height (ly) = 10 mm
-        Value::List(vec![]),       // loads  — empty → default 1.0 N sentinel
+        unit_point_load_list(),    // loads  — one 1 N PointLoad
         Value::List(vec![]),       // supports — pin-pin (empty → trampoline default)
         opts,
     ];
@@ -173,7 +189,7 @@ const P2_CORNER_GRID_MIN: usize = 3 * 3 * 2;
 /// mesh sizes for P1 vs P2.
 ///
 /// Assertions:
-///   1. P1 (absent element_order) → n_nodes == 162 (nx=8 grid, unchanged).
+///   1. P1 (the declared element_order) → n_nodes == 162 (nx=8 grid, unchanged).
 ///   2. P2 (element_order: P2)   → n_nodes  > 18  (promotion ran: > nx=2 corners).
 ///   3. P2 node count != P1 node count            (paths are distinct).
 ///
@@ -181,7 +197,7 @@ const P2_CORNER_GRID_MIN: usize = 3 * 3 * 2;
 /// assertion 3 fails.  GREEN after step-5 dispatch implementation.
 #[test]
 fn trampoline_honors_element_order_p2_buckling() {
-    // Run A: P1 (element_order field absent → default P1)
+    // Run A: P1 (the declared element_order)
     let p1_outcome = run_trampoline_with_opts(make_buckling_options(None));
     let p1_n = extract_n_nodes(p1_outcome);
 
@@ -192,7 +208,7 @@ fn trampoline_honors_element_order_p2_buckling() {
     // 1. P1 path produces the unchanged nx=8 grid.
     assert_eq!(
         p1_n, P1_EXPECTED_N_NODES,
-        "P1 (absent element_order) should produce {} nodes (nx=8 grid), got {}",
+        "P1 (the declared element_order) should produce {} nodes (nx=8 grid), got {}",
         P1_EXPECTED_N_NODES, p1_n
     );
 

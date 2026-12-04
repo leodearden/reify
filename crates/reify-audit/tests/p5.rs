@@ -18,9 +18,11 @@ mod common;
 mod p5 {
 
 use crate::common::schema::{seed_db, insert_event, insert_task_completed_event};
+use reify_audit::kind::{Kind, PtodoKind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding, GitCommit,
-    MockGitOps, MockJCodemunchOps, Pattern, Severity, TaskMetadata, p5_phantom_done,
+    GitMethod, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata,
+    p5_phantom_done,
 };
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
@@ -64,21 +66,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert!(
@@ -114,8 +111,11 @@ mod tests {
             Pattern::P1TaskUnexamined,
             Pattern::P5MetadataFilesGitignored,
             Pattern::PDeadCode,
+            Pattern::PDeadCodeUnexamined,
             Pattern::PUntested,
+            Pattern::PUntestedUnexamined,
             Pattern::PLayerViolation,
+            Pattern::PLayerViolationUnexamined,
             Pattern::P5TestsAssertEmpty,
             Pattern::P5LivePathStranded,
             Pattern::P5LivePathUnexamined,
@@ -127,6 +127,7 @@ mod tests {
             Pattern::PManifestCite,
             Pattern::PPrdStatus,
             Pattern::PLineCite,
+            Pattern::POldCoreHold,
         ] {
             match p {
                 Pattern::P5PhantomDone => {}
@@ -135,8 +136,11 @@ mod tests {
                 Pattern::P1TaskUnexamined => {}
                 Pattern::P5MetadataFilesGitignored => {}
                 Pattern::PDeadCode => {}
+                Pattern::PDeadCodeUnexamined => {}
                 Pattern::PUntested => {}
+                Pattern::PUntestedUnexamined => {}
                 Pattern::PLayerViolation => {}
+                Pattern::PLayerViolationUnexamined => {}
                 Pattern::P5TestsAssertEmpty => {}
                 Pattern::P5LivePathStranded => {}
                 Pattern::P5LivePathUnexamined => {}
@@ -148,6 +152,7 @@ mod tests {
                 Pattern::PManifestCite => {}
                 Pattern::PPrdStatus => {}
                 Pattern::PLineCite => {}
+                Pattern::POldCoreHold => {}
             }
         }
 
@@ -188,20 +193,112 @@ mod tests {
             }
         }
 
-        // Finding: destructure every field by name.
-        let Finding {
-            pattern: _,
-            severity: _,
-            task_id: _,
-            summary: _,
-            evidence: _,
-        } = Finding {
-            pattern: Pattern::P5PhantomDone,
-            severity: Severity::Low,
-            task_id: "0".to_string(),
-            summary: "s".to_string(),
-            evidence: vec![],
+        // Finding: built through each constructor, read through every accessor.
+        let file = |path: &str| EvidenceRef::File { path: path.to_string() };
+        let at_line = Finding::at_line(
+            Kind::PTodo(PtodoKind::Untracked),
+            Severity::High,
+            "a.rs",
+            3,
+            Some("f".to_string()),
+            "// TODO: x",
+        );
+        let at_path = Finding::at_path(
+            Kind::PLayerViolation,
+            Severity::Low,
+            "crates/x",
+            "crates/x imports crates/y",
+        );
+        let for_task = Finding::for_task(Kind::P5PhantomDone, Severity::Medium, "7", "no provenance")
+            .with_evidence(file("b.rs"));
+        let run_level = Finding::run_level(
+            Kind::P1TaskUnexamined(UnexaminedScope::Run),
+            Severity::Low,
+            "P1 ran without jcodemunch",
+        );
+        let read = |f: &Finding| -> (
+            Pattern,
+            Kind,
+            Severity,
+            Subject,
+            String,
+            String,
+            Vec<EvidenceRef>,
+            Option<usize>,
+            String,
+        ) {
+            (
+                f.pattern(),
+                f.kind(),
+                f.severity(),
+                f.subject().clone(),
+                f.subject_key().to_string(),
+                f.detail().to_string(),
+                f.evidence().to_vec(),
+                f.line(),
+                f.summary().to_string(),
+            )
         };
+        assert_eq!(
+            read(&at_line),
+            (
+                Pattern::PTodo,
+                Kind::PTodo(PtodoKind::Untracked),
+                Severity::High,
+                Subject::Path("a.rs".to_string()),
+                "a.rs".to_string(),
+                "// TODO: x".to_string(),
+                vec![EvidenceRef::FileLine {
+                    path: "a.rs".to_string(),
+                    line: 3,
+                    symbol: Some("f".to_string()),
+                }],
+                Some(3),
+                "untracked: line 3: // TODO: x".to_string(),
+            ),
+        );
+        assert_eq!(
+            read(&at_path),
+            (
+                Pattern::PLayerViolation,
+                Kind::PLayerViolation,
+                Severity::Low,
+                Subject::Path("crates/x".to_string()),
+                "crates/x".to_string(),
+                "crates/x imports crates/y".to_string(),
+                vec![file("crates/x")],
+                None,
+                "crates/x imports crates/y".to_string(),
+            ),
+        );
+        assert_eq!(
+            read(&for_task),
+            (
+                Pattern::P5PhantomDone,
+                Kind::P5PhantomDone,
+                Severity::Medium,
+                Subject::Task("7".to_string()),
+                "7".to_string(),
+                "no provenance".to_string(),
+                vec![file("b.rs")],
+                None,
+                "no provenance".to_string(),
+            ),
+        );
+        assert_eq!(
+            read(&run_level),
+            (
+                Pattern::P1TaskUnexamined,
+                Kind::P1TaskUnexamined(UnexaminedScope::Run),
+                Severity::Low,
+                Subject::Run,
+                String::new(),
+                "P1 ran without jcodemunch".to_string(),
+                vec![],
+                None,
+                "task-unexamined: P1 ran without jcodemunch".to_string(),
+            ),
+        );
 
         // GitCommit: destructure every field by name.
         let GitCommit { sha: _, subject: _ } = GitCommit {
@@ -220,6 +317,10 @@ mod tests {
             consumer_ref: _,
             audit_foundation: _,
             done_at: _,
+            dependencies: _,
+            has_old_core_release: _,
+            has_deferred_watch: _,
+            trigger_met: _,
         } = TaskMetadata {
             task_id: "0".to_string(),
             status: "done".to_string(),
@@ -234,6 +335,10 @@ mod tests {
             consumer_ref: None,
             audit_foundation: None,
             done_at: None,
+            dependencies: vec![],
+            has_old_core_release: false,
+            has_deferred_watch: false,
+            trigger_met: false,
         };
         let DoneProvenance {
             kind: _,
@@ -287,21 +392,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -311,12 +411,14 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
-        assert_eq!(f.severity, Severity::High);
-        assert_eq!(f.task_id, "3242");
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
+        assert_eq!(f.severity(), Severity::High);
+        assert_eq!(f.subject_key(), "3242");
+        assert_eq!(f.kind(), Kind::P5PhantomDone);
+        assert_eq!(f.subject(), &Subject::Task("3242".to_string()));
 
         // Evidence must include a MetadataFiles ref naming the missing path.
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -371,21 +473,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -395,19 +492,21 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "Cargo.lock-only divergence must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
+        assert_eq!(f.kind(), Kind::P5PhantomDone);
+        assert_eq!(f.subject(), &Subject::Task("2000".to_string()));
         assert!(
-            f.summary.to_lowercase().contains("cargo.lock"),
+            f.summary().to_lowercase().contains("cargo.lock"),
             "summary should mention Cargo.lock; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -470,21 +569,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -494,28 +588,28 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "convergent-FF should downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("convergent") || s.contains("sibling") || s.contains("fast-forward"),
             "summary should mention convergent / sibling / fast-forward; got {:?}",
-            f.summary
+            f.summary()
         );
         // Evidence must cite the sibling commit SHA.
-        let cited_sibling = f.evidence.iter().any(|e| match e {
+        let cited_sibling = f.evidence().iter().any(|e| match e {
             EvidenceRef::Commit { sha, .. } => sha == "sib_sha_aaaa",
             _ => false,
         });
         assert!(
             cited_sibling,
             "expected EvidenceRef::Commit citing sib_sha_aaaa; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -565,21 +659,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -589,15 +678,17 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5MetadataFilesGitignored);
-        assert_eq!(f.severity, Severity::Medium);
-        assert_eq!(f.task_id, "6000");
+        assert_eq!(f.pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(f.severity(), Severity::Medium);
+        assert_eq!(f.subject_key(), "6000");
+        assert_eq!(f.kind(), Kind::P5MetadataFilesGitignored);
+        assert_eq!(f.subject(), &Subject::Task("6000".to_string()));
         assert!(
-            f.summary.to_lowercase().contains("gitignored"),
+            f.summary().to_lowercase().contains("gitignored"),
             "summary should mention gitignored entry; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -611,6 +702,56 @@ mod tests {
             !entries.iter().any(|p| p == "real/file.rs"),
             "real/file.rs is NOT gitignored — should not appear; got {:?}",
             entries
+        );
+    }
+
+    /// A sweep's one batched gitignore probe is a prefetch, not the answer:
+    /// when git refuses the batch, each declared path is still asked on its
+    /// own, so a gitignored entry still earns its Medium.
+    #[test]
+    fn a_sweep_whose_batched_gitignore_probe_fails_still_answers_each_path() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "6001");
+
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths(
+            "main",
+            "abc123",
+            vec![
+                "tree-sitter-reify/src/parser.c".to_string(),
+                "real/file.rs".to_string(),
+            ],
+        );
+        git.set_log_grep("main", "6001", vec![]);
+        git.fail(GitMethod::IsGitignoredEach);
+        git.set_is_gitignored("tree-sitter-reify/src/parser.c", true);
+
+        let mut meta = pre_done_meta(
+            "6001",
+            "done",
+            &["tree-sitter-reify/src/parser.c", "real/file.rs"],
+        );
+        meta.done_provenance = Some(DoneProvenance {
+            kind: Some("merged".to_string()),
+            commit: Some("abc123".to_string()),
+            note: None,
+        });
+        let task_metadata = HashMap::from([("6001".to_string(), meta)]);
+
+        let jc = MockJCodemunchOps::new();
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
+
+        let findings = p5_phantom_done::check(&ctx);
+        assert_eq!(findings.len(), 1, "expected the gitignore Medium alone; got {findings:?}");
+        let f = &findings[0];
+        assert_eq!(f.pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(f.severity(), Severity::Medium);
+        assert_eq!(
+            f.evidence(),
+            &[EvidenceRef::MetadataFiles {
+                entries: vec!["tree-sitter-reify/src/parser.c".to_string()],
+            }],
         );
     }
 
@@ -671,6 +812,39 @@ mod tests {
         assert_eq!(other_event_type, None);
     }
 
+    /// Schema pin for the sweep's batched runs.db query, held to the seeded
+    /// schema the way `runs_db_schema_pin` holds `PRODUCTION_QUERY`: it must
+    /// list each task with a `task_completed` event exactly once, and nothing
+    /// else — not a task with only another event type, and not a NULL id.
+    #[test]
+    fn runs_db_completed_tasks_query_pin() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "a");
+        insert_task_completed_event(&conn, "a");
+        insert_task_completed_event(&conn, "b");
+        insert_event(&conn, "c", "task_started");
+        conn.execute(
+            "INSERT INTO events (task_id, event_type) VALUES (NULL, 'task_completed')",
+            [],
+        )
+        .expect("insert a NULL-id event");
+
+        let mut stmt = conn
+            .prepare(p5_phantom_done::PRODUCTION_COMPLETED_TASKS_QUERY)
+            .expect("the batched query must prepare against the seeded schema");
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("query_map")
+            .collect::<Result<_, _>>()
+            .expect("every row decodes as a task id");
+        let completed: std::collections::HashSet<String> = rows.iter().cloned().collect();
+        assert_eq!(rows.len(), completed.len(), "each task is listed once; got {rows:?}");
+        assert_eq!(
+            completed,
+            ["a", "b"].map(str::to_string).into_iter().collect(),
+        );
+    }
+
     /// Coverage gap pin — verifies the Err arm of `has_task_completed_event`
     /// survives future refactors. No production-code change required; this
     /// branch was added in amend e5e8932cb6 but never had a direct test.
@@ -702,21 +876,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -726,21 +895,21 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Medium,
             "unreadable runs.db must emit Medium; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "8000");
+        assert_eq!(f.subject_key(), "8000");
         assert!(
-            f.summary.to_lowercase().contains("runs.db unreadable"),
+            f.summary().to_lowercase().contains("runs.db unreadable"),
             "summary should mention 'runs.db unreadable'; got {:?}",
-            f.summary
+            f.summary()
         );
         // Evidence must be RunsDb citing the events table and task_id.
-        let runsdb_ev = f.evidence.iter().find_map(|e| match e {
+        let runsdb_ev = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::RunsDb { table, key } => Some((table, key)),
             _ => None,
         });
@@ -789,21 +958,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -814,17 +978,17 @@ mod tests {
         );
         let f = &findings[0];
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::High,
             "degenerate single-file Cargo.lock must NOT downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert!(
-            f.summary.to_lowercase().contains("mismatch")
-                || f.summary.to_lowercase().contains("not reachable"),
+            f.summary().to_lowercase().contains("mismatch")
+                || f.summary().to_lowercase().contains("not reachable"),
             "summary should mention mismatch or not reachable; got {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -872,6 +1036,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
         task_metadata.insert(
@@ -890,26 +1058,21 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         // Sanity: full check returns the single phantom finding.
         let all = p5_phantom_done::check(&ctx);
         assert_eq!(all.len(), 1);
-        assert_eq!(all[0].task_id, "5000");
+        assert_eq!(all[0].subject_key(), "5000");
 
         // Scoped to "5000" → returns the phantom finding.
         let phantom_only = p5_phantom_done::check_pre_done(&ctx, "5000");
@@ -919,8 +1082,8 @@ mod tests {
             "check_pre_done(5000) should return only 5000's finding; got {:?}",
             phantom_only
         );
-        assert_eq!(phantom_only[0].task_id, "5000");
-        assert_eq!(phantom_only[0].severity, Severity::High);
+        assert_eq!(phantom_only[0].subject_key(), "5000");
+        assert_eq!(phantom_only[0].severity(), Severity::High);
 
         // Scoped to "5001" (clean) → returns empty.
         let clean_only = p5_phantom_done::check_pre_done(&ctx, "5001");
@@ -946,7 +1109,7 @@ mod tests {
     /// This test passes today (before/after the refactor) because both call sites
     /// already implement equivalent logic; it future-proofs against drift if one
     /// site grows a new pass that the other forgets. It also fills a real coverage
-    /// gap: no existing test exercises `target_task_id: Some(...)`.
+    /// gap: no existing test exercises a context built with `.targeting(..)`.
     #[test]
     fn check_pre_done_equivalent_to_scoped_check() {
         let conn = seed_db();
@@ -991,6 +1154,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
         task_metadata.insert(
@@ -1009,36 +1176,23 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
 
         // ctx_a: no target filter — passed to check_pre_done with explicit task_id.
-        let ctx_a = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata: task_metadata.clone(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx_a = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata.clone());
 
         // ctx_b: scoped to task 5000 — passed to check (the periodic-sweep entry point).
-        let ctx_b = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: Some("5000".to_string()),
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx_b = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata)
+            .targeting("5000");
 
         let pre_done_findings = p5_phantom_done::check_pre_done(&ctx_a, "5000");
         let scoped_findings = p5_phantom_done::check(&ctx_b);
@@ -1080,6 +1234,10 @@ mod tests {
             consumer_ref: None,
             audit_foundation: None,
             done_at: None,
+            dependencies: vec![],
+            has_old_core_release: false,
+            has_deferred_watch: false,
+            trigger_met: false,
         }
     }
 
@@ -1119,22 +1277,13 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345G");
 
         let highs: Vec<&Finding> =
-            findings.iter().filter(|f| f.severity == Severity::High).collect();
+            findings.iter().filter(|f| f.severity() == Severity::High).collect();
         assert!(
             highs.is_empty(),
             "a gitignored metadata.files entry must not refuse the done-flip; got {:?}",
@@ -1146,8 +1295,8 @@ mod tests {
             "expected exactly the gitignored breadcrumb; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5MetadataFilesGitignored);
-        assert_eq!(findings[0].severity, Severity::Medium);
+        assert_eq!(findings[0].pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(findings[0].severity(), Severity::Medium);
     }
 
     /// The ALL-gitignored declared set must reach `check_pre_done_landing`'s
@@ -1184,22 +1333,13 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GALL");
 
         assert!(
-            findings.iter().all(|f| f.pattern != Pattern::P5PhantomDone),
+            findings.iter().all(|f| f.pattern() != Pattern::P5PhantomDone),
             "a declared set consisting solely of gitignored entries must never \
              produce a pre-done refusal at ANY severity; got {:?}",
             findings
@@ -1210,8 +1350,8 @@ mod tests {
             "expected exactly the gitignored breadcrumb; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5MetadataFilesGitignored);
-        assert_eq!(findings[0].severity, Severity::Medium);
+        assert_eq!(findings[0].pattern(), Pattern::P5MetadataFilesGitignored);
+        assert_eq!(findings[0].severity(), Severity::Medium);
     }
 
     /// Defect 2, on the SWEEP path: a task whose claimed commit has LANDED
@@ -1268,21 +1408,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert!(
@@ -1290,6 +1425,82 @@ mod tests {
             "a task whose landed merge commit's own delta covers metadata.files must \
              produce no finding — reading the degenerate main..<commit> instead is the \
              false-High this fix removes; got {:?}",
+            findings
+        );
+    }
+
+    /// A claimed commit whose ancestry git did not answer is corroborated by
+    /// NEITHER diff. `main..<commit>` is the right delta only for a
+    /// non-ancestor; reading the unanswered fork as "not an ancestor" would let
+    /// the degenerate reverse-delta of later landings corroborate the claim,
+    /// silently, whatever it happens to name.
+    ///
+    /// The control differs only in that git ANSWERS "not an ancestor", where
+    /// `main..<commit>` IS the branch delta and must corroborate cleanly. The
+    /// declared file is tracked on main, so the uncorroborated claim falls to
+    /// the deliverable-presence rescue's Low rather than to a High.
+    #[test]
+    fn an_unanswered_ancestry_question_lets_neither_diff_corroborate() {
+        let sweep = |fail_ancestry: bool| {
+            let conn = seed_db();
+            insert_task_completed_event(&conn, "6345U");
+            let mut git = MockGitOps::new();
+            // Names the declared file, so it corroborates whenever it is read.
+            git.set_diff_changed_paths(
+                "main",
+                "unansweredsha",
+                vec!["crates/reify-x/src/landed.rs".to_string()],
+            );
+            git.set_path_tracked_on("main", "crates/reify-x/src/landed.rs", true);
+            git.set_log_grep("main", "6345U", vec![]);
+            if fail_ancestry {
+                git.fail(GitMethod::IsAncestor);
+            }
+            let mut task_metadata = HashMap::new();
+            task_metadata.insert(
+                "6345U".to_string(),
+                TaskMetadata {
+                    task_id: "6345U".to_string(),
+                    status: "done".to_string(),
+                    files: vec!["crates/reify-x/src/landed.rs".to_string()],
+                    done_provenance: Some(DoneProvenance {
+                        kind: Some("merged".to_string()),
+                        commit: Some("unansweredsha".to_string()),
+                        note: None,
+                    }),
+                    title: "A task whose claimed commit's ancestry git did not answer"
+                        .to_string(),
+                    prd: None,
+                    consumer_ref: None,
+                    audit_foundation: None,
+                    done_at: None,
+                    dependencies: vec![],
+                    has_old_core_release: false,
+                    has_deferred_watch: false,
+                    trigger_met: false,
+                },
+            );
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+                .with_tasks(task_metadata);
+            p5_phantom_done::check(&ctx)
+        };
+
+        let findings = sweep(true);
+        assert_eq!(
+            findings.len(),
+            1,
+            "an unanswered ancestry question must not let main..<commit> corroborate \
+             the claim; got {:?}",
+            findings
+        );
+        assert_eq!(findings[0].severity(), Severity::Low, "{:?}", findings[0]);
+
+        let findings = sweep(false);
+        assert!(
+            findings.is_empty(),
+            "a commit git answered is not an ancestor is corroborated by its \
+             main..<commit> branch delta; got {:?}",
             findings
         );
     }
@@ -1375,6 +1586,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
         task_metadata.insert(
@@ -1393,41 +1608,36 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
 
-        let for_593: Vec<&Finding> = findings.iter().filter(|f| f.task_id == "593").collect();
+        let for_593: Vec<&Finding> = findings.iter().filter(|f| f.subject_key() == "593").collect();
         assert_eq!(
             for_593.len(),
             1,
             "expected exactly one finding for task 593; got {:?}",
             for_593
         );
-        assert_eq!(for_593[0].pattern, Pattern::P5PhantomDone);
+        assert_eq!(for_593[0].pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            for_593[0].severity,
+            for_593[0].severity(),
             Severity::High,
             "\"Merge task/5937 into main\" must NOT rescue task 593 — a substring \
              collision is not landing evidence; got {:?}",
             for_593[0]
         );
 
-        let for_5937: Vec<&Finding> = findings.iter().filter(|f| f.task_id == "5937").collect();
+        let for_5937: Vec<&Finding> = findings.iter().filter(|f| f.subject_key() == "5937").collect();
         assert_eq!(
             for_5937.len(),
             1,
@@ -1435,7 +1645,7 @@ mod tests {
             for_5937
         );
         assert_eq!(
-            for_5937[0].severity,
+            for_5937[0].severity(),
             Severity::Low,
             "the filter must NARROW the rescue, not disable it: the same subject \
              \"Merge task/5937 into main\" must still rescue task 5937; got {:?}",
@@ -1514,17 +1724,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         // (a) must PASS the gate.
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345D");
@@ -1544,22 +1745,22 @@ mod tests {
             "expected exactly one refusal for 6345E; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5PhantomDone);
+        assert_eq!(findings[0].pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "a landing commit that touched something else entirely must not rescue \
              an absent deliverable; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].evidence.iter().any(|e| matches!(
+            findings[0].evidence().iter().any(|e| matches!(
                 e,
                 EvidenceRef::MetadataFiles { entries }
                     if entries == &vec!["crates/reify-x/src/never_landed.rs".to_string()]
             )),
             "the refusal must cite the still-absent entry; got {:?}",
-            findings[0].evidence
+            findings[0].evidence()
         );
     }
 
@@ -1660,17 +1861,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345DIR");
         assert!(
@@ -1689,7 +1881,7 @@ mod tests {
              declared entry — the prefix match must be anchored at a `/`; got {:?}",
             findings
         );
-        assert_eq!(findings[0].severity, Severity::High);
+        assert_eq!(findings[0].severity(), Severity::High);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345SLASH");
         assert!(
@@ -1725,17 +1917,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345INFRA");
         assert_eq!(
@@ -1744,17 +1927,17 @@ mod tests {
             "the degraded-git case must still be VISIBLE, not silent; got {:?}",
             findings
         );
-        assert_eq!(findings[0].pattern, Pattern::P5PhantomDone);
+        assert_eq!(findings[0].pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal built on a git failure must not block a done-flip; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory"),
+            findings[0].summary().contains("[advisory"),
             "the downgrade reason must be legible in the summary; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 
@@ -1803,17 +1986,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345LSERR");
         assert_eq!(
@@ -1823,7 +1997,7 @@ mod tests {
             findings
         );
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal resting on an ls-tree that FAILED must not block a done-flip \
              — `false` from a failed `git ls-tree` is not evidence of absence; \
@@ -1831,17 +2005,17 @@ mod tests {
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory")
-                && findings[0].summary.contains("ls-tree"),
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("ls-tree"),
             "the failing seam must be named in the summary so an operator can \
              re-check it by hand; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345LSOK");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "git ANSWERING \"not tracked\" is evidence and must still refuse — \
              otherwise the fix above has merely muted the gate; got {:?}",
@@ -1886,38 +2060,29 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345LGERR");
         assert_eq!(findings.len(), 1, "expected one finding; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "an empty rescue candidate list produced by a FAILED `git log --grep` \
              is not evidence that no commit references the task; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory")
-                && findings[0].summary.contains("log --grep"),
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("log --grep"),
             "the failing seam must be named in the summary; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345LGOK");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "a rescue search that RAN and matched nothing is evidence and must \
              still refuse; got {:?}",
@@ -1975,17 +2140,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GIERR");
         assert_eq!(
@@ -1997,24 +2153,24 @@ mod tests {
             findings
         );
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal resting on a declared set built by a FAILED \
              `git check-ignore` must not block a done-flip; got {:?}",
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory")
-                && findings[0].summary.contains("check-ignore"),
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("check-ignore"),
             "the failing seam must be named in the summary so an operator can \
              re-check it by hand; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GIOK");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "git ANSWERING \"not ignored\" is evidence and must still refuse — \
              otherwise the fix above has merely muted the gate; got {:?}",
@@ -2048,17 +2204,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GINONE");
         assert!(
@@ -2123,22 +2270,13 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345GIMIX");
         assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::High,
             "the refusal rests ONLY on an entry git answered for, so an              unanswered probe on a DIFFERENT entry must not disarm it; got {:?}",
             findings[0]
@@ -2197,17 +2335,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345PRIME");
         assert!(
@@ -2216,6 +2345,71 @@ mod tests {
              a `merge-base` fork — the reachability invariant makes the answer \
              `true` by construction; got {:?}",
             findings
+        );
+    }
+
+    /// A sibling diff git did not give must not manufacture a blocking
+    /// refusal: that sibling may be the very landing commit the rescue leg
+    /// looks for. The control differs only in that git ANSWERS the sibling's
+    /// diff, with a delta that does not cover the declared entry, and must
+    /// still refuse at High.
+    #[test]
+    fn pre_done_gate_sibling_diff_failure_downgrades_to_advisory_low() {
+        let gate = |fail_diff: bool| {
+            let conn = seed_db();
+            let mut git = MockGitOps::new();
+            git.set_is_ancestor("main", "main", true);
+            git.set_path_tracked_on("main", "crates/reify-x/src/gone.rs", false);
+            git.set_log_grep(
+                "main",
+                "6345SDIFF",
+                vec![GitCommit {
+                    sha: "sdiffmerge".to_string(),
+                    subject: "Merge task/6345SDIFF into main".to_string(),
+                }],
+            );
+            git.set_changed_paths_in_commit(
+                "sdiffmerge",
+                vec!["crates/reify-x/src/unrelated.rs".to_string()],
+            );
+            if fail_diff {
+                git.fail(GitMethod::ChangedPathsInCommit);
+            }
+            let mut task_metadata = HashMap::new();
+            task_metadata.insert(
+                "6345SDIFF".to_string(),
+                pre_done_meta("6345SDIFF", "review", &["crates/reify-x/src/gone.rs"]),
+            );
+            let jc = MockJCodemunchOps::new();
+            let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+                .with_tasks(task_metadata);
+            p5_phantom_done::check_pre_done(&ctx, "6345SDIFF")
+        };
+
+        let findings = gate(true);
+        assert_eq!(findings.len(), 1, "expected one finding; got {:?}", findings);
+        assert_eq!(
+            findings[0].severity(),
+            Severity::Low,
+            "a sibling whose diff git did not give was never inspected, so the \
+             refusal rests on evidence this leg did not gather; got {:?}",
+            findings[0]
+        );
+        assert!(
+            findings[0].summary().contains("[advisory")
+                && findings[0].summary().contains("diff errored for sibling sdiffmerge"),
+            "the failing sibling must be named in the summary; got {:?}",
+            findings[0].summary()
+        );
+
+        let findings = gate(false);
+        assert_eq!(findings.len(), 1, "expected one refusal; got {:?}", findings);
+        assert_eq!(
+            findings[0].severity(),
+            Severity::High,
+            "a sibling diff git answered without the declared entry is evidence \
+             and must still refuse; got {:?}",
+            findings[0]
         );
     }
 
@@ -2256,22 +2450,13 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6345CAP");
         assert_eq!(findings.len(), 1, "expected one finding; got {:?}", findings);
         assert_eq!(
-            findings[0].severity,
+            findings[0].severity(),
             Severity::Low,
             "a refusal built on a scan truncated at the cap must be advisory, not \
              blocking — the corroborating commit may be the one never inspected; \
@@ -2279,9 +2464,9 @@ mod tests {
             findings[0]
         );
         assert!(
-            findings[0].summary.contains("[advisory"),
+            findings[0].summary().contains("[advisory"),
             "the truncation must be legible in the summary; got {:?}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
 
@@ -2329,17 +2514,8 @@ mod tests {
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check_pre_done(&ctx, "6200");
         assert!(
@@ -2395,21 +2571,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -2419,20 +2590,20 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "all entries present on main → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("deliverable") && s.contains("present"),
             "summary should mention 'deliverable' and 'present'; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -2487,21 +2658,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -2511,20 +2677,20 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::High,
             "absent entry remains → must stay High; got {:?}",
-            f.severity
+            f.severity()
         );
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("mismatch") || s.contains("not reachable"),
             "summary should mention 'mismatch' or 'not reachable'; got {:?}",
-            f.summary
+            f.summary()
         );
-        let metadata_files_evidence = f.evidence.iter().find_map(|e| match e {
+        let metadata_files_evidence = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::MetadataFiles { entries } => Some(entries),
             _ => None,
         });
@@ -2584,6 +2750,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
         task_metadata.insert(
@@ -2602,53 +2772,48 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         // Find findings for each task.
-        let f4200 = findings.iter().find(|f| f.task_id == "4200")
+        let f4200 = findings.iter().find(|f| f.subject_key() == "4200")
             .expect("finding for task 4200 must exist");
-        let f4201 = findings.iter().find(|f| f.task_id == "4201")
+        let f4201 = findings.iter().find(|f| f.subject_key() == "4201")
             .expect("finding for task 4201 must exist");
 
         assert_eq!(
-            f4200.severity,
+            f4200.severity(),
             Severity::Low,
             "ancestor commit → must downgrade to Low; got {:?}",
-            f4200.severity
+            f4200.severity()
         );
-        let s4200 = f4200.summary.to_lowercase();
+        let s4200 = f4200.summary().to_lowercase();
         assert!(
             s4200.contains("deliverable") && s4200.contains("ancestor"),
             "summary should mention 'deliverable' and 'ancestor'; got {:?}",
-            f4200.summary
+            f4200.summary()
         );
 
         assert_eq!(
-            f4201.severity,
+            f4201.severity(),
             Severity::High,
             "non-ancestor commit → must stay High; got {:?}",
-            f4201.severity
+            f4201.severity()
         );
-        let s4201 = f4201.summary.to_lowercase();
+        let s4201 = f4201.summary().to_lowercase();
         assert!(
             s4201.contains("no task_completed event") || s4201.contains("task_completed"),
             "summary should mention 'no task_completed event'; got {:?}",
-            f4201.summary
+            f4201.summary()
         );
     }
 
@@ -2686,21 +2851,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -2710,15 +2870,15 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "ancestor commit → must be Low; got {:?}",
-            f.severity
+            f.severity()
         );
         // The evidence must include an EvidenceRef::Commit citing the ancestor sha.
-        let cited_commit = f.evidence.iter().find_map(|e| match e {
+        let cited_commit = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::Commit { sha, .. } => Some(sha.as_str()),
             _ => None,
         });
@@ -2726,7 +2886,7 @@ mod tests {
             cited_commit,
             Some("ancestor_sha2"),
             "Low finding must include EvidenceRef::Commit {{ sha: 'ancestor_sha2' }}; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -2746,6 +2906,17 @@ mod tests {
         path: &str,
         added_lines: Vec<(usize, String)>,
     ) -> Vec<Finding> {
+        run_h1_single_file_with(task_id, path, added_lines, |_, _| {})
+    }
+
+    /// [`run_h1_single_file`], letting `seed` add answers to the mock; it is
+    /// handed the derived commit sha.
+    fn run_h1_single_file_with(
+        task_id: &str,
+        path: &str,
+        added_lines: Vec<(usize, String)>,
+        seed: impl FnOnce(&mut MockGitOps, &str),
+    ) -> Vec<Finding> {
         let conn = seed_db();
         insert_task_completed_event(&conn, task_id);
 
@@ -2754,6 +2925,7 @@ mod tests {
         git.set_diff_changed_paths("main", &commit, vec![path.to_string()]);
         git.set_log_grep("main", task_id, vec![]);
         git.set_diff_added_lines_in_commit(&commit, path, added_lines);
+        seed(&mut git, &commit);
 
         let mut task_metadata = HashMap::new();
         task_metadata.insert(
@@ -2772,28 +2944,176 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         p5_phantom_done::check(&ctx)
             .into_iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect()
     }
     // ── end H1 test helper ────────────────────────────────────────────────────
+
+    /// The added lines of a placeholder test that arms all three H1 signals.
+    fn firing_h1_lines() -> Vec<(usize, String)> {
+        vec![
+            (1, "fn placeholder_returns_empty_list() {".to_string()),
+            (2, "    assert!(result.is_empty());".to_string()),
+            (3, "}".to_string()),
+        ]
+    }
+
+    /// The H1 prefilter is authoritative for "no candidate": when the task's
+    /// one added-lines superset declares no fn that arms H1, the per-path
+    /// walk is skipped. The per-path answer here WOULD fire, so a finding
+    /// proves the walk ran anyway.
+    #[test]
+    fn h1_prefilter_without_an_armed_fn_skips_the_per_path_walk() {
+        let findings = run_h1_single_file_with(
+            "9355",
+            "crates/x/tests/h1.rs",
+            firing_h1_lines(),
+            |git, commit| {
+                git.set_added_lines_in_commit_superset(
+                    commit,
+                    Ok(vec![(1, "    let unrelated = 1;".to_string())]),
+                );
+            },
+        );
+        assert!(findings.is_empty(), "the prefilter found no candidate; got {findings:?}");
+    }
+
+    /// A failed superset query answers nothing, so the per-path walk decides.
+    #[test]
+    fn h1_prefilter_failure_falls_back_to_the_per_path_walk() {
+        let findings = run_h1_single_file_with(
+            "9356",
+            "crates/x/tests/h1.rs",
+            firing_h1_lines(),
+            |git, commit| {
+                git.set_added_lines_in_commit_superset(commit, Err("boom".to_string()));
+            },
+        );
+        assert_eq!(findings.len(), 1, "the per-path walk must still run; got {findings:?}");
+    }
+
+    /// Unseeded, the mock's superset is the concatenation of its per-path
+    /// answers, so a firing fn reaches the walk.
+    #[test]
+    fn h1_prefilter_with_an_armed_fn_runs_the_per_path_walk() {
+        let findings = run_h1_single_file("9357", "crates/x/tests/h1.rs", firing_h1_lines());
+        assert_eq!(findings.len(), 1, "an armed fn must reach the walk; got {findings:?}");
+    }
+
+    /// A seam that declares itself inert and panics on any query, so a test
+    /// using it proves H2 asked nothing.
+    struct InertJc;
+
+    impl reify_audit::JCodemunchOps for InertJc {
+        fn is_inert(&self) -> bool {
+            true
+        }
+        fn get_changed_symbols(
+            &self,
+            _since_sha: &str,
+            _until_sha: &str,
+        ) -> Result<Vec<ChangedSymbol>, reify_audit::JCodemunchCallFailed> {
+            panic!("an inert seam was asked get_changed_symbols")
+        }
+        fn find_references(
+            &self,
+            _symbol: &ChangedSymbol,
+        ) -> Result<Vec<reify_audit::SymbolReference>, reify_audit::JCodemunchCallFailed> {
+            panic!("an inert seam was asked find_references")
+        }
+        fn get_dead_code(
+            &self,
+            _min_confidence: f64,
+        ) -> Result<Vec<reify_audit::DeadSymbol>, reify_audit::JCodemunchCallFailed> {
+            panic!("an inert seam was asked get_dead_code")
+        }
+        fn get_untested_symbols(
+            &self,
+            _min_confidence: f64,
+        ) -> Result<Vec<reify_audit::UntestedSymbol>, reify_audit::JCodemunchCallFailed> {
+            panic!("an inert seam was asked get_untested_symbols")
+        }
+        fn get_layer_violations(
+            &self,
+        ) -> Result<Vec<reify_audit::LayerViolation>, reify_audit::JCodemunchCallFailed> {
+            panic!("an inert seam was asked get_layer_violations")
+        }
+    }
+
+    /// H2 skips an inert seam outright, in the sweep and at pre-done: a
+    /// cross-crate done task H2 would otherwise query completes with no query
+    /// made and no live-path finding of either kind.
+    #[test]
+    fn h2_never_queries_an_inert_seam() {
+        use reify_audit::JCodemunchOps;
+
+        let files = vec![
+            "crates/reify-eval/src/lib.rs".to_string(),
+            "crates/reify-compiler/src/compile.rs".to_string(),
+        ];
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "9355");
+        let mut git = MockGitOps::new();
+        git.set_is_ancestor("c1", "main", true);
+        git.set_changed_paths_in_commit("c1", files.clone());
+        git.set_log_grep("main", "9355", vec![]);
+
+        let mut task_metadata = HashMap::new();
+        task_metadata.insert(
+            "9355".to_string(),
+            TaskMetadata {
+                task_id: "9355".to_string(),
+                status: "done".to_string(),
+                files,
+                done_provenance: Some(DoneProvenance {
+                    kind: Some("merged".to_string()),
+                    commit: Some("c1".to_string()),
+                    note: None,
+                }),
+                title: "cross-crate task under an inert seam".to_string(),
+                prd: None,
+                consumer_ref: None,
+                audit_foundation: None,
+                done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
+            },
+        );
+        let jc = InertJc;
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
+
+        for (caller, findings) in [
+            ("check", p5_phantom_done::check(&ctx)),
+            ("check_pre_done", p5_phantom_done::check_pre_done(&ctx, "9355")),
+        ] {
+            assert!(
+                !findings.iter().any(|f| matches!(
+                    f.pattern(),
+                    Pattern::P5LivePathStranded | Pattern::P5LivePathUnexamined
+                )),
+                "{caller} must emit no live-path finding under an inert seam; got {findings:?}",
+            );
+        }
+
+        assert!(reify_audit::NoopJCodemunchOps.is_inert());
+        assert!(!MockJCodemunchOps::new().is_inert());
+    }
 
     /// H1 integration test: a done task whose file-level corroboration is clean
     /// (diff covers metadata.files, task_completed event present) but whose added
@@ -2857,26 +3177,21 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h1_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert_eq!(
             h1_findings.len(),
@@ -2885,24 +3200,26 @@ mod tests {
             findings
         );
         let f = h1_findings[0];
-        assert_eq!(f.severity, Severity::Medium, "H1 must fire at Medium; got {:?}", f.severity);
-        assert_eq!(f.task_id, "H1T1");
+        assert_eq!(f.severity(), Severity::Medium, "H1 must fire at Medium; got {:?}", f.severity());
+        assert_eq!(f.subject_key(), "H1T1");
+        assert_eq!(f.kind(), Kind::P5TestsAssertEmpty);
+        assert_eq!(f.subject(), &Subject::Task("H1T1".to_string()));
         // Evidence must cite the test file.
-        let file_ev = f.evidence.iter().find_map(|e| match e {
+        let file_ev = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::File { path } => Some(path.as_str()),
             _ => None,
         });
         assert!(
             file_ev.is_some_and(|p| p.contains("expander_tests.rs")),
             "evidence must cite the test file; got {:?}",
-            f.evidence
+            f.evidence()
         );
 
         // check_pre_done must also return the H1 finding (D-1 parity).
         let pre_done = p5_phantom_done::check_pre_done(&ctx, "H1T1");
         let h1_pre: Vec<_> = pre_done
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert_eq!(
             h1_pre.len(),
@@ -2970,26 +3287,21 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h1_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert!(
             h1_findings.is_empty(),
@@ -3047,6 +3359,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
@@ -3065,22 +3381,13 @@ mod tests {
         // No callers returned → stranded.
         // (set_find_references not called → defaults to empty vec)
 
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert_eq!(
             h2_findings.len(),
@@ -3089,24 +3396,26 @@ mod tests {
             findings
         );
         let f = h2_findings[0];
-        assert_eq!(f.severity, Severity::Medium, "H2 must fire at Medium; got {:?}", f.severity);
-        assert_eq!(f.task_id, "H2T1");
+        assert_eq!(f.severity(), Severity::Medium, "H2 must fire at Medium; got {:?}", f.severity());
+        assert_eq!(f.subject_key(), "H2T1");
+        assert_eq!(f.kind(), Kind::P5LivePathStranded);
+        assert_eq!(f.subject(), &Subject::Task("H2T1".to_string()));
         // Evidence must cite the symbol's file.
-        let file_ev = f.evidence.iter().find_map(|e| match e {
+        let file_ev = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::File { path } => Some(path.as_str()),
             _ => None,
         });
         assert!(
             file_ev.is_some_and(|p| p.contains("reify-eval")),
             "evidence must cite the symbol's file in reify-eval; got {:?}",
-            f.evidence
+            f.evidence()
         );
 
         // check_pre_done must also return the H2 finding (D-1 parity).
         let pre_done = p5_phantom_done::check_pre_done(&ctx, "H2T1");
         let h2_pre: Vec<_> = pre_done
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert_eq!(
             h2_pre.len(),
@@ -3178,26 +3487,21 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h1_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5TestsAssertEmpty)
+            .filter(|f| f.pattern() == Pattern::P5TestsAssertEmpty)
             .collect();
         assert!(
             h1_findings.is_empty(),
@@ -3248,6 +3552,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
@@ -3272,22 +3580,13 @@ mod tests {
             }],
         );
 
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert!(
             h2_findings.is_empty(),
@@ -3338,6 +3637,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
@@ -3355,22 +3658,13 @@ mod tests {
         );
         // No callers set → empty.
 
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert!(
             h2_findings.is_empty(),
@@ -3419,6 +3713,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
@@ -3439,22 +3737,13 @@ mod tests {
         );
         // No callers.
 
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert!(
             h2_findings.is_empty(),
@@ -3513,6 +3802,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
@@ -3539,22 +3832,13 @@ mod tests {
         );
         // No callers for either — nothing is rescued by find_references.
 
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         let h2_findings: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathStranded)
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
             .collect();
         assert_eq!(
             h2_findings.len(),
@@ -3563,17 +3847,64 @@ mod tests {
              must not; got {h2_findings:?}",
         );
         assert!(
-            h2_findings[0].summary.contains("located_helper"),
+            h2_findings[0].summary().contains("located_helper"),
             "the surviving finding must be the LOCATED symbol's; got summary: {:?}",
-            h2_findings[0].summary
+            h2_findings[0].summary()
         );
         assert!(
             !h2_findings
                 .iter()
-                .any(|f| f.summary.contains("unlocatable_helper")),
+                .any(|f| f.summary().contains("unlocatable_helper")),
             "a symbol whose declaration was never located must not be stranded \
              — nothing read its opt-outs; got {h2_findings:?}",
         );
+    }
+
+    /// A sweep that reaches H2 with no usable jcodemunch session examined no
+    /// task, so its one unexamined finding is about the whole run: no task
+    /// id, no path.
+    #[test]
+    fn h2_run_level_unexamined_finding_is_about_no_task_and_no_path() {
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        let git = MockGitOps::new();
+        let jc = MockJCodemunchOps::new();
+        let mut task_metadata = HashMap::new();
+        task_metadata.insert(
+            "H2RUN".to_string(),
+            TaskMetadata {
+                task_id: "H2RUN".to_string(),
+                status: "done".to_string(),
+                files: vec![
+                    "crates/reify-compiler/src/compile.rs".to_string(),
+                    "crates/reify-eval/src/lib.rs".to_string(),
+                ],
+                done_provenance: Some(DoneProvenance {
+                    kind: Some("merged".to_string()),
+                    commit: Some("h2run_commit".to_string()),
+                    note: None,
+                }),
+                title: "Cross-crate task H2 would query".to_string(),
+                prd: None,
+                consumer_ref: None,
+                audit_foundation: None,
+                done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
+            },
+        );
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
+
+        let f = p5_phantom_done::live_path_run_unexamined(&ctx, "E_JC_INDEX_STALE")
+            .expect("a sweep reaching a cross-crate done task records H2 unexamined");
+        assert_eq!(f.pattern(), Pattern::P5LivePathUnexamined);
+        assert_eq!(f.severity(), Severity::Low);
+        assert_eq!(f.subject_key(), "", "got {f:?}");
+        assert_eq!(f.evidence(), [], "the run cites nothing");
+        assert_eq!(f.kind(), Kind::P5LivePathUnexamined(UnexaminedScope::Run));
+        assert_eq!(f.subject(), &Subject::Run);
     }
 
     /// H2's failed query: a cross-crate done task whose `get_changed_symbols`
@@ -3618,6 +3949,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
@@ -3628,29 +3963,20 @@ mod tests {
             "read body: timed out reading response",
         );
 
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert!(
             !findings
                 .iter()
-                .any(|f| f.pattern == Pattern::P5LivePathStranded),
+                .any(|f| f.pattern() == Pattern::P5LivePathStranded),
             "a failed query examined no symbol, so nothing can be stranded; \
              got {findings:?}",
         );
         let unexamined: Vec<_> = findings
             .iter()
-            .filter(|f| f.pattern == Pattern::P5LivePathUnexamined)
+            .filter(|f| f.pattern() == Pattern::P5LivePathUnexamined)
             .collect();
         assert_eq!(
             unexamined.len(),
@@ -3659,17 +3985,151 @@ mod tests {
              got {findings:?}",
         );
         let f = unexamined[0];
-        assert_eq!(f.severity, Severity::Low, "Low keeps the exit code neutral");
-        assert_eq!(f.task_id, "H2FP5");
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.subject_key(), "H2FP5");
+        assert_eq!(f.kind(), Kind::P5LivePathUnexamined(UnexaminedScope::Task));
+        assert_eq!(f.subject(), &Subject::Task("H2FP5".to_string()));
         assert!(
-            f.summary.contains("h2fp5_commit^1..h2fp5_commit"),
+            f.summary().contains("h2fp5_commit^1..h2fp5_commit"),
             "the summary must name the range that went unexamined; got {:?}",
-            f.summary
+            f.summary()
         );
         assert!(
-            f.summary.contains("timed out reading response"),
+            f.summary().contains("timed out reading response"),
             "the summary must carry the failure detail; got {:?}",
-            f.summary
+            f.summary()
+        );
+    }
+
+    /// H2's failed lookup: a `find_references` call that FAILS is not an
+    /// answer of "no caller", so the symbol is SKIPPED rather than stranded.
+    /// The task's other symbol is still examined (`beta` is stranded), and the
+    /// skip surfaces as the task's one Low `P5LivePathUnexamined`, naming the
+    /// skipped symbol and citing its declaration — P1's contract for the same
+    /// failure.
+    #[test]
+    fn h2_failed_find_references_skips_the_symbol_and_reports_the_task_unexamined() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "H2FP6");
+
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths(
+            "main",
+            "h2fp6_commit",
+            vec![
+                "crates/reify-compiler/src/compile.rs".to_string(),
+                "crates/reify-eval/src/lib.rs".to_string(),
+            ],
+        );
+        git.set_log_grep("main", "H2FP6", vec![]);
+
+        let mut task_metadata = HashMap::new();
+        task_metadata.insert(
+            "H2FP6".to_string(),
+            TaskMetadata {
+                task_id: "H2FP6".to_string(),
+                status: "done".to_string(),
+                // Two distinct crates/<name>/ roots satisfy the cross-crate gate.
+                files: vec![
+                    "crates/reify-compiler/src/compile.rs".to_string(),
+                    "crates/reify-eval/src/lib.rs".to_string(),
+                ],
+                done_provenance: Some(DoneProvenance {
+                    kind: Some("merged".to_string()),
+                    commit: Some("h2fp6_commit".to_string()),
+                    note: None,
+                }),
+                title: "Cross-crate whose first reference lookup fails".to_string(),
+                prd: None,
+                consumer_ref: None,
+                audit_foundation: None,
+                done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
+            },
+        );
+
+        let mut jc = MockJCodemunchOps::new();
+        jc.set_changed_symbols(
+            "h2fp6_commit^1",
+            "h2fp6_commit",
+            vec![
+                ChangedSymbol {
+                    name: "alpha".to_string(),
+                    file: "crates/reify-eval/src/lib.rs".to_string(),
+                    line: 100,
+                    suppression: Some(DeclSuppression::default()),
+                },
+                ChangedSymbol {
+                    name: "beta".to_string(),
+                    file: "crates/reify-compiler/src/compile.rs".to_string(),
+                    line: 20,
+                    suppression: Some(DeclSuppression::default()),
+                },
+            ],
+        );
+        jc.fail_find_references(
+            "crates/reify-eval/src/lib.rs",
+            "alpha",
+            "read body: timed out reading response",
+        );
+        jc.set_find_references("crates/reify-compiler/src/compile.rs", "beta", vec![]);
+
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
+
+        let findings = p5_phantom_done::check(&ctx);
+        let stranded: Vec<_> = findings
+            .iter()
+            .filter(|f| f.pattern() == Pattern::P5LivePathStranded)
+            .collect();
+        assert_eq!(
+            stranded.len(),
+            1,
+            "only the symbol whose lookup ANSWERED can be stranded; \
+             got {findings:?}",
+        );
+        assert!(
+            stranded[0].summary().contains("`beta`") && !stranded[0].summary().contains("`alpha`"),
+            "the stranded finding must be `beta`'s alone; got {:?}",
+            stranded[0].summary()
+        );
+
+        let unexamined: Vec<_> = findings
+            .iter()
+            .filter(|f| f.pattern() == Pattern::P5LivePathUnexamined)
+            .collect();
+        assert_eq!(
+            unexamined.len(),
+            1,
+            "the skipped symbol must surface as exactly one \
+             P5LivePathUnexamined; got {findings:?}",
+        );
+        let f = unexamined[0];
+        assert_eq!(f.severity(), Severity::Low, "Low keeps the exit code neutral");
+        assert_eq!(f.subject_key(), "H2FP6");
+        for needle in [
+            "`alpha`",
+            "h2fp6_commit^1..h2fp6_commit",
+            "timed out reading response",
+        ] {
+            assert!(
+                f.summary().contains(needle),
+                "the summary must carry {needle:?} (the skipped symbol, the \
+                 range and the failure); got {:?}",
+                f.summary()
+            );
+        }
+        assert_eq!(
+            f.evidence(),
+            vec![EvidenceRef::FileLine {
+                path: "crates/reify-eval/src/lib.rs".to_string(),
+                line: 100,
+                symbol: Some("alpha".to_string()),
+            }],
+            "the evidence must cite the skipped symbol's declaration"
         );
     }
 
@@ -3827,6 +4287,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
         task_metadata.insert(
@@ -3848,6 +4312,10 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
@@ -3885,26 +4353,17 @@ mod tests {
             }],
         );
 
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         // REGR1: must produce at least one new-pattern finding.
         let all_findings = p5_phantom_done::check(&ctx);
         let regr1_new: Vec<_> = all_findings
             .iter()
-            .filter(|f| f.task_id == "REGR1")
+            .filter(|f| f.subject_key() == "REGR1")
             .filter(|f| {
-                f.pattern == Pattern::P5TestsAssertEmpty
-                    || f.pattern == Pattern::P5LivePathStranded
+                f.pattern() == Pattern::P5TestsAssertEmpty
+                    || f.pattern() == Pattern::P5LivePathStranded
             })
             .collect();
         assert!(
@@ -3919,8 +4378,8 @@ mod tests {
         let pre_done_new: Vec<_> = pre_done_regr1
             .iter()
             .filter(|f| {
-                f.pattern == Pattern::P5TestsAssertEmpty
-                    || f.pattern == Pattern::P5LivePathStranded
+                f.pattern() == Pattern::P5TestsAssertEmpty
+                    || f.pattern() == Pattern::P5LivePathStranded
             })
             .collect();
         assert_eq!(
@@ -3935,10 +4394,10 @@ mod tests {
         // REGR2 (clean control): must produce ZERO new-pattern findings.
         let regr2_new: Vec<_> = all_findings
             .iter()
-            .filter(|f| f.task_id == "REGR2")
+            .filter(|f| f.subject_key() == "REGR2")
             .filter(|f| {
-                f.pattern == Pattern::P5TestsAssertEmpty
-                    || f.pattern == Pattern::P5LivePathStranded
+                f.pattern() == Pattern::P5TestsAssertEmpty
+                    || f.pattern() == Pattern::P5LivePathStranded
             })
             .collect();
         assert!(
@@ -4041,21 +4500,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -4065,23 +4519,23 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "task-id commit reachable (siblings non-empty) → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "4242");
+        assert_eq!(f.subject_key(), "4242");
         // Evidence must cite the sibling commit.
-        let cited_sibling = f.evidence.iter().any(|e| match e {
+        let cited_sibling = f.evidence().iter().any(|e| match e {
             EvidenceRef::Commit { sha, .. } => sha == "sibling_sha_4242",
             _ => false,
         });
         assert!(
             cited_sibling,
             "expected EvidenceRef::Commit citing sibling_sha_4242; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -4135,21 +4589,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -4159,19 +4608,19 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "all deliverables present on main → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "4285");
-        let s = f.summary.to_lowercase();
+        assert_eq!(f.subject_key(), "4285");
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("deliverable") && s.contains("present"),
             "summary should mention 'deliverable' and 'present'; got {:?}",
-            f.summary
+            f.summary()
         );
     }
 
@@ -4229,21 +4678,16 @@ mod tests {
                 consumer_ref: None,
                 audit_foundation: None,
                 done_at: None,
+                dependencies: vec![],
+                has_old_core_release: false,
+                has_deferred_watch: false,
+                trigger_met: false,
             },
         );
 
         let jc = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: PathBuf::from("/tmp/fake-project"),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jc,
-            task_metadata,
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), &conn, &git, &jc)
+            .with_tasks(task_metadata);
 
         let findings = p5_phantom_done::check(&ctx);
         assert_eq!(
@@ -4253,23 +4697,23 @@ mod tests {
             findings
         );
         let f = &findings[0];
-        assert_eq!(f.pattern, Pattern::P5PhantomDone);
+        assert_eq!(f.pattern(), Pattern::P5PhantomDone);
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::Low,
             "task-id commit reachable on main → must downgrade to Low; got {:?}",
-            f.severity
+            f.severity()
         );
-        assert_eq!(f.task_id, "4284");
+        assert_eq!(f.subject_key(), "4284");
         // Summary must mention reachability / landed / not phantom-done.
-        let s = f.summary.to_lowercase();
+        let s = f.summary().to_lowercase();
         assert!(
             s.contains("reachable") || s.contains("landed") || s.contains("not phantom"),
             "summary should mention reachable/landed/not phantom; got {:?}",
-            f.summary
+            f.summary()
         );
         // Evidence must include EvidenceRef::Commit citing the merge commit sha.
-        let cited_commit = f.evidence.iter().find_map(|e| match e {
+        let cited_commit = f.evidence().iter().find_map(|e| match e {
             EvidenceRef::Commit { sha, .. } => Some(sha.as_str()),
             _ => None,
         });
@@ -4277,7 +4721,7 @@ mod tests {
             cited_commit,
             Some("4f7b633f"),
             "Low finding must include EvidenceRef::Commit {{ sha: '4f7b633f' }}; got {:?}",
-            f.evidence
+            f.evidence()
         );
     }
 
@@ -4316,6 +4760,182 @@ mod tests {
             "domain-noun 'stub' (stub-kernel module fn) must NOT be flagged as \
              phantom-done; got {:?}",
             findings
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The sweep's High verdicts rest on rescue-leg answers git actually gave
+    // -----------------------------------------------------------------------
+
+    const UNCORROBORATED: &str = "[uncorroborated: git failed — ";
+    const MERGED_NO_EVENT: &str = "metadata.status=done but no task_completed event in runs.db";
+    const DIFF_MISMATCH: &str = "metadata.files mismatch / commit not reachable from main";
+
+    /// A done task with `kind` provenance claiming `commit`, as the sweep sees it.
+    fn swept_meta(task_id: &str, kind: &str, commit: &str, files: &[&str]) -> TaskMetadata {
+        let mut meta = pre_done_meta(task_id, "done", files);
+        meta.done_provenance = Some(DoneProvenance {
+            kind: Some(kind.to_string()),
+            commit: Some(commit.to_string()),
+            note: None,
+        });
+        meta
+    }
+
+    /// The sweep's P5PhantomDone findings over the one task `meta`.
+    fn sweep_phantom_done(conn: &Connection, git: &MockGitOps, meta: TaskMetadata) -> Vec<Finding> {
+        let jc = MockJCodemunchOps::new();
+        let tasks = HashMap::from([(meta.task_id.clone(), meta)]);
+        let ctx = AuditContext::new(PathBuf::from("/tmp/fake-project"), conn, git, &jc)
+            .with_tasks(tasks);
+        p5_phantom_done::check(&ctx)
+            .into_iter()
+            .filter(|f| f.pattern() == Pattern::P5PhantomDone)
+            .collect()
+    }
+
+    fn missing_event(task_id: &str) -> EvidenceRef {
+        EvidenceRef::RunsDb {
+            table: "events".to_string(),
+            key: format!("task_id={task_id} AND event_type=task_completed"),
+        }
+    }
+
+    /// Assert `findings` is one Low whose detail is `detail` behind the
+    /// uncorroborated prefix.
+    fn assert_one_uncorroborated(findings: &[Finding], detail: &str) -> Finding {
+        assert_eq!(findings.len(), 1, "expected one P5PhantomDone; got {findings:?}");
+        let f = findings[0].clone();
+        assert_eq!(f.severity(), Severity::Low, "a High resting on a failed git question; got {f:?}");
+        assert!(
+            f.detail().starts_with(UNCORROBORATED) && f.detail().ends_with(&format!("] {detail}")),
+            "detail must be the High's text behind the uncorroborated prefix; got {:?}",
+            f.detail()
+        );
+        f
+    }
+
+    #[test]
+    fn a_genuine_phantom_done_with_healthy_git_stays_high() {
+        let conn = seed_db();
+        let mut git = MockGitOps::new();
+        git.set_is_ancestor("reaped_7000", "main", false);
+        git.set_log_grep("main", "7000", vec![]);
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7000", "merged", "reaped_7000", &["crates/x/a.rs"]),
+        );
+        assert_eq!(findings.len(), 1, "expected one P5PhantomDone; got {findings:?}");
+        assert_eq!(findings[0].severity(), Severity::High);
+        assert_eq!(findings[0].detail(), MERGED_NO_EVENT);
+        assert_eq!(findings[0].evidence(), &[missing_event("7000")]);
+    }
+
+    #[test]
+    fn merged_no_event_with_a_failed_log_grep_is_low_uncorroborated() {
+        let conn = seed_db();
+        let mut git = MockGitOps::new();
+        git.set_is_ancestor("reaped_7001", "main", false);
+        git.set_log_grep_error("main", "7001", "fatal: unable to read pack");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7001", "merged", "reaped_7001", &["crates/x/a.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, MERGED_NO_EVENT);
+        assert_eq!(f.evidence(), &[missing_event("7001")]);
+    }
+
+    #[test]
+    fn merged_no_event_with_a_failed_ls_tree_is_low_uncorroborated() {
+        let conn = seed_db();
+        let mut git = MockGitOps::new();
+        git.set_is_ancestor("reaped_7002", "main", false);
+        git.set_log_grep("main", "7002", vec![]);
+        git.set_path_tracked_on_error("main", "crates/x/a.rs", "fatal: unable to read tree");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7002", "merged", "reaped_7002", &["crates/x/a.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, MERGED_NO_EVENT);
+        assert_eq!(f.evidence(), &[missing_event("7002")]);
+    }
+
+    #[test]
+    fn git_diff_leg_with_a_failed_log_grep_is_low_uncorroborated() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "7003");
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths("main", "stale_7003", vec![]);
+        git.set_log_grep_error("main", "7003", "fatal: unable to read pack");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7003", "merged", "stale_7003", &["crates/x/a.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, DIFF_MISMATCH);
+        assert_eq!(
+            f.evidence(),
+            &[EvidenceRef::MetadataFiles {
+                entries: vec!["crates/x/a.rs".to_string()],
+            }],
+        );
+    }
+
+    /// `a.rs` answers absent, so the all-present rescue is answered "no" before
+    /// `b.rs` is asked; `b.rs`'s failure then surfaces while listing what is
+    /// absent, and the unanswered entry stays listed.
+    #[test]
+    fn git_diff_leg_with_a_failed_absent_probe_keeps_the_entry_and_is_low() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "7004");
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths("main", "stale_7004", vec![]);
+        git.set_log_grep("main", "7004", vec![]);
+        git.set_path_tracked_on("main", "crates/x/a.rs", false);
+        git.set_path_tracked_on_error("main", "crates/x/b.rs", "fatal: unable to read tree");
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7004", "merged", "stale_7004", &["crates/x/a.rs", "crates/x/b.rs"]),
+        );
+        let f = assert_one_uncorroborated(&findings, DIFF_MISMATCH);
+        assert_eq!(
+            f.evidence(),
+            &[EvidenceRef::MetadataFiles {
+                entries: vec!["crates/x/a.rs".to_string(), "crates/x/b.rs".to_string()],
+            }],
+        );
+    }
+
+    #[test]
+    fn a_rescue_that_answers_is_not_masked_by_another_legs_failure() {
+        let conn = seed_db();
+        insert_task_completed_event(&conn, "7005");
+        let mut git = MockGitOps::new();
+        git.set_diff_changed_paths("main", "stale_7005", vec![]);
+        git.set_log_grep_error("main", "7005", "fatal: unable to read pack");
+        git.set_path_tracked_on("main", "crates/x/a.rs", true);
+
+        let findings = sweep_phantom_done(
+            &conn,
+            &git,
+            swept_meta("7005", "merged", "stale_7005", &["crates/x/a.rs"]),
+        );
+        assert_eq!(findings.len(), 1, "expected one P5PhantomDone; got {findings:?}");
+        let f = &findings[0];
+        assert_eq!(f.severity(), Severity::Low);
+        assert!(
+            f.detail().starts_with("deliverable present on main"),
+            "the answered rescue's own verdict, unprefixed; got {:?}",
+            f.detail()
         );
     }
 }

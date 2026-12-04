@@ -9,7 +9,7 @@
 //   5. MixedBodyDemo — BoltSet connector body with a param + explicit mappings
 //
 // All active constraints are designed to be Satisfied under SimpleConstraintChecker.
-// Task 252 will extend this file with ad-hoc selectors and connector constraints.
+// Ad-hoc selectors and connector constraints are not covered here.
 
 // ── FluidPort trait: two params for auto-matching ────────────────────────────
 

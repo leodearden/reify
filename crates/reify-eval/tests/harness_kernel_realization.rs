@@ -34,6 +34,8 @@
 //! whose `input_cone_hash` write it reads.
 #[path = "harness_kernel_realization/best_practices_clearance_oracle.rs"]
 mod best_practices_clearance_oracle;
+#[path = "harness_kernel_realization/best_practices_feature_datum_as_op_arg.rs"]
+mod best_practices_feature_datum_as_op_arg;
 #[path = "harness_kernel_realization/fixture_scaffolding.rs"]
 mod fixture_scaffolding;
 #[path = "harness_kernel_realization/kernel_attribute_hook_wiring.rs"]
@@ -72,6 +74,8 @@ mod kernel_registry_inventory;
 mod kernel_version_enforcement;
 #[path = "harness_kernel_realization/medial_alignment_invariance_e2e.rs"]
 mod medial_alignment_invariance_e2e;
+#[path = "harness_kernel_realization/occt_repr_policy_fixtures_e2e.rs"]
+mod occt_repr_policy_fixtures_e2e;
 #[path = "harness_kernel_realization/realization_input_cone_hash_pinning.rs"]
 mod realization_input_cone_hash_pinning;
 #[path = "harness_kernel_realization/realization_kernel_provenance.rs"]
@@ -80,6 +84,8 @@ mod realization_kernel_provenance;
 mod realization_produced_repr_pinning;
 #[path = "harness_kernel_realization/realization_read_api.rs"]
 mod realization_read_api;
+#[path = "harness_kernel_realization/realized_world_slots.rs"]
+mod realized_world_slots;
 #[path = "harness_kernel_realization/selective_eviction_changed_realizations.rs"]
 mod selective_eviction_changed_realizations;
 #[path = "harness_kernel_realization/shell_voxel_resolution_window.rs"]

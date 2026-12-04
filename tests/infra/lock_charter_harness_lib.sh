@@ -99,6 +99,8 @@ rs
 scss
 service
 sh
+sql
+stderr
 step
 stl
 svg
@@ -135,6 +137,7 @@ pre-commit
 pre-merge-commit
 project-checks
 reference-transaction
+sccache
 EXTLESS_EOF
 }
 

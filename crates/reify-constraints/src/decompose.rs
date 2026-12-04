@@ -3,19 +3,27 @@
 //! Builds a bipartite graph of constraints ↔ auto params and uses
 //! union-find to identify independent sub-problems.
 
+#![deny(clippy::iter_over_hash_type)]
+
 use crate::classifier::ConstraintClassifier;
 use crate::dependent_reads::{
     DependentCellReads, collect_value_refs, dependent_cell_auto_reads, reach_of,
 };
+use crate::domain::{DomainTable, ParamDomain};
+use crate::solver::ProblemParts;
 use reify_core::{ConstraintNodeId, ValueCellId};
-use reify_ir::{AutoParam, CompiledExpr, ConstraintDomain};
+use reify_ir::{AutoParam, CompiledExpr, ConstraintDomain, ValueMap};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 /// An independent sub-problem extracted from a larger constraint problem.
 #[derive(Debug)]
 pub struct SubProblem {
-    /// The auto parameters in this sub-problem.
-    pub auto_params: HashSet<ValueCellId>,
+    /// The component's autos in the caller's `auto_params` DECLARATION order,
+    /// which is the order the registry hands its solver: CP-SAT search and
+    /// multistart axis assignment both depend on it
+    /// (discrete-cost-minimisation §3 decision 10).
+    pub auto_params: Vec<ValueCellId>,
     /// The constraints in this sub-problem (id + expression).
     pub constraints: Vec<(ConstraintNodeId, CompiledExpr)>,
     /// The domain classification for this sub-problem.
@@ -90,8 +98,8 @@ impl ExpandedObjectiveRefs {
     }
 
     /// Does the objective reach any of `autos`, directly or through a cell?
-    pub(crate) fn reaches_any(&self, autos: &HashSet<ValueCellId>) -> bool {
-        self.refs.iter().any(|r| autos.contains(r))
+    pub(crate) fn reaches_any(&self, autos: &[ValueCellId]) -> bool {
+        autos.iter().any(|a| self.refs.contains(a))
     }
 }
 
@@ -160,12 +168,13 @@ impl ExpandedObjectiveRefs {
 /// Concretely, the shapes this now routes to the fallback that the earlier
 /// hand-written `_ => None` catch-all silently routed at a solver that rejects
 /// them:
-///   * `Type::Int` with `bounds: None` — NOT hypothetical: `build_auto_param_list`
-///     (`reify-eval/src/engine_eval.rs`) hard-codes `bounds: None` for EVERY
-///     auto param the engine produces, so an engine-produced `Int` auto is
-///     always exactly the shape `build_variable_domain` rejects.
-///   * `Type::Int` whose bounds are non-finite, out of `i64` range, or span
-///     more than `MAX_INT_DOMAIN` values.
+///   * `Type::Int` that the component's constraints do not bound on both
+///     sides — NOT hypothetical: `build_auto_param_list`
+///     (`reify-eval/src/engine_eval.rs`) mints every auto with no explicit
+///     box, so an engine-produced `Int` auto is enumerable only where its
+///     component's constraints bound it on both sides.
+///   * `Type::Int` whose bounds are non-finite, out of `i64` range, hold no
+///     integer, or span more than `MAX_INT_DOMAIN` values.
 ///   * `Type::Enum` with no variant literal anywhere in `constraints`.
 ///   * `Type::String`/`List`/`Set`/`Map`/`Option`/`Keyed`/`StructureRef`/
 ///     `TraitObject`/`Field`/… — everything under `build_variable_domain`'s
@@ -182,6 +191,17 @@ impl ExpandedObjectiveRefs {
 /// `Bool`/`Enum` auto at `DimensionalSolver`, which cannot enumerate it and
 /// writes a `Value::Scalar` back for it. Those two arms therefore answer the
 /// DOMAIN question, not the capability question, and are matched first.
+///
+/// # Where the auto's feasible `domain` comes from
+///
+/// CP-SAT reads an `Int` auto's range from the domain its constraints bound it
+/// to, so the probe needs that domain too. `domain` derives it on first call,
+/// over the component's own constraints (see
+/// [`decompose_into_components_with_reads`]); `None` means the component is
+/// refuted, which answers "not enumerable" — the solver the component then
+/// routes to refutes it again. It is handed to `can_enumerate` uncalled, and
+/// only an `Int` auto's enumerability reads a domain, so no other arm pays
+/// for a derivation.
 ///
 /// `Type::Int` is the only type left for the capability probe, and it is the
 /// only one where the two questions coincide — an enumerable `Int` is both
@@ -223,16 +243,23 @@ impl ExpandedObjectiveRefs {
 /// and outside this task's lock set. This function governs only the
 /// invisible-auto delta, where the routing-safety reading is the useful one.
 ///
-/// Pinned by `an_int_auto_behind_a_bool_cell_stays_logical` (the enumerable
-/// case) and its `..._unbounded_...` / `..._a_string_auto_...` /
-/// `..._a_variantless_enum_...` siblings (the rejected cases), and — for the
-/// arm ORDER specifically, which every one of those passes regardless because
-/// they all sit on a `Logical` base — by
+/// The enumerable-`Int` arm is pinned at `domain_of_auto` level, not at
+/// component level, by
+/// `an_engine_int_auto_bounded_on_both_sides_by_its_constraints_is_enumerable`:
+/// no component can show it, since a constraint that bounds the auto reads it
+/// syntactically and so is never `Logical`. The rejected cases are pinned at
+/// component level by `an_unbounded_int_auto_behind_a_bool_cell_goes_cross_domain`,
+/// `a_string_auto_behind_a_bool_cell_goes_cross_domain` and
+/// `a_variantless_enum_auto_behind_a_bool_cell_goes_cross_domain`. The arm
+/// ORDER, which every one of those passes regardless because they all sit on a
+/// `Logical` base, is pinned by
 /// `an_enumerable_enum_auto_behind_a_numeric_cell_does_not_stay_dimensional`.
-fn domain_of_auto(
+fn domain_of_auto<'d>(
     param: &AutoParam,
     constraints: &[(ConstraintNodeId, CompiledExpr)],
+    domain: impl Fn() -> Option<&'d ParamDomain>,
 ) -> Option<ConstraintDomain> {
+    let enumerable = || crate::cpsat::can_enumerate(param, constraints, &domain);
     match &param.param_type {
         // Answers the DOMAIN question, so it precedes the capability probe.
         reify_core::Type::Bool => Some(ConstraintDomain::Logical),
@@ -254,9 +281,7 @@ fn domain_of_auto(
         // a `Dimensional` or `Geometric` one. Pinned by
         // `an_enumerable_enum_auto_behind_a_numeric_cell_does_not_stay_dimensional`,
         // whose component holds a `Fit` literal so the probe answers true.
-        reify_core::Type::Enum(_) if crate::cpsat::can_enumerate(param, constraints) => {
-            Some(ConstraintDomain::Logical)
-        }
+        reify_core::Type::Enum(_) if enumerable() => Some(ConstraintDomain::Logical),
         // `Int` is the ONE type whose capability answer IS its routing answer:
         // an enumerable `Int` is both genuinely numeric and CP-SAT
         // representable, so a `Logical` component holding it stays solvable and
@@ -267,7 +292,7 @@ fn domain_of_auto(
         // the three types `build_variable_domain` accepts (cpsat.rs), so these
         // three arms cover the probe's entire true-set with nothing left for a
         // catch-all to absorb.
-        reify_core::Type::Int if crate::cpsat::can_enumerate(param, constraints) => None,
+        reify_core::Type::Int if enumerable() => None,
         // A geometry handle is GEOMETRIC, not numeric. `widen_domain` already
         // carries both `Geometric` arms; answering `Dimensional` here would
         // fabricate exactly the numeric flag this function's doc opens by
@@ -275,8 +300,8 @@ fn domain_of_auto(
         reify_core::Type::Geometry | reify_core::Type::Feature => {
             Some(ConstraintDomain::Geometric)
         }
-        // `Int` (unbounded, out of `i64` range, or spanning more than
-        // `MAX_INT_DOMAIN`) and `Scalar`: genuinely numeric, so `Dimensional`
+        // `Int` (not bounded on both sides, out of `i64` range, or spanning
+        // more than `MAX_INT_DOMAIN`) and `Scalar`: genuinely numeric, so `Dimensional`
         // IS this auto's own domain rather than a stand-in for one.
         t if t.is_numeric() => Some(ConstraintDomain::Dimensional),
         // Everything else — `String`/`Enum`/`List`/`Set`/`Map`/`Option`/
@@ -438,11 +463,26 @@ pub fn decompose_into_components(
     let auto_reads = dependent_cell_auto_reads(dependent_cells, auto_params);
     let objective =
         objective_refs.map(|refs| ExpandedObjectiveRefs::expand(refs.clone(), &auto_reads));
-    decompose_into_components_with_reads(auto_params, constraints, objective.as_ref(), &auto_reads)
+    let no_values = ValueMap::new();
+    let parts = ProblemParts {
+        autos: auto_params,
+        constraints,
+        dependent_cells,
+        values: &no_values,
+        functions: &[],
+    };
+    decompose_into_components_with_reads(parts, objective.as_ref(), &auto_reads)
 }
 
 /// [`decompose_into_components`] over an ALREADY-BUILT dependent-cell reads
-/// map (see [`dependent_cell_auto_reads`]).
+/// map (see [`dependent_cell_auto_reads`]), for `parts`' auto params and
+/// constraints. The objective is `objective`, expanded.
+///
+/// `parts`' values, functions and dependent cells feed only the routing
+/// probe's domain derivation, which runs per component, lazily, over the
+/// component's autos and constraints with no dispatch (the stance
+/// `objective_consumption` takes), and only when [`domain_of_auto`] reaches an
+/// `Int` auto the classifier cannot see.
 ///
 /// A constraint that reads an UNFOLDABLE cell (on or downstream of a cycle) is
 /// coupled to every auto that cell reaches and classified `CrossDomain`: no
@@ -454,12 +494,19 @@ pub fn decompose_into_components(
 /// `objective` is already widened through the same `auto_reads` — an
 /// [`ExpandedObjectiveRefs`] cannot be built any other way — so its autos are
 /// unioned as given.
+///
+/// ORDER CONTRACT (solver-driver-parity I4/T1): the result is a pure function
+/// of the input order, never of hash state. Components come back in
+/// FIRST-CONSTRAINT order, so the component holding the earliest-declared
+/// auto-reading constraint is index 0, and each component keeps its
+/// constraints in declaration order.
 pub(crate) fn decompose_into_components_with_reads(
-    auto_params: &[AutoParam],
-    constraints: &[(ConstraintNodeId, CompiledExpr)],
+    parts: ProblemParts<'_>,
     objective: Option<&ExpandedObjectiveRefs>,
     auto_reads: &DependentCellReads,
 ) -> Vec<SubProblem> {
+    let auto_params = parts.autos;
+    let constraints = parts.constraints;
     if constraints.is_empty() {
         return vec![];
     }
@@ -552,11 +599,18 @@ pub(crate) fn decompose_into_components_with_reads(
         return vec![];
     }
 
-    // Group constraints by their component root
-    let mut component_map: HashMap<usize, Vec<usize>> = HashMap::new(); // root → [info_idx]
+    // Group constraints by component, allocating each component's slot the
+    // first time one of its constraints is seen, so slots come out in
+    // first-constraint declaration order.
+    let mut slot_of_root: Vec<Option<usize>> = vec![None; n_params];
+    let mut components: Vec<(usize, Vec<usize>)> = Vec::new(); // (root, [info_idx])
     for (info_idx, info) in constraint_infos.iter().enumerate() {
         let root = uf.find(info.referenced_params[0]);
-        component_map.entry(root).or_default().push(info_idx);
+        let slot = *slot_of_root[root].get_or_insert_with(|| {
+            components.push((root, Vec::new()));
+            components.len() - 1
+        });
+        components[slot].1.push(info_idx);
     }
 
     // MEMOIZED `domain_of_auto` verdict, one slot per auto param: `Some(v)` =
@@ -567,7 +621,9 @@ pub(crate) fn decompose_into_components_with_reads(
     // many constraints (or repeatedly by one) would re-run
     // `cpsat::can_enumerate`, whose `Type::Enum` arm walks every expression in
     // the slice. A model whose constraints read every auto directly, with no
-    // auto coupled in by the objective alone, never fills a slot.
+    // auto coupled in by the objective alone, never fills a slot. The domain
+    // table a probe reads is derived at most once per component, on the first
+    // probe that needs it.
     let mut auto_domain: Vec<Option<Option<ConstraintDomain>>> = vec![None; n_params];
 
     // An auto in a component that NO constraint reads, syntactically or
@@ -581,7 +637,7 @@ pub(crate) fn decompose_into_components_with_reads(
 
     // Build SubProblem for each component
     let mut result: Vec<SubProblem> = Vec::new();
-    for (root, info_indices) in component_map {
+    for (root, info_indices) in components {
         let infos: Vec<&ConstraintInfo> =
             info_indices.iter().map(|&i| &constraint_infos[i]).collect();
         let sub_constraints: Vec<(ConstraintNodeId, CompiledExpr)> = infos
@@ -598,11 +654,11 @@ pub(crate) fn decompose_into_components_with_reads(
         // constraint in the component referenced ANY param sharing that param's
         // root. Both are subsumed, and the subsumption is exact rather than
         // approximate: the constraint loop above unions every one of a
-        // constraint's `referenced_params` together, and `component_map` is
-        // keyed on `uf.find(referenced_params[0])`, so `uf.find(rp) == root`
+        // constraint's `referenced_params` together, and each component's
+        // root is `uf.find(referenced_params[0])`, so `uf.find(rp) == root`
         // holds for EVERY `rp` of EVERY constraint in `info_indices` by
         // construction. The old predicate therefore reduced to `root_of(pi) ==
-        // root` — the map key already in hand — and the first loop's inserts
+        // root` — the root already in hand — and the first loop's inserts
         // were a subset of what this one produces.
         //
         // Not merely tidier: the old form cost O(P x I_c x R) `uf.find` calls
@@ -612,21 +668,32 @@ pub(crate) fn decompose_into_components_with_reads(
         // single `let` over the whole model carries `R = |component|` and the
         // scan goes worst-case O(P^2 x C) — on the solve hot path, for exactly
         // the let-indirected models this feature exists to make solvable.
-        let mut params = HashSet::new();
+        let mut members = Vec::new();
         let mut objective_only = Vec::new();
-        for (pi, pid) in param_ids.iter().enumerate() {
+        for (pi, &read) in read_by_a_constraint.iter().enumerate() {
             if uf.find(pi) == root {
-                params.insert(pid.clone());
-                if !read_by_a_constraint[pi] {
+                members.push(pi);
+                if !read {
                     objective_only.push(pi);
                 }
             }
         }
 
+        let component_table = OnceCell::new();
+        let domain_in_component = |pi: usize| {
+            component_table
+                .get_or_init(|| component_domains(parts, &members, &sub_constraints))
+                .as_ref()
+                .and_then(|table: &DomainTable| table.get(members.binary_search(&pi).ok()?))
+        };
         let domain = component_domain(&infos, &objective_only, |pi| {
-            *auto_domain[pi]
-                .get_or_insert_with(|| domain_of_auto(&auto_params[pi], &sub_constraints))
+            *auto_domain[pi].get_or_insert_with(|| {
+                domain_of_auto(&auto_params[pi], &sub_constraints, || {
+                    domain_in_component(pi)
+                })
+            })
         });
+        let params = members.iter().map(|&pi| param_ids[pi].clone()).collect();
 
         result.push(SubProblem {
             auto_params: params,
@@ -636,6 +703,23 @@ pub(crate) fn decompose_into_components_with_reads(
     }
 
     result
+}
+
+/// The feasible domains of one component's autos (`members`, indices into
+/// `parts.autos`, ascending), derived over the component's own `constraints`;
+/// `None` when they are refuted.
+fn component_domains(
+    parts: ProblemParts<'_>,
+    members: &[usize],
+    constraints: &[(ConstraintNodeId, CompiledExpr)],
+) -> Option<DomainTable> {
+    let autos: Vec<AutoParam> = members.iter().map(|&pi| parts.autos[pi].clone()).collect();
+    let component = ProblemParts {
+        autos: &autos,
+        constraints,
+        ..parts
+    };
+    crate::solver::derive_domains(component, None).ok()
 }
 
 #[cfg(test)]
@@ -676,7 +760,6 @@ mod tests {
         AutoParam {
             id: ValueCellId::new(entity, member),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }
     }
@@ -971,7 +1054,6 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("S", "a"),
             param_type: Type::Bool,
-            bounds: None,
             free: true,
         }];
         let constraints = vec![(
@@ -995,63 +1077,10 @@ mod tests {
         );
     }
 
-    /// A BOUNDED `Int` auto behind a `Bool` derived cell stays `Logical` —
-    /// `let ok = n > 5; constraint ok == true`.
-    ///
-    /// `Type::is_numeric()` is `Int | Scalar`, so mirroring the classifier's
-    /// `ValueRef` arm verbatim would widen this component to `CrossDomain` and
-    /// route it to the FALLBACK slot. But the component is PURELY DISCRETE:
-    /// `build_variable_domain` enumerates `0..=10` natively, as it does the
-    /// `Bool` cell, so `Logical` is the routing that can actually solve it
-    /// while `DimensionalSolver` cannot enumerate the `Bool` side at all.
-    ///
-    /// This is the POSITIVE discriminator for `domain_of_auto`'s
-    /// `can_enumerate` probe: it is the only domain unit in this module whose
-    /// auto CP-SAT accepts but whose type is not `Bool`, so an implementation
-    /// that answered the routing question from the type alone
-    /// (`param_type.is_numeric()`, or a blanket `_ => Some(Dimensional)`)
-    /// turns exactly this one red.
-    ///
-    /// Read together with the three NEGATIVE siblings below, which pin that
-    /// every shape `build_variable_domain` REJECTS routes to the fallback.
-    /// Deliberately paired: this test alone would pass on a `_ => None`
-    /// catch-all, and the siblings alone would pass on `_ => Some(Dimensional)`.
-    #[test]
-    fn an_int_auto_behind_a_bool_cell_stays_logical() {
-        // Shares `bool_cell_over` with its three NEGATIVE siblings below (items
-        // are order-free inside a module, so the helper's later declaration is
-        // immaterial): identical scaffolding, so the ONLY thing that differs
-        // between the positive and negative cases is the auto itself.
-        let components = bool_cell_over(
-            AutoParam {
-                id: ValueCellId::new("S", "n"),
-                param_type: Type::Int,
-                bounds: Some((0.0, 10.0)),
-                free: true,
-            },
-            CompiledExpr::binop(
-                BinOp::Gt,
-                CompiledExpr::value_ref(ValueCellId::new("S", "n"), Type::Int),
-                CompiledExpr::literal(Value::Int(5), Type::Int),
-                Type::Bool,
-            ),
-        );
-
-        assert_eq!(
-            components[0].domain,
-            ConstraintDomain::Logical,
-            "a Bool derived cell over a BOUNDED Int auto is a purely discrete \
-             component and must route to the `Logical` slot, where \
-             `CpSatSolver::build_variable_domain` enumerates both the Bool cell \
-             and the Int domain natively. Getting `CrossDomain` means \
-             `domain_of_auto` stopped consulting `cpsat::can_enumerate` and \
-             widened on the type alone, which sends a component CP-SAT could \
-             have solved to the fallback `DimensionalSolver` — a solver that \
-             cannot enumerate the Bool side at all",
-        );
-    }
-
-    /// The three NEGATIVE siblings of `an_int_auto_behind_a_bool_cell_stays_logical`.
+    /// The fixture of the three NEGATIVE routing tests, whose positive
+    /// discriminator is
+    /// `an_engine_int_auto_bounded_on_both_sides_by_its_constraints_is_enumerable`
+    /// (a direct `domain_of_auto` call: no component shows the enumerable case).
     ///
     /// Each builds the SAME `let ok = <predicate over the auto>; constraint ok
     /// == true` shape, differing only in the auto's type/bounds, and each picks
@@ -1090,11 +1119,10 @@ mod tests {
 
     /// An UNBOUNDED `Int` auto behind a `Bool` cell must route to the FALLBACK.
     ///
-    /// Not a hypothetical shape: `build_auto_param_list`
-    /// (`reify-eval/src/engine_eval.rs`) hard-codes `bounds: None` for EVERY
-    /// auto param the engine produces, so this — not the bounded sibling above
-    /// — is what an engine-produced `Int` auto actually looks like by the time
-    /// it reaches decomposition. `build_variable_domain` answers
+    /// Not a hypothetical shape: a bound written inside the `Bool` cell's body
+    /// is not one the domain derivation reads, so an `Int` auto reached only
+    /// through such a cell is unbounded by the time it reaches decomposition.
+    /// `build_variable_domain` answers
     /// `Err("integer auto param … has no bounds; cannot enumerate domain")`.
     #[test]
     fn an_unbounded_int_auto_behind_a_bool_cell_goes_cross_domain() {
@@ -1102,7 +1130,6 @@ mod tests {
             AutoParam {
                 id: ValueCellId::new("S", "n"),
                 param_type: Type::Int,
-                bounds: None,
                 free: true,
             },
             CompiledExpr::binop(
@@ -1123,6 +1150,65 @@ mod tests {
         );
     }
 
+    /// An engine-shaped `Int` auto that its component's
+    /// constraints bound on both sides is enumerable, so routing contributes
+    /// nothing for it; bound on one side only, it stays `Dimensional`. This is
+    /// the POSITIVE discriminator for `domain_of_auto`'s `can_enumerate` probe,
+    /// read together with the NEGATIVE siblings that pin every shape
+    /// `build_variable_domain` rejects routing to the fallback: they alone would
+    /// pass on `_ => Some(Dimensional)`, this alone on a `_ => None` catch-all.
+    ///
+    /// Asked of `domain_of_auto` directly because no component makes the
+    /// answer visible: a constraint that bounds `n` reads it syntactically, so
+    /// the classifier already calls that constraint numeric and a component
+    /// holding it is never `Logical`; and a bound written inside the `Bool`
+    /// cell's body is not one the domain derivation reads.
+    #[test]
+    fn an_engine_int_auto_bounded_on_both_sides_by_its_constraints_is_enumerable() {
+        let n = ValueCellId::new("S", "n");
+        let auto = AutoParam {
+            id: n.clone(),
+            param_type: Type::Int,
+            free: true,
+        };
+        let int_cmp = |index: u32, op: BinOp, bound: i64| {
+            (
+                ConstraintNodeId::new("S", index),
+                CompiledExpr::binop(
+                    op,
+                    CompiledExpr::value_ref(n.clone(), Type::Int),
+                    CompiledExpr::literal(Value::Int(bound), Type::Int),
+                    Type::Bool,
+                ),
+            )
+        };
+        let routing_of = |constraints: Vec<(ConstraintNodeId, CompiledExpr)>| {
+            let problem = reify_ir::ResolutionProblem {
+                auto_params: vec![auto.clone()],
+                constraints,
+                current_values: reify_ir::ValueMap::new(),
+                objective: None,
+                functions: Vec::new().into(),
+                dependent_cells: Vec::new(),
+            };
+            let table = crate::solver::derive_domains(&problem, None)
+                .expect("fixture integrity: the bounds are satisfiable");
+            domain_of_auto(&auto, &problem.constraints, || table.get(0))
+        };
+
+        assert_eq!(
+            routing_of(vec![int_cmp(0, BinOp::Ge, 0), int_cmp(1, BinOp::Le, 3)]),
+            None,
+            "0 <= n <= 3 is a four-value domain CP-SAT enumerates, so `n` must \
+             leave a `Logical` component alone",
+        );
+        assert_eq!(
+            routing_of(vec![int_cmp(0, BinOp::Ge, 0)]),
+            Some(ConstraintDomain::Dimensional),
+            "n >= 0 alone is no enumerable domain",
+        );
+    }
+
     /// A `Type::String` auto behind a `Bool` cell must route to the FALLBACK.
     ///
     /// `String` falls under `build_variable_domain`'s `other =>` catch-all
@@ -1137,7 +1223,6 @@ mod tests {
             AutoParam {
                 id: ValueCellId::new("S", "name"),
                 param_type: Type::String,
-                bounds: None,
                 free: true,
             },
             CompiledExpr::binop(
@@ -1176,7 +1261,6 @@ mod tests {
             AutoParam {
                 id: ValueCellId::new("S", "fit"),
                 param_type: Type::Enum("Fit".to_string()),
-                bounds: None,
                 free: true,
             },
             CompiledExpr::binop(BinOp::Eq, enum_ref(), enum_ref(), Type::Bool),
@@ -1225,7 +1309,6 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("S", "name"),
             param_type: Type::String,
-            bounds: None,
             free: true,
         }];
         let constraints = vec![(
@@ -1268,6 +1351,37 @@ mod tests {
         );
     }
 
+    /// Only an `Int` auto's enumerability reads a domain, so routing an `Enum`
+    /// auto never derives one: the probe answers from the constraints' variant
+    /// literals alone, and a component whose only invisible auto is an `Enum`
+    /// pays no derivation.
+    #[test]
+    fn an_enum_autos_routing_never_derives_a_domain() {
+        let fit = ValueCellId::new("S", "fit");
+        let fit_ty = || Type::Enum("Fit".to_string());
+        let auto = AutoParam {
+            id: fit.clone(),
+            param_type: fit_ty(),
+            free: true,
+        };
+        let constraints = vec![(
+            ConstraintNodeId::new("S", 0),
+            CompiledExpr::binop(
+                BinOp::Eq,
+                CompiledExpr::value_ref(fit, fit_ty()),
+                CompiledExpr::literal(Value::enum_unit("Fit", "Tight"), fit_ty()),
+                Type::Bool,
+            ),
+        )];
+        let no_derivation =
+            || -> Option<&ParamDomain> { panic!("routing an Enum auto must not derive a domain") };
+
+        assert_eq!(
+            domain_of_auto(&auto, &constraints, no_derivation),
+            Some(ConstraintDomain::Logical),
+        );
+    }
+
     /// An ENUMERABLE `Type::Enum` auto reached from a `Dimensional`-base
     /// constraint must not leave the component `Dimensional` (review round 3,
     /// suggestion 2).
@@ -1304,7 +1418,6 @@ mod tests {
         let params = vec![AutoParam {
             id: fit.clone(),
             param_type: fit_ty(),
-            bounds: None,
             free: true,
         }];
         let names_a_variant = CompiledExpr::binop(
@@ -1373,7 +1486,6 @@ mod tests {
         let params = vec![AutoParam {
             id: ValueCellId::new("S", "solid"),
             param_type: Type::Geometry,
-            bounds: None,
             free: true,
         }];
         let constraints = vec![(

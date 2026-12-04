@@ -8,8 +8,8 @@
 // additionally compiled by the capstone test in ports_stdlib_compile.rs.
 
 import std.ports.electrical
-import std.ports.thermal
 import std.ports.fluid
+import std.ports.thermal
 
 // A generic actuator interface carrying one port of each domain kind.
 // P, T, F are type parameters constrained to the respective port traits;

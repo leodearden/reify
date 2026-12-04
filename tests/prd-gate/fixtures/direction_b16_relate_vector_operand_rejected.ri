@@ -1,0 +1,8 @@
+// direction-typing §6 B16 (task 9651): a Vector3 relation operand has no
+// Direction projection.
+module direction_b16_relate_vector_operand_rejected
+
+structure def B16R {
+    param a : Axis = axis_z(point3(0mm, 0mm, 0mm))
+    relate { parallel(vector(a.dir), dir(0, 0, 1)) }
+}

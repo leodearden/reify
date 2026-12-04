@@ -1,8 +1,8 @@
 //! Behaviour tests for PPRDSTATUS, driven only through the public
 //! `reify_audit::pprdstatus::check` entry point.
 //!
-//! Each case builds a tempdir project root holding the PRD text, a
-//! `MockGitOps` tracked-file list, and a `task_metadata` corpus whose leaves
+//! Each case builds a tempdir project root holding the PRD text, the
+//! [`TrackedFiles`] handed to `check`, and a `task_metadata` corpus whose leaves
 //! carry `prd`. Lane assertions filter on their summary prefix, so one lane's
 //! findings cannot perturb the other's counts.
 //!
@@ -17,8 +17,8 @@ mod common;
 
 use common::fixtures::legacy_meta;
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, MockGitOps, MockJCodemunchOps, Pattern, Severity,
-    TaskMetadata,
+    AuditContext, EvidenceRef, Finding, GitMethod, MockGitOps, MockJCodemunchOps, Pattern,
+    Severity, TaskMetadata, TrackedFiles,
 };
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -89,22 +89,18 @@ impl Project {
     }
 
     fn check(&self) -> Vec<Finding> {
-        let mut git = MockGitOps::new();
-        git.set_ls_files(self.tracked.clone());
+        self.check_with(&MockGitOps::new())
+    }
+
+    /// [`Project::check`] over a caller-built `git`.
+    fn check_with(&self, git: &MockGitOps) -> Vec<Finding> {
+        let tracked =
+            TrackedFiles::new(self.tracked.clone()).expect("a fixture tracks at least one file");
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         let jcodemunch = MockJCodemunchOps::new();
-        let ctx = AuditContext {
-            project_root: self.root.path().to_path_buf(),
-            conn: &conn,
-            git: &git,
-            jcodemunch: &jcodemunch,
-            task_metadata: self.tasks.clone(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        };
-        reify_audit::pprdstatus::check(&ctx)
+        let ctx = AuditContext::new(self.root.path().to_path_buf(), &conn, git, &jcodemunch)
+            .with_tasks(self.tasks.clone());
+        reify_audit::pprdstatus::check(&ctx, &tracked)
     }
 }
 
@@ -119,7 +115,7 @@ fn write_file(root: &Path, path: &str, content: &str) {
 fn with_prefix(findings: Vec<Finding>, prefix: &str) -> Vec<Finding> {
     findings
         .into_iter()
-        .filter(|finding| finding.summary.starts_with(prefix))
+        .filter(|finding| finding.summary().starts_with(prefix))
         .collect()
 }
 
@@ -147,22 +143,46 @@ fn all_leaves_done_under_a_live_header_is_one_stale_header_finding() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.pattern, Pattern::PPrdStatus);
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, KERNEL_SEAM_CONTRACTS);
+    assert_eq!(finding.pattern(), Pattern::PPrdStatus);
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), KERNEL_SEAM_CONTRACTS);
     for needle in ["'contract'", "stamp SHIPPED", "#4876", "#5116"] {
         assert!(
-            finding.summary.contains(needle),
+            finding.summary().contains(needle),
             "{needle} missing: {}",
-            finding.summary
+            finding.summary()
         );
     }
-    assert!(
-        finding.evidence.contains(&EvidenceRef::File {
-            path: KERNEL_SEAM_CONTRACTS.to_string()
-        }),
+    assert_eq!(
+        finding.evidence()[0],
+        EvidenceRef::File { path: KERNEL_SEAM_CONTRACTS.to_string() },
         "{:?}",
-        finding.evidence
+        finding.evidence()
+    );
+}
+
+/// The detector reads the listing it is handed and never enumerates the tree
+/// itself: with the context's `git ls-files` failing, the handed listing's
+/// stale header is still reported.
+#[test]
+fn pprdstatus_reads_the_enumeration_it_is_handed() {
+    let project = Project::new()
+        .tracked_file(KERNEL_SEAM_CONTRACTS, PRE_FIX)
+        .leaves(KERNEL_SEAM_CONTRACTS, &kernel_seam_leaf_ids(), "done");
+    let mut git = MockGitOps::new();
+    git.fail(GitMethod::LsFiles);
+
+    let findings = with_prefix(project.check_with(&git), STALE_STATUS_HEADER);
+
+    assert_eq!(
+        findings.iter().map(|f| f.subject_key()).collect::<Vec<_>>(),
+        vec![KERNEL_SEAM_CONTRACTS],
+        "{findings:#?}"
+    );
+    assert_eq!(
+        git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
     );
 }
 
@@ -196,7 +216,7 @@ fn all_leaves_cancelled_recommends_withdrawn() {
     let findings = stale_headers(&project);
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    let summary = &findings[0].summary;
+    let summary = &findings[0].summary();
     assert!(summary.contains("stamp WITHDRAWN"), "{summary}");
     assert!(!summary.contains("SHIPPED"), "{summary}");
 }
@@ -213,9 +233,9 @@ fn done_and_cancelled_leaves_recommend_shipped() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert!(
-        findings[0].summary.contains("stamp SHIPPED"),
+        findings[0].summary().contains("stamp SHIPPED"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -230,9 +250,9 @@ fn absent_status_label_is_reported_as_absent() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     assert!(
-        findings[0].summary.contains("is absent"),
+        findings[0].summary().contains("is absent"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -268,18 +288,18 @@ fn prd_paths_are_normalised_before_grouping() {
     let findings = stale_headers(&project);
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    assert_eq!(findings[0].task_id, prd);
+    assert_eq!(findings[0].subject_key(), prd);
     for id in ["#6001", "#6002", "#6003"] {
         assert!(
-            findings[0].summary.contains(id),
+            findings[0].summary().contains(id),
             "{id}: {}",
-            findings[0].summary
+            findings[0].summary()
         );
     }
     assert!(
-        !findings[0].summary.contains("#6004"),
+        !findings[0].summary().contains("#6004"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 
     let with_live_dotted_leaf = project.task(leaf("6005", "pending", "./docs/prds/x.md"));
@@ -318,11 +338,11 @@ fn only_the_first_status_token_decides_terminality() {
     let findings = stale_headers(&project);
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    assert_eq!(findings[0].task_id, kinematic);
+    assert_eq!(findings[0].subject_key(), kinematic);
     assert!(
-        findings[0].summary.contains("'deferred'"),
+        findings[0].summary().contains("'deferred'"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
 }
 
@@ -336,7 +356,7 @@ fn findings_are_sorted_by_prd_path() {
 
     let paths: Vec<String> = stale_headers(&project)
         .into_iter()
-        .map(|finding| finding.task_id)
+        .map(|finding| finding.subject_key().to_string())
         .collect();
 
     assert_eq!(paths, ["docs/prds/a.md", "docs/prds/b.md"]);
@@ -415,8 +435,8 @@ fn cited(findings: &[Finding]) -> Vec<(String, String)> {
     findings
         .iter()
         .map(|finding| {
-            let after_line = finding
-                .summary
+            let summary = finding.summary();
+            let after_line = summary
                 .split_once(": #")
                 .map(|(_, rest)| rest)
                 .expect("summary carries ': #<id>'");
@@ -424,7 +444,7 @@ fn cited(findings: &[Finding]) -> Vec<(String, String)> {
                 .chars()
                 .take_while(char::is_ascii_digit)
                 .collect();
-            (finding.task_id.clone(), id)
+            (finding.subject_key().to_string(), id)
         })
         .collect()
 }
@@ -443,22 +463,21 @@ fn contradicted_status_parenthetical_is_one_finding() {
 
     assert_eq!(findings.len(), 1, "{findings:#?}");
     let finding = &findings[0];
-    assert_eq!(finding.pattern, Pattern::PPrdStatus);
-    assert_eq!(finding.severity, Severity::High);
-    assert_eq!(finding.task_id, prd);
+    assert_eq!(finding.pattern(), Pattern::PPrdStatus);
+    assert_eq!(finding.severity(), Severity::High);
+    assert_eq!(finding.subject_key(), prd);
     for needle in ["line 5", "#4876", "'deferred'", "task is done"] {
         assert!(
-            finding.summary.contains(needle),
+            finding.summary().contains(needle),
             "{needle} missing: {}",
-            finding.summary
+            finding.summary()
         );
     }
     assert_eq!(
-        finding.evidence,
-        vec![EvidenceRef::File {
-            path: prd.to_string()
-        }]
+        finding.evidence(),
+        [EvidenceRef::FileLine { path: prd.to_string(), line: 5, symbol: None }],
     );
+    assert_eq!(finding.line(), Some(5));
 }
 
 /// The calibration pair: the pre-fix doc is stale on both lanes, and the
@@ -665,14 +684,14 @@ fn findings_are_per_cite_deduplicated_and_sorted_by_path_line_and_id() {
         ]
     );
     assert!(
-        findings[0].summary.contains("line 5"),
+        findings[0].summary().contains("line 5"),
         "{}",
-        findings[0].summary
+        findings[0].summary()
     );
     assert!(
-        findings[2].summary.contains("line 6"),
+        findings[2].summary().contains("line 6"),
         "{}",
-        findings[2].summary
+        findings[2].summary()
     );
 }
 

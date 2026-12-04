@@ -1,0 +1,15 @@
+// direction-typing §6 B18 (task 9651): the defined Direction operators
+// evaluate to the right values.
+module direction_b18_direction_operators
+
+structure def B18 {
+    let d = dir(0, 0, 1)
+    let e = dir(1, 0, 0)
+    let scaled_length = 2mm * d
+    let scaled_real = d * 2.0
+    let self_dot = dot(d, d)
+    let crossed = cross(d, e)
+    let negated = -d
+    let normalized = normalize(d)
+    let crossed_dir = dir(cross(d, e))
+}

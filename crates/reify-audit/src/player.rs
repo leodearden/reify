@@ -28,42 +28,59 @@
 //! would be redundant and could silently drop legitimately-reported
 //! violations.
 //!
-//! ## task_id convention
+//! ## Subject
 //!
-//! `task_id` is left empty (`String::new()`): PLAYER is repo-wide, not
-//! task-scoped. Downstream consumers already tolerate empty task_ids (same
-//! convention as PDEAD/PUNTESTED).
+//! A finding is about the importing file (`from_file`), with no line:
+//! `get_layer_violations` reports none, and its `from` can be a crate
+//! directory rather than a file.
+//!
+//! A FAILED `get_layer_violations` query is not a clean ruleset: it replaces
+//! the run's result with one Low [`Pattern::PLayerViolationUnexamined`]
+//! ([`crate::model::corpus_unexamined`]).
+//!
+//! [`Pattern::PLayerViolationUnexamined`]: crate::Pattern::PLayerViolationUnexamined
 
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::Kind;
+use crate::{AuditContext, Finding, Severity, pattern_flag};
 
 /// Check for import-layer violations across the reify compilation spine.
 ///
 /// Iterates [`JCodemunchOps::get_layer_violations`] and maps each
-/// [`LayerViolation`] to a [`Finding`] with severity [`Severity::Low`],
-/// empty `task_id`, a human-readable summary citing the from-file, to-file,
-/// and rule, and a single [`EvidenceRef::File`] pointing at the importing
-/// file. The mapping is a faithful 1:1 pass-through — no filtering, merging,
+/// [`LayerViolation`] to a [`Finding`] about the importing file, with
+/// severity [`Severity::Low`], a human-readable summary citing the
+/// from-file, to-file, and rule, and a single [`EvidenceRef::File`] pointing
+/// at the importing file. The mapping is a faithful 1:1 pass-through — no filtering, merging,
 /// or reordering.
 ///
 /// [`LayerViolation`]: crate::LayerViolation
+/// [`EvidenceRef::File`]: crate::EvidenceRef::File
 pub fn check(ctx: &AuditContext) -> Vec<Finding> {
+    let violations = match ctx.jcodemunch().get_layer_violations() {
+        Ok(violations) => violations,
+        Err(failure) => {
+            return vec![crate::model::corpus_unexamined(
+                Kind::PLayerViolationUnexamined,
+                pattern_flag::PLAYER,
+                "layer-violation",
+                &failure,
+            )];
+        }
+    };
     let mut findings = Vec::new();
 
-    for v in ctx.jcodemunch.get_layer_violations() {
+    for v in violations {
         let summary = format!(
             "{} imports {} in violation of layer rule '{}' \
             (advisory; static import-layer analysis, not runtime)",
             v.from_file, v.to_file, v.rule,
         );
 
-        findings.push(Finding {
-            pattern: Pattern::PLayerViolation,
-            severity: Severity::Low,
-            // Empty task_id is intentional: PLAYER is repo-wide, not task-scoped.
-            task_id: String::new(),
+        findings.push(Finding::at_path(
+            Kind::PLayerViolation,
+            Severity::Low,
+            v.from_file,
             summary,
-            evidence: vec![EvidenceRef::File { path: v.from_file.clone() }],
-        });
+        ));
     }
 
     findings

@@ -6,15 +6,7 @@ import {
   saveDiagnosticsLineWrap,
 } from '../hooks/diagnosticsPanelPersistence';
 import { filterDiagnostics, groupDiagnostics } from './diagnosticsView';
-import type { DiagnosticSource, GroupedDiagnostic } from './diagnosticsView';
-
-/** Panel-facing wrapper that extends the wire-format DiagnosticInfo with a
- *  frontend-only source tag. The `source` field is never sent by the Rust
- *  backend; it is added at the App.tsx merge boundary so each row can
- *  display which pipeline produced the entry. */
-export interface DiagnosticEntry extends DiagnosticInfo {
-  source: 'compile' | 'tessellation';
-}
+import type { DiagnosticEntry, DiagnosticSource, GroupedDiagnostic } from './diagnosticsView';
 
 export interface DiagnosticsPanelProps {
   /** Whether the panel body is collapsed (only header bar visible). */
@@ -117,7 +109,7 @@ export const DiagnosticsPanel: Component<DiagnosticsPanelProps> = (props) => {
     }
   }
 
-  function sourceChipClass(source: 'compile' | 'tessellation'): string {
+  function sourceChipClass(source: DiagnosticSource): string {
     switch (source) {
       case 'compile': return styles.compileChip;
       case 'tessellation': return styles.tessellationChip;

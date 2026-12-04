@@ -24,9 +24,8 @@
 mod common;
 
 use common::schema::seed_tasks_db_at;
-use reify_audit::{AuditContext, MockGitOps, MockJCodemunchOps, Severity};
+use reify_audit::{AuditContext, MockGitOps, MockJCodemunchOps, Severity, TrackedFiles};
 use rusqlite::Connection;
-use std::collections::HashMap;
 use std::path::Path;
 
 /// Write `content` to relative `path` inside `root`, creating parent dirs.
@@ -134,35 +133,26 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
         ],
     );
 
-    let mut git = MockGitOps::new();
-    git.set_ls_files(vec![
+    let git = MockGitOps::new();
+    let tracked = TrackedFiles::new(vec![
         "tots_done.rs".to_string(),
         "unannotated.rs".to_string(),
         "gamma.rs".to_string(),
         "live.rs".to_string(),
         "unknown.rs".to_string(),
-    ]);
+    ])
+    .expect("the fixture tracks five files");
 
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
-    let ctx = AuditContext {
-        project_root: root.to_path_buf(),
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
+    let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
 
-    let findings = reify_audit::ptodo::check(&ctx);
+    let findings = reify_audit::ptodo::check(&ctx, &tracked);
 
     // Collect g-allow-orphaned findings only.
     let orphaned: Vec<_> = findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-orphaned:"))
+        .filter(|f| f.summary().starts_with("g-allow-orphaned:"))
         .collect();
 
     // Exactly 2 orphaned findings (unannotated.rs #1234 and gamma.rs #5678).
@@ -173,17 +163,17 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     );
 
     // Both must be Severity::High — the hard gate is never exit-neutral.
-    // RED until step-3 removes `f.severity = Severity::Medium` from check().
+    // RED until step-3 removes `f.severity() = Severity::Medium` from check().
     for f in &orphaned {
         assert_eq!(
-            f.severity,
+            f.severity(),
             Severity::High,
             "hard-gate g-allow-orphaned must be Severity::High; got {f:?}"
         );
     }
 
     // tots_done.rs #3870 is DONE-annotated — zero findings for it (provenance exemption).
-    let tots_orphaned = orphaned.iter().any(|f| f.summary.contains("#3870"));
+    let tots_orphaned = orphaned.iter().any(|f| f.summary().contains("#3870"));
     assert!(
         !tots_orphaned,
         "tots_done.rs #3870 is DONE-annotated and must not appear in orphaned; \
@@ -191,7 +181,7 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     );
 
     // live.rs #4321 is a pending task — zero findings for it (non-terminal acceptance).
-    let live_orphaned = orphaned.iter().any(|f| f.summary.contains("#4321"));
+    let live_orphaned = orphaned.iter().any(|f| f.summary().contains("#4321"));
     assert!(
         !live_orphaned,
         "live.rs #4321 is a pending owner and must not appear in orphaned; \
@@ -199,8 +189,8 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     );
 
     // Each orphaned finding names its id.
-    let has_1234 = orphaned.iter().any(|f| f.summary.contains("#1234"));
-    let has_5678 = orphaned.iter().any(|f| f.summary.contains("#5678"));
+    let has_1234 = orphaned.iter().any(|f| f.summary().contains("#1234"));
+    let has_5678 = orphaned.iter().any(|f| f.summary().contains("#5678"));
     assert!(has_1234, "expected g-allow-orphaned for #1234; findings={findings:?}");
     assert!(has_5678, "expected g-allow-orphaned for #5678; findings={findings:?}");
 
@@ -208,7 +198,7 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
     // The remap removal must NOT accidentally promote g-allow-unknown-id to High.
     let unknown_id_findings: Vec<_> = findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-unknown-id:"))
+        .filter(|f| f.summary().starts_with("g-allow-unknown-id:"))
         .collect();
     assert_eq!(
         unknown_id_findings.len(),
@@ -216,14 +206,14 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
         "expected exactly 1 g-allow-unknown-id finding for #9999; got {findings:?}"
     );
     assert_eq!(
-        unknown_id_findings[0].severity,
+        unknown_id_findings[0].severity(),
         Severity::Medium,
         "g-allow-unknown-id must remain Severity::Medium (DB-sync race, fail-soft); \
          remap removal must not promote it; got {findings:?}"
     );
     // Confirm the unknown-id finding names #9999.
     assert!(
-        unknown_id_findings[0].summary.contains("#9999"),
+        unknown_id_findings[0].summary().contains("#9999"),
         "g-allow-unknown-id finding must name #9999; got {:?}",
         unknown_id_findings[0]
     );
@@ -246,41 +236,29 @@ fn g_allow_repo_wide_hard_gate_hermetic() {
 #[test]
 #[ignore = "on-demand liveness check; owned by the DF 5796 cadenced sweep — run with --ignored in the main checkout"]
 fn g_allow_repo_wide_hard_gate_live() {
-    use reify_audit::{AuditContext, MockJCodemunchOps, RealGitOps};
+    use reify_audit::{AuditContext, GitOps, MockJCodemunchOps, RealGitOps};
     use rusqlite::Connection;
-    use std::collections::HashMap;
 
-    // Resolve workspace root from CARGO_MANIFEST_DIR (crates/reify-audit).
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let ws_root = Path::new(manifest_dir)
-        .parent()
-        .unwrap() // crates/
-        .parent()
-        .unwrap() // workspace root
-        .to_path_buf();
+    let ws_root = reify_test_support::workspace_root::workspace_root().to_path_buf();
 
     let db_path = reify_audit::ptodo::tasks_db_path(&ws_root);
 
     let git = RealGitOps::new(ws_root.clone());
+    let tracked = git.ls_files().unwrap_or_else(|e| {
+        panic!(
+            "{e} under {} (git unavailable, or not a git checkout), so a \
+             zero-orphan result would be vacuous",
+            ws_root.display()
+        )
+    });
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
-    let ctx = AuditContext {
-        project_root: ws_root.clone(),
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
+    let ctx = AuditContext::new(ws_root.clone(), &conn, &git, &jc);
 
-    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx);
+    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx, &tracked);
 
-    // Both run proofs come from the scan itself. `RealGitOps::ls_files` fails
-    // soft to an empty list, so a probe for git or `.git` would only stand in
-    // for this count.
+    // The enumeration cannot be empty, but every listed file can still be
+    // unreadable or unswept; the scan's own count is the run proof.
     assert!(
         stats.files_scanned > 0,
         "the scan read no tracked files under {} (git unavailable, or not a git \
@@ -298,7 +276,7 @@ fn g_allow_repo_wide_hard_gate_live() {
 
     let orphaned: Vec<_> = findings
         .iter()
-        .filter(|f| f.summary.starts_with("g-allow-orphaned:"))
+        .filter(|f| f.summary().starts_with("g-allow-orphaned:"))
         .collect();
 
     // Print count for visibility.
@@ -319,7 +297,7 @@ fn g_allow_repo_wide_hard_gate_live() {
         orphaned.len(),
         orphaned
             .iter()
-            .map(|f| format!("  {}: {}", f.task_id, f.summary))
+            .map(|f| format!("  {}: {}", f.subject_key(), f.summary()))
             .collect::<Vec<_>>()
             .join("\n"),
     );

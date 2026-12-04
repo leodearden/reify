@@ -34,44 +34,9 @@ use reify_compiler::compile_with_stdlib;
 use reify_core::ty::SelectorKind;
 use reify_core::{DimensionVector, ModulePath, Severity, ValueCellId};
 use reify_eval::Engine;
-use reify_ir::value::{LeafQuery, SelectorNode};
+use reify_ir::value::LeafQuery;
 use reify_ir::{ExportFormat, GeometryHandleId, Value};
-use reify_test_support::MockGeometryKernel;
-
-/// Assert a cell holds a kernel-free `Value::Selector` leaf (task 4118 γ): the
-/// 7 predicate/all selector constructors now evaluate to a typed
-/// `Value::Selector(kind)` instead of a `Value::List<GeometryHandle>`. The
-/// `Selector → List<Geometry>` bridge is the compiler-inserted `ResolveSelector`
-/// coercion node, resolved by `topology_selectors::resolve()`.
-///
-/// Construction is KERNEL-FREE (K2/BT7): these callers build with an UNSTAGED
-/// mock kernel (no `with_extracted_*` / predicate-query staging), so the only
-/// way the cell can be the correct typed `Value::Selector` with the right leaf
-/// target + query is if the post-process packaged the leaf without issuing a
-/// single kernel query.
-fn assert_selector_leaf(
-    cell_value: Option<&Value>,
-    label: &str,
-    kind: SelectorKind,
-    target: GeometryHandleId,
-    check_query: impl FnOnce(&LeafQuery),
-) {
-    let sv = match cell_value {
-        Some(Value::Selector(sv)) => sv,
-        other => panic!("{label} must be Value::Selector(_), got {other:?}"),
-    };
-    assert_eq!(sv.kind, kind, "{label}: selector kind");
-    match &sv.node {
-        SelectorNode::Leaf { target: t, query } => {
-            assert_eq!(
-                t.kernel_handle, Some(target),
-                "{label}: leaf target must be the parent solid handle"
-            );
-            check_query(query);
-        }
-        other => panic!("{label} must be a Leaf selector node, got {other:?}"),
-    }
-}
+use reify_test_support::{MockGeometryKernel, assert_selector_leaf_targeting, scalar_si};
 
 /// Parse and compile a source string with the stdlib prelude.
 /// Asserts the parse and compile pipelines produce no errors.
@@ -100,7 +65,7 @@ fn compile_no_errors(source: &str) -> reify_compiler::CompiledModule {
 fn engine_with_mock_kernel(setup: impl FnOnce(MockGeometryKernel) -> MockGeometryKernel) -> Engine {
     let kernel = setup(MockGeometryKernel::new());
     let checker = reify_constraints::SimpleConstraintChecker;
-    Engine::new(Box::new(checker), Some(Box::new(kernel)))
+    Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)))
 }
 
 // ── Happy-path mock-kernel tests (one per helper) ───────────────────────────
@@ -333,10 +298,9 @@ fn angle_between_surfaces_with_literal_int_arg_falls_through_to_undef() {
 // `engine.build`, and assert the cell value the post-process patches in.
 //
 // Test-fixture convention: non-trivial args use let-bound intermediates
-// (e.g. `let dir = vec3(0,0,1); let tol = 1deg; let top = faces_by_normal(body, dir, tol)`)
-// so the dispatcher resolves them via the ValueRef path — inline FunctionCall
-// args (e.g. `vec3(0,0,1)` written inline) fall through to None per the
-// literal-args contract in the dispatcher.
+// (e.g. `let up = dir(0,0,1); let tol = 1deg; let top = faces_by_normal(body, up, tol)`)
+// so the dispatcher resolves them via the ValueRef path; the inline forms are
+// pinned separately (e.g. `faces_by_normal_inline_dir_constructs_by_normal_selector`).
 
 /// `let es = edges(body)` on a structure containing `let body = box(10mm, 10mm, 10mm)`
 /// must construct a typed `Value::Selector(Edge)` whose leaf is `All` over the
@@ -354,11 +318,11 @@ fn edges_let_constructs_typed_edge_all_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| assert_eq!(*q, LeafQuery::All, "edges(body) → All leaf"),
     );
 }
@@ -378,11 +342,11 @@ fn faces_let_constructs_typed_face_all_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "fs");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.fs",
         SelectorKind::Face,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| assert_eq!(*q, LeafQuery::All, "faces(body) → All leaf"),
     );
 }
@@ -489,11 +453,11 @@ fn edges_by_length_let_constructs_typed_edge_by_length_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByLength { min_m, max_m } => {
                 assert!(
@@ -530,11 +494,11 @@ fn edges_by_length_inline_range_constructs_by_length_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByLength { min_m, max_m } => {
                 assert!(
@@ -574,11 +538,11 @@ fn edges_by_length_inline_computed_range_constructs_by_length_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByLength { min_m, max_m } => {
                 assert!(
@@ -611,11 +575,11 @@ fn faces_by_area_let_constructs_typed_face_by_area_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "fs");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.fs",
         SelectorKind::Face,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByArea { min_m2, max_m2 } => {
                 assert!(
@@ -632,29 +596,30 @@ fn faces_by_area_let_constructs_typed_face_by_area_selector() {
     );
 }
 
-/// `let fs = faces_by_normal(body, dir, tol)` with `let dir = vec3(0.0, 0.0, 1.0)`
+/// `let fs = faces_by_normal(body, up, tol)` with `let up = dir(0, 0, 1)`
 /// and `let tol = 1deg` must construct a typed `Value::Selector(Face)` whose
 /// leaf is `ByNormal { dir: +z, tol: 1° }` over the parent box handle (task
-/// 4118 γ) — NOT an eagerly-filtered `Value::List`. Construction is kernel-FREE
-/// (UNSTAGED mock kernel, K2/BT7).
+/// 4118 γ) — NOT an eagerly-filtered `Value::List`. The direction operand is a
+/// `Direction` (direction-typing θ-b). Construction is kernel-FREE (UNSTAGED
+/// mock kernel, K2/BT7).
 #[test]
 fn faces_by_normal_let_constructs_typed_face_by_normal_selector() {
     let source = "structure def Bracket {\n    \
         let body = box(10mm, 10mm, 10mm)\n    \
-        let dir = vec3(0.0, 0.0, 1.0)\n    \
+        let up = dir(0, 0, 1)\n    \
         let tol = 1deg\n    \
-        let fs = faces_by_normal(body, dir, tol)\n}";
+        let fs = faces_by_normal(body, up, tol)\n}";
     let compiled = compile_no_errors(source);
     let mut engine = engine_with_mock_kernel(|k| k);
 
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "fs");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.fs",
         SelectorKind::Face,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByNormal { dir, tol_rad } => {
                 assert_eq!(*dir, [0.0, 0.0, 1.0], "dir must be +z");
@@ -668,33 +633,29 @@ fn faces_by_normal_let_constructs_typed_face_by_normal_selector() {
     );
 }
 
-/// Task ε (evaluate-then-accept): the INLINE direction form
-/// `faces_by_normal(body, vec3(0.0, 0.0, 1.0), 5deg)` — with the direction
-/// argument written as an inline `vec3(...)` constructor call (a
-/// `CompiledExprKind::FunctionCall`, NOT a `let`-bound `ValueRef → Value::Vector`)
-/// instead of a `let`-bound cell — must construct the same `ByNormal { dir: +z,
-/// tol: 5° }` leaf. Before ε the inline `vec3(...)` FunctionCall hit
-/// `resolve_vec3_arg`'s `_ => None` arm → the whole selector fell through → the
-/// cell stayed `Value::Undef` → RED. After ε the resolver evaluates the
-/// `vec3(...)` call (via `reify_stdlib::eval_builtin`) to a
-/// `Value::Vector([0,0,1])` → GREEN. Construction is kernel-FREE (UNSTAGED mock
-/// kernel, K2/BT7).
+/// The INLINE direction form `faces_by_normal(body, dir(0, 0, 1), 5deg)` — the
+/// direction argument written as an inline `dir(...)` constructor call (a
+/// `CompiledExprKind::FunctionCall`, NOT a `let`-bound `ValueRef`) — must
+/// construct the same `ByNormal { dir: +z, tol: 5° }` leaf: the reader
+/// evaluates the call to a `Value::Direction` (task ε evaluate-then-accept,
+/// direction-typing θ-b). Construction is kernel-FREE (UNSTAGED mock kernel,
+/// K2/BT7).
 #[test]
-fn faces_by_normal_inline_vec3_constructs_by_normal_selector() {
+fn faces_by_normal_inline_dir_constructs_by_normal_selector() {
     let source = "structure def Bracket {\n    \
         let body = box(10mm, 10mm, 10mm)\n    \
-        let fs = faces_by_normal(body, vec3(0.0, 0.0, 1.0), 5deg)\n}";
+        let fs = faces_by_normal(body, dir(0, 0, 1), 5deg)\n}";
     let compiled = compile_no_errors(source);
     let mut engine = engine_with_mock_kernel(|k| k);
 
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "fs");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.fs",
         SelectorKind::Face,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByNormal { dir, tol_rad } => {
                 assert!((dir[0]).abs() < 1e-9, "dir.x must be 0, got {}", dir[0]);
@@ -714,16 +675,17 @@ fn faces_by_normal_inline_vec3_constructs_by_normal_selector() {
     );
 }
 
-/// `let es = edges_parallel_to(body, axis, tol)` with `let axis = vec3(0.0, 0.0, 1.0)`
+/// `let es = edges_parallel_to(body, axis, tol)` with `let axis = dir(0, 0, 1)`
 /// and `let tol = 1deg` must construct a typed `Value::Selector(Edge)` whose
 /// leaf is `ByParallel { axis: +z, tol: 1° }` over the parent box handle (task
-/// 4118 γ) — NOT an eagerly-filtered `Value::List`. Construction is kernel-FREE
-/// (UNSTAGED mock kernel, K2/BT7).
+/// 4118 γ) — NOT an eagerly-filtered `Value::List`. The axis operand is a
+/// `Direction` (direction-typing θ-b). Construction is kernel-FREE (UNSTAGED
+/// mock kernel, K2/BT7).
 #[test]
 fn edges_parallel_to_let_constructs_typed_edge_by_parallel_selector() {
     let source = "structure def Bracket {\n    \
         let body = box(10mm, 10mm, 10mm)\n    \
-        let axis = vec3(0.0, 0.0, 1.0)\n    \
+        let axis = dir(0, 0, 1)\n    \
         let tol = 1deg\n    \
         let es = edges_parallel_to(body, axis, tol)\n}";
     let compiled = compile_no_errors(source);
@@ -732,11 +694,11 @@ fn edges_parallel_to_let_constructs_typed_edge_by_parallel_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByParallel { axis, tol_rad } => {
                 assert_eq!(*axis, [0.0, 0.0, 1.0], "axis must be +z");
@@ -748,6 +710,52 @@ fn edges_parallel_to_let_constructs_typed_edge_by_parallel_selector() {
             other => panic!("edges_parallel_to → ByParallel leaf, got {other:?}"),
         },
     );
+}
+
+/// `{callee}(body, axis, tol)` with `let axis = dir(0, 0, 1)` and `let tol =
+/// 1deg` constructs a typed `Value::Selector` of the constructor's kind whose
+/// leaf is `ByPerpendicular { axis: +z, tol: 1° }` over the parent box handle.
+/// The axis operand is a `Direction` (direction-typing θ-b).
+fn assert_perpendicular_selector_constructs(callee: &str, kind: SelectorKind) {
+    let source = format!(
+        "structure def Bracket {{\n    \
+         let body = box(10mm, 10mm, 10mm)\n    \
+         let axis = dir(0, 0, 1)\n    \
+         let tol = 1deg\n    \
+         let sel = {callee}(body, axis, tol)\n}}"
+    );
+    let compiled = compile_no_errors(&source);
+    let mut engine = engine_with_mock_kernel(|k| k);
+
+    let result = engine.build(&compiled, ExportFormat::Step);
+
+    let cell = ValueCellId::new("Bracket", "sel");
+    assert_selector_leaf_targeting(
+        result.values.get(&cell),
+        "Bracket.sel",
+        kind,
+        Some(GeometryHandleId(1)),
+        |q| match q {
+            LeafQuery::ByPerpendicular { axis, tol_rad } => {
+                assert_eq!(*axis, [0.0, 0.0, 1.0], "{callee}: axis must be +z");
+                assert!(
+                    (*tol_rad - 1f64.to_radians()).abs() < 1e-9,
+                    "{callee}: tol_rad must be 1°, got {tol_rad}"
+                );
+            }
+            other => panic!("{callee} → ByPerpendicular leaf, got {other:?}"),
+        },
+    );
+}
+
+#[test]
+fn faces_perpendicular_to_let_constructs_typed_face_by_perpendicular_selector() {
+    assert_perpendicular_selector_constructs("faces_perpendicular_to", SelectorKind::Face);
+}
+
+#[test]
+fn edges_perpendicular_to_let_constructs_typed_edge_by_perpendicular_selector() {
+    assert_perpendicular_selector_constructs("edges_perpendicular_to", SelectorKind::Edge);
 }
 
 /// `let es = edges_at_height(body, z, tol)` with `let z = 0mm` and
@@ -768,11 +776,11 @@ fn edges_at_height_let_constructs_typed_edge_by_height_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByHeight { z_m, tol_m } => {
                 assert!((*z_m - 0.0).abs() < 1e-12, "z_m must be 0m, got {z_m}");
@@ -806,11 +814,11 @@ fn edges_at_height_inline_scalar_expr_constructs_by_height_selector() {
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| match q {
             LeafQuery::ByHeight { z_m, tol_m } => {
                 assert!(
@@ -833,7 +841,7 @@ fn edges_at_height_inline_scalar_expr_constructs_by_height_selector() {
 /// `dispatch_filtered_subhandles` (PRD §4 KGQ-κ, task 3619).
 ///
 /// NOTE: the natural fixture is
-/// `let top = single(faces_by_normal(body, vec3(0,0,1), 1deg)); adjacent_faces(body, top)`
+/// `let top = single(faces_by_normal(body, dir(0, 0, 1), 1deg)); adjacent_faces(body, top)`
 /// but the selector→list-helper→selector eval-chaining is out of scope
 /// (engine_build.rs:3942-3949). This test uses the artificial
 /// `adjacent_faces(body, body)` form: the mock stages `body` as its own sole
@@ -1034,11 +1042,11 @@ fn tessellate_realizations_post_processes_new_topology_selectors() {
     let result = engine.tessellate_realizations(&compiled);
 
     let cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&cell),
         "Bracket.es (tessellate path)",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| {
             assert_eq!(
                 *q,
@@ -1083,7 +1091,7 @@ fn closest_point_on_box_via_occt_returns_plus_x_face_hit() {
     let checker = reify_constraints::SimpleConstraintChecker;
     let mut planner = reify_geometry::SingleKernelHolder::new();
     planner.register_kernel(Box::new(reify_kernel_occt::OcctKernelHandle::spawn()));
-    let mut engine = Engine::new(Box::new(checker), Some(Box::new(planner)));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(planner)));
 
     let result = engine.build(&compiled, ExportFormat::Step);
 
@@ -1109,13 +1117,7 @@ fn closest_point_on_box_via_occt_returns_plus_x_face_hit() {
     let expected = [0.005_f64, 0.0, 0.0];
     let names = ["x", "y", "z"];
     for (i, component) in components.iter().enumerate() {
-        let si = match component {
-            Value::Scalar { si_value, .. } => *si_value,
-            other => panic!(
-                "Bracket.cp.{} must be Length-dimensioned Scalar, got {:?}",
-                names[i], other
-            ),
-        };
+        let si = scalar_si(component, &format!("Bracket.cp.{}", names[i]));
         let diff = (si - expected[i]).abs();
         assert!(
             diff < 1e-6,
@@ -1180,7 +1182,7 @@ fn edges_and_faces_of_box_via_occt_return_canonical_counts() {
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
 
     let result = engine.build(&compiled, ExportFormat::Step);
 
@@ -1193,20 +1195,20 @@ fn edges_and_faces_of_box_via_occt_return_canonical_counts() {
     // we pin that the OCCT build path packages the typed selector leaf over the
     // realized box handle.
     let es_cell = ValueCellId::new("Bracket", "es");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&es_cell),
         "Bracket.es (OCCT path)",
         SelectorKind::Edge,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| assert_eq!(*q, LeafQuery::All, "edges(body) → All leaf (OCCT path)"),
     );
 
     let fs_cell = ValueCellId::new("Bracket", "fs");
-    assert_selector_leaf(
+    assert_selector_leaf_targeting(
         result.values.get(&fs_cell),
         "Bracket.fs (OCCT path)",
         SelectorKind::Face,
-        GeometryHandleId(1),
+        Some(GeometryHandleId(1)),
         |q| assert_eq!(*q, LeafQuery::All, "faces(body) → All leaf (OCCT path)"),
     );
 }

@@ -1,0 +1,7 @@
+import std.io
+
+enum OutputFormat { Draft, Final }
+
+structure def Report {
+    param format: OutputFormat = OutputFormat.Final
+}

@@ -9,12 +9,16 @@
 //! (`fence_call_forms` / `callee_names`), and their registry through
 //! `callable_registries.rs`. What "compiles clean" means is
 //! `module_compile.rs`'s; `fence_call_forms` holds every ```` ```reify ```` fence
-//! to a shape stricter than that — see its doc.
+//! of the "Dimensioned Geometry Arguments" section to a shape stricter than
+//! that — see its doc. The chunk's construction-boundary fences are
+//! `construction_boundary_chunk_smoke.rs`'s.
 //!
 //! What this file DOES own is the handful of helpers no sibling has a use for —
 //! `assert_module_compiles`, `rejected_form_rows`, `strip_reify_comments`,
-//! `wrap_form`, `named_length_argument`, `squash_whitespace` — the last five
-//! pinned directly by the "Scanner unit tests" block at the bottom.
+//! `wrap_form`, `squash_whitespace` — the last four pinned directly by the
+//! "Scanner unit tests" block at the bottom. Reading the blamed slot out of a
+//! LENGTH-slot rejection is `reify_test_support::named_length_argument`, shared
+//! with reify-lsp's box-signature differential and unit-tested where it lives.
 //!
 //! # What this file guards
 //!
@@ -29,11 +33,11 @@
 //! Three properties are pinned, each by feeding CHUNK-DERIVED BYTES to the real
 //! compiler or to a live name registry:
 //!
-//! 1. The ```` ```reify ````-tagged fences CALL the migration idiom's sentinel
-//!    forms (`units_reify_fences_call_the_migration_idiom_sentinels`), and the
+//! 1. The section's ```` ```reify ````-tagged fences CALL the migration idiom's
+//!    sentinel forms (`units_reify_fences_call_the_migration_idiom_sentinels`), and the
 //!    fence gate compiles every such fence with zero `Severity::Error` — so the
 //!    documented migration idiom is something the compiler actually accepts.
-//! 2. Every call NAME in those fences is a real registry entry
+//! 2. Every call NAME in the section's fences is a real registry entry
 //!    (`documented_call_names_in_units_chunk_are_real_registry_entries`) — the
 //!    phantom-signature direction that cost live probe cycles in the 2026-07-24
 //!    language review (tasks #5347 / #5364).
@@ -46,26 +50,31 @@
 //!
 //! - **No prose is pinned.** Nothing here matches a sentence, a heading, or an
 //!   ordering. The only structural pins are the byte-exact fence info strings
-//!   (```` ```reify ```` / ```` ```reify-rejected ````) and the one-cite-per-line
-//!   format, all of which are house convention precisely so the surrounding
-//!   wording stays free to change.
+//!   (```` ```reify ```` / ```` ```reify-rejected ````), the one-cite-per-line
+//!   format, and the inert `<!-- LENGTH-ARGS-XREF -->` marker with the backticked
+//!   topic its region must name, all of which are house convention precisely so
+//!   the surrounding wording stays free to change.
 //! - **Compile-acceptance is a parse/shape/slot result, not a full signature
 //!   check.** A `structure def` body types an unresolved call from its FIRST
 //!   argument's `result_type`, so an unknown call NAME is not itself an error —
 //!   which is why property 2 above exists as a separate registry assertion
 //!   rather than being folded into the fence compile.
-//! - **The `check`-vs-`eval` EXIT-CODE asymmetry the chunk documents is NOT
-//!   pinned here.** It is a CLI-level property; this harness compiles in-process
-//!   and never runs the binary. The chunk marks those rows UNPINNED for exactly
-//!   that reason, and `cited_test_paths_in_the_units_chunk_resolve` only checks
-//!   that the eval-side cites it DOES make resolve to real tests.
+//! - **Where `reify check` stops on these forms is NOT pinned here.** It is a
+//!   CLI-level property; this harness compiles in-process and never runs the
+//!   binary. It is pinned at the CLI seam by
+//!   crates/reify-cli/tests/harness_cli_check/cli_check_bare_length_exit.rs, which the
+//!   chunk cites, and `cited_test_paths_in_the_units_chunk_resolve` checks that
+//!   those cites resolve.
+
+use std::path::Path;
 
 use reify_core::units::LENGTH_MIGRATION_HINT;
+use reify_test_support::{LENGTH_SLOT_DIAGNOSTIC_MARKER, named_length_argument};
 
 use crate::callable_registries::{phantom_name_panic, registry_family};
 use crate::chunk_cite_gate::assert_cited_paths_resolve;
-use crate::chunk_io::{UNITS_CHUNK_PATH, read_chunk};
-use crate::chunk_markdown::tagged_fence_bodies;
+use crate::chunk_io::{GEOMETRY_CHUNK_PATH, UNITS_CHUNK_PATH, read_chunk};
+use crate::chunk_markdown::{section_body, tagged_fence_bodies};
 use crate::doc_forms::{callee_names, fence_call_forms};
 use crate::module_compile::{ModuleCompile, compile_module};
 
@@ -99,9 +108,9 @@ const ROW_SEPARATOR: &str = "-->";
 /// byte-exact tags cost the same and stay inert.
 const EVAL_ONLY_TAG: &str = "reify-rejected-at-eval";
 
-/// Minimum rows the eval-only block must carry. The exact live set: `helix` and
-/// `polygon`, the two constructors with no compile-layer LENGTH slot that the
-/// chunk names by hand.
+/// Minimum rows the eval-only block must carry. The exact live set: `helix`,
+/// `polygon` and `mirror`, whose bare arguments no compile-layer LENGTH slot
+/// sees.
 ///
 /// WAS 3. `mirror` was the third until its arity-7 pivot triple gained a
 /// compile-layer LENGTH slot (`builtin_signatures.rs`, `#5662`); this test's own
@@ -110,20 +119,23 @@ const EVAL_ONLY_TAG: &str = "reify-rejected-at-eval";
 /// intended lifecycle of this constant, NOT a "lower it to go green" — every
 /// remaining row is still an exact, named member. Raise it again only by adding
 /// a row; lower it again only by moving one to the compile-layer block.
-const MINIMUM_EVAL_ONLY_ROWS: usize = 2;
+///
+/// WAS 2, raised when direction-typing ι-a replaced the arity-7 `mirror` with
+/// `mirror(g, point3(..), dir(..))`. No slot kind describes a point, so the
+/// `point3` origin is gated only at build and its row moved back here.
+const MINIMUM_EVAL_ONLY_ROWS: usize = 3;
 
 /// Minimum rows the rejected-forms block must carry, and the anti-vacuity floor.
 ///
 /// The EXACT set the chunk is required to document, not a round number under it:
-/// bare dimensions, the D1 bare-zero row, a `translate` row, a modify-op
-/// (`fillet`) row, and the `mirror` row that doubles as the legitimately-bare
-/// illustration. At a lower floor any one of those could be deleted while this
+/// bare dimensions, the D1 bare-zero row, a `translate` row and a modify-op
+/// (`fillet`) row. At a lower floor any one of those could be deleted while this
 /// still passed — the regression these floors exist to catch. Raise it with the
 /// block; never lower it to go green.
 ///
-/// WAS 4, raised when `mirror` moved here from the eval-only block (see
-/// [`MINIMUM_EVAL_ONLY_ROWS`]).
-const MINIMUM_REJECTED_ROWS: usize = 5;
+/// WAS 4, raised when `mirror` moved here from the eval-only block, and WAS 5
+/// until it moved back (see [`MINIMUM_EVAL_ONLY_ROWS`]).
+const MINIMUM_REJECTED_ROWS: usize = 4;
 
 /// The bare-zero form PRD decision D1 refuses to special-case. Pinned by name so
 /// deleting that row from the chunk is RED at the doc surface, not merely
@@ -145,48 +157,10 @@ fn squash_whitespace(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// The compile layer's marker phrase for a LENGTH-slot rejection, as emitted by
-/// `reify_compiler::builtin_signatures` (see its
-/// `"box: width argument expects Length, got Int; …"` template).
-///
-/// A LOCAL CONST, NOT AN IMPORTED ONE, and knowably second-best: the sibling
-/// migration-hint assertion is made BY REFERENCE to
-/// `reify_core::units::LENGTH_MIGRATION_HINT`, so a D9 rewording moves the
-/// constant and every consumer together. This phrase has no such constant behind
-/// it, so a rewording to an equally-valid shape — e.g. the eval layer's own
-/// `missing or non-Length argument '<arg>' for <op>` — would make
-/// [`assert_rejected_as_documented`] fail with "no Error message contains …"
-/// while the gate and the chunk were both perfectly correct.
-///
-/// Exporting a const from `builtin_signatures.rs` is the real fix and is left
-/// UNDONE ON PURPOSE: that file is outside task 5759's locked scope. What is
-/// done here instead is to name the phrase once and unit-test the extraction
-/// that reads it ([`named_length_argument_reads_the_argument_out_of_a_message`]),
-/// so the brittleness is at least visible and localised to one line.
-const LENGTH_SLOT_DIAGNOSTIC_MARKER: &str = " argument expects Length";
-
-/// The ARGUMENT NAME a LENGTH-slot rejection blames, or `None` if `message` is
-/// not one.
-///
-/// The token immediately before [`LENGTH_SLOT_DIAGNOSTIC_MARKER`]: in
-/// `"box: width argument expects Length, got Int; …"` that is `width`. Split out
-/// of [`assert_rejected_as_documented`] so it can be pinned directly by a unit
-/// test over a synthetic message rather than only through the live compiler,
-/// which is this file's convention for every hand-rolled text scan (see the
-/// "Scanner unit tests" block at the bottom).
-fn named_length_argument(message: &str) -> Option<&str> {
-    let before = message.split(LENGTH_SLOT_DIAGNOSTIC_MARKER).next()?;
-    if before.len() == message.len() {
-        // No marker present — `split` yielded the whole string unchanged.
-        return None;
-    }
-    before.split_whitespace().next_back()
-}
-
 /// Wrap one documented FORM in the minimal compilable module the rejected-forms
 /// block is written against.
 ///
-/// `g` IS BOUND FOR THE FORM. The chunk writes `mirror(g, 0, 0, 0, 1, 0, 0)`
+/// `g` IS BOUND FOR THE FORM. The chunk writes `translate(g, 0, 0, 5)`
 /// because that is the shape an author recognises from their own file; a free
 /// `g` would fail to resolve and the rejection assertion below would pass for
 /// entirely the wrong reason. Binding it here keeps the documented row readable
@@ -343,9 +317,9 @@ fn assert_rejected_as_documented(form: &str) {
     //     author with no idea which of six coordinates to fix.
     //
     //     THIS IS THE ONE DIAGNOSTIC-WORDING PIN IN THIS FILE, and it is a
-    //     second-best: see `LENGTH_SLOT_DIAGNOSTIC_MARKER` for why the phrase is
-    //     a local const rather than one imported from the compile layer, and for
-    //     the failure mode a rewording produces here.
+    //     second-best: see `reify_test_support::LENGTH_SLOT_DIAGNOSTIC_MARKER`
+    //     for why the phrase is not imported from the compile layer, and for the
+    //     failure mode a rewording produces here.
     let named: Vec<(&String, &str)> = messages
         .iter()
         .filter_map(|m| named_length_argument(m).map(|arg| (m, arg)))
@@ -379,8 +353,34 @@ fn assert_rejected_as_documented(form: &str) {
     );
 }
 
+/// The heading that opens units.md's geometry-argument section, the subject of
+/// the two fence-walk tests below.
+const GEOMETRY_ARGS_SECTION: &str = "## Dimensioned Geometry Arguments";
+
+/// [`GEOMETRY_ARGS_SECTION`]'s title, as failure messages name the section.
+fn geometry_args_title() -> &'static str {
+    GEOMETRY_ARGS_SECTION.trim_start_matches("## ")
+}
+
+/// units.md's [`GEOMETRY_ARGS_SECTION`], as failure messages name it.
+fn geometry_args_label() -> String {
+    format!("{UNITS_CHUNK_PATH} § {}", geometry_args_title())
+}
+
+/// The distinct callee names of the ```` ```reify ```` fences in
+/// [`GEOMETRY_ARGS_SECTION`].
+fn geometry_args_fence_callee_names() -> Vec<String> {
+    let section = section_body(
+        &read_chunk(UNITS_CHUNK_PATH),
+        GEOMETRY_ARGS_SECTION,
+        UNITS_CHUNK_PATH,
+        geometry_args_title(),
+    );
+    callee_names(&fence_call_forms(&section, &geometry_args_label()))
+}
+
 /// Every form units.md's migration idiom turns on is CALLED, in parsed code, by
-/// one of its ```` ```reify ```` fences.
+/// one of the ```` ```reify ```` fences in [`GEOMETRY_ARGS_SECTION`].
 ///
 /// That is what makes the idiom compile-verified: the fence gate
 /// (`fence_gate.rs::every_reify_tagged_fence_compiles_clean`) compiles every
@@ -402,20 +402,19 @@ fn assert_rejected_as_documented(form: &str) {
 /// `documented_call_names_in_units_chunk_are_real_registry_entries`.
 #[test]
 fn units_reify_fences_call_the_migration_idiom_sentinels() {
-    let markdown = read_chunk(UNITS_CHUNK_PATH);
-
     // Sentinels, read off the fences' parsed AST, so a call written only in a
     // `//` annotation or a string literal never counts. `box` is the primitive
     // whose bare-number rejection is the chunk's headline example; `mirror` is
     // the form that carries BOTH halves of the rule in one call (dimensioned
-    // pivot, bare axis components), so losing it would quietly retire the only
+    // origin, bare normal components), so losing it would quietly retire the only
     // fence-verified demonstration that the legitimately-bare tail really is
     // accepted.
-    let called = callee_names(&fence_call_forms(&markdown, UNITS_CHUNK_PATH));
+    let called = geometry_args_fence_callee_names();
+    let section = geometry_args_label();
     for sentinel in ["box", "mirror"] {
         assert!(
             called.iter().any(|name| name == sentinel),
-            "anti-vacuity: no ```{REIFY_TAG} fence in {UNITS_CHUNK_PATH} calls `{sentinel}` — the \
+            "anti-vacuity: no ```{REIFY_TAG} fence in {section} calls `{sentinel}` — the \
              documented migration idiom is no longer compile-verified, so a form the compiler \
              outright rejects could ship as the recommended fix. The scan matches the info string \
              BYTE-EXACTLY, so a bare ``` fence or a ```reify-rejected fence is invisible to it. \
@@ -428,16 +427,20 @@ fn units_reify_fences_call_the_migration_idiom_sentinels() {
 /// Names units.md's fences may call that are in none of the reachable registries,
 /// each with its justification.
 ///
-/// EMPTY on purpose — the migration idiom calls `box`, `mirror` and `translate`,
-/// all `GEOMETRY_FUNCTION_NAMES` entries. The hook exists because the prelude
-/// constructors (`point3`, `vec3`, …) live in
-/// `math_signatures::MATH_CONSTRUCTION_NAMES`, which is not reachable from
-/// `reify_compiler`'s crate root; see `CALLABLE_NAME_REGISTRIES`. An entry here
+/// The migration idiom's `box`, `mirror` and `translate` are all
+/// `GEOMETRY_FUNCTION_NAMES` entries; `mirror`'s origin and normal are built
+/// with the two constructors below, which are real but unreachable from
+/// `reify_compiler`'s crate root (see `CALLABLE_NAME_REGISTRIES`). An entry here
 /// is a CLAIM that a name is real-but-unreachable, so write why next to it.
-const UNITS_FENCE_NAME_ALLOWLIST: &[&str] = &[];
+const UNITS_FENCE_NAME_ALLOWLIST: &[&str] = &[
+    // `math_signatures::MATH_CONSTRUCTION_NAMES`, a private module.
+    "point3",
+    // `units::DATUM_CONSTRUCTOR_NAMES`, `pub(crate)`.
+    "dir",
+];
 
-/// Every call name in units.md's ```` ```reify ```` fences must be a REAL
-/// registry entry.
+/// Every call name in the ```` ```reify ```` fences of units.md's
+/// [`GEOMETRY_ARGS_SECTION`] must be a REAL registry entry.
 ///
 /// This is the load-bearing half of the chunk's claim. The fence compile gate
 /// above establishes much less than it looks like it does: a `structure def`
@@ -456,16 +459,15 @@ const UNITS_FENCE_NAME_ALLOWLIST: &[&str] = &[];
 /// SCOPE — NAMES only; see "What is NOT established" in the module doc.
 #[test]
 fn documented_call_names_in_units_chunk_are_real_registry_entries() {
-    let markdown = read_chunk(UNITS_CHUNK_PATH);
-
-    let names = callee_names(&fence_call_forms(&markdown, UNITS_CHUNK_PATH));
+    let names = geometry_args_fence_callee_names();
+    let section = geometry_args_label();
 
     // Anti-vacuity. An emptied scan — the ```reify tag dropped, or the fence
     // rewritten as prose or into a form with no calls — would otherwise iterate
     // zero times and pass while protecting nothing.
     assert!(
         !names.is_empty(),
-        "no call names were extracted from {UNITS_CHUNK_PATH}'s ```{REIFY_TAG} fences — the \
+        "no call names were extracted from the ```{REIFY_TAG} fences of {section} — the \
          registry check has nothing to verify and gives NO protection. Either the fence tag was \
          dropped, or the migration idiom was rewritten without call forms."
     );
@@ -476,7 +478,7 @@ fn documented_call_names_in_units_chunk_are_real_registry_entries() {
     for sentinel in ["box", "mirror"] {
         assert!(
             names.iter().any(|n| n == sentinel),
-            "no ```{REIFY_TAG} fence in {UNITS_CHUNK_PATH} CALLS `{sentinel}` — the migration \
+            "no ```{REIFY_TAG} fence in {section} CALLS `{sentinel}` — the migration \
              idiom no longer demonstrates the form it is supposed to. Names seen: {names:?}"
         );
     }
@@ -485,7 +487,14 @@ fn documented_call_names_in_units_chunk_are_real_registry_entries() {
         assert!(
             registry_family(name).is_some() || UNITS_FENCE_NAME_ALLOWLIST.contains(&name.as_str()),
             "{}",
-            phantom_name_panic(UNITS_CHUNK_PATH, "its ```reify fences", name)
+            phantom_name_panic(
+                UNITS_CHUNK_PATH,
+                &format!(
+                    "the ```reify fences of its `{}` section",
+                    geometry_args_title()
+                ),
+                name
+            )
         );
     }
 }
@@ -582,18 +591,15 @@ fn bare_zero_is_not_special_cased() {
 /// The EXACT live counts, not round numbers under them — the reasoning
 /// `geometry_chunk_smoke.rs::MINIMUM_FN_CITES` spells out: at a floor below the
 /// live count one whole cite can be deleted while the check stays green, which
-/// is precisely the regression the floor claims to catch. Seven `<path>::<fn>`
-/// cites across three `.rs` files (this module's own self-cites, plus the
-/// primitive-profile and modify-sweep eval pins), and one `.ri` exemplar
-/// (`angle_crossings.ri`, which predates this task).
+/// is precisely the regression the floor claims to catch.
 ///
 /// Raise these WITH the chunk when a cite is added. Never lower one to go green:
 /// a lowered floor is a SYNC row that has quietly stopped claiming anything. How
 /// to re-measure one — and why a batched sweep under-reports — is stated once,
 /// next to `geometry_chunk_smoke.rs::MINIMUM_FN_CITES`, not repeated here.
-const MINIMUM_FN_CITES: usize = 7;
-const MINIMUM_RS_FILES: usize = 3;
-const MINIMUM_RI_FILES: usize = 1;
+const MINIMUM_FN_CITES: usize = 17;
+const MINIMUM_RS_FILES: usize = 11;
+const MINIMUM_RI_FILES: usize = 2;
 
 /// Every test units.md cites as PINNING a claim must still exist.
 ///
@@ -602,10 +608,7 @@ const MINIMUM_RI_FILES: usize = 1;
 /// Without this test a PINNED row survives the deletion or rename of the test it
 /// names, and the chunk — served verbatim to the in-GUI assistant — goes on
 /// asserting a guarantee that no longer exists. A dangling cite is not a broken
-/// link; it is a false claim. The three `.rs` files behind the floor are this
-/// module's own guard plus the two eval-layer pins the note relies on, and the
-/// one `.ri` is `examples/best_practices/angle_crossings.ri`, the compile-gated
-/// exemplar this chunk defers to for the angle-crossing diagnostics.
+/// link; it is a false claim.
 ///
 /// Twin of `geometry_chunk_smoke.rs::cited_test_paths_in_the_chunk_resolve`, and
 /// SHARES ITS BODY: the loop was extracted to
@@ -623,6 +626,41 @@ fn cited_test_paths_in_the_units_chunk_resolve() {
     );
 }
 
+/// Line that opens units.md's pointer to the per-position length-argument catalogue.
+const LENGTH_ARGS_XREF_MARKER: &str = "<!-- LENGTH-ARGS-XREF -->";
+
+/// What [`LENGTH_ARGS_XREF_MARKER`]'s region is called in a failure message.
+const LENGTH_ARGS_XREF_TITLE: &str = "length-argument catalogue cross-reference";
+
+/// The topic that retrieves the chunk holding the length-argument catalogue:
+/// [`GEOMETRY_CHUNK_PATH`]'s filename stem, which `fence_gate`'s check 4 holds
+/// equal to the topic serving that file.
+fn length_args_catalogue_topic() -> &'static str {
+    Path::new(GEOMETRY_CHUNK_PATH)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_else(|| panic!("{GEOMETRY_CHUNK_PATH} must have a UTF-8 filename stem"))
+}
+
+/// units.md routes a reader to the length-argument catalogue's topic (scope: module header).
+#[test]
+fn units_chunk_points_at_the_geometry_length_argument_catalogue() {
+    let region = section_body(
+        &read_chunk(UNITS_CHUNK_PATH),
+        LENGTH_ARGS_XREF_MARKER,
+        UNITS_CHUNK_PATH,
+        LENGTH_ARGS_XREF_TITLE,
+    );
+
+    let topic_key = format!("`{}`", length_args_catalogue_topic());
+    assert!(
+        region.contains(&topic_key),
+        "{UNITS_CHUNK_PATH}'s `{LENGTH_ARGS_XREF_MARKER}` region never names topic {topic_key}, \
+         which retrieves {GEOMETRY_CHUNK_PATH} — a pointer that names no destination points \
+         nowhere. FIX: route the reader to topic {topic_key} of `reify_language_reference`."
+    );
+}
+
 /// The constructors units.md names as caught only at build/eval time really are
 /// INVISIBLE to the compile layer.
 ///
@@ -632,28 +670,30 @@ fn cited_test_paths_in_the_units_chunk_resolve() {
 /// `builtin_signatures.rs`'s own
 /// `polygon_stays_slot_free_because_its_positions_are_arity_open` — so a bare
 /// number in one of them compiles CLEAN and is rejected later, which is why
-/// `reify check` prints `error:` for these and still exits 0.
+/// `reify check` evaluates them to a verdict before its Severity::Error gate
+/// exits 1.
 ///
-/// `mirror` USED TO BE A THIRD MEMBER and no longer is: its arity-7 pivot triple
-/// gained `length_arg(1..=3, "ox"/"oy"/"oz")` slots, so a bare origin is now a
-/// COMPILE error and `reify check` exits 1 on it (pinned at the CLI seam by
-/// `crates/reify-cli/tests/harness_cli/cli_check.rs`'s
-/// `check_rejects_bare_scalar_mirror_origin_before_reaching_build`). This test
-/// went red exactly as its panic message promised, and the row moved to the
-/// ```` ```reify-rejected ```` block in the commit that recorded the move — the
-/// lifecycle "WHY PIN THE NEGATIVE" below describes, actually exercised.
+/// `mirror` HAS MOVED BOTH WAYS. Its arity-7 pivot triple gained
+/// `length_arg(1..=3, "ox"/"oy"/"oz")` slots, so this test went red exactly as its
+/// panic message promised, and the row moved to the ```` ```reify-rejected ````
+/// block in the commit that recorded the move — the lifecycle "WHY PIN THE
+/// NEGATIVE" below describes, actually exercised. Direction-typing ι-a then
+/// replaced that form with `mirror(g, point3(..), dir(..))`, whose `point3`
+/// origin no slot kind describes, so the row is back here and its CLI-seam row in
+/// `crates/reify-cli/tests/harness_cli_check/cli_check_bare_length_exit.rs` is
+/// `Layer::Eval` again.
 ///
-/// WHY PIN THE NEGATIVE. The chunk tells an author to gate on `reify eval`
-/// rather than `reify check`, and that advice is only worth following while the
-/// gap is real. If a compile-layer slot is later added for one of these, this
-/// test goes RED and the row must move to the ```` ```reify-rejected ```` block
-/// — so the doc is corrected by the same commit that closes the gap, instead of
-/// warning about a hazard that no longer exists.
+/// WHY PIN THE NEGATIVE. The chunk tells an author that `reify check` prints a
+/// clean verdict beside these rejections. If a compile-layer slot is later added
+/// for one of these, this test goes RED, the row moves to the
+/// ```` ```reify-rejected ```` block, and its CLI-seam row in
+/// cli_check_bare_length_exit.rs flips `Layer` in the same commit — so the doc
+/// is corrected by the commit that closes the gap.
 ///
 /// SCOPE — this pins the COMPILE-layer half only. That these forms are rejected
-/// at eval time is pinned on the eval side by the tests the chunk cites; that
-/// `reify check` EXITS 0 on them is a CLI-level property this harness never
-/// observes, and the chunk marks it UNPINNED for exactly that reason.
+/// at eval time is pinned on the eval side by the tests the chunk cites; where
+/// `reify check` stops on them is a CLI-level property this harness never
+/// observes, and the chunk cites its CLI-seam pin.
 #[test]
 fn documented_eval_only_rejections_are_invisible_to_the_compile_layer() {
     let markdown = read_chunk(UNITS_CHUNK_PATH);
@@ -662,7 +702,7 @@ fn documented_eval_only_rejections_are_invisible_to_the_compile_layer() {
     assert!(
         rows.len() >= MINIMUM_EVAL_ONLY_ROWS,
         "only {} eval-only row(s) scraped from {UNITS_CHUNK_PATH} — expected at least \
-         {MINIMUM_EVAL_ONLY_ROWS} (`helix`, `polygon`). Either the \
+         {MINIMUM_EVAL_ONLY_ROWS} (`helix`, `polygon`, `mirror`). Either the \
          ```{EVAL_ONLY_TAG} block was deleted or retagged, or a row was removed while the \
          check-visibility note still names the constructor. Rows seen: {rows:?}",
         rows.len()
@@ -693,8 +733,9 @@ fn documented_eval_only_rejections_are_invisible_to_the_compile_layer() {
             "{UNITS_CHUNK_PATH} lists `{rejected}` as caught only at build/eval time, but the \
              COMPILE layer now rejects it: {messages:?}. That is good news — a slot was added — \
              but the chunk is now wrong twice over: the form belongs in the ```{REJECTED_TAG} \
-             block, and the check-visibility note must stop naming this constructor as one \
-             `reify check` does not gate. Move the row and update the note in the same commit."
+             block, the check-visibility note must move the constructor to the compiler-checked \
+             list, and its cli_check_bare_length_exit.rs row must move to `Layer::Compiler`. \
+             Move all three in the same commit."
         );
 
         assert_module_compiles(
@@ -706,9 +747,9 @@ fn documented_eval_only_rejections_are_invisible_to_the_compile_layer() {
 
 // --- Scanner unit tests ------------------------------------------------------
 //
-// `rejected_form_rows`, `strip_reify_comments`, `named_length_argument`,
-// `squash_whitespace` and `wrap_form` are this module's own hand-rolled text
-// helpers, and every rejection assertion above is downstream of one of them.
+// `rejected_form_rows`, `strip_reify_comments`, `squash_whitespace` and
+// `wrap_form` are this module's own hand-rolled text helpers, and every
+// rejection assertion above is downstream of one of them.
 // They are pinned DIRECTLY here rather than only through the chunk. The failure
 // these guard against is self-concealing: a helper that quietly stopped
 // extracting anything would leave every floor and sentinel above satisfied,
@@ -754,45 +795,6 @@ fn strip_reify_comments_removes_a_block_comment_and_preserves_line_count() {
         out.contains("sphere(1mm)"),
         "code after the comment must survive"
     );
-}
-
-/// The argument-name extraction reads the blamed argument out of a SYNTHETIC
-/// message, so it is pinned independently of whatever the compiler emits today.
-///
-/// The input is the byte-exact template `builtin_signatures.rs` documents. If
-/// the live diagnostic ever diverges from it, `documented_rejected_forms_are_
-/// actually_rejected` goes red while THIS stays green — which is the signal that
-/// the wording moved rather than the gate breaking. See
-/// [`LENGTH_SLOT_DIAGNOSTIC_MARKER`].
-#[test]
-fn named_length_argument_reads_the_argument_out_of_a_message() {
-    assert_eq!(
-        named_length_argument(
-            "box: width argument expects Length, got Int; pass a dimensioned length such as `5mm`"
-        ),
-        Some("width")
-    );
-    // A multi-word prefix must still yield the LAST token, not the first.
-    assert_eq!(
-        named_length_argument("linear_pattern: spacing argument expects Length, got Int"),
-        Some("spacing")
-    );
-}
-
-/// A message that is not a LENGTH-slot rejection yields `None` rather than a
-/// bogus name.
-///
-/// The regression this catches is the one the marker const's doc names: if the
-/// compile layer reworded to the eval layer's shape, a scanner that "recovered"
-/// some token anyway would let `assert_rejected_as_documented`'s per-message
-/// identifier assertion pass on a message it never actually parsed.
-#[test]
-fn named_length_argument_rejects_a_message_without_the_marker() {
-    assert_eq!(
-        named_length_argument("missing or non-Length argument 'ox' for mirror"),
-        None
-    );
-    assert_eq!(named_length_argument(""), None);
 }
 
 /// A row missing its `-->` separator PANICS rather than being skipped.
@@ -859,6 +861,6 @@ fn squash_whitespace_equates_respacings_but_not_different_forms() {
 fn wrap_form_binds_g_so_a_row_naming_it_compiles_clean() {
     assert_module_compiles(
         "wrap_form unit test: a dimensioned form referencing `g`",
-        &wrap_form("mirror(g, 0mm, 0mm, 0mm, 1, 0, 0)"),
+        &wrap_form("mirror(g, point3(0mm, 0mm, 0mm), dir(1, 0, 0))"),
     );
 }

@@ -61,11 +61,11 @@ const PINS: &[(&str, &str)] = &[
         "cap_kind_translation",
     ),
     (
-        "crates/reify-eval/src/persistent_cache.rs",
+        "crates/reify-eval/src/persistent_cache/sweep.rs",
         "sweep_stale_tempfiles",
     ),
     (
-        "crates/reify-eval/src/persistent_cache.rs",
+        "crates/reify-eval/src/persistent_cache/sweep.rs",
         "prune_orphan_engine_version_dirs",
     ),
     (

@@ -142,7 +142,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "store_state",
-            description: "Snapshot of all Solid.js stores: engine (mesh keys, values, constraints, eval status), editor (open files, active file, cursor), selection, claude (session status, message count)",
+            description: "Snapshot of all Solid.js stores: engine (mesh keys, values, constraints, eval status), editor (open files, active file, cursor), selection, claude (session status, message count), viewports (per-viewport mesh count), viewport (edges: the edges-in-black toggle), document (loaded, error, recent, pending: the Start view's document state), mode (selected, debugPort, error: the launch mode)",
             input_schema: json!({"type": "object", "properties": {}}),
         },
         ToolDef {
@@ -390,7 +390,7 @@ fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "reset_app_state",
-            description: "Reset app-level store state: close all open files, clear the selection, reset the camera view, clear any injected diagnostics (compile and tessellation), and reset layout pane dimensions to their defaults. Does NOT reset the OCCT engine process. Frontend-mediated.",
+            description: "Reset app-level store state: close all open files, clear the selection, reset the camera view, clear any injected diagnostics (compile and tessellation), reset layout pane dimensions to their defaults, and turn the edges-in-black toggle off (persisted). Does NOT reset the OCCT engine process. Frontend-mediated.",
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -411,28 +411,12 @@ fn tool_defs() -> Vec<ToolDef> {
             }),
         },
         ToolDef {
-            name: "morph_stats",
-            description: "Mesh-morph runtime stats: morph_count, remesh_count, last_rejection_reason. \
-                          Surfaces reify-mesh-morph::stats::snapshot(). Per GR-016 / \
-                          docs/prds/v0_3/gui-event-channel-inventory.md §2.3.",
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "body_id": {
-                        "type": "string",
-                        "description": "Optional body identifier (currently ignored; \
-                                        returns global stats — per-body filtering deferred \
-                                        to mesh-morphing PRD #2947+ engine wiring)."
-                    }
-                }
-            }),
-        },
-        ToolDef {
             name: "mesh_morph_stats",
             description: "Session diagnostic counter snapshot from the mesh-morph engine \
                           (morphed, remeshed_quality_hard_fail, remeshed_quality_soft_fail, \
-                          ineligible_structural_change, ineligible_bijection_failure, \
-                          ineligible_naming_error, panicked) plus session_start_unix_ms \
+                          remeshed_solver_error, ineligible_structural_change, \
+                          ineligible_bijection_failure, ineligible_naming_error, panicked) \
+                          plus session_start_unix_ms \
                           (debug-server spawn time, or the last reset time). Pass reset:true \
                           to zero all counters and restart the measurement clock before \
                           returning the post-reset snapshot — useful for benchmark sequences. \
@@ -1196,9 +1180,9 @@ fn tool_defs() -> Vec<ToolDef> {
         // (`crates/reify-mcp/src/tools/write.rs`) onto the reify-debug
         // surface the GUI's Claude sidecar actually reaches. Schemas mirror
         // that registry — same property names, same `required` lists — so an
-        // AI client that learned a tool there can call it here unchanged. The
-        // one deliberate divergence is `reify_set_parameter`'s `value`, whose
-        // contract on THIS surface is a unit-bearing literal (§6.1 / §12 Q1).
+        // AI client that learned a tool there can call it here unchanged.
+        // `reify_set_parameter`'s `value` is a unit-bearing literal on both
+        // surfaces (§6.1 / §12 Q1).
         //
         // Each name has a named `dispatch_tool` arm, and every engine
         // mutation routes through `write_on_engine_and_refresh_baseline`.
@@ -1305,7 +1289,9 @@ dimension before choosing a unit."
                 "properties": {
                     "format": {
                         "type": "string",
-                        "description": "Export format: 'step' (or 'stp') or 'stl'."
+                        "enum": crate::commands::EXPORT_FORMAT_SPELLINGS.map(|(spelling, _)| spelling),
+                        "description": "Export format spelling; the geometry kernel refuses a \
+                                        format it cannot write."
                     },
                     "output_path": {
                         "type": "string",
@@ -1367,6 +1353,12 @@ impl JsonRpcResponse {
 
 // --- Server state ---
 
+/// Points the GUI's file watcher at a file; main.rs hands in its `watch_file`.
+pub type WatchFileFn<'a> = dyn Fn(&std::path::Path) + Send + Sync + 'a;
+
+/// The shared handle to [`WatchFileFn`] the debug server holds.
+pub type WatchFile = Arc<WatchFileFn<'static>>;
+
 #[derive(Clone)]
 struct DebugServerState {
     engine: Arc<Mutex<EngineSession>>,
@@ -1382,6 +1374,7 @@ struct DebugServerState {
     /// The GUI's evaluation queue, read-only here: its `progress()` feeds
     /// `engine_activity`. Routing debug writes through it is #7854.
     evals: Arc<crate::eval_queue::EvalQueue>,
+    watch_file: WatchFile,
 }
 
 fn is_image_tool(name: &str) -> bool {
@@ -1472,7 +1465,6 @@ fn mcp_content_blocks(tool_name: &str, result: &Value) -> Value {
 // Returns Some(result) when the name matches a stateless arm, None otherwise.
 async fn dispatch_stateless_tool(name: &str, params: &Value) -> Option<Result<Value, String>> {
     match name {
-        "morph_stats" => Some(handle_morph_stats(params.clone()).await),
         "mesh_morph_stats" => Some(handle_mesh_morph_stats(params.clone()).await),
         _ => None,
     }
@@ -1621,20 +1613,6 @@ async fn handle_mesh_stats(state: &DebugServerState) -> Result<Value, String> {
     .await
 }
 
-/// `morph_stats` debug-MCP RPC handler. Surfaces the process-global
-/// `reify_mesh_morph::stats::snapshot()`. State-free: mesh-morph stats are
-/// not engine-bound, so no DebugServerState / engine lock is needed.
-///
-/// `_params` may carry an optional `body_id` (per PRD §2.3 request shape) but
-/// it is intentionally ignored — per-body filtering is deferred to the
-/// mesh-morphing engine wiring (PRD tasks #2947-#2949). Both the `()` and
-/// `{body_id: ...}` request forms return the same global snapshot. See
-/// docs/prds/v0_3/gui-event-channel-inventory.md §2.3.
-async fn handle_morph_stats(_params: Value) -> Result<Value, String> {
-    let stats = reify_mesh_morph::stats::snapshot();
-    serde_json::to_value(&stats).map_err(|e| format!("failed to serialize MorphStats: {e}"))
-}
-
 // --- Session-start / measurement-window timestamp (process-global) ---
 
 /// Unix-epoch-milliseconds captured at debug-server spawn (see [`spawn_debug_server`]).
@@ -1678,10 +1656,11 @@ fn reset_session_start() {
 
 /// `mesh_morph_stats` debug-MCP RPC handler.
 ///
-/// Returns a flat JSON object containing all seven diagnostic counters from
+/// Returns a flat JSON object containing all eight diagnostic counters from
 /// `reify_mesh_morph::diagnostics::snapshot()` (morphed,
 /// remeshed_quality_hard_fail, remeshed_quality_soft_fail,
-/// ineligible_structural_change, ineligible_bijection_failure,
+/// remeshed_solver_error, ineligible_structural_change,
+/// ineligible_bijection_failure,
 /// ineligible_naming_error, panicked) plus a `session_start_unix_ms` field
 /// (debug-server spawn time, or the last reset time).
 ///
@@ -1771,9 +1750,13 @@ async fn open_path_into_engine(
     // against S1 while the frontend is still at S0. Safe only because debug
     // sessions (the e2e visual-regression harness) run serially and never
     // overlap a debug op with a normal command; see PRD §4 D7.
-    let gui_state =
-        open_source_into_engine_and_refresh_baseline(&state.engine, &state.last_state, &path)
-            .await?;
+    let gui_state = open_source_into_engine_and_refresh_baseline(
+        &state.engine,
+        &state.last_state,
+        state.watch_file.as_ref(),
+        &path,
+    )
+    .await?;
 
     // Debug-only canary for the serial-debug-ops assumption the double-read
     // above relies on: if `path`'s contents changed between the `content`
@@ -1837,22 +1820,26 @@ async fn open_path_into_engine(
 /// lock is released), then refreshes the delta baseline — see the
 /// INV-GUI-2 note above for why/how. Routes through
 /// `crate::commands::load_file_into_engine` and its returned
-/// `UnresolvedGuiState::resolve` — the same `EngineSession::load_file` and
-/// abs-path-rewrite pair the normal `open_file_engine_impl` command uses —
-/// so the debug bridge's open_file/load_fixture funnel ADOPTS the
-/// newly-opened file's identity (`FilePathUpdate::Set`) instead of preserving
-/// whatever file was previously loaded, which `update_source` would do (task
-/// #5193). `load_file` already routes through `post_engine_call_telemetry`
+/// `UnresolvedGuiState::resolve`. It shares the identity adoption and the
+/// abs-path rewrite with the normal `open_file_engine_impl` command, so the
+/// debug bridge's open_file/load_fixture funnel ADOPTS the newly-opened
+/// file's identity (`FilePathUpdate::Set`) instead of preserving whatever
+/// file was previously loaded, which `update_source` would do (task #5193).
+/// Unlike that GUI funnel, which opens a source the engine rejects as an
+/// uncompiled document, this one refuses it (`EngineSession::load_file`), so
+/// the MCP open tools report it as an error. `load_file` already routes through `post_engine_call_telemetry`
 /// (the L4 emission choke-point) by construction. The abs-path rewrite runs
 /// AFTER `run_on_engine` returns — i.e. once the engine mutex is released —
 /// so the lock is not held across `std::fs::canonicalize` filesystem I/O
 /// (#5193). On failure, the underlying `load_file_into_engine`
 /// error is wrapped with an "open funnel failed to load {path}" prefix so
 /// debug-harness failure triage can tell the error came from this open
-/// funnel rather than a normal command.
+/// funnel rather than a normal command. On a successful load the file watcher
+/// is pointed at `path`, the canonical path the session now holds.
 pub async fn open_source_into_engine_and_refresh_baseline(
     engine: &Arc<Mutex<EngineSession>>,
     last_state: &std::sync::Mutex<Option<crate::types::GuiState>>,
+    watch_file: &WatchFileFn<'_>,
     path: &str,
 ) -> Result<crate::types::GuiState, String> {
     let path = path.to_owned();
@@ -1862,6 +1849,7 @@ pub async fn open_source_into_engine_and_refresh_baseline(
     })
     .await
     .map_err(|e| format!("open funnel failed to load {path}: {e}"))?;
+    watch_file(std::path::Path::new(&path));
     let gui_state = unresolved.resolve(std::path::Path::new(&path));
     crate::diff::compute_delta(last_state, &gui_state);
     Ok(gui_state)
@@ -2550,10 +2538,9 @@ async fn handle_reify_set_parameter(
 /// [`EngineSession::update_source`] DELIBERATELY IGNORES the caller's `path`
 /// whenever a prior `load_file` set `self.file_path`: it derives
 /// `module_name` from the session's own entry path and commits with
-/// `FilePathUpdate::Preserve` (engine.rs, task 3370). That is right for the
-/// editor, which only ever edits the active buffer — but this surface takes
+/// `FilePathUpdate::Preserve` (engine.rs, task 3370). This surface takes
 /// `file_path` from an AI client, and on a multi-file project
-/// (`compile_entry_with_imports` is live) `reify_update_source(file_path =
+/// (the file-backed compile resolves imports) `reify_update_source(file_path =
 /// "…/lib.ri")` would silently overwrite the ACTIVE buffer with lib.ri's text
 /// and answer `success: true`. The damage compounds: the diagnostics filter
 /// then matches nothing, the pushed `file` member opens a tab whose content
@@ -2561,13 +2548,15 @@ async fn handle_reify_set_parameter(
 /// to the ACTIVE path on disk — destroying the user's canonical document.
 ///
 /// So the mismatch is REFUSED here rather than redirected, keeping the
-/// single-file model the tool actually implements honest. Multi-file editing
-/// is §11 out of scope: Claude edits a non-active file with its own native
-/// Write/Edit tools and the FS-watcher reloads it.
+/// single-file model the tool actually implements honest. The editor/watcher
+/// door refuses it too, with the same predicate
+/// ([`crate::commands::reload_for_watch_impl`] returns `Err`), so no GUI entry
+/// point evaluates an edit for a file that is not the entry. Multi-file editing
+/// is §11 out of scope.
 ///
 /// # Why the guard runs OUTSIDE the engine lock
 ///
-/// [`update_source_target_matches_active`] can do up to two
+/// [`crate::commands::update_source_target_matches_active`] can do up to two
 /// `std::fs::canonicalize` syscalls, and #5193 established that the engine
 /// mutex must not be held across filesystem I/O — it is the very constraint
 /// point (d) of [`write_on_engine_and_refresh_baseline`] cites for keeping
@@ -2596,7 +2585,7 @@ pub async fn reify_update_source_on_engine_and_refresh_baseline(
     // Refuse BEFORE the seam, so a mismatched call mutates nothing and never
     // reaches the baseline refresh — the same no-half-advance shape a compile
     // rejection already has.
-    if !update_source_target_matches_active(active.as_deref(), path) {
+    if !crate::commands::update_source_target_matches_active(active.as_deref(), path) {
         let active = active
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -2614,61 +2603,10 @@ pub async fn reify_update_source_on_engine_and_refresh_baseline(
     .await
 }
 
-/// Does the caller's `requested` path name the session's `active` file?
-///
-/// Pure (bar the `canonicalize` probe): the same headless-testability
-/// contract as [`filter_diagnostics_for_file`], so the discrimination is
-/// pinned directly over path literals.
-///
-/// Accepts three spellings of the SAME file and nothing else:
-///  * the active path verbatim;
-///  * the stem-only `"<stem>.ri"` module key — the spelling
-///    `EngineSession::get_diagnostics` stamps and therefore the one an AI
-///    client is most likely to echo back — via
-///    [`crate::engine::source_key_matches_path`], which lives beside the
-///    `module_key` that MINTS it so the two can never drift. That predicate is
-///    ASYMMETRIC and is called here `(requested, active)`: the caller's
-///    spelling is its LOOSE side (a real path or the stem-only key), the
-///    session's entry path its STRICT side (the one whose stem is taken). That
-///    is the same argument order `filter_diagnostics_for_file` uses, and both
-///    directions are pinned by `source_key_matches_path_is_directional`;
-///  * any other on-disk spelling (relative, `..`, symlink) that
-///    `canonicalize`s to the active file.
-///
-/// `active == None` means no prior `load_file`, i.e. the `load_from_source`
-/// single-file flow where `update_source` DOES honour the caller's path.
-/// There is nothing to redirect, so anything is accepted.
-///
-/// **Call this with NO engine lock held.** The `canonicalize` fallback is
-/// filesystem I/O, and #5193 forbids holding the engine mutex across it; the
-/// sole caller reads `canonical_file_path()` in a short lock of its own and
-/// then evaluates this outside it.
-pub(crate) fn update_source_target_matches_active(
-    active: Option<&std::path::Path>,
-    requested: &str,
-) -> bool {
-    let Some(active) = active else {
-        return true;
-    };
-    let active_str = active.to_string_lossy();
-    if crate::engine::source_key_matches_path(requested, &active_str) {
-        return true;
-    }
-    // Fall back to the filesystem only for the spellings the string
-    // comparison cannot see through. Both sides must resolve, or this is a
-    // `false` — never an accidental accept.
-    match (
-        std::fs::canonicalize(requested),
-        std::fs::canonicalize(active),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Which spelling of the updated file goes ON THE WIRE to the frontend?
 ///
-/// The push-side counterpart of [`update_source_target_matches_active`]: that
+/// The push-side counterpart of
+/// [`crate::commands::update_source_target_matches_active`]: that
 /// function decides WHETHER the caller's spelling names the active file, this
 /// one decides WHICH spelling the `apply_gui_state` push carries. The guard's
 /// deliberate tolerance of non-canonical spellings — the stem-only module key
@@ -3066,7 +3004,7 @@ async fn handle_mcp(
                 },
                 "serverInfo": {
                     "name": "reify-debug",
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": reify_version::VERSION
                 }
             }),
         ),
@@ -3306,25 +3244,29 @@ impl BoundDebugListener {
     }
 }
 
-/// The bound listener when `debug_enabled` and the bind succeeds; `None` means
-/// the debug server is not live in this process.
-pub fn bind_debug_listener(debug_enabled: bool, port: u16) -> Option<BoundDebugListener> {
-    if !debug_enabled {
-        return None;
-    }
-    match BoundDebugListener::bind(port) {
-        Ok(listener) => Some(listener),
-        Err(e) => {
-            eprintln!(
-                "REIFY_DEBUG=1 but the debug server is NOT live on port {port} ({e}); \
-                 the in-app assistant will get no reify-debug tools"
-            );
-            None
-        }
-    }
-}
-
 // --- Server spawn ---
+
+/// Serve `routes` on `listener`, admitting only requests addressed to its bound
+/// loopback address (docs/debug-mcp-contract.md §7).
+pub(crate) async fn serve_debug_routes(
+    listener: BoundDebugListener,
+    routes: Router,
+) -> Result<(), String> {
+    let endpoint = listener.endpoint_url();
+    let bound = listener
+        .listener
+        .local_addr()
+        .map_err(|e| format!("failed to read debug listener address for {endpoint}: {e}"))?;
+    let app = crate::loopback_request_guard::admit_only_requests_addressed_to(routes, bound);
+    let listener = tokio::net::TcpListener::from_std(listener.listener)
+        .map_err(|e| format!("failed to register debug listener for {endpoint}: {e}"))?;
+
+    tracing::info!("Debug server listening on {endpoint}");
+
+    axum::serve(listener, app.into_make_service())
+        .await
+        .map_err(|e| format!("debug server error: {e}"))
+}
 
 pub async fn spawn_debug_server(
     listener: BoundDebugListener,
@@ -3333,6 +3275,7 @@ pub async fn spawn_debug_server(
     debug_bridge: Arc<DebugBridge>,
     last_state: Arc<Mutex<Option<crate::types::GuiState>>>,
     evals: Arc<crate::eval_queue::EvalQueue>,
+    watch_file: WatchFile,
 ) -> Result<(), String> {
     // Initialize the measurement-window clock at server spawn so
     // session_start_unix_ms reports the true debug-server start time
@@ -3345,6 +3288,7 @@ pub async fn spawn_debug_server(
         debug_bridge,
         last_state,
         evals,
+        watch_file,
     };
 
     let app = Router::new()
@@ -3352,31 +3296,13 @@ pub async fn spawn_debug_server(
         .route("/debug/{command}", post(handle_rest))
         .with_state(state);
 
-    let endpoint = listener.endpoint_url();
-    let listener = tokio::net::TcpListener::from_std(listener.listener)
-        .map_err(|e| format!("failed to register debug listener for {endpoint}: {e}"))?;
-
-    tracing::info!("Debug server listening on {endpoint}");
-
-    axum::serve(listener, app.into_make_service())
-        .await
-        .map_err(|e| format!("debug server error: {e}"))
+    serve_debug_routes(listener, app).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Process-global lock serializing the tests IN THIS MODULE against each
-    // other when they touch process-global mesh-morph counters —
-    // reify_mesh_morph::diagnostics (seven AtomicU64) and
-    // reify_mesh_morph::stats (Mutex<StatsState>). Acquire this before
-    // reset_for_test() + handler call. Scope: private to `debug_server::tests`.
-    // Any test elsewhere in this binary that evaluates a morphing design
-    // would reach `reify_mesh_morph::compose_morph` via the producer
-    // `EngineSession::from_engine` registers and perturb these counters
-    // unserialized; none does today.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use reify_mesh_morph::diagnostics::TEST_LOCK;
 
     #[tokio::test]
     async fn run_on_engine_does_not_poison_mutex_when_closure_panics() {
@@ -3527,31 +3453,6 @@ mod tests {
     }
 
     #[test]
-    fn tool_defs_registers_morph_stats() {
-        let defs = tool_defs();
-        let entry = defs
-            .iter()
-            .find(|t| t.name == "morph_stats")
-            .expect("morph_stats must be present in tool_defs()");
-
-        let schema = &entry.input_schema;
-        assert_eq!(
-            schema["type"].as_str(),
-            Some("object"),
-            "input_schema.type must be 'object'"
-        );
-        assert!(!entry.description.is_empty(), "morph_stats must have a non-empty description");
-        // `body_id` is optional — the no-args `()` form must be valid per PRD §2.3.
-        // `required` may be absent entirely; if present it must not list body_id.
-        if let Some(required) = schema["required"].as_array() {
-            assert!(
-                !required.iter().any(|v| v.as_str() == Some("body_id")),
-                "'body_id' must NOT be listed in required (it is optional)"
-            );
-        }
-    }
-
-    #[test]
     fn tool_defs_includes_wait_for_idle() {
         let defs = tool_defs();
         let entry = defs
@@ -3587,72 +3488,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_morph_stats_returns_morph_stats_shape() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Precondition: pristine stats. reset_for_test() is exposed via the
-        // `testing` feature on reify-mesh-morph (activated by [dev-dependencies]
-        // features = ["testing"] in Cargo.toml). This keeps the test correct even
-        // after engine wiring (PRD #2947-#2949) lands and production code paths
-        // start recording morph activity — without this reset, parallel tests or
-        // leaked state from other test runs could produce non-zero counts.
-        reify_mesh_morph::stats::reset_for_test();
-
-        // State-free handler — call directly (not through dispatch). Zero snapshot expected after reset.
-        let result = super::handle_morph_stats(serde_json::json!({}))
-            .await
-            .expect("morph_stats handler must succeed");
-
-        assert!(result.is_object(), "response must be a JSON object");
-        assert_eq!(result["morph_count"].as_u64(), Some(0), "morph_count key present, default 0");
-        assert_eq!(result["remesh_count"].as_u64(), Some(0), "remesh_count key present, default 0");
-        // last_rejection_reason: skip_serializing_if Option::is_none on Rust ⇒
-        // key absent (Value::Null on index) when no rejection recorded.
-        assert!(
-            result.get("last_rejection_reason").is_none()
-                || result["last_rejection_reason"].is_null(),
-            "last_rejection_reason absent/null by default; got: {:?}",
-            result.get("last_rejection_reason")
-        );
-
-        // body_id is accepted but ignored — `{body_id}` form returns the
-        // identical response as the `()` form (forward-compat, per design).
-        let with_body = super::handle_morph_stats(serde_json::json!({"body_id": "Bracket.body"}))
-            .await
-            .expect("morph_stats with body_id must succeed");
-        assert_eq!(with_body, result, "body_id must be ignored — identical response");
-    }
-
-    #[tokio::test]
-    async fn dispatch_stateless_tool_handles_morph_stats_arm() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Unique coverage: the exact "morph_stats" match-arm string in
-        // dispatch_stateless_tool. A typo or deletion returns None, caught
-        // by the unwrap. Shape assertions live in
-        // handle_morph_stats_returns_morph_stats_shape; here we only verify
-        // delegation fidelity.
-        reify_mesh_morph::stats::reset_for_test();
-
-        let direct = super::handle_morph_stats(serde_json::json!({}))
-            .await
-            .expect("handle_morph_stats must succeed");
-
-        let via_dispatch = super::dispatch_stateless_tool("morph_stats", &serde_json::json!({}))
-            .await
-            .expect("dispatch_stateless_tool must return Some for 'morph_stats'")
-            .expect("morph_stats handler must succeed");
-
-        assert_eq!(via_dispatch, direct, "dispatch_stateless_tool must delegate to handle_morph_stats");
-    }
-
-    #[tokio::test]
     async fn handle_mesh_morph_stats_reset_true_zeros_counters() {
+        use reify_mesh_morph::diagnostics::{MorphOutcome, seed_for_test};
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        // --- (a) reset:true path: counter recorded, then handler zeros it ---
+        // --- (a) reset:true path: counter seeded, then handler zeros it ---
         reify_mesh_morph::diagnostics::reset_for_test();
-        reify_mesh_morph::diagnostics::record_morphed();
+        seed_for_test(MorphOutcome::Morphed);
         // Pre-condition: morphed == 1 before the call.
         assert_eq!(reify_mesh_morph::diagnostics::snapshot().morphed, 1);
 
@@ -3692,7 +3534,7 @@ mod tests {
 
         // --- (b) control: no reset flag — counter must survive ---
         reify_mesh_morph::diagnostics::reset_for_test();
-        reify_mesh_morph::diagnostics::record_morphed();
+        seed_for_test(MorphOutcome::Morphed);
 
         let result_no_reset = super::handle_mesh_morph_stats(serde_json::json!({}))
             .await
@@ -3742,7 +3584,7 @@ mod tests {
     async fn handle_mesh_morph_stats_returns_counters_and_session_start() {
         // Acquire process-global lock so no concurrent test races on counters.
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Reset all 7 diagnostic counters to zero for a clean baseline.
+        // Reset all 8 diagnostic counters to zero for a clean baseline.
         reify_mesh_morph::diagnostics::reset_for_test();
 
         let result = super::handle_mesh_morph_stats(serde_json::json!({}))
@@ -3751,11 +3593,12 @@ mod tests {
 
         assert!(result.is_object(), "response must be a JSON object");
 
-        // All seven named buckets must be present and zero after reset.
+        // All eight named buckets must be present and zero after reset.
         let buckets = [
             "morphed",
             "remeshed_quality_hard_fail",
             "remeshed_quality_soft_fail",
+            "remeshed_solver_error",
             "ineligible_structural_change",
             "ineligible_bijection_failure",
             "ineligible_naming_error",
@@ -3777,6 +3620,29 @@ mod tests {
         assert!(
             session_start > 0,
             "session_start_unix_ms must be > 0; got {session_start}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_mesh_morph_stats_reports_seeded_remeshed_solver_error() {
+        use reify_mesh_morph::diagnostics::{MorphOutcome, seed_for_test};
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reify_mesh_morph::diagnostics::reset_for_test();
+        seed_for_test(MorphOutcome::RemeshedSolverError);
+
+        let result = super::handle_mesh_morph_stats(serde_json::json!({}))
+            .await
+            .expect("handle_mesh_morph_stats must succeed");
+
+        assert_eq!(
+            result["remeshed_solver_error"].as_u64(),
+            Some(1),
+            "an injected solver failure must surface as remeshed_solver_error"
+        );
+        assert_eq!(
+            result["morphed"].as_u64(),
+            Some(0),
+            "seeding the solver-error bucket must not touch morphed"
         );
     }
 
@@ -5265,6 +5131,7 @@ mod tests {
         let s1 = open_source_into_engine_and_refresh_baseline(
             &engine,
             &last_state,
+            &|_: &std::path::Path| {},
             &bracket_canonical,
         )
         .await
@@ -5315,6 +5182,9 @@ mod tests {
     // ── Task 6752: on-demand real-kernel measurement of the write seam's
     // rebuild cost (docs/debug-mcp-contract.md). ──
     mod rebuild_cost;
+
+    // ── Task 10940: a debug-door open re-points the file watcher. ──
+    mod open_funnel_watch;
 
     // ── Task 5193 step-1: regression — the debug open funnel must adopt the
     // newly-opened file's identity, not the previously-loaded file's ──
@@ -5374,10 +5244,14 @@ mod tests {
             std::sync::Mutex::new(None);
 
         // Debug-driven open of a DIFFERENT file (deck.ri) through the helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &deck_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &deck_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.files.is_empty(),
@@ -5425,10 +5299,14 @@ mod tests {
 
         // Debug-driven open of a DIFFERENT file (warn.ri, the
         // fixture-after-launch variant of load_fixture) through the helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &warn_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &warn_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.compile_diagnostics.is_empty(),
@@ -5508,10 +5386,14 @@ mod tests {
 
         // Debug-driven RE-open of the SAME file (warn.ri again) through the
         // helper.
-        let state =
-            open_source_into_engine_and_refresh_baseline(&engine, &last_state, &warn_canonical)
-                .await
-                .expect("open_source_into_engine_and_refresh_baseline must return Ok");
+        let state = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &warn_canonical,
+        )
+        .await
+        .expect("open_source_into_engine_and_refresh_baseline must return Ok");
 
         assert!(
             !state.files.is_empty(),
@@ -5565,9 +5447,14 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        let err = open_source_into_engine_and_refresh_baseline(&engine, &last_state, &missing_path)
-            .await
-            .expect_err("opening a nonexistent path must return Err");
+        let err = open_source_into_engine_and_refresh_baseline(
+            &engine,
+            &last_state,
+            &|_: &std::path::Path| {},
+            &missing_path,
+        )
+        .await
+        .expect_err("opening a nonexistent path must return Err");
 
         assert!(
             err.contains("open funnel") && err.contains("load"),

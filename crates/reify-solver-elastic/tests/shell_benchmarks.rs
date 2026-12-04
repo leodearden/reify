@@ -4,7 +4,7 @@
 
 //! Integration tests for the shell FEA pipeline (PRD v0.4 task #21).
 //!
-//! # Scope: smoke tests, NOT validated benchmarks
+//! # Scope: mostly smoke tests, with a few reference-anchored bands
 //!
 //! This file exercises the end-to-end shell assembly pipeline
 //! (`shell_element_stiffness` → `assemble_global_stiffness` →
@@ -12,29 +12,42 @@
 //! shell-formulation geometries: the pinched cylinder, Scordelis-Lo roof,
 //! hemisphere-with-point-loads, and twisted cantilever beam.
 //!
-//! These geometries are **drawn from** MacNeal & Harder (1985), but the
-//! present tests are **smoke tests**, not validated benchmarks. The
-//! tip-displacement assertions check only:
+//! These geometries are **drawn from** MacNeal & Harder (1985). Apart from the
+//! reference-anchored tests listed below and the regression pins documented at
+//! their own tests, the tests are **smoke tests**, not validated benchmarks:
+//! their tip-displacement assertions check only:
 //!   - **sign** (response is in the loaded direction),
 //!   - **finiteness** (not NaN, not infinite),
 //!   - **order of magnitude** (within a wide physically-plausible band).
 //!
-//! The four **curved** smoke tests do **not** assert against the published
-//! MacNeal-Harder reference values: bare MITC3 suffers from severe membrane
-//! locking on curved geometry (factor 21–2200× under-prediction at coarse mesh
-//! resolution). Tightening those bands needs an ANS-membrane correction on a
-//! curved substrate (task 4065) — flat-facet enrichment cannot cure *membrane*
-//! locking, which is a curvature phenomenon.
+//! The pinched-cylinder, Scordelis-Lo and hemisphere smoke tests do **not**
+//! assert against the published MacNeal-Harder reference values: bare MITC3 on
+//! that curved geometry under-predicts at the 4×4 coarse mesh, reading 0.71 /
+//! 0.14 / 0.05 of the reference on the roof / pinched cylinder / hemisphere.
+//! Flat MITC3+ reads 0.74 / 0.28 / 0.67 there, and the curved
+//! degenerate+ANS+bubble stack (0.76 / 0.27 / 0.39) is never meaningfully closer:
+//! within 0.03 on the roof, farther on the pinched cylinder and the hemisphere.
 //!
-//! The **twisted-cantilever** test additionally carries a genuine relative
-//! observable signal: `twisted_beam_mitc3_plus_tip_deflection_is_closer_to_reference_than_bare`
-//! shows that the flat-facet MITC3+ element (`shell_element_stiffness_mitc3_plus`,
-//! task 3392) relieves transverse-shear locking and moves the tip deflection
-//! measurably closer to the published reference than bare MITC3. The MITC3+
-//! shear cure lives in the *nodal* assumed-shear field (interior-tying Eq. 9),
-//! NOT the cubic bubble — the bubble is inert in transverse shear on a flat
-//! facet (K_NB^shear ≡ 0; see the `shell_assembly.rs` header) and becomes live
-//! only on the curved director substrate of task 4065.
+//! The reference-anchored tests are:
+//!   - `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band`,
+//!   - `hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band`,
+//!   - the twisted-beam ±10% band (below) and its refinement test,
+//!   - `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`,
+//!     a tripwire on the measured evidence behind the shells PRD's routing
+//!     decision (curved bodies route to flat MITC3+).
+//!
+//! The pinched-cylinder octant carries an in-plane rigid diaphragm and a mirror
+//! on every z=0 node; the hemisphere quadrant carries P/2 at both of its load
+//! points. The full measured table and the decision are in the 2026-12 §Updates
+//! bullet of the shells PRD.
+//!
+//! The **twisted cantilever** additionally carries an absolute band:
+//! `twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference`
+//! holds bare MITC3 and the flat-facet MITC3+ element
+//! (`shell_element_stiffness_mitc3_plus`) each within ±10% of the
+//! MacNeal-Harder reference. The cubic bubble is inert in transverse shear on a
+//! flat facet (K_NB^shear ≡ 0; see the `shell_assembly.rs` header) and becomes
+//! live only on the curved director substrate of task 4065.
 //!
 //! In addition to the four geometry smoke tests, this file contains:
 //!   - a **locking-detection** test verifying that MITC3 does not collapse
@@ -44,17 +57,18 @@
 //!
 //! # Drilling rotation (no test-local workaround)
 //!
-//! MITC3 carries zero stiffness along the local drilling rotation (θ_z,
-//! rotation about the element normal). On the four curved benchmarks the
-//! symmetry-plane Dirichlet BCs already pin enough θ_z DOFs that the
-//! drilling kernel is fully constrained, so each test calls
-//! `shell_element_stiffness` directly — no Hughes-Brezzi penalty helper
-//! is interposed and the production assembly path is exercised
-//! end-to-end. The flat-plate sanity test additionally pins θ_z=0 at its
-//! free nodes (its elements all share a single normal, so the kernel
-//! survives without that pin). A future curved-element MITC3+ formulation
-//! may add a real drilling rotation field at which point these explicit
-//! pins can be reviewed. Review escalation: `esc-3034-165`.
+//! Every shell kernel carries the facet-normal drilling stabilization of
+//! `src/elements/shell_drilling.rs`: a Hughes-Brezzi penalty tying the rotation
+//! about each facet's own normal (θ_z) to the membrane in-plane rotation. So
+//! each test calls the production element functions directly, no test-local
+//! penalty is interposed, and the production assembly path is exercised
+//! end-to-end. The flat-plate sanity test solves with and without θ_z pins at
+//! its free nodes and gets the same transverse response. The twisted beam,
+//! whose adjacent facet normals become nearly parallel under refinement, is the
+//! configuration the stabilization exists for:
+//! `twisted_beam_converges_to_the_reference_under_refinement_for_every_shell_kernel`
+//! holds all five kernels converging there.
+//! Review escalation: `esc-3034-165`.
 //!
 //! # PRD reference
 //!
@@ -91,7 +105,8 @@ use reify_solver_elastic::{
 /// Dense LU via `faer`: replicates the pattern established in the existing
 /// `dirichlet_bc_elimination_satisfies_original_equilibrium_at_free_dofs`
 /// test (`crates/reify-solver-elastic/src/boundary/dirichlet.rs:696-732`).
-/// Dense LU is adequate for coarse-mesh benchmarks (≤ ~300 DOFs).
+/// Dense LU is fast enough for every mesh in this file; the largest, the 48×8
+/// twisted beam, has 2646 DOFs.
 fn solve_shell_system(
     elements: &[AssemblyElement<'_>],
     n_nodes: usize,
@@ -182,8 +197,7 @@ fn build_shell_stiffnesses(
 /// MITC3+ counterpart of [`build_shell_stiffnesses`]: builds one per-element
 /// stiffness matrix per triangle via the genuine flat-facet MITC3+ element
 /// [`shell_element_stiffness_mitc3_plus`] (Lee, Lee & Bathe 2014). Used to run
-/// the twisted-cantilever benchmark with both formulations on the identical
-/// mesh / BCs / loads so the shear-locking improvement is observable end-to-end.
+/// benchmarks with both flat formulations on the identical mesh / BCs / loads.
 fn build_shell_stiffnesses_mitc3_plus(
     nodes: &[[f64; 3]],
     connectivity: &[[usize; 3]],
@@ -206,9 +220,7 @@ fn build_shell_stiffnesses_mitc3_plus(
 /// `directors[k]` is the unit through-thickness director (vertex normal) at
 /// global node `k`; each element reads the three directors of its nodes. Used
 /// to run a bending-dominated curved benchmark with both the flat MITC3+ and the
-/// degenerate substrate on the identical mesh / BCs / loads, so the
-/// geometric-fidelity improvement is observable end-to-end (mirroring the
-/// twisted-beam plus-vs-bare template).
+/// degenerate substrate on the identical mesh / BCs / loads.
 fn build_shell_stiffnesses_degenerate(
     nodes: &[[f64; 3]],
     connectivity: &[[usize; 3]],
@@ -308,10 +320,23 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
 /// # Returns
 ///
 /// `Vec<AssemblyElement<'_>>` in the same order as `connectivity`.
+///
+/// # Panics
+///
+/// Panics unless there is exactly one stiffness per connectivity entry: a
+/// shorter slice would silently drop elements and read a too-soft, plausible-
+/// looking response.
 fn assembly_elements_for<'a>(
     connectivity: &'a [[usize; 3]],
     stiffness: &'a [ElementStiffness],
 ) -> Vec<AssemblyElement<'a>> {
+    assert_eq!(
+        stiffness.len(),
+        connectivity.len(),
+        "assembly_elements_for: {} element stiffnesses for {} triangles",
+        stiffness.len(),
+        connectivity.len()
+    );
     connectivity
         .iter()
         .zip(stiffness.iter())
@@ -343,23 +368,15 @@ fn assembly_elements_for<'a>(
 ///
 /// ## Diaphragm end (z=L/2): MacNeal-Harder "rigid end diaphragm" condition
 ///
-/// From MacNeal & Harder (1985): "Support: Rigid end diaphragm (v=0, w=0)"
-/// where v is the circumferential displacement and w = u_z is the axial.
+/// The end ring is rigid IN ITS OWN PLANE and free to slide axially: the
+/// diaphragm pins the in-plane translations
+///   u_x = 0, u_y = 0
+/// and leaves the axial u_z free, matching the roof helper's in-plane
+/// diaphragm in this file (`roof_quadrant_symmetry_bcs`). Pinning the axial
+/// u_z instead (and leaving the in-plane translations free) lets the ring
+/// ovalize, which the rigid diaphragm forbids.
 ///
-/// In global Cartesian (cylinder axis = z):
-///   w = u_z = 0  (axial constraint)
-///   v = −sin θ · u_x + cos θ · u_y = 0  (circumferential)
-///
-/// The exact circumferential constraint v=0 is an oblique (rotated) BC that
-/// cannot be expressed as a simple per-DOF constraint with the current API.
-/// For the OCTANT model:
-///   • Corner θ=0  (j=0, y=0 plane): v = u_y = 0 already from y=0 symmetry BC.
-///   • Corner θ=π/2 (j=nx, x=0 plane): v = −u_x = 0 already from x=0 symmetry BC.
-///   • Intermediate θ (j=1..nx-1): v=0 is omitted; these nodes can slide
-///     tangentially — an accepted coarse-mesh approximation. The radial degree
-///     of freedom (u_r) is intentionally left FREE so the cylinder can breathe.
-///
-/// θ_z=0 (torsion) is added for numerical robustness at interior diaphragm
+/// θ_z = 0 (torsion) is added for numerical robustness at interior diaphragm
 /// nodes not already stabilised by the symmetry-plane BCs.
 ///
 /// ## Symmetry at y=0 (θ=0): xz-plane
@@ -368,25 +385,12 @@ fn assembly_elements_for<'a>(
 /// ## Symmetry at x=0 (θ=π/2): yz-plane
 ///   u_x=0, θ_y=0, θ_z=0
 ///
-/// ## Mid-span symmetry at z=0
+/// ## Mid-span mirror symmetry at z=0
 ///
-/// Physical z-symmetry conditions for the Reissner-Mindlin shell:
-///   u_z = 0 (axial translation, antisymmetric about z=0).
-///   meridional rotation = 0: the director tilt in the z-direction must
-///     vanish at the symmetry plane. In cylindrical terms this is the
-///     rotation about the circumferential direction e_θ = (−sin θ, cos θ, 0):
-///       β = −sin θ · θ_x + cos θ · θ_y = 0  (oblique, varies with θ)
-///
-/// The oblique constraint cannot be expressed as a per-DOF BC with the
-/// current DirichletBc API except at axis-aligned corner nodes:
-///   θ=0   (j=0, is_y0):   −sin 0 · θ_x + cos 0 · θ_y = θ_y = 0
-///   θ=π/2 (j=nx, is_x0): −sin(π/2) · θ_x + cos(π/2) · θ_y = −θ_x = 0
-///
-/// For intermediate nodes (j=1..nx-1), the meridional rotation constraint is
-/// omitted — the same accepted approximation used for the tangential BC at the
-/// diaphragm end. These nodes are slightly more flexible than the symmetric
-/// reference solution; the resulting over-estimate is within the coarse-mesh
-/// tolerance band.
+/// Mirror symmetry about the z=0 plane pins the axial translation and, because
+/// the rotation is a pseudo-vector, both in-plane rotation components at EVERY
+/// z=0 node:
+///   u_z = 0, θ_x = 0, θ_y = 0
 ///
 /// Cross-reference: reviewer escalation `esc-3034-165`.
 fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) -> Vec<DirichletBc> {
@@ -431,9 +435,13 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
 
         if is_diaphragm {
             bcs.push(DirichletBc {
-                dof: dof(2),
+                dof: dof(0),
                 value: 0.0,
-            }); // w = u_z = 0
+            }); // u_x = 0 (in-plane rigid)
+            bcs.push(DirichletBc {
+                dof: dof(1),
+                value: 0.0,
+            }); // u_y = 0 (in-plane rigid)
             bcs.push(DirichletBc {
                 dof: dof(5),
                 value: 0.0,
@@ -472,19 +480,14 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
                 dof: dof(2),
                 value: 0.0,
             }); // u_z = 0
-            // Meridional rotation at axis-aligned corners only:
-            if is_y0 {
-                bcs.push(DirichletBc {
-                    dof: dof(4),
-                    value: 0.0,
-                }); // θ_y = 0 at θ=0
-            }
-            if is_x0 {
-                bcs.push(DirichletBc {
-                    dof: dof(3),
-                    value: 0.0,
-                }); // θ_x = 0 at θ=π/2
-            }
+            bcs.push(DirichletBc {
+                dof: dof(3),
+                value: 0.0,
+            }); // θ_x = 0 (mirror of the rotation pseudo-vector)
+            bcs.push(DirichletBc {
+                dof: dof(4),
+                value: 0.0,
+            }); // θ_y = 0 (mirror of the rotation pseudo-vector)
         }
     }
     bcs
@@ -495,12 +498,12 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
 /// Pinched cylinder smoke test — geometry from MacNeal-Harder (1985) §3.3.
 ///
 /// **MITC3 (flat-facet) capability test, NOT a validated benchmark.**
-/// True MacNeal-Harder convergence requires curved-element MITC3+; see
-/// the file header in `shell_assembly.rs` for the K_NB ≡ 0 proof that
-/// shows flat-facet bubble enrichment is mathematically inert. The band
-/// here documents observed bare-MITC3 behaviour on a 4×4 octant mesh —
-/// roughly 76× under the published reference due to residual membrane
-/// locking on curved geometry.
+/// The band here documents observed bare-MITC3 behaviour on a 4×4 octant mesh
+/// — roughly 7× under the published reference. Flat MITC3+ reads 0.284 of the
+/// reference on this mesh and the curved degenerate+ANS+bubble stack 0.270 (see
+/// `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
+/// See the file header in `shell_assembly.rs` for the K_NB ≡ 0 proof that
+/// flat-facet bubble enrichment is mathematically inert.
 ///
 /// A thin cylindrical shell (R=300, L=600, t=3, E=3×10⁶, ν=0.3) is
 /// loaded by two equal and opposite radial point loads P=1 at the midspan
@@ -519,11 +522,11 @@ fn pinched_cylinder_octant_symmetry_bcs(nodes: &[[f64; 3]], l: f64, tol: f64) ->
 /// # Smoke-test envelope (bare MITC3, flat-facet)
 ///
 /// MacNeal-Harder (1985) reference: **1.8248×10⁻⁵**.
-/// Observed bare-MITC3 4×4 octant displacement: **~2.4×10⁻⁷** (~76× under).
-/// Acceptance band: `[1.0×10⁻⁷, 1.0×10⁻⁶]` — a factor-~2 window around the
-/// observed value to absorb normal numerical drift. A future curved-element
-/// MITC3+ implementation will move radial_disp UPWARD toward the published
-/// reference and require widening (or replacement) of this band.
+/// Observed bare-MITC3 4×4 octant displacement: **2.5191×10⁻⁶** (ratio 0.138,
+/// ~7.2× under).
+/// Acceptance band: `[1.5×10⁻⁶, 6.1×10⁻⁶]` — it sits 1.68× below and 2.42×
+/// above the observed value, a window that absorbs normal numerical drift. It
+/// is a bare-MITC3 regression pin, not an accuracy claim.
 #[test]
 fn pinched_cylinder_octant_smoke_test_radial_displacement_is_finite_and_inward() {
     const R: f64 = 300.0;
@@ -533,9 +536,10 @@ fn pinched_cylinder_octant_smoke_test_radial_displacement_is_finite_and_inward()
     const NY: usize = 4; // z-direction divisions
     const P: f64 = 1.0; // total applied load
     const MACNEAL_HARDER_REF: f64 = 1.8248e-5;
-    // Bare-MITC3 observed value is ~2.4e-7; band brackets observed × 2.
-    const LOWER: f64 = 1.0e-7;
-    const UPPER: f64 = 1.0e-6;
+    // Bare-MITC3 observed value is 2.5191e-6; the band sits 1.68× below and
+    // 2.42× above it.
+    const LOWER: f64 = 1.5e-6;
+    const UPPER: f64 = 6.1e-6;
 
     let mat = IsotropicElastic {
         youngs_modulus: 3e6,
@@ -585,9 +589,8 @@ fn pinched_cylinder_octant_smoke_test_radial_displacement_is_finite_and_inward()
     assert!(
         (LOWER..=UPPER).contains(&radial_disp),
         "pinched cylinder: radial_disp = {radial_disp:.6e} \
-         outside bare-MITC3 envelope [{LOWER:.0e}, {UPPER:.0e}] \
-         (MacNeal-Harder reference {MACNEAL_HARDER_REF:.4e}; bare MITC3 ~76× under). \
-         A future curved-element MITC3+ fix will exceed this band and require widening."
+         outside bare-MITC3 envelope [{LOWER:.1e}, {UPPER:.1e}] \
+         (MacNeal-Harder reference {MACNEAL_HARDER_REF:.4e}; bare MITC3 ~7.2× under)."
     );
 }
 
@@ -769,19 +772,23 @@ fn hemisphere_quadrant_mesh(nx: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[usize;
     (nodes, connectivity)
 }
 
-/// Antisymmetry Dirichlet BCs for the MacNeal-Harder hemisphere quadrant model.
+/// Mirror-symmetry Dirichlet BCs for the MacNeal-Harder hemisphere quadrant
+/// model.
 ///
-/// The hemisphere quadrant (x≥0, y≥0) has two symmetry planes:
+/// The hemisphere quadrant (x≥0, y≥0) has two symmetry planes. The alternating
+/// ±P loads at the four equator points (see [`hemisphere_quadrant_loads`]) are
+/// mirror images of each other across both planes, so the planes carry
+/// mirror-SYMMETRY conditions:
 ///
-/// | Plane      | Physical role     | Constrained DOFs          |
-/// |------------|-------------------|---------------------------|
-/// | x=0 (θ=90°) | x-antisymmetry  | u_x=0, θ_y=0, θ_z=0      |
-/// | y=0 (θ=0°)  | y-antisymmetry  | u_y=0, θ_x=0, θ_z=0      |
+/// | Plane      | Physical role | Constrained DOFs          |
+/// |------------|---------------|---------------------------|
+/// | x=0 (θ=90°) | x-mirror     | u_x=0, θ_y=0, θ_z=0      |
+/// | y=0 (θ=0°)  | y-mirror     | u_y=0, θ_x=0, θ_z=0      |
 ///
 /// `tol` must be well below the mesh spacing so no interior node is
 /// accidentally pinned as a boundary node.  On the 4×4 quadrant mesh
 /// `tol=0.5` is well inside every inter-node arc-length.
-fn hemisphere_antisymmetry_bcs(nodes: &[[f64; 3]], tol: f64) -> Vec<DirichletBc> {
+fn hemisphere_quadrant_symmetry_bcs(nodes: &[[f64; 3]], tol: f64) -> Vec<DirichletBc> {
     let mut bcs = Vec::new();
     for (node, n) in nodes.iter().enumerate() {
         let dof = |d: usize| node * 6 + d;
@@ -801,19 +808,253 @@ fn hemisphere_antisymmetry_bcs(nodes: &[[f64; 3]], tol: f64) -> Vec<DirichletBc>
     bcs
 }
 
-/// Locate the equator corner (R, 0, 0) in the hemisphere mesh.
+/// Point loads of the MacNeal-Harder hemisphere quadrant model, as
+/// `(dof_index, force)` pairs: `+1.0` F_x at the equator point `(R, 0, 0)`
+/// (outward) and `−1.0` F_y at `(0, R, 0)` (inward).
 ///
-/// Returns the index of the node satisfying
-/// `|x − R| < tol  &&  |y| < tol  &&  |z| < tol`.
+/// MacNeal-Harder load the full hemisphere with alternating ±2 radial point
+/// loads at four equator points. Each of those points lies on a symmetry plane
+/// of the quadrant, so the quadrant carries half of each load: P/2 = 1 at each
+/// of its two points.
+///
+/// The first entry is the load at `(R, 0, 0)`; its DOF index is also the u_x DOF
+/// whose displacement MacNeal-Harder report (reference 0.0940).
 ///
 /// # Panics
 ///
-/// Panics if no such node exists — use a `tol` well below the mesh spacing.
-fn hemisphere_load_node(nodes: &[[f64; 3]], r: f64, tol: f64) -> usize {
-    nodes
+/// Panics if either equator point is missing from the mesh — use a `tol` well
+/// below the mesh spacing.
+fn hemisphere_quadrant_loads(nodes: &[[f64; 3]], r: f64, tol: f64) -> Vec<(usize, f64)> {
+    let node_at = |x: f64, y: f64| {
+        nodes
+            .iter()
+            .position(|n| (n[0] - x).abs() < tol && (n[1] - y).abs() < tol && n[2].abs() < tol)
+            .unwrap_or_else(|| panic!("hemisphere_quadrant_loads: ({x}, {y}, 0) not in mesh"))
+    };
+    vec![(node_at(r, 0.0) * 6, 1.0), (node_at(0.0, r) * 6 + 1, -1.0)]
+}
+
+/// One MacNeal-Harder curved-shell benchmark, fully specified (mesh, analytic
+/// directors, section, BCs, loads, measured response and published reference),
+/// so a test can run any element formulation on the IDENTICAL model and compare
+/// the resulting `response / reference` ratios.
+///
+/// `response_sign` is chosen so that `response_sign · u[response_dof]` is
+/// positive in the load direction; the published references are positive.
+struct CurvedShellBenchmark {
+    nodes: Vec<[f64; 3]>,
+    connectivity: Vec<[usize; 3]>,
+    /// Analytic unit through-thickness normals, one per node.
+    directors: Vec<[f64; 3]>,
+    thickness: f64,
+    material: IsotropicElastic,
+    bcs: Vec<DirichletBc>,
+    loads: Vec<(usize, f64)>,
+    response_dof: usize,
+    response_sign: f64,
+    reference: f64,
+}
+
+impl CurvedShellBenchmark {
+    /// Solve this benchmark with the given per-element stiffness (one entry per
+    /// triangle of `connectivity`) and return the measured response, positive in
+    /// the load direction.
+    fn response(&self, stiffness: &[ElementStiffness]) -> f64 {
+        let elements = assembly_elements_for(&self.connectivity, stiffness);
+        let u = solve_shell_system(&elements, self.nodes.len(), &self.bcs, &self.loads);
+        self.response_sign * u[self.response_dof]
+    }
+
+    /// [`Self::response`] as a fraction of the published reference.
+    fn ratio(&self, stiffness: &[ElementStiffness]) -> f64 {
+        self.response(stiffness) / self.reference
+    }
+
+    /// The reference ratio of the flat-facet MITC3+ element, the production
+    /// shell kernel.
+    fn flat_mitc3_plus_ratio(&self) -> f64 {
+        self.ratio(&build_shell_stiffnesses_mitc3_plus(
+            &self.nodes,
+            &self.connectivity,
+            self.thickness,
+            &self.material,
+        ))
+    }
+
+    /// The reference ratio of the full curved stack: degenerate substrate +
+    /// ANS membrane + rotation bubble, fed this benchmark's analytic directors.
+    fn curved_stack_ratio(&self) -> f64 {
+        self.ratio(&build_shell_stiffnesses_degenerate_ans_bubble(
+            &self.nodes,
+            &self.connectivity,
+            &self.directors,
+            self.thickness,
+            &self.material,
+        ))
+    }
+
+    /// The reference ratio of each of the five three-node shell kernels on this
+    /// benchmark, labelled: bare MITC3, flat MITC3+, and the degenerate family
+    /// (substrate, + ANS membrane, + ANS membrane + rotation bubble) fed this
+    /// benchmark's analytic directors.
+    fn every_kernel_ratio(&self) -> [(&'static str, f64); 5] {
+        let (nodes, conn, dirs) = (&self.nodes, &self.connectivity, &self.directors);
+        let (t, mat) = (self.thickness, &self.material);
+        [
+            (
+                "bare MITC3",
+                self.ratio(&build_shell_stiffnesses(nodes, conn, t, mat)),
+            ),
+            ("MITC3+", self.flat_mitc3_plus_ratio()),
+            (
+                "degenerate",
+                self.ratio(&build_shell_stiffnesses_degenerate(
+                    nodes, conn, dirs, t, mat,
+                )),
+            ),
+            (
+                "degenerate+ANS",
+                self.ratio(&build_shell_stiffnesses_degenerate_ans(
+                    nodes, conn, dirs, t, mat,
+                )),
+            ),
+            ("degenerate+ANS+bubble", self.curved_stack_ratio()),
+        ]
+    }
+}
+
+/// The MacNeal-Harder hemisphere benchmark on an `n × n` quadrant mesh (R=10,
+/// t=0.04, E=6.825×10⁷, ν=0.3, 18° polar cut-out); the response is the radial
+/// displacement u_x at the loaded equator point (R, 0, 0), reference 0.0940.
+///
+/// Node `(R, 0, 0)` is `n(n+1)` in the documented row-major ordering of
+/// [`hemisphere_quadrant_mesh`] (equator row `i = n`, `j = 0`).
+fn hemisphere_benchmark(n: usize) -> CurvedShellBenchmark {
+    const R: f64 = 10.0;
+    let (nodes, connectivity) = hemisphere_quadrant_mesh(n, n);
+    // tol=0.1 is well below half the smallest inter-node spacing up to 16×16
+    // (about 0.30 along the φ=18° cut-out edge).
+    let tol = 0.1_f64;
+    let bcs = hemisphere_quadrant_symmetry_bcs(&nodes, tol);
+    let directors = nodes.iter().map(|&p| normalize3(p)).collect();
+
+    let response_node = n * (n + 1);
+    let p = nodes[response_node];
+    assert!(
+        (p[0] - R).abs() < tol && p[1].abs() < tol && p[2].abs() < tol,
+        "hemisphere_benchmark({n}): node {response_node} is {p:?}, expected (R, 0, 0)"
+    );
+    let loads = hemisphere_quadrant_loads(&nodes, R, tol);
+    assert_eq!(
+        loads[0].0,
+        response_node * 6,
+        "hemisphere_benchmark({n}): the +F_x load must sit at the response node"
+    );
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 0.04,
+        material: IsotropicElastic {
+            youngs_modulus: 6.825e7,
+            poisson_ratio: 0.3,
+        },
+        bcs,
+        loads,
+        response_dof: response_node * 6,
+        response_sign: 1.0,
+        reference: 0.0940,
+    }
+}
+
+/// The MacNeal-Harder pinched-cylinder benchmark on an `n × n` octant mesh
+/// (R=300, L=600, t=3, E=3×10⁶, ν=0.3); the response is the inward radial
+/// displacement −u_y at the loaded point (0, R, 0), reference 1.8248×10⁻⁵.
+///
+/// Node `(0, R, 0)` is `n` in the documented row-major ordering of
+/// [`cylinder_octant_mesh`] (mid-span row `i = 0`, `j = n`).
+fn pinched_cylinder_benchmark(n: usize) -> CurvedShellBenchmark {
+    const R: f64 = 300.0;
+    const L: f64 = 600.0;
+    let (nodes, connectivity) = cylinder_octant_mesh(n, n, R, L);
+    let tol = 1.0_f64;
+    let bcs = pinched_cylinder_octant_symmetry_bcs(&nodes, L, tol);
+    let directors = nodes
         .iter()
-        .position(|n| (n[0] - r).abs() < tol && n[1].abs() < tol && n[2].abs() < tol)
-        .expect("hemisphere_load_node: (R, 0, 0) not found in hemisphere mesh")
+        .map(|p| normalize3([p[0], p[1], 0.0]))
+        .collect();
+
+    let load_node = n;
+    let p = nodes[load_node];
+    assert!(
+        p[0].abs() < tol && (p[1] - R).abs() < tol && p[2].abs() < tol,
+        "pinched_cylinder_benchmark({n}): node {load_node} is {p:?}, expected (0, R, 0)"
+    );
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 3.0,
+        material: IsotropicElastic {
+            youngs_modulus: 3e6,
+            poisson_ratio: 0.3,
+        },
+        bcs,
+        // The P = 1 radial pinch load, one quarter of it at the octant's corner.
+        loads: vec![(load_node * 6 + 1, -0.25)],
+        response_dof: load_node * 6 + 1,
+        response_sign: -1.0,
+        reference: 1.8248e-5,
+    }
+}
+
+/// The MacNeal-Harder Scordelis-Lo roof benchmark on an `n × n` quadrant mesh
+/// (R=25, L=50, t=0.25, E=4.32×10⁸, ν=0, gravity 90 per unit area); the
+/// response is the downward deflection −u_z at the free-edge centre
+/// (x = L/2, θ = 40°), reference 0.3024.
+///
+/// The free-edge centre is node `n(n+1) + n` in the documented row-major
+/// ordering of [`roof_quadrant_mesh`] (axial row `i = n`, `j = n`).
+fn scordelis_lo_benchmark(n: usize) -> CurvedShellBenchmark {
+    const R: f64 = 25.0;
+    const L: f64 = 50.0;
+    let (nodes, connectivity) = roof_quadrant_mesh(n, n);
+    let tol = 0.3_f64;
+    let bcs = roof_quadrant_symmetry_bcs(&nodes, L, tol);
+    let loads = roof_quadrant_gravity_loads(&nodes, &connectivity, 90.0);
+    let directors = nodes
+        .iter()
+        .map(|p| normalize3([0.0, p[1], p[2]]))
+        .collect();
+
+    let free_edge_centre = n * (n + 1) + n;
+    let p = nodes[free_edge_centre];
+    let theta = 40.0_f64.to_radians();
+    assert!(
+        (p[0] - L / 2.0).abs() < tol
+            && (p[1] - R * theta.sin()).abs() < tol
+            && (p[2] - R * theta.cos()).abs() < tol,
+        "scordelis_lo_benchmark({n}): node {free_edge_centre} is {p:?}, expected the \
+         free-edge centre (L/2, R·sin 40°, R·cos 40°)"
+    );
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 0.25,
+        material: IsotropicElastic {
+            youngs_modulus: 4.32e8,
+            poisson_ratio: 0.0,
+        },
+        bcs,
+        loads,
+        response_dof: free_edge_centre * 6 + 2,
+        response_sign: -1.0,
+        reference: 0.3024,
+    }
 }
 
 /// Mesh the helicoid mid-surface of the MacNeal-Harder twisted cantilever beam.
@@ -840,7 +1081,7 @@ fn hemisphere_load_node(nodes: &[[f64; 3]], r: f64, tol: f64) -> usize {
 /// `2·nz·ny` MITC3 triangles — each quad cell split along the A→D diagonal.
 fn twisted_beam_mesh(nz: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
     use std::f64::consts::FRAC_PI_2;
-    const L: f64 = 12.0;
+    const L: f64 = TWISTED_BEAM_LENGTH;
     const W: f64 = 1.1;
 
     // Nodes: i = z-index, j = width-index.
@@ -868,6 +1109,80 @@ fn twisted_beam_mesh(nz: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
     }
 
     (nodes, connectivity)
+}
+
+/// The MacNeal-Harder twisted cantilever on an `nz × ny` helicoid mesh
+/// ([`twisted_beam_mesh`]: L=12, w=1.1, t=0.32, E=29×10⁶, ν=0.22), clamped at
+/// the root and loaded by F_y = 1 shared equally among the tip nodes; the
+/// response is u_y at the tip centroid (0, 0, L), reference
+/// [`TWISTED_BEAM_F_Y_TIP_REF`].
+///
+/// The directors are the analytic unit helicoid normals `∂r/∂s × ∂r/∂z`, which
+/// matches the mesh's `[a, b, d]` / `[a, d, c]` winding. The tip centroid is
+/// node `nz(ny+1) + ny/2` in the row-major ordering of [`twisted_beam_mesh`],
+/// so `ny` must be even.
+fn twisted_beam_benchmark(nz: usize, ny: usize) -> CurvedShellBenchmark {
+    use std::f64::consts::FRAC_PI_2;
+    const L: f64 = TWISTED_BEAM_LENGTH;
+    assert!(
+        ny.is_multiple_of(2),
+        "twisted_beam_benchmark({nz}, {ny}): ny must be even for a tip-centroid node"
+    );
+    let (nodes, connectivity) = twisted_beam_mesh(nz, ny);
+    // tol=0.1 is below half the z-spacing L/nz up to 48×8 (0.125).
+    let tol = 0.1_f64;
+
+    let twist_rate = FRAC_PI_2 / L;
+    let directors = nodes
+        .iter()
+        .map(|p| {
+            let alpha = twist_rate * p[2];
+            let s = p[0] * alpha.cos() + p[1] * alpha.sin();
+            normalize3([alpha.sin(), -alpha.cos(), s * twist_rate])
+        })
+        .collect();
+
+    let bcs = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[2].abs() < tol)
+        .flat_map(|(node, _)| {
+            (0..6_usize).map(move |d| DirichletBc {
+                dof: node * 6 + d,
+                value: 0.0,
+            })
+        })
+        .collect();
+    let tip_f = 1.0 / (ny + 1) as f64;
+    let loads = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (p[2] - L).abs() < tol)
+        .map(|(node, _)| (node * 6 + 1, tip_f))
+        .collect();
+
+    let tip_centroid = nz * (ny + 1) + ny / 2;
+    let p = nodes[tip_centroid];
+    assert!(
+        p[0].abs() < tol && p[1].abs() < tol && (p[2] - L).abs() < tol,
+        "twisted_beam_benchmark({nz}, {ny}): node {tip_centroid} is {p:?}, expected (0, 0, L)"
+    );
+
+    CurvedShellBenchmark {
+        nodes,
+        connectivity,
+        directors,
+        thickness: 0.32,
+        material: IsotropicElastic {
+            youngs_modulus: 29.0e6,
+            poisson_ratio: 0.22,
+        },
+        bcs,
+        loads,
+        response_dof: tip_centroid * 6 + 1,
+        response_sign: 1.0,
+        reference: TWISTED_BEAM_F_Y_TIP_REF,
+    }
 }
 
 // ─── step-3: Scordelis-Lo roof (MacNeal-Harder §3.4) ─────────────────────────
@@ -977,10 +1292,9 @@ fn roof_quadrant_gravity_loads(
 ///
 /// **NOT a validated benchmark** — see file-level docs. Asserts only that
 /// the response is finite, signed, and within a wide order-of-magnitude
-/// band; today's bare MITC3 element under-predicts the published reference
-/// by ~21× due to faceting over-stiffness and lost intra-element
-/// membrane–bending coupling (flat facets on curved geometry; element-level
-/// membrane locking requires a curved element).
+/// band; bare MITC3 under-predicts the published reference by ~1.4× (flat
+/// facets on curved geometry). Flat MITC3+ reads 0.738 of the reference on the
+/// same mesh and the curved degenerate+ANS+bubble stack 0.764.
 ///
 /// A cylindrical roof shell (R=25, L=50, t=0.25, semi-angle 80°, E=4.32×10⁸,
 /// ν=0.0) loaded by self-weight (gravity 90 per unit area in the −z direction).
@@ -1012,13 +1326,11 @@ fn roof_quadrant_gravity_loads(
 ///
 /// # Smoke-test envelope
 ///
-/// Today's coarse-mesh MITC3 vertical deflection at the free-edge
-/// longitudinal center is **~1.4×10⁻²** (bare MITC3, 4×4 quadrant,
-/// downward). The published MacNeal-Harder (1985) reference is **0.3024**
-/// (a ~21× gap due to faceting over-stiffness and lost membrane–bending
-/// coupling on the flat facets; only a curved-element formulation closes
-/// the gap — flat-facet bubble enrichment is mathematically inert, see
-/// the file header in `shell_assembly.rs`).
+/// Bare MITC3 (4×4 quadrant) gives a downward vertical deflection of
+/// **~0.215** at the free-edge longitudinal center, against the published
+/// MacNeal-Harder (1985) reference **0.3024** (~1.4× under; flat-facet bubble
+/// enrichment is mathematically inert, see the file header in
+/// `shell_assembly.rs`).
 ///
 /// This test asserts only sign / finiteness / order-of-magnitude — see the
 /// pinched-cylinder smoke test above for the same rationale.
@@ -1070,10 +1382,10 @@ fn scordelis_lo_roof_quadrant_smoke_test_vertical_deflection_is_finite_and_downw
     // Gravity loads −z ⇒ u_z < 0.  Report downward deflection (positive).
     let vert_defl = -u[free_edge_center * 6 + 2];
 
-    // Smoke-test envelope spans today's locked output (~1.4e-2) and the
-    // published reference (0.3024). See pinched_cylinder rationale.
-    //   floor = 1e-4 → 140× margin below observed locked output
-    //   ceil  = 5.0  → 16× margin above published reference
+    // Order-of-magnitude envelope around the bare-MITC3 output (~0.215) and
+    // the published reference (0.3024). See pinched_cylinder rationale.
+    //   floor = 1e-4 → ~2000× below the observed output
+    //   ceil  = 5.0  → 16× above the published reference
     const SMOKE_FLOOR: f64 = 1.0e-4;
     const SMOKE_CEIL: f64 = 5.0;
     assert!(
@@ -1089,10 +1401,9 @@ fn scordelis_lo_roof_quadrant_smoke_test_vertical_deflection_is_finite_and_downw
     assert!(
         vert_defl > SMOKE_FLOOR && vert_defl < SMOKE_CEIL,
         "Scordelis-Lo smoke test: vert_defl = {vert_defl:.4e} outside \
-         envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Today's locked \
-         MITC3 4×4 output is ~1.4e-2; published MacNeal-Harder reference \
-         is {MACNEAL_HARDER_REF:.4e}. A correctness fix should land inside \
-         this band, not outside it."
+         envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Bare MITC3 4×4 \
+         gives ~0.215; published MacNeal-Harder reference is \
+         {MACNEAL_HARDER_REF:.4e}."
     );
 }
 
@@ -1115,7 +1426,7 @@ fn scordelis_lo_roof_quadrant_smoke_test_vertical_deflection_is_finite_and_downw
 ///
 /// The Bathe & Lee (2014) figure for the MITC3+ element at 4×4 is "~50% of reference"
 /// at this mesh resolution.  The full deg+ANS+bubble stack (task 4065) reaches ratio
-/// ~0.765 (measured directly; task 3513 plan), comfortably inside the published band.
+/// ~0.764 (measured directly), comfortably inside the published band.
 ///
 /// # Accepted band
 ///
@@ -1125,10 +1436,12 @@ fn scordelis_lo_roof_quadrant_smoke_test_vertical_deflection_is_finite_and_downw
 /// - Ceiling 1.0·REF: "no overshoot" — the coarse-mesh degenerate element under-predicts
 ///   via residual faceting/lock, so overshoot of the reference is not expected.
 ///
-/// # Discriminator
+/// # Not a flat-vs-curved discriminator
 ///
-/// The bare-MITC3 flat-facet path (this test's RED state, ratio ~0.0476) cannot reach
-/// the ≥50% floor — the band discriminates the curved cure from the flat-facet baseline.
+/// The flat-facet paths also land in this band (bare MITC3 ratio ~0.71, see the
+/// smoke test; flat MITC3+ 0.738 against the stack's 0.764), so the band pins
+/// absolute accuracy only and does not distinguish the curved stack from flat
+/// MITC3+.
 ///
 /// # Geometry and material
 ///
@@ -1167,7 +1480,7 @@ fn scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band() {
     let directors: Vec<[f64; 3]> = nodes.iter().map(|n| normalize3([0.0, n[1], n[2]])).collect();
 
     // Full curved-shell stack: degenerate substrate (4068) + ANS-membrane (4069)
-    // + K_NB rotation-bubble (4065).  Yields ratio ~0.7646 (measured), inside
+    // + K_NB rotation-bubble (4065).  Yields ratio ~0.7643 (measured), inside
     // [0.1512, 0.3024] with 1.53× margin above the floor and 1.31× below the ceiling.
     let stiffness =
         build_shell_stiffnesses_degenerate_ans_bubble(&nodes, &connectivity, &directors, T, &mat);
@@ -1228,9 +1541,8 @@ fn scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band() {
         "Scordelis-Lo Bathe & Lee 2014 band test: vert_defl = {vert_defl:.4e} outside \
          [{LOWER:.4e}, {UPPER:.4e}].  Published MacNeal-Harder reference = {MACNEAL_HARDER_REF:.4}; \
          Bathe & Lee (2014) figure: ~50% of reference at 4×4 mesh.  The full \
-         deg+ANS+bubble curved stack (tasks 4068/4069/4065) is required to clear the \
-         >= 0.50·REF floor; the bare-MITC3 flat-facet path yields ratio ~0.0476, which \
-         should NOT pass this test."
+         deg+ANS+bubble curved stack (tasks 4068/4069/4065) is expected to clear the \
+         >= 0.50·REF floor."
     );
 }
 
@@ -1241,10 +1553,8 @@ fn scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band() {
 ///
 /// **NOT a validated benchmark** — see file-level docs. Asserts only that
 /// the response is finite, signed, and within a wide order-of-magnitude
-/// band; today's bare MITC3 element under-predicts the published reference
-/// by ~2200× due to severe faceting over-stiffness and lost
-/// membrane–bending coupling (flat facets on this very thin shell,
-/// R/t=250; element-level membrane locking requires a curved element).
+/// band; bare MITC3 under-predicts the published reference by ~20× (flat
+/// facets on this very thin shell, R/t=250).
 ///
 /// A hemispherical shell (R=10, t=0.04, E=6.825×10⁷, ν=0.3) with an 18°
 /// polar cut-out, loaded by alternating ±P=±2 point loads along the x and y
@@ -1256,76 +1566,51 @@ fn scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band() {
 ///
 /// | Plane | Physical role | Constrained DOFs |
 /// |-------|---------------|-----------------|
-/// | x=0 (θ=90°) | x-antisymmetry | u_x=0, θ_y=0, θ_z=0 |
-/// | y=0 (θ=0°)  | y-antisymmetry | u_y=0, θ_x=0, θ_z=0 |
+/// | x=0 (θ=90°) | x-mirror symmetry | u_x=0, θ_y=0, θ_z=0 |
+/// | y=0 (θ=0°)  | y-mirror symmetry | u_y=0, θ_x=0, θ_z=0 |
 ///
 /// The 18° polar cut-out edge and the equator edge (φ=90°) are both free.
 ///
 /// # Loading
 ///
-/// Full model: ±P=±2 alternating loads at the four equator points. In the 1/4
-/// quadrant model, the equator corner at (R,0,0) receives P/4 = 0.5 in the
-/// +x direction (outward radial load). The x=0 symmetry plane carries the
-/// equal-and-opposite −P contribution from the other half, so only a P/4 net
-/// load appears in the quadrant model.
+/// Full model: alternating ±P=±2 radial loads at the four equator points
+/// (R,0,0), (0,R,0), (−R,0,0), (0,−R,0). Each point lies on a symmetry plane of
+/// the quadrant, so the quadrant carries P/2 = 1 at each of its two load
+/// points: +1 F_x at (R,0,0) (outward) and −1 F_y at (0,R,0) (inward, the
+/// alternating sign). [`hemisphere_quadrant_loads`] builds that pair.
 ///
 /// # Smoke-test envelope
 ///
-/// Today's coarse-mesh MITC3 radial displacement at the loaded equator
-/// corner is **~4.3×10⁻⁵** (bare MITC3, 4×4 quadrant, outward).
-/// The published MacNeal-Harder (1985) reference is **0.0940** (a ~2200×
-/// gap due to severe faceting over-stiffness and lost membrane–bending
-/// coupling on the flat facets, R/t=250; only a curved-element formulation
-/// closes the gap — flat-facet bubble enrichment is mathematically inert,
-/// see the file header in `shell_assembly.rs`).
+/// Bare MITC3 (4×4 quadrant) gives an outward radial displacement of
+/// **4.7230×10⁻³** at the loaded equator corner (ratio 0.050), against the
+/// published MacNeal-Harder (1985) reference **0.0940** (~20× under; flat-facet
+/// bubble enrichment is mathematically inert, see the file header in
+/// `shell_assembly.rs`). Flat MITC3+ reads 0.673 of the reference on the same
+/// mesh.
 ///
 /// This test asserts only sign / finiteness / order-of-magnitude — see the
 /// pinched-cylinder smoke test for the same rationale.
 #[test]
 fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outward() {
-    const R: f64 = 10.0;
-    const T: f64 = 0.04;
-    const NX: usize = 4; // polar angle (φ) divisions
-    const NY: usize = 4; // azimuthal angle (θ) divisions
-    const P: f64 = 2.0; // full load magnitude per load point
-    const MACNEAL_HARDER_REF: f64 = 0.0940;
-
-    let mat = IsotropicElastic {
-        youngs_modulus: 6.825e7,
-        poisson_ratio: 0.3,
-    };
-
-    // RED: `hemisphere_quadrant_mesh` is not yet defined — compile error expected.
-    let (nodes, connectivity) = hemisphere_quadrant_mesh(NX, NY);
-    let n_nodes = nodes.len();
+    let bench = hemisphere_benchmark(4);
 
     // Build per-element stiffness via the production code path.
-    let stiffness = build_shell_stiffnesses(&nodes, &connectivity, T, &mat);
-    let elements = assembly_elements_for(&connectivity, &stiffness);
-
-    // BCs: x=0/y=0 antisymmetry.  tol=0.5 is well inside every inter-node
-    // arc-length on the 4×4 mesh (≈ 3.1 in the φ-direction).
-    let tol = 0.5_f64;
-    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
-
-    // Load: P/4 in the +x direction at the equator corner (R, 0, 0).
-    // The radial direction at (R, 0, 0) is +x, so F_x = +P/4 (outward).
-    let load_node = hemisphere_load_node(&nodes, R, tol);
-    let point_loads = vec![(load_node * 6 + 0, P / 4.0)]; // F_x = +P/4
-
-    let u = solve_shell_system(&elements, n_nodes, &bcs, &point_loads);
+    let stiffness = build_shell_stiffnesses(
+        &bench.nodes,
+        &bench.connectivity,
+        bench.thickness,
+        &bench.material,
+    );
 
     // Radial displacement at (R, 0, 0): the radial direction is +x at this
     // equator point, so the radial displacement = u_x (positive = outward).
-    let radial_disp = u[load_node * 6 + 0];
+    let radial_disp = bench.response(&stiffness);
 
-    // Smoke-test envelope spans today's locked output (~4.3e-5) and the
-    // published reference (0.0940). The huge ~2200× gap is the well-known
-    // bare-MITC3 hemisphere result; envelope is intentionally wide enough
-    // to absorb a future curved-element MITC3+ correctness fix without
-    // regression.
-    //   floor = 1e-7 → 430× margin below observed locked output
-    //   ceil  = 1.0  → 11× margin above published reference
+    // Order-of-magnitude envelope around the bare-MITC3 output (~4.72e-3) and
+    // the published reference (0.0940), wide enough to absorb a change of
+    // element formulation.
+    //   floor = 1e-7 → ~47000× below the observed output
+    //   ceil  = 1.0  → ~10.6× above the published reference
     const SMOKE_FLOOR: f64 = 1.0e-7;
     const SMOKE_CEIL: f64 = 1.0;
     assert!(
@@ -1341,23 +1626,131 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
     assert!(
         radial_disp > SMOKE_FLOOR && radial_disp < SMOKE_CEIL,
         "hemisphere smoke test: radial_disp = {radial_disp:.4e} outside \
-         envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Today's locked \
-         MITC3 4×4 output is ~4.3e-5; published MacNeal-Harder reference \
-         is {MACNEAL_HARDER_REF:.4e}. A correctness fix should land inside \
-         this band, not outside it."
+         envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Bare MITC3 4×4 \
+         gives ~4.72e-3; published MacNeal-Harder reference is \
+         {:.4e}.",
+        bench.reference
     );
 }
 
+/// **Reference-anchored hemisphere band.** Flat MITC3+ on the 8×8 hemisphere
+/// quadrant lands within `[0.85, 1.05]` of the MacNeal-Harder reference 0.0940.
+///
+/// Unlike the smoke tests, which only pin an order-of-magnitude envelope around
+/// whatever the element happened to produce, this band is anchored to the
+/// published value: it fails when the benchmark MODEL is wrong (a mis-stated
+/// load or BC set cannot land inside it) as well as when the element is.
+///
+/// # Achievability basis
+///
+/// Measured under the correct two-point quarter-model load (P/2 at both
+/// symmetry-plane load points), flat MITC3+ reads 0.673 (4×4), 0.9389 (8×8) and
+/// 0.9759 (16×16) of the reference, converging from below, so the 8×8 value sits
+/// inside the band with margin on both sides.
+#[test]
+fn hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band() {
+    let bench = hemisphere_benchmark(8);
+    let ratio = bench.flat_mitc3_plus_ratio();
+    assert!(
+        ratio.is_finite() && (0.85..=1.05).contains(&ratio),
+        "flat MITC3+ hemisphere 8×8 radial displacement is {ratio:.4}× the MacNeal-Harder \
+         reference {:.4e}, outside [0.85, 1.05]",
+        bench.reference
+    );
+}
+
+/// **Routing-decision evidence (task 9567).** On the curved benchmarks the
+/// full curved stack — degenerate substrate + ANS membrane + rotation bubble,
+/// [`shell_element_stiffness_degenerate_ans_bubble`] — is never meaningfully more
+/// accurate than the flat-facet MITC3+ element
+/// [`shell_element_stiffness_mitc3_plus`], on the identical mesh, BCs, loads and
+/// (for the stack) analytic directors.
+///
+/// This is a tripwire on the measured evidence behind the shells PRD's
+/// 2026-12-02 routing decision: curved bodies route to flat MITC3+, the element
+/// `solve_flat_plate_shell` already uses, and the degenerate stack gets no
+/// production route. A red here does NOT mean the curved stack regressed; it
+/// means that evidence has changed (for example a drilling stabilization that
+/// makes the stack more accurate). Re-measure, then revisit that decision and
+/// decision gate #4136 rather than undoing the improvement. See the
+/// `docs/prds/v0_4/structural-analysis-shells.md` §Updates bullet dated
+/// 2026-12-02 (task 9567) for the full measurement and the decision.
+///
+/// # Measured `response / reference` ratios (flat MITC3+ / curved stack)
+///
+/// | Benchmark          | 4×4              | 8×8              |
+/// |--------------------|------------------|------------------|
+/// | pinched cylinder   | 0.2841 / 0.2701  | 0.6556 / 0.5667  |
+/// | hemisphere         | 0.6730 / 0.3884  | 0.9389 / 0.9255  |
+/// | Scordelis-Lo roof  | 0.7382 / 0.7643  | 0.8809 / 0.8815  |
+///
+/// # What is asserted
+///
+/// - pinched cylinder and hemisphere: flat MITC3+ is strictly closer to the
+///   reference than the stack, `|ratio_flat − 1| < |ratio_stack − 1|`, at 4×4
+///   and 8×8 (the stack is stiffer there);
+/// - Scordelis-Lo roof: the two agree to within 0.05. The stack is not
+///   asserted to be the less accurate of the two there: it reads 0.7643 against
+///   flat MITC3+'s 0.7382 at 4×4.
+///
+/// On a flat facet the stack equals flat MITC3+ (pinned at element level by
+/// `degenerate_flat_reduces_to_mitc3_plus_on_any_flat_triangle` in
+/// `shell_assembly.rs`), so one element serves flat and curved bodies.
+///
+/// The twisted beam is not part of this routing evidence: it is covered by its
+/// own refinement test,
+/// `twisted_beam_converges_to_the_reference_under_refinement_for_every_shell_kernel`.
+#[test]
+fn curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks() {
+    for n in [4_usize, 8] {
+        for (name, bench) in [
+            ("pinched cylinder", pinched_cylinder_benchmark(n)),
+            ("hemisphere", hemisphere_benchmark(n)),
+        ] {
+            let flat = bench.flat_mitc3_plus_ratio();
+            let stack = bench.curved_stack_ratio();
+            assert!(
+                (flat - 1.0).abs() < (stack - 1.0).abs(),
+                "{name} {n}×{n}: flat MITC3+ ratio {flat:.4} is no longer strictly closer to 1 \
+                 than the curved stack's {stack:.4}. The measured evidence for the shells PRD \
+                 2026-12-02 routing decision has changed: re-measure and revisit that decision \
+                 (and #4136); this is not a regression in the curved stack"
+            );
+        }
+
+        let roof = scordelis_lo_benchmark(n);
+        let flat = roof.flat_mitc3_plus_ratio();
+        let stack = roof.curved_stack_ratio();
+        assert!(
+            (flat - stack).abs() < 0.05,
+            "Scordelis-Lo {n}×{n}: flat MITC3+ ratio {flat:.4} and curved stack ratio \
+             {stack:.4} no longer agree within 0.05. The measured evidence for the shells PRD \
+             2026-12-02 routing decision has changed: re-measure and revisit that decision \
+             (and #4136); this is not a regression in the curved stack"
+        );
+    }
+}
+
 // ─── step-9: twisted beam (MacNeal-Harder §3.6) ──────────────────────────────
+
+/// MacNeal-Harder (1985) twisted-beam tip deflection for the load these tests
+/// apply. F_y is normal to the root section but lies in the plane of the tip
+/// section, which is MacNeal-Harder's tip in-plane case (5.424×10⁻³), not the
+/// out-of-plane 1.754×10⁻³. Beam-theory cross-check:
+/// (L³/E)·[0.268/I_weak + 0.065/I_strong] = 5.43×10⁻³.
+const TWISTED_BEAM_F_Y_TIP_REF: f64 = 5.424e-3;
+
+/// MacNeal-Harder twisted-beam length, shared by the mesh and the analytic
+/// helicoid directors of [`twisted_beam_benchmark`].
+const TWISTED_BEAM_LENGTH: f64 = 12.0;
 
 /// Twisted cantilever beam smoke test — geometry from MacNeal-Harder
 /// (1985) §3.6.
 ///
 /// **NOT a validated benchmark** — see file-level docs. Asserts only that
 /// the response is finite, signed, and within a wide order-of-magnitude
-/// band; today's bare MITC3 element under-predicts the published reference
-/// by ~1.7× (much milder than the curved benchmarks because the helicoid's
-/// elements are nearly planar).
+/// band; the absolute band lives in
+/// `twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference`.
 ///
 /// A flat strip twisted uniformly 90° about its long axis from root to tip,
 /// clamped at the root and loaded by a transverse point load at the tip.
@@ -1371,92 +1764,40 @@ fn hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outw
 /// - Twist angle: α(z) = (π/2) · z/L.
 /// - Node position: `(s·cos α, s·sin α, z)` where s ∈ [−w/2, +w/2].
 ///
-/// # Load case: out-of-plane tip load (MacNeal-Harder reference = 1.754×10⁻³)
+/// # Load case: F_y tip load (MacNeal-Harder reference = 5.424×10⁻³)
 ///
-/// "Out-of-plane" is defined relative to the root cross-section: the root's
-/// mid-surface is in the xz-plane, so the out-of-plane direction is +y.
-/// Applying F_y = 1.0 at the tip (distributed equally among the ny+1 tip nodes)
-/// produces a transverse bending + twisting response.
+/// F_y is normal to the root section (mid-surface in the xz-plane) and lies in
+/// the plane of the tip section (mid-surface in the yz-plane): MacNeal-Harder's
+/// tip in-plane case, see [`TWISTED_BEAM_F_Y_TIP_REF`]. Applying F_y = 1.0 at
+/// the tip (distributed equally among the ny+1 tip nodes) produces a bending +
+/// twisting response.
 ///
 /// The measurement: u_y at the tip centroid (s=0, z=L) → node at (0,0,L).
 ///
 /// # Smoke-test envelope
 ///
-/// Today's coarse-mesh MITC3 out-of-plane tip displacement is
-/// **~1.0×10⁻³** (bare MITC3, 12×2). The published MacNeal-Harder
-/// (1985) reference is **1.754×10⁻³** (only a ~1.7× gap — best-performing
-/// of the four geometries because the helicoid elements are nearly planar
-/// and the assumed-strain MITC technique is effective there).
-///
+/// Bare MITC3 on the 12×2 mesh gives **≈5.53×10⁻³** (+2.0% of the reference).
 /// This test asserts only sign / finiteness / order-of-magnitude — see the
 /// pinched-cylinder smoke test for the same rationale.
 #[test]
-fn twisted_beam_tip_out_of_plane_load_smoke_test_displacement_is_finite_and_signed() {
-    const L: f64 = 12.0;
-    const NZ: usize = 12; // segments along z
-    const NY: usize = 2; // strips across width
-    const MACNEAL_HARDER_REF: f64 = 1.754e-3;
-
-    let mat = IsotropicElastic {
-        youngs_modulus: 29.0e6,
-        poisson_ratio: 0.22,
-    };
-    let thickness = 0.32;
-
-    // RED: `twisted_beam_mesh` is not yet defined — compile error expected.
-    let (nodes, connectivity) = twisted_beam_mesh(NZ, NY);
-    let n_nodes = nodes.len();
+fn twisted_beam_tip_f_y_in_plane_load_smoke_test_displacement_is_finite_and_signed() {
+    let bench = twisted_beam_benchmark(12, 2);
 
     // Build per-element stiffness via the production code path.
-    let stiffness = build_shell_stiffnesses(&nodes, &connectivity, thickness, &mat);
-    let elements = assembly_elements_for(&connectivity, &stiffness);
+    let stiffness = build_shell_stiffnesses(
+        &bench.nodes,
+        &bench.connectivity,
+        bench.thickness,
+        &bench.material,
+    );
 
-    // BCs: fully clamp every z=0 node (all 6 DOFs = 0).
-    // z-spacing = L/NZ = 1.0; tol = 0.1 is safely inside the first strip.
-    let tol = 0.1_f64;
-    let mut bcs: Vec<DirichletBc> = Vec::new();
+    // u_y at the tip centroid (0, 0, L), measured along the F_y load
+    // (MacNeal-Harder's tip in-plane case, TWISTED_BEAM_F_Y_TIP_REF).
+    let tip_defl = bench.response(&stiffness);
 
-    for (node, n) in nodes.iter().enumerate() {
-        if n[2].abs() < tol {
-            // Root (z=0): clamp all 6 DOFs.
-            for dof_idx in 0..6_usize {
-                bcs.push(DirichletBc {
-                    dof: node * 6 + dof_idx,
-                    value: 0.0,
-                });
-            }
-        }
-    }
-
-    // Load: F_y = 1.0 distributed equally among the NY+1 tip nodes.
-    // Each tip node receives F_y = 1.0 / (NY+1).
-    // The out-of-plane direction at the root is +y, making F_y the
-    // "out-of-plane" load case per the MacNeal-Harder convention.
-    let tip_f = 1.0 / (NY + 1) as f64;
-    let mut point_loads: Vec<(usize, f64)> = Vec::new();
-    for (node, n) in nodes.iter().enumerate() {
-        if (n[2] - L).abs() < tol {
-            point_loads.push((node * 6 + 1, tip_f)); // F_y at each tip node
-        }
-    }
-
-    let u = solve_shell_system(&elements, n_nodes, &bcs, &point_loads);
-
-    // Tip centroid: node at (0, 0, L) — s=0 (centroid), z=L.
-    // At z=L (α=90°): position = (s·cos 90°, s·sin 90°, L) = (0, 0, L) for s=0.
-    let centroid_node = nodes
-        .iter()
-        .position(|n| (n[2] - L).abs() < tol && n[0].abs() < tol && n[1].abs() < tol)
-        .expect("tip centroid node (0, 0, L) not found in twisted-beam mesh");
-
-    // Out-of-plane displacement = u_y at tip centroid.
-    let tip_defl = u[centroid_node * 6 + 1];
-
-    // Smoke-test envelope spans today's locked output (~1.0e-3) and the
-    // published reference (1.754e-3). The gap is small here, so the band
-    // is correspondingly narrower than the curved-shell benchmarks.
-    //   floor = 1e-5 → 100× margin below observed locked output
-    //   ceil  = 1e-1 → 57× margin above published reference
+    // Order-of-magnitude envelope around the reference (5.424e-3):
+    //   floor = 1e-5 → ~540× below it
+    //   ceil  = 1e-1 → ~18× above it
     const SMOKE_FLOOR: f64 = 1.0e-5;
     const SMOKE_CEIL: f64 = 1.0e-1;
     assert!(
@@ -1472,105 +1813,93 @@ fn twisted_beam_tip_out_of_plane_load_smoke_test_displacement_is_finite_and_sign
     assert!(
         tip_defl > SMOKE_FLOOR && tip_defl < SMOKE_CEIL,
         "twisted beam smoke test: tip_defl = {tip_defl:.4e} outside \
-         envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Today's locked \
-         MITC3 12×2 output is ~1.0e-3; published MacNeal-Harder reference \
-         is {MACNEAL_HARDER_REF:.4e}. A correctness fix should land inside \
-         this band, not outside it."
+         envelope [{SMOKE_FLOOR:.0e}, {SMOKE_CEIL:.0e}]. Bare MITC3 12×2 \
+         gives ~5.53e-3; MacNeal-Harder reference is \
+         {TWISTED_BEAM_F_Y_TIP_REF:.4e}."
     );
 }
 
-/// MITC3+ observable signal: on the MacNeal-Harder twisted cantilever, the
-/// genuine flat-facet MITC3+ element ([`shell_element_stiffness_mitc3_plus`])
-/// must produce a tip out-of-plane deflection that is STRICTLY CLOSER to the
-/// published reference (1.754×10⁻³) than bare flat-facet MITC3 on the identical
-/// mesh / BCs / loads — the relative shear-locking-relief deliverable for task
-/// 3392 (the absolute ~50% MacNeal-Harder bound needs the curved substrate +
-/// membrane cure of task 4065 and is NOT chased here).
+/// Twisted cantilever (MacNeal-Harder §3.6) under the F_y tip load: bare MITC3
+/// and flat MITC3+ each land within ±10% of [`TWISTED_BEAM_F_Y_TIP_REF`] on the
+/// identical 12×2 mesh / BCs / loads. Measured: bare 5.531e-3 (+2.0%), MITC3+
+/// 5.540e-3 (+2.1%). No ordering between the two kernels is claimed. Convergence
+/// under refinement is held by
+/// `twisted_beam_converges_to_the_reference_under_refinement_for_every_shell_kernel`.
 #[test]
-fn twisted_beam_mitc3_plus_tip_deflection_is_closer_to_reference_than_bare() {
-    const L: f64 = 12.0;
-    const NZ: usize = 12;
-    const NY: usize = 2;
-    const MACNEAL_HARDER_REF: f64 = 1.754e-3;
+fn twisted_beam_flat_shell_tip_deflection_within_10_percent_of_reference() {
+    let bench = twisted_beam_benchmark(12, 2);
+    let (nodes, conn, t, mat) = (
+        &bench.nodes,
+        &bench.connectivity,
+        bench.thickness,
+        &bench.material,
+    );
 
-    let mat = IsotropicElastic {
-        youngs_modulus: 29.0e6,
-        poisson_ratio: 0.22,
-    };
-    let thickness = 0.32;
-
-    let (nodes, connectivity) = twisted_beam_mesh(NZ, NY);
-    let n_nodes = nodes.len();
-    let tol = 0.1_f64;
-
-    // BCs: fully clamp every z=0 root node (all 6 DOFs = 0).
-    let mut bcs: Vec<DirichletBc> = Vec::new();
-    for (node, n) in nodes.iter().enumerate() {
-        if n[2].abs() < tol {
-            for dof_idx in 0..6_usize {
-                bcs.push(DirichletBc {
-                    dof: node * 6 + dof_idx,
-                    value: 0.0,
-                });
-            }
-        }
+    for (kernel, stiffness) in [
+        ("bare MITC3", build_shell_stiffnesses(nodes, conn, t, mat)),
+        (
+            "MITC3+",
+            build_shell_stiffnesses_mitc3_plus(nodes, conn, t, mat),
+        ),
+    ] {
+        let tip = bench.response(&stiffness);
+        let ratio = tip / TWISTED_BEAM_F_Y_TIP_REF;
+        assert!(
+            tip.is_finite() && (0.9..=1.1).contains(&ratio),
+            "{kernel} twisted-beam tip u_y = {tip:.6e} is {ratio:.4}× the MacNeal-Harder \
+             reference {TWISTED_BEAM_F_Y_TIP_REF:.4e}, outside [0.9, 1.1]"
+        );
     }
+}
 
-    // Load: F_y = 1.0 distributed equally among the NY+1 tip nodes (the root
-    // out-of-plane direction is +y).
-    let tip_f = 1.0 / (NY + 1) as f64;
-    let mut point_loads: Vec<(usize, f64)> = Vec::new();
-    for (node, n) in nodes.iter().enumerate() {
-        if (n[2] - L).abs() < tol {
-            point_loads.push((node * 6 + 1, tip_f));
-        }
-    }
+/// Every three-node shell kernel converges to the MacNeal-Harder twisted-beam
+/// reference under refinement (12×2 → 24×4 → 48×8): every ratio is finite, no
+/// refinement step moves the response more than 0.01 further from the
+/// reference, and the 48×8 ratio is within 0.05 of it.
+///
+/// Reproducer for defect `followup:9567:0d22133184fffecd`. Before the kernels
+/// carried facet-normal drilling stabilization, the twisted beam's near-parallel
+/// adjacent facet normals left a near-zero-energy drilling mode: bare MITC3 read
+/// 1.054 → 1.273 → 2.065 and flat MITC3+ 1.058 → 1.275 → 2.068 (drifting away
+/// from the reference), and the degenerate family was singular at 48×8 (−0.005 /
+/// 0.006 / −0.001).
+#[test]
+fn twisted_beam_converges_to_the_reference_under_refinement_for_every_shell_kernel() {
+    const MESHES: [(usize, usize); 3] = [(12, 2), (24, 4), (48, 8)];
+    const REFINEMENT_SLACK: f64 = 0.01;
+    const FINEST_BAND: f64 = 0.05;
 
-    let centroid_node = nodes
+    let per_mesh: Vec<[(&'static str, f64); 5]> = MESHES
         .iter()
-        .position(|n| (n[2] - L).abs() < tol && n[0].abs() < tol && n[1].abs() < tol)
-        .expect("tip centroid node (0, 0, L) not found in twisted-beam mesh");
+        .map(|&(nz, ny)| twisted_beam_benchmark(nz, ny).every_kernel_ratio())
+        .collect();
 
-    // Bare flat-facet MITC3.
-    let k_bare = build_shell_stiffnesses(&nodes, &connectivity, thickness, &mat);
-    let e_bare = assembly_elements_for(&connectivity, &k_bare);
-    let u_bare = solve_shell_system(&e_bare, n_nodes, &bcs, &point_loads);
-    let tip_bare = u_bare[centroid_node * 6 + 1];
-
-    // Genuine flat-facet MITC3+ (same mesh / BCs / loads).
-    let k_plus = build_shell_stiffnesses_mitc3_plus(&nodes, &connectivity, thickness, &mat);
-    let e_plus = assembly_elements_for(&connectivity, &k_plus);
-    let u_plus = solve_shell_system(&e_plus, n_nodes, &bcs, &point_loads);
-    let tip_plus = u_plus[centroid_node * 6 + 1];
-
-    // Observed (12×2 mesh, t=0.32): bare MITC3 tip ≈ 1.0233e-3, MITC3+ tip ≈
-    // 1.1637e-3, reference 1.754e-3 → the MITC3+ shear-locking relief moves the
-    // tip ~19% closer to the reference (err 7.31e-4 → 5.90e-4) without overshoot.
-    let err_bare = (tip_bare - MACNEAL_HARDER_REF).abs();
-    let err_plus = (tip_plus - MACNEAL_HARDER_REF).abs();
-
-    // Finite & physically signed (positive in the +F_y direction).
-    assert!(
-        tip_plus.is_finite() && tip_bare.is_finite(),
-        "tip deflections must be finite: bare={tip_bare}, plus={tip_plus}"
-    );
-    assert!(
-        tip_plus > 0.0,
-        "MITC3+ tip deflection {tip_plus:.4e} must be positive under +F_y load"
-    );
-    // Sane upper ceiling to catch runaway (the reference is 1.754e-3).
-    assert!(
-        tip_plus < 1.0e-1,
-        "MITC3+ tip deflection {tip_plus:.4e} exceeds the runaway ceiling 1e-1"
-    );
-    // The shear-locking-relief deliverable: MITC3+ is STRICTLY closer to the
-    // MacNeal-Harder reference than bare MITC3.
-    assert!(
-        err_plus < err_bare,
-        "MITC3+ must be strictly closer to the MacNeal-Harder reference than bare \
-         MITC3: |{tip_plus:.6e} − {MACNEAL_HARDER_REF:.6e}| = {err_plus:.6e} must be \
-         < |{tip_bare:.6e} − {MACNEAL_HARDER_REF:.6e}| = {err_bare:.6e}"
-    );
+    for kernel in 0..5 {
+        let name = per_mesh[0][kernel].0;
+        let ratios: Vec<f64> = per_mesh.iter().map(|row| row[kernel].1).collect();
+        let summary = format!(
+            "{name} twisted-beam ratios at 12×2 / 24×4 / 48×8: {:.4} / {:.4} / {:.4}",
+            ratios[0], ratios[1], ratios[2]
+        );
+        assert!(
+            ratios.iter().all(|r| r.is_finite()),
+            "{summary}: a ratio is not finite"
+        );
+        for step in ratios.windows(2) {
+            assert!(
+                (step[1] - 1.0).abs() <= (step[0] - 1.0).abs() + REFINEMENT_SLACK,
+                "{summary}: refinement moved the response from {:.4} to {:.4}, more than \
+                 {REFINEMENT_SLACK} further from the reference",
+                step[0],
+                step[1]
+            );
+        }
+        let finest = ratios[2];
+        assert!(
+            (finest - 1.0).abs() <= FINEST_BAND,
+            "{summary}: the 48×8 ratio {finest:.4} is more than {FINEST_BAND} from the reference"
+        );
+    }
 }
 
 // ─── step-11: locking detection ──────────────────────────────────────────────
@@ -1600,49 +1929,35 @@ fn twisted_beam_mitc3_plus_tip_deflection_is_closer_to_reference_than_bare() {
 /// - MITC3 successfully transitions from membrane-dominated response (thick
 ///   shell, t ≈ R) to bending-dominated response (thin shell, t ≪ R).
 /// - n(t) **increases** as t decreases: at t=1 (R/t=1, membrane regime)
-///   n ≈ 4.0; at t=0.01 (R/t=100, bending regime) n ≈ 18.9.
+///   n ≈ 1.65; at t=0.01 (R/t=100, bending regime) n ≈ 22.7.
 /// - The bending-dominated scaling u_r ~ P/(E·t³)·R² yields n ~ R²/t², so
-///   the factor ~4.7 increase in n from t=1.0 to t=0.01 is physically correct.
+///   the factor ~13.7 increase in n from t=1.0 to t=0.01 is physically correct.
 ///
-/// Note: bare flat-facet MITC3 (no curved-element MITC3+) still exhibits
-/// **faceting over-stiffness and lost membrane–bending coupling** on curved
-/// geometry — the flat-element approximation generates spurious geometric
-/// over-stiffness. This compresses n below the analytical thin-shell
-/// reference, but does NOT collapse it to zero.
-///
-/// # Observed n(t) values at this mesh (4×4 octant, verified 2026-05-09)
+/// # Observed n(t) values at this mesh (4×4 octant)
 ///
 /// | Thickness t | R/t | n(t) = u_r·E·t/P | Regime           |
 /// |-------------|-----|------------------|------------------|
-/// | 1.0         |   1 | 4.00             | thick/membrane   |
-/// | 0.1         |  10 | 14.68            | transitional     |
-/// | 0.01        | 100 | 18.91            | thin/bending     |
-/// | ratio [2]/[0] | — | 4.73             | INCREASING (✓)   |
+/// | 1.0         |   1 | 1.6504           | thick/membrane   |
+/// | 0.1         |  10 | 7.3983           | transitional     |
+/// | 0.01        | 100 | 22.6678          | thin/bending     |
+/// | ratio [2]/[0] | — | 13.73            | INCREASING (✓)   |
 ///
-/// A naive Reissner-Mindlin element would show ratio → 0 (collapsed), not 4.73.
+/// A naive Reissner-Mindlin element would show ratio → 0 (collapsed), not 13.73.
 ///
-/// # Regression bounds (pure, ~1.5× safety) — esc-3034-168
+/// # Regression bounds (pure pins; margins 1.22×–1.81×) — esc-3034-168
 ///
-/// The bounds below are **pure regression constants** calibrated against
-/// today's observed n(t) values (see table above), not against any analytical
-/// reference. Each bound provides a ~1.5× safety margin: tight enough to catch
-/// a ≥1.5× regression while tolerating minor mesh/solver drift.
+/// The bounds below are **pure regression constants** (see table above), not
+/// derived from any analytical reference; the margins to the observed values
+/// are listed below. They stay tight enough to catch a ≥1.22× regression while tolerating minor
+/// mesh/solver drift.
 ///
-/// | Bound        | Value | Observed    | Margin |
-/// |--------------|-------|-------------|--------|
-/// | n floor      |  2.5  | min =  4.00 | 1.6×   |
-/// | n ceiling    | 30.0  | max = 18.91 | 1.59×  |
-/// | ratio floor  |  3.0  | 4.73        | 1.58×  |
+/// | Bound        | Value | Observed     | Margin |
+/// |--------------|-------|--------------|--------|
+/// | n floor      |  1.35 | min =  1.650 | 1.22×  |
+/// | n ceiling    | 41.0  | max = 22.67  | 1.81×  |
+/// | ratio floor  |  8.9  | 13.73        | 1.54×  |
 ///
-/// The membrane-limit framing (floor = lower bound of membrane-only response)
-/// is dropped: the observed minimum (4.00) is well above any membrane-only
-/// response, so that physical interpretation never matched the assertion. The
-/// old floor=1.0 allowed a 3× regression to slip through undetected; floor=2.5
-/// closes that gap. Cross-reference: reviewer escalation `esc-3034-168`.
-///
-/// If a future curved-element MITC3+ formulation is added, n(t) values will
-/// INCREASE toward the analytical reference — these bounds can then be
-/// tightened.
+/// Cross-reference: reviewer escalation `esc-3034-168`.
 #[test]
 fn mitc3_thin_shell_pinched_cylinder_does_not_lock_under_decreasing_thickness() {
     // Dimensionless cylinder octant (R=1, L=2 → L/2=1 half-length).
@@ -1687,42 +2002,42 @@ fn mitc3_thin_shell_pinched_cylinder_does_not_lock_under_decreasing_thickness() 
         n_vals[idx] = u_r * mat_e * t / P; // normalized dimensionless response
     }
 
-    // ── Assertions (pure regression bounds, ~1.5× safety margin) ────────────────
+    // ── Assertions (pure regression bounds, margins 1.22×–1.81×) ────────────────
     //
-    // Bounds calibrated against observed values (4×4 octant, R=1, L=2, E=1, ν=0.3, P=1):
-    //   n(t=1.0)  = 4.00   →  floor=2.5  gives 1.6× margin below observed min
-    //   n(t=0.1)  = 14.68
-    //   n(t=0.01) = 18.91  →  ceiling=30 gives 1.59× margin above observed max
-    //   ratio     = 4.73   →  ratio_floor=3.0 gives 1.58× margin
+    // Observed values (4×4 octant, R=1, L=2, E=1, ν=0.3, P=1):
+    //   n(t=1.0)  = 1.6504 →  floor=1.35 gives 1.22× margin below observed min
+    //   n(t=0.1)  = 7.3983
+    //   n(t=0.01) = 22.6678 → ceiling=41 gives 1.81× margin above observed max
+    //   ratio     = 13.73  →  ratio_floor=8.9 gives 1.54× margin
     //
     // These are pure regression pins (not derived from any analytical reference).
-    // See doc-comment section "Regression bounds (pure, ~1.5× safety)" for rationale.
+    // See doc-comment section "Regression bounds (pure pins; margins 1.22×–1.81×)".
     for (idx, &t) in thicknesses.iter().enumerate() {
         let n = n_vals[idx];
         assert!(
-            n > 2.5,
-            "locking floor violated at t={t}: n(t)={n:.4e} < floor=2.5 \
-             (regression bound: 1.6× below observed MITC3 minimum 4.00 at t=1.0; \
+            n > 1.35,
+            "locking floor violated at t={t}: n(t)={n:.4e} < floor=1.35 \
+             (regression bound: 1.22× below observed MITC3 minimum 1.6504 at t=1.0; \
              esc-3034-168). A naive Reissner-Mindlin element collapses n→0 at thin t."
         );
         assert!(
-            n < 30.0,
-            "locking ceiling violated at t={t}: n(t)={n:.4e} > ceiling=30.0 \
-             (regression bound: 1.59× above observed MITC3 maximum 18.91 at t=0.01; \
+            n < 41.0,
+            "locking ceiling violated at t={t}: n(t)={n:.4e} > ceiling=41.0 \
+             (regression bound: 1.81× above observed MITC3 maximum 22.6678 at t=0.01; \
              esc-3034-168). Indicates NaN, runaway, or a sign error in the assembly."
         );
     }
-    // Ratio assertion: n(thin)/n(thick) must stay above 3.0.
+    // Ratio assertion: n(thin)/n(thick) must stay above 8.9.
     //
-    // Physically: MITC3 transitions from membrane-dominated (n≈4 at t=1.0) to
-    // bending-dominated (n≈18.9 at t=0.01) response — n INCREASES with thinner
+    // Physically: MITC3 transitions from membrane-dominated (n≈1.65 at t=1.0) to
+    // bending-dominated (n≈22.7 at t=0.01) response — n INCREASES with thinner
     // shells. A locking element produces n(thin) < n(thick), making ratio < 1.
-    // Observed ratio = 4.73; floor=3.0 is a 1.58× regression bound (esc-3034-168).
+    // Observed ratio = 13.73; floor=8.9 is a 1.54× regression bound (esc-3034-168).
     let ratio = n_vals[2] / n_vals[0]; // n(t=0.01) / n(t=1.0)
     assert!(
-        ratio > 3.0,
-        "locking detected: n(0.01)/n(1.0) = {ratio:.4e} < floor=3.0 \
-         (regression bound: 1.58× below observed ratio 4.73; esc-3034-168). \
+        ratio > 8.9,
+        "locking detected: n(0.01)/n(1.0) = {ratio:.4e} < floor=8.9 \
+         (regression bound: 1.54× below observed ratio 13.73; esc-3034-168). \
          MITC3 should increase n as shell thins; ratio < 1 indicates spurious \
          stiffness blocking the bending-dominated response. \
          Observed: t=1.0→{:.4e}, t=0.1→{:.4e}, t=0.01→{:.4e}",
@@ -1734,11 +2049,19 @@ fn mitc3_thin_shell_pinched_cylinder_does_not_lock_under_decreasing_thickness() 
 
 // ─── step-1: sanity check ────────────────────────────────────────────────────
 
-/// Sanity check for the end-to-end shell pipeline.
+/// Sanity check for the end-to-end shell pipeline, run with and without
+/// drilling pins.
 ///
 /// A 2-element flat unit-square cantilever clamped at x=0 with a transverse
 /// (+z) tip point load at the free edge (x=1) must develop a positive
-/// transverse displacement at each free-edge node.
+/// transverse displacement at each free-edge node, for both bare MITC3 and
+/// flat MITC3+.
+///
+/// Each kernel is solved twice: once with θ_z pinned at the free nodes, and
+/// once with no θ_z pin. On a flat patch the facet-normal drilling
+/// stabilization couples θ_z only to the in-plane displacements (u_x, u_y), and
+/// the transverse block (u_z, θ_x, θ_y) does not see the drilling DOFs, so the
+/// unpinned system is solvable and its u_z equals the pinned one.
 ///
 /// Mesh layout (XY plane):
 /// ```text
@@ -1749,10 +2072,11 @@ fn mitc3_thin_shell_pinched_cylinder_does_not_lock_under_decreasing_thickness() 
 /// ```
 /// - Nodes: 0:(0,0,0), 1:(1,0,0), 2:(0,1,0), 3:(1,1,0)
 /// - Elements: [0,1,3] and [0,3,2]
-/// - BCs: clamp nodes 0 and 2 (x=0 edge), all 6 DOFs fixed
+/// - BCs: clamp nodes 0 and 2 (x=0 edge), all 6 DOFs fixed; optionally θ_z at
+///   nodes 1 and 3
 /// - Load: Fz = 1 at nodes 1 and 3 (x=1 edge)
 #[test]
-fn flat_plate_cantilever_under_tip_load_displaces_in_load_direction() {
+fn flat_plate_cantilever_displaces_in_load_direction_with_or_without_drilling_pins() {
     let nodes: Vec<[f64; 3]> = vec![
         [0.0, 0.0, 0.0], // node 0 — clamped
         [1.0, 0.0, 0.0], // node 1 — free, loaded
@@ -1766,125 +2090,140 @@ fn flat_plate_cantilever_under_tip_load_displaces_in_load_direction() {
     };
     let thickness = 0.1;
     let n_nodes = nodes.len();
-
-    // Build per-element stiffness matrices via the production code path.
-    let stiffness = build_shell_stiffnesses(&nodes, &connectivity, thickness, &mat);
-    let elements = assembly_elements_for(&connectivity, &stiffness);
+    const FREE_NODES: [usize; 2] = [1, 3];
 
     // BCs: clamp nodes 0 and 2 (x=0 edge), all 6 DOFs = 0.
-    let mut bcs: Vec<DirichletBc> = Vec::new();
-    for node in [0_usize, 2_usize] {
-        for dof in 0..6_usize {
-            bcs.push(DirichletBc {
-                dof: node * 6 + dof,
+    let clamp: Vec<DirichletBc> = [0_usize, 2]
+        .iter()
+        .flat_map(|&node| {
+            (0..6_usize).map(move |d| DirichletBc {
+                dof: node * 6 + d,
                 value: 0.0,
-            });
-        }
-    }
-    // Pin θ_z (drilling rotation about the element normal) at the free
-    // nodes. On this flat patch every element shares the same normal
-    // e3 = (0,0,1), so the local θ_z DOF coincides with the global θ_z
-    // DOF and `shell_element_stiffness` carries zero stiffness for it
-    // (MITC3 has no drilling rotation; a future curved-element MITC3+ with
-    // a real drilling field would add it). Without this pin, `K_global` is
-    // rank-deficient on a flat patch and the LU solve produces NaN. The four
-    // curved MacNeal-Harder
-    // smoke tests don't need this pin because their adjacent elements
-    // have different normals — the variation across normals supplies the
-    // missing local θ_z constraint at each interior node.
-    for node in [1_usize, 3_usize] {
-        bcs.push(DirichletBc {
-            dof: node * 6 + 5,
-            value: 0.0,
-        });
-    }
+            })
+        })
+        .collect();
+    // The same clamp plus θ_z (the drilling rotation about the shared +z
+    // normal) pinned at the free nodes.
+    let mut clamp_and_drilling_pins = clamp.clone();
+    clamp_and_drilling_pins.extend(FREE_NODES.map(|node| DirichletBc {
+        dof: node * 6 + 5,
+        value: 0.0,
+    }));
 
     // Load: transverse (+z) unit load at free-edge nodes 1 and 3.
-    let point_loads: Vec<(usize, f64)> = vec![
-        (1 * 6 + 2, 1.0), // node 1, z-DOF
-        (3 * 6 + 2, 1.0), // node 3, z-DOF
-    ];
+    let point_loads: Vec<(usize, f64)> =
+        FREE_NODES.iter().map(|&node| (node * 6 + 2, 1.0)).collect();
 
-    // Solve: returns 6 * n_nodes displacement vector.
-    let u = solve_shell_system(&elements, n_nodes, &bcs, &point_loads);
+    for (kernel, stiffness) in [
+        (
+            "bare MITC3",
+            build_shell_stiffnesses(&nodes, &connectivity, thickness, &mat),
+        ),
+        (
+            "MITC3+",
+            build_shell_stiffnesses_mitc3_plus(&nodes, &connectivity, thickness, &mat),
+        ),
+    ] {
+        let elements = assembly_elements_for(&connectivity, &stiffness);
+        let pinned = solve_shell_system(&elements, n_nodes, &clamp_and_drilling_pins, &point_loads);
+        let unpinned = solve_shell_system(&elements, n_nodes, &clamp, &point_loads);
 
-    // Sign-only assertion: free-edge nodes must deflect in the +z direction.
-    assert!(
-        u[1 * 6 + 2] > 0.0,
-        "node 1 z-displacement must be positive under +z load (got {})",
-        u[1 * 6 + 2]
-    );
-    assert!(
-        u[3 * 6 + 2] > 0.0,
-        "node 3 z-displacement must be positive under +z load (got {})",
-        u[3 * 6 + 2]
-    );
+        for node in FREE_NODES {
+            let u_z_pinned = pinned[node * 6 + 2];
+            let u_z_unpinned = unpinned[node * 6 + 2];
+            for (case, u_z) in [("θ_z pinned", u_z_pinned), ("θ_z free", u_z_unpinned)] {
+                assert!(
+                    u_z.is_finite() && u_z > 0.0,
+                    "{kernel}, {case}: node {node} z-displacement must be finite and positive \
+                     under +z load (got {u_z})"
+                );
+            }
+            assert!(
+                (u_z_unpinned - u_z_pinned).abs() <= 1e-9 * u_z_pinned.abs(),
+                "{kernel}: node {node} u_z with θ_z free ({u_z_unpinned:.12e}) differs from \
+                 u_z with θ_z pinned ({u_z_pinned:.12e}); on a flat patch the transverse \
+                 response must not depend on the drilling DOFs"
+            );
+        }
+    }
 }
 
-// Note: the four MacNeal-Harder smoke tests + the locking-detection test +
-// the flat-plate sanity test all call `shell_element_stiffness` directly
-// (no test-local drilling penalty). That closes the integration-coverage
-// gap raised in review escalation `esc-3034-165`: the curved benchmarks'
-// symmetry-plane BCs already pin enough θ_z DOFs that the local drilling
-// kernel of MITC3 is fully constrained, and the flat-plate test pins θ_z
-// at its free nodes for the same reason. No production-singularity canary
-// is needed because no production singularity manifests under these
-// configurations. If a future test exercises a configuration where a
-// drilling kernel survives (e.g. a flat patch loaded with no θ_z BCs),
-// it will fail with NaN — that natural failure mode is the canary.
+// Note: the four MacNeal-Harder smoke tests, the locking-detection test and
+// the flat-plate sanity test all call the production shell element functions
+// directly, with no test-local drilling penalty (review escalation
+// `esc-3034-165`). The elements carry their own facet-normal drilling
+// stabilization, so a free drilling rotation no longer leaves K singular: the
+// flat-plate test solves with no θ_z pin, and the twisted-beam refinement test
+// covers the non-planar mesh on which the unstabilized kernels drifted.
 
 // ─── unit test: pinched_cylinder_octant_symmetry_bcs helper ─────────────────
 
-/// Unit test for `pinched_cylinder_octant_symmetry_bcs` on a 1×1 mesh.
+/// Unit test for `pinched_cylinder_octant_symmetry_bcs` on a hand-built
+/// six-node mesh.
 ///
-/// Uses a hand-crafted 4-node mesh (the four corner nodes of a 1/8 octant
-/// with R=1, L=2) to verify the **exact** set of (node, DOF) pairs returned,
-/// independent of `cylinder_octant_mesh`.  This gives the helper its own
-/// coverage so that a future edit cannot silently inflate `n(t)` in the
-/// locking test by dropping a BC.
+/// Uses hand-crafted nodes (the four corners of a 1/8 octant with R=1, L=2,
+/// plus one mid-arc node on the z=0 plane and one on the diaphragm) to verify
+/// the **exact** set of (node, DOF) pairs returned, independent of
+/// `cylinder_octant_mesh`. This gives the helper its own coverage so that a
+/// future edit cannot silently inflate `n(t)` in the locking test by dropping a
+/// BC.
+///
+/// The mid-arc nodes carry the two rules the corners cannot exercise: the
+/// MacNeal-Harder rigid diaphragm pins the IN-PLANE translations (u_x, u_y) of
+/// every diaphragm node and leaves the axial u_z free, and the z=0 mirror pins
+/// θ_x and θ_y at EVERY z=0 node (mirror symmetry of the rotation
+/// pseudo-vector), not only at the axis-aligned corners.
 ///
 /// # Node layout
 ///
 /// ```text
-///   node  position        planes
-///   ────  ─────────────   ─────────────────────
-///     0   (1, 0, 0)       y=0  z=0
-///     1   (0, 1, 0)       x=0  z=0
-///     2   (1, 0, 1)       y=0  diaphragm (z=L/2=1)
-///     3   (0, 1, 1)       x=0  diaphragm (z=L/2=1)
+///   node  position              planes
+///   ────  ───────────────────   ─────────────────────
+///     0   (1, 0, 0)             y=0  z=0
+///     1   (0, 1, 0)             x=0  z=0
+///     2   (1, 0, 1)             y=0  diaphragm (z=L/2=1)
+///     3   (0, 1, 1)             x=0  diaphragm (z=L/2=1)
+///     4   (cos45°, sin45°, 0)   z=0 only
+///     5   (cos45°, sin45°, 1)   diaphragm only
 /// ```
 ///
 /// # Expected pinned DOFs (after sort+dedup, all value=0)
 ///
-/// | Node | Planes       | DOFs pinned (offset = node×6)             |
-/// |------|--------------|-------------------------------------------|
-/// |  0   | y=0, z=0     | 1(u_y) 2(u_z) 3(θ_x) 4(θ_y) 5(θ_z)     |
-/// |  1   | x=0, z=0     | 6(u_x) 8(u_z) 9(θ_x) 10(θ_y) 11(θ_z)   |
-/// |  2   | diaphragm,y=0| 13(u_y) 14(u_z) 15(θ_x) 17(θ_z)         |
-/// |  3   | diaphragm,x=0| 18(u_x) 20(u_z) 22(θ_y) 23(θ_z)         |
+/// | Node | Planes        | DOFs pinned (offset = node×6)                  |
+/// |------|---------------|------------------------------------------------|
+/// |  0   | y=0, z=0      | 1(u_y) 2(u_z) 3(θ_x) 4(θ_y) 5(θ_z)           |
+/// |  1   | x=0, z=0      | 6(u_x) 8(u_z) 9(θ_x) 10(θ_y) 11(θ_z)         |
+/// |  2   | diaphragm,y=0 | 12(u_x) 13(u_y) 15(θ_x) 17(θ_z)               |
+/// |  3   | diaphragm,x=0 | 18(u_x) 19(u_y) 22(θ_y) 23(θ_z)               |
+/// |  4   | z=0           | 26(u_z) 27(θ_x) 28(θ_y)                       |
+/// |  5   | diaphragm     | 30(u_x) 31(u_y) 35(θ_z)                       |
 ///
-/// Node 2 gets `dof(5)=θ_z` from both the diaphragm group and the y=0 group
-/// — a duplicate that `solve_shell_system` deduplicates.  The unit test
+/// Node 2 gets u_y and θ_z from both the diaphragm group and the y=0 group, and
+/// node 3 gets u_x and θ_z from both the diaphragm group and the x=0 group —
+/// duplicates that `solve_shell_system` deduplicates. The unit test
 /// deduplicates before asserting so the result is canonical.
 ///
 /// Node 0 does NOT get u_x pinned (DOF 0 is free): the x=0 plane does not
 /// cover node 0, which sits at x=1 (the y=0 arc endpoint).
 #[test]
-fn pinched_cylinder_octant_symmetry_bcs_pins_exact_dofs_on_1x1_mesh() {
-    // Four corner nodes of the 1/8 octant (R=1, L=2).
+fn pinched_cylinder_octant_symmetry_bcs_pins_rigid_diaphragm_and_mirror_dofs() {
+    // Four corner nodes of the 1/8 octant (R=1, L=2) plus two mid-arc nodes.
     // Constructed manually so this test is independent of `cylinder_octant_mesh`.
+    let mid = std::f64::consts::FRAC_PI_4;
     let nodes: Vec<[f64; 3]> = vec![
-        [1.0, 0.0, 0.0], // node 0: y=0, z=0
-        [0.0, 1.0, 0.0], // node 1: x=0, z=0
-        [1.0, 0.0, 1.0], // node 2: y=0, diaphragm (z=L/2)
-        [0.0, 1.0, 1.0], // node 3: x=0, diaphragm (z=L/2)
+        [1.0, 0.0, 0.0],             // node 0: y=0, z=0
+        [0.0, 1.0, 0.0],             // node 1: x=0, z=0
+        [1.0, 0.0, 1.0],             // node 2: y=0, diaphragm (z=L/2)
+        [0.0, 1.0, 1.0],             // node 3: x=0, diaphragm (z=L/2)
+        [mid.cos(), mid.sin(), 0.0], // node 4: z=0 only
+        [mid.cos(), mid.sin(), 1.0], // node 5: diaphragm only
     ];
     let l = 2.0_f64;
-    let tol = 0.01_f64; // well below min spacing = 1.0
+    let tol = 0.01_f64; // well below min spacing (~0.77)
 
     let mut bcs = pinched_cylinder_octant_symmetry_bcs(&nodes, l, tol);
-    // Sort + dedup: corner nodes appear in multiple BC groups; canonical form
-    // matches what `solve_shell_system` produces before calling
+    // Sort + dedup: nodes on several planes appear in multiple BC groups;
+    // canonical form matches what `solve_shell_system` produces before calling
     // `apply_dirichlet_row_elimination`.
     bcs.sort_by_key(|bc| bc.dof);
     bcs.dedup_by_key(|bc| bc.dof);
@@ -1904,8 +2243,10 @@ fn pinched_cylinder_octant_symmetry_bcs_pins_exact_dofs_on_1x1_mesh() {
     let expected: Vec<usize> = vec![
         1, 2, 3, 4, 5, // node 0: y=0 + z=0 (u_y, u_z, θ_x, θ_y, θ_z)
         6, 8, 9, 10, 11, // node 1: x=0 + z=0 (u_x, u_z, θ_x, θ_y, θ_z)
-        13, 14, 15, 17, // node 2: diaphragm + y=0 (u_y, u_z, θ_x, θ_z)
-        18, 20, 22, 23, // node 3: diaphragm + x=0 (u_x, u_z, θ_y, θ_z)
+        12, 13, 15, 17, // node 2: diaphragm + y=0 (u_x, u_y, θ_x, θ_z)
+        18, 19, 22, 23, // node 3: diaphragm + x=0 (u_x, u_y, θ_y, θ_z)
+        26, 27, 28, // node 4: z=0 mirror (u_z, θ_x, θ_y)
+        30, 31, 35, // node 5: diaphragm (u_x, u_y, θ_z)
     ];
 
     assert_eq!(
@@ -1917,53 +2258,38 @@ fn pinched_cylinder_octant_symmetry_bcs_pins_exact_dofs_on_1x1_mesh() {
     );
 }
 
-/// **Observable signal (task 4068 step-21/22).** On the bending-dominated
-/// pinched-cylinder benchmark, the degenerate substrate — per-node ANALYTIC
-/// radial directors + the varying Jacobian — is STRICTLY closer to the
-/// MacNeal-Harder reference than flat-facet MITC3+ on the IDENTICAL mesh / BCs /
-/// loads. Mirrors the proven relative template
-/// `twisted_beam_mitc3_plus_tip_deflection_is_closer_to_reference_than_bare`
-/// (swapping bare-vs-plus for plus-vs-degenerate).
+/// **Honest report (task 4068 step-21/22).** On the bending-dominated
+/// pinched-cylinder benchmark, flat-facet MITC3+ and the degenerate substrate
+/// (per-node ANALYTIC radial directors + the varying Jacobian, no ANS) each sit
+/// in a measured band of the MacNeal-Harder reference on the IDENTICAL mesh /
+/// BCs / loads. No ordering between the two is claimed: per-node directors
+/// without ANS REINTRODUCE membrane locking (design_decisions[3];
+/// formulation-review s3), so at 4×4 the metric-correct flat facet is the closer
+/// of the two. The absolute ~50% / 4×4 MacNeal-Harder target is the subject of
+/// decision gate #4136: neither the curved stack (0.270) nor flat MITC3+ (0.284)
+/// reaches 0.5 on the 4×4 pinched cylinder.
 ///
-/// # Relative / directional ONLY — no absolute band is claimed
+/// # Why the pinched cylinder (bending-dominated)
 ///
-/// The absolute ~50% / 4×4 MacNeal-Harder accuracy target stays gated on task
-/// 4065's ANS-membrane. Per-node directors + a varying Jacobian REINTRODUCE
-/// membrane locking (design_decisions[3]; formulation-review s3), so both
-/// formulations still under-predict here — flat MITC3+ ~76× under, the
-/// degenerate substrate ~6.4× under. The geometric-fidelity / membrane-bending
-/// coupling the directors add is what moves the displacement toward the
-/// reference; the residual lock is 4065's job to remove.
-///
-/// # Why the pinched cylinder (bending-dominated) and not the roof / hemisphere
-///
-/// A bending/faceting-dominated benchmark is where directors-alone measurably
-/// help; on the membrane-dominated hemisphere (R/t=250) the reintroduced lock
-/// would mask the gain — reviewers should NOT expect improvement there. The
-/// Scordelis-Lo roof was evaluated empirically at 4×4 under the degenerate
-/// substrate and initially showed a sign-reversed free-edge mode; task 4065's
-/// K_BB curved-kinematics fix (commit 784465ab57) corrected the sign, and task
-/// 3513 now GREENs the Scordelis-Lo absolute published band (correctly-signed
-/// downward deflection ~0.2312, ratio ~0.765 of the 0.3024 reference, at 4×4).
-/// The pinched cylinder remains the directional (relative) benchmark here
-/// because the relative gain from directors-alone is cleaner on a purely
-/// bending-dominated problem; the Scordelis-Lo result is the absolute band test.
+/// The pinched cylinder is the bending-dominated benchmark, where flat MITC3+ and
+/// the degenerate substrate are compared with no ANS in either. Directors alone
+/// do NOT help there: the non-ANS degenerate substrate reads 0.1326, below flat
+/// MITC3+ (0.2841) and even below bare MITC3 (0.138), because per-node directors
+/// without ANS reintroduce membrane locking, so the degenerate substrate is
+/// stiffer than both flat kernels. The absolute published bands live elsewhere:
+/// `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band` for the
+/// roof and `hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band`
+/// for the hemisphere.
 ///
 /// # Observed (4×4 octant, t=3, R=300, E=3e6, ν=0.3)
 ///
-/// | quantity              | value      |
-/// |-----------------------|------------|
-/// | flat MITC3+ radial    | 2.424e-7   |
-/// | degenerate radial     | 2.847e-6   |
-/// | MacNeal-Harder ref    | 1.8248e-5  |
-/// | err flat              | 1.8006e-5  |
-/// | err degenerate        | 1.5401e-5  |
-///
-/// The degenerate substrate moves the radial displacement ~11.7× toward the
-/// reference (~14.5% closer in absolute error) — correctly signed (inward), no
-/// overshoot.
+/// | quantity              | value      | ratio to ref | band          |
+/// |-----------------------|------------|--------------|---------------|
+/// | flat MITC3+ radial    | 5.1847e-6  | 0.2841       | [0.24, 0.54]  |
+/// | degenerate radial     | 2.4192e-6  | 0.1326       | [0.10, 0.23]  |
+/// | MacNeal-Harder ref    | 1.8248e-5  | 1            |               |
 #[test]
-fn degenerate_shell_pinched_cylinder_is_closer_to_reference_than_flat_mitc3_plus() {
+fn degenerate_and_flat_mitc3_plus_pinched_cylinder_honest_report() {
     const R: f64 = 300.0;
     const L: f64 = 600.0;
     const T: f64 = 3.0;
@@ -1996,83 +2322,28 @@ fn degenerate_shell_pinched_cylinder_is_closer_to_reference_than_flat_mitc3_plus
         .expect("load node (0, R, 0) not found in mesh");
     let point_loads = vec![(load_node * 6 + 1, -P / 4.0)];
 
-    // Flat-facet MITC3+ (the baseline to beat).
     let k_flat = build_shell_stiffnesses_mitc3_plus(&nodes, &connectivity, T, &mat);
-    let e_flat = assembly_elements_for(&connectivity, &k_flat);
-    let u_flat = solve_shell_system(&e_flat, n_nodes, &bcs, &point_loads);
-    let radial_flat = -u_flat[load_node * 6 + 1]; // inward = positive
-
-    // Degenerate substrate (same mesh / BCs / loads), analytic radial directors.
     let k_deg = build_shell_stiffnesses_degenerate(&nodes, &connectivity, &directors, T, &mat);
-    let e_deg = assembly_elements_for(&connectivity, &k_deg);
-    let u_deg = solve_shell_system(&e_deg, n_nodes, &bcs, &point_loads);
-    let radial_deg = -u_deg[load_node * 6 + 1];
-
-    let err_flat = (radial_flat - MACNEAL_HARDER_REF).abs();
-    let err_deg = (radial_deg - MACNEAL_HARDER_REF).abs();
-
-    // Finite & physically signed (inward, positive).
-    assert!(
-        radial_flat.is_finite() && radial_deg.is_finite(),
-        "radial displacements must be finite: flat={radial_flat}, deg={radial_deg}"
-    );
-    assert!(
-        radial_deg > 0.0,
-        "degenerate radial displacement {radial_deg:.4e} must be positive (inward) \
-         under inward radial load; a sign reversal indicates a BC/load/director bug"
-    );
-    // Runaway ceiling (the reference is 1.8248e-5; degenerate still under-predicts).
-    assert!(
-        radial_deg < 1.0e-3,
-        "degenerate radial displacement {radial_deg:.4e} exceeds the runaway ceiling 1e-3"
-    );
-    // The substrate deliverable: the degenerate element is STRICTLY closer to the
-    // MacNeal-Harder reference than flat-facet MITC3+ on the identical mesh.
-    assert!(
-        err_deg < err_flat,
-        "degenerate substrate must be strictly closer to the MacNeal-Harder \
-         reference than flat MITC3+: |{radial_deg:.6e} − {MACNEAL_HARDER_REF:.6e}| = \
-         {err_deg:.6e} must be < |{radial_flat:.6e} − {MACNEAL_HARDER_REF:.6e}| = \
-         {err_flat:.6e}"
-    );
+    for (formulation, stiffness, band) in [
+        ("flat MITC3+", k_flat, 0.24..=0.54),
+        ("degenerate (no ANS)", k_deg, 0.10..=0.23),
+    ] {
+        let elements = assembly_elements_for(&connectivity, &stiffness);
+        let u = solve_shell_system(&elements, n_nodes, &bcs, &point_loads);
+        let radial = -u[load_node * 6 + 1]; // inward = positive
+        let ratio = radial / MACNEAL_HARDER_REF;
+        assert!(
+            radial.is_finite() && radial > 0.0,
+            "{formulation} radial displacement {radial:.4e} must be finite and positive \
+             (inward) under the inward radial load"
+        );
+        assert!(
+            band.contains(&ratio),
+            "{formulation} radial displacement {radial:.6e} = {ratio:.4}× the \
+             MacNeal-Harder reference {MACNEAL_HARDER_REF:.4e}, outside {band:?}"
+        );
+    }
 }
-
-// ─── task 4065 pre-refinement baselines (prereq-1) ───────────────────────────
-//
-// The following ratios were measured against the bubble-INERT degenerate+ANS
-// stack of task 4069 (commit 0e41f75554, centroid-only ANS membrane, K_NB ≡ 0):
-//
-//   build_shell_stiffnesses_degenerate_ans
-//     → shell_element_stiffness_degenerate_ans         (shell_assembly.rs:1104)
-//       → degenerate_stiffness_core(assumed_membrane=true, bubble=false)
-//           ├─ 4068 substrate: degenerate_membrane_bending_b (varying J, per-node V_i)
-//           ├─ 4069 ANS-membrane: degenerate_assumed_membrane_b (centroid covariant)
-//           └─ carried 3392 MITC3+ shear: degenerate_transverse_shear_b (interior tying)
-//
-// Pre-refinement absolute ratios (computed / MacNeal-Harder reference):
-//   Pinched cylinder 4×4: ~3.359e-6 / 1.8248e-5 → ratio ≈ 0.184 (5.43× under)
-//   Hemisphere 4×4:       ~9.4e-3   / 0.0940    → ratio ≈ 0.10  (~10× under)
-//
-// These are the "before" anchors for task 4065's K_NB rotation-bubble activation:
-//   - Pinched cylinder: `degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_baseline`
-//     asserts ratio(bubble) > PRE_REFINEMENT_PINCHED_RATIO strictly (RELATIVE signal).
-//     Observed 4×4 gain: ratio(ANS inert)=0.184 → ratio(ANS+bubble)=0.309 (+68%).
-//   - Hemisphere: `degenerate_shell_ans_bubble_hemisphere_honest_report` records the
-//     honest post-activation ratio for FE review (no absolute band; see design doc §6).
-//
-// Absolute ~50%/4×4 MacNeal-Harder band parked with deferred task 4136.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Pre-refinement pinched-cylinder ratio (computed/ref) with the bubble-inert
-/// ANS membrane (task 4069 baseline, K_NB ≡ 0, commit 0e41f75554).  Used as
-/// the "before" anchor in the step-3/4 relative-improvement assertion: the
-/// K_NB activation (task 4065) must strictly exceed this value.
-const PRE_REFINEMENT_PINCHED_RATIO: f64 = 0.184;
-
-/// Pre-refinement hemisphere ratio (computed/ref) with the bubble-inert ANS
-/// membrane (task 4069 baseline, K_NB ≡ 0).  The post-activation honest ratio
-/// is compared against this non-regression gate in the step-5/6 honest-report.
-const PRE_REFINEMENT_HEMISPHERE_RATIO: f64 = 0.10;
 
 /// **Observable signal (task 4069 step-13/14).** Activating the
 /// assumed-natural-strain **membrane** field on the curved degenerate substrate
@@ -2090,30 +2361,28 @@ const PRE_REFINEMENT_HEMISPHERE_RATIO: f64 = 0.10;
 /// # Relative / directional ONLY — no absolute band is claimed
 ///
 /// The absolute ~50% / 4×4 MacNeal-Harder accuracy band (the published
-/// Bathe-Lee 2014 figure) stays gated on tasks 4065 (full integration +
-/// hemisphere/pinched GREEN) and 3513 (Scordelis-Lo), per
-/// `docs/architecture-audit/fea-accuracy-achievability-survey-2026-05-29.md` §6.
+/// Bathe-Lee 2014 figure) is the subject of decision gate #4136: neither the
+/// curved stack (ANS 0.165, with bubble 0.270) nor flat MITC3+ (0.284) reaches
+/// 0.5 on the 4×4 pinched cylinder (see
+/// `docs/architecture-audit/fea-accuracy-achievability-survey-2026-05-29.md` §6).
 /// Asserting an absolute tolerance HERE would be a formulation-vs-bound false
-/// premise. This test mirrors the established relative template
-/// (`degenerate_shell_pinched_cylinder_is_closer_to_reference_than_flat_mitc3_plus`,
-/// swapping flat-vs-degenerate for non-ANS-vs-ANS): the non-ANS degenerate
-/// substrate is ~6.4× under-predicting (ample headroom for a clean directional
-/// move with no overshoot), so the ANS cure can only soften toward the reference.
+/// premise. This test is a directional non-ANS-vs-ANS comparison on the mesh of
+/// `degenerate_and_flat_mitc3_plus_pinched_cylinder_honest_report`: the non-ANS
+/// degenerate substrate is ~7.5× under-predicting (ratio 0.1326; the ANS ratio is
+/// 0.1652 — ample headroom for a clean directional move with no overshoot), so
+/// the ANS cure can only soften toward the reference.
 ///
-/// # Why the pinched cylinder (bending-dominated) and not the roof / hemisphere
+/// # Why the pinched cylinder (bending-dominated)
 ///
-/// The pinched cylinder already runs the degenerate element end-to-end and is
-/// ~6.4× under — clear, well-signed headroom for a clean directional move. The
-/// Scordelis-Lo free-edge mode was sign-reversed under the degenerate substrate
-/// in the task-4068 era; task 4065's K_BB curved-kinematics fix (commit
-/// 784465ab57) corrected the sign, and task 3513 now GREENs the Scordelis-Lo
-/// absolute published band (correctly-signed downward deflection ~0.2312, ratio
-/// ~0.765 of the 0.3024 reference, at 4×4).  This test keeps the pinched
-/// cylinder as the directional (relative) benchmark because the relative gain
-/// from the ANS membrane field is cleanest on that geometry; see
-/// `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band` for the
-/// absolute band.  The membrane-dominated hemisphere (R/t=250) would let the
-/// residual lock mask the ANS gain (4065's job on that geometry).
+/// The ANS membrane field cures the parasitic membrane energy that per-node
+/// directors add to the inextensional bending mode, and the bending-dominated
+/// pinched cylinder exercises exactly that mode. The non-ANS degenerate
+/// substrate is ~7.5× under there (0.1326), which leaves clear, well-signed
+/// headroom for a clean directional move. The same direction shows on the
+/// hemisphere (R/t=250), where the ANS field moves the degenerate ratio from
+/// 0.012 to 0.371 at 4×4; this test pins it on the pinched cylinder only. The
+/// Scordelis-Lo roof's absolute band is
+/// `scordelis_lo_roof_degenerate_stack_4x4_within_bathe_lee_2014_band`.
 #[test]
 fn degenerate_shell_ans_membrane_pinched_cylinder_moves_toward_reference() {
     const R: f64 = 300.0;
@@ -2204,8 +2473,7 @@ fn degenerate_shell_ans_membrane_pinched_cylinder_moves_toward_reference() {
 /// The test checks two necessary conditions:
 ///   (a) node-0 translational diagonals are strictly positive — a unit displacement
 ///       stores positive energy;
-///   (b) no diagonal is negative beyond a 1e-9·kmax relative tolerance (the
-///       drilling DOF θ_z about the flat normal is legitimately zero).
+///   (b) no diagonal is negative beyond a 1e-9·kmax relative tolerance.
 ///
 /// Diagonal non-negativity is a necessary but not sufficient condition for PSD.
 /// It is sufficient here because the specific failure mode being guarded against
@@ -2227,8 +2495,7 @@ fn degenerate_shell_ans_membrane_pinched_cylinder_moves_toward_reference() {
 /// become *negative* → RED.
 ///
 /// After the fix (`det.abs()`), those diagonals are positive and no diagonal
-/// is negative beyond a 1e-9 · kmax tolerance (the drilling DOF θ_z about the
-/// flat normal is legitimately zero) → GREEN.
+/// is negative beyond a 1e-9 · kmax tolerance → GREEN.
 ///
 /// # Premises verified before writing this test
 ///
@@ -2256,8 +2523,8 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 
     const NDOF: usize = 18; // 3 nodes × 6 DOFs/node
 
-    // Find the maximum diagonal value (used to set a relative tolerance on
-    // the drilling DOF, which is legitimately zero on a flat element).
+    // Find the maximum diagonal value (the scale of the relative tolerance
+    // below).
     let kmax = (0..NDOF)
         .map(|i| k_e.data[i * NDOF + i].abs())
         .fold(0.0_f64, f64::max);
@@ -2275,8 +2542,6 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
     }
 
     // (b) No diagonal may be negative beyond a 1e-9·kmax tolerance.
-    //     The drilling DOF θ_z (about the flat normal) is exactly 0 on a flat
-    //     element; the >= bound (not >) accommodates that exact zero.
     let tol = 1.0e-9 * kmax;
     for i in 0..NDOF {
         let diag = k_e.data[i * NDOF + i];
@@ -2305,22 +2570,29 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 ///       signal: before the fix both variants gave negative / inward displacement
 ///       because det(J)<0 on the hemisphere mesh flipped K),
 ///   (c) **< 1.0** — loose runaway ceiling matching the smoke test's `SMOKE_CEIL`
-///       (10× above the MacNeal-Harder reference of 0.0940; prevents a solver
+///       (~10.6× above the MacNeal-Harder reference of 0.0940; prevents a solver
 ///       blow-up from masquerading as a pass).
 ///
-/// **No absolute MacNeal-Harder band is asserted here.** Absolute hemisphere
-/// accuracy (the ~0.0940 target) stays gated on task 4065's ANS-membrane
-/// integration; per-node directors + varying Jacobian still reintroduce membrane
-/// locking on R/t=250 — the residual lock is 4065's job. Asserting an absolute
-/// tolerance at this task would be a formulation-vs-bound false premise,
-/// mirroring the sign-only convention of the pinched-cylinder degenerate benchmarks.
+/// **No absolute MacNeal-Harder band is asserted here.** The reference-anchored
+/// hemisphere test is `hemisphere_flat_mitc3_plus_8x8_lands_within_the_macneal_harder_band`,
+/// and the stack's ratios (0.012 degenerate, 0.371 ANS at 4×4) are compared with
+/// flat MITC3+ in
+/// `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`.
+/// This test keeps the sign-only convention of the pinched-cylinder degenerate
+/// benchmarks: an absolute tolerance here would be a formulation-vs-bound false
+/// premise.
 ///
 /// # Geometry / load
 ///
 /// MacNeal-Harder hemisphere (§3.5): quadrant mesh (4×4), R=10, T=0.04,
-/// E=6.825e7, ν=0.3, with x=0/y=0 antisymmetry BCs and an outward +x load
-/// P/4=0.5 at the equator corner (R,0,0).  Mesh and BCs replicated verbatim
-/// from [`hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outward`].
+/// E=6.825e7, ν=0.3, with x=0/y=0 mirror-symmetry BCs and the two-point
+/// quadrant load of [`hemisphere_quadrant_loads`] (+1 F_x at (R,0,0), −1 F_y at
+/// (0,R,0)).  The whole model, directors included, is
+/// [`hemisphere_benchmark`]`(4)`, shared with
+/// [`hemisphere_with_point_loads_smoke_test_radial_displacement_is_finite_and_outward`].
+///
+/// Measured 4×4 radial displacement at (R,0,0): degenerate 1.1273e-3, ANS
+/// 3.4843e-2.
 ///
 /// # No-regression check
 ///
@@ -2330,42 +2602,23 @@ fn degenerate_element_stiffness_diagonals_stay_nonnegative_when_directors_oppose
 /// benchmarks remain unchanged.
 #[test]
 fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
-    const R: f64 = 10.0;
-    const T: f64 = 0.04;
-    const NX: usize = 4; // polar angle (φ) divisions
-    const NY: usize = 4; // azimuthal angle (θ) divisions
-    const P: f64 = 2.0; // full load magnitude per load point
-    // Loose runaway ceiling: 10× above the MacNeal-Harder reference (0.0940).
-    // Absolute accuracy stays gated on task 4065.
+    // Loose runaway ceiling: ~10.6× above the MacNeal-Harder reference (0.0940).
+    // Absolute accuracy is covered by the reference-anchored tests.
     const SMOKE_CEIL: f64 = 1.0;
-
-    let mat = IsotropicElastic {
-        youngs_modulus: 6.825e7,
-        poisson_ratio: 0.3,
-    };
-
-    let (nodes, connectivity) = hemisphere_quadrant_mesh(NX, NY);
-    let n_nodes = nodes.len();
 
     // Analytic outward radial directors: sphere centred at origin, so the
     // outward surface normal at node n is normalize(n).
-    let directors: Vec<[f64; 3]> =
-        nodes.iter().map(|n| normalize3([n[0], n[1], n[2]])).collect();
-
-    // BCs: x=0/y=0 antisymmetry.  tol=0.5 is well inside every inter-node
-    // arc-length on the 4×4 mesh.
-    let tol = 0.5_f64;
-    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
-
-    // Outward +x load P/4 at the equator corner (R, 0, 0).
-    let load_node = hemisphere_load_node(&nodes, R, tol);
-    let point_loads = vec![(load_node * 6 + 0, P / 4.0)]; // F_x = +P/4 (outward)
+    let bench = hemisphere_benchmark(4);
 
     // ── Non-ANS degenerate substrate ─────────────────────────────────────────
-    let k_deg = build_shell_stiffnesses_degenerate(&nodes, &connectivity, &directors, T, &mat);
-    let e_deg = assembly_elements_for(&connectivity, &k_deg);
-    let u_deg = solve_shell_system(&e_deg, n_nodes, &bcs, &point_loads);
-    let radial_deg = u_deg[load_node * 6 + 0]; // u_x at (R,0,0): outward = positive
+    let k_deg = build_shell_stiffnesses_degenerate(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_deg = bench.response(&k_deg); // u_x at (R,0,0): outward = positive
 
     assert!(
         radial_deg.is_finite(),
@@ -2384,11 +2637,14 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
     );
 
     // ── ANS-membrane degenerate substrate ────────────────────────────────────
-    let k_ans =
-        build_shell_stiffnesses_degenerate_ans(&nodes, &connectivity, &directors, T, &mat);
-    let e_ans = assembly_elements_for(&connectivity, &k_ans);
-    let u_ans = solve_shell_system(&e_ans, n_nodes, &bcs, &point_loads);
-    let radial_ans = u_ans[load_node * 6 + 0];
+    let k_ans = build_shell_stiffnesses_degenerate_ans(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_ans = bench.response(&k_ans);
 
     assert!(
         radial_ans.is_finite(),
@@ -2417,14 +2673,16 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
 ///
 /// | Quantity               | Value         |
 /// |------------------------|---------------|
-/// | radial (ANS inert)     | ≈ 3.359e-6    |
-/// | ratio (ANS inert)      | ≈ 0.184       |
-/// | radial (ANS + bubble)  | ≈ 5.646e-6    |
-/// | ratio (ANS + bubble)   | ≈ 0.309       |
-/// | gain                   | +68% (+0.125) |
+/// | radial (ANS inert)     | 3.0148e-6     |
+/// | ratio (ANS inert)      | 0.1652        |
+/// | radial (ANS + bubble)  | 4.9288e-6     |
+/// | ratio (ANS + bubble)   | 0.2701        |
+/// | gain                   | +63% (+0.105) |
 ///
-/// MacNeal-Harder reference: 1.8248e-5; absolute ~50%/4×4 target parked with
-/// deferred task 4136 (ratio 0.309 is meaningful progress but not yet ≥0.5).
+/// MacNeal-Harder reference: 1.8248e-5. Ratio 0.2701 is below the ~50%/4×4
+/// target that decision gate #4136 weighs, and below flat MITC3+'s 0.2841 on the
+/// identical mesh (see
+/// `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
 ///
 /// # Achievability (Schur/Loewner argument)
 ///
@@ -2434,13 +2692,15 @@ fn degenerate_shell_hemisphere_outward_load_radial_displacement_is_outward() {
 /// consistently with K_NB from the same degenerate kinematics).  Assembly preserves
 /// the order: K_assembled(bubble) ≼ K_assembled(ANS inert).  The radial displacement
 /// is work-conjugate to the point load (`= fᵀK⁻¹f`), so a softer K strictly
-/// increases it — hence ratio strictly rises above 0.184 toward 1.0.
+/// increases it — hence ratio strictly rises above the ANS-inert 0.1652 toward 1.0.
 ///
 /// # Relative / honest signal — no absolute band asserted
 ///
-/// The absolute ~50%/4×4 MacNeal-Harder target is parked with deferred task 4136.
-/// This test asserts only the RELATIVE signal: ratio > PRE_REFINEMENT_PINCHED_RATIO
-/// by > 1e-6 (strict), with the measured ratio surfaced for FE review.
+/// The absolute ~50%/4×4 MacNeal-Harder target is the subject of decision gate
+/// #4136. This test asserts only the RELATIVE signal: the bubble radial
+/// displacement strictly exceeds the live ANS-inert baseline, with the measured
+/// ratio surfaced for FE review. The bubble improves on the ANS-inert stack but
+/// not on flat MITC3+.
 #[test]
 fn degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_baseline() {
     const R: f64 = 300.0;
@@ -2510,20 +2770,19 @@ fn degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_bas
     );
     // STRICT improvement vs the LIVE ANS-inert baseline on the same mesh.
     // Schur/Loewner: K*(bubble) ≼ K_NN ⇒ fᵀK⁻¹f strictly increases ⇒ radial_bubble > radial_ans.
-    // Using the live radial_ans (not the frozen PRE_REFINEMENT constant) guarantees that a
-    // silent-inert regression (K_NB ≈ 0, radial_bubble ≈ radial_ans) fails this assertion.
-    // PRE_REFINEMENT_PINCHED_RATIO is kept as an informational anchor only.
+    // Using the live radial_ans guarantees that a silent-inert regression
+    // (K_NB ≈ 0, radial_bubble ≈ radial_ans) fails this assertion.
     assert!(
         radial_bubble > radial_ans,
         "ANS+bubble pinched radial {radial_bubble:.4e} must STRICTLY exceed the live \
          ANS-inert baseline {radial_ans:.4e}; K_NB=0 (silent-inert regression) would \
          yield radial_bubble ≈ radial_ans and fail this gate. \
-         ratio={ratio:.6} (pre-refinement anchor: PRE_REFINEMENT_PINCHED_RATIO=\
-         {PRE_REFINEMENT_PINCHED_RATIO}); bubble gain={:.4e}",
+         ratio={ratio:.6}; bubble gain={:.4e}",
         radial_bubble - radial_ans,
     );
-    // Surface the measured ratio for FE review (no band-gaming; absolute target parked with 4136).
-    // OBSERVED 4×4: radial=5.646e-6, ratio=0.309 — see docstring for full measured-gain table.
+    // Surface the measured ratio for FE review (no band-gaming; the absolute target is
+    // decision gate #4136's).
+    // OBSERVED 4×4: radial=4.9288e-6, ratio=0.2701 — see docstring for full measured-gain table.
 }
 
 /// **Honest-report benchmark (task 4065 step-5/6).** Activating the rotation-bubble
@@ -2539,77 +2798,67 @@ fn degenerate_shell_ans_bubble_pinched_cylinder_strictly_improves_over_inert_bas
 /// Per Leo decision A (esc-4065-247) and the 3513/3819/4136:C honest-bound
 /// precedent, this test asserts only:
 /// 1. The result is finite and outward-signed (correct mechanics, 4128-sign-fixed).
-/// 2. NON-REGRESSION: ratio ≥ PRE_REFINEMENT_HEMISPHERE_RATIO (0.10) — the bubble
-///    does not make the hemisphere WORSE (by the Schur/Loewner softening argument).
-/// 3. The measured ratio is surfaced in the assert message for FE review and to
-///    inform whether the deferred absolute-accuracy task (4136) is needed.
+/// 2. NON-REGRESSION: the bubble radial displacement is not below the live
+///    ANS-inert baseline — the bubble does not make the hemisphere WORSE (by the
+///    Schur/Loewner softening argument).
+/// 3. The measured ratio is surfaced in the assert message for FE review.
+///    Decision gate #4136 weighs absolute accuracy; on this mesh the stack reads
+///    0.388 against flat MITC3+'s 0.673 (see
+///    `curved_stack_is_never_meaningfully_more_accurate_than_flat_mitc3_plus_on_curved_benchmarks`).
 ///
 /// # Achievability
 ///
 /// Curved hemisphere elements have non-parallel directors ⇒ K_NB ≠ 0 (proven at
 /// element level in step-1). Static condensation gives K*(bubble) ≼ K_NN (Loewner),
 /// so the work-conjugate outward displacement does not decrease. The non-regression
-/// gate ratio ≥ 0.10 is therefore achievable by the same Schur/Loewner argument.
+/// gate against the live ANS-inert baseline is therefore achievable by the same
+/// Schur/Loewner argument.
 ///
 /// # Observed 4×4 values (step-6 measured-gain artifact)
 ///
 /// | Quantity                | Value          |
 /// |-------------------------|----------------|
-/// | radial (ANS + bubble)   | ≈ 9.477e-3     |
-/// | ratio (ANS + bubble)    | ≈ 0.101        |
-/// | ratio (ANS inert)       | ≈ 0.100        |
-/// | gain                    | +0.8% (+0.001) |
+/// | radial (ANS inert)      | 3.4843e-2      |
+/// | ratio (ANS inert)       | 0.3707         |
+/// | radial (ANS + bubble)   | 3.6511e-2      |
+/// | ratio (ANS + bubble)    | 0.3884         |
+/// | gain                    | +4.8% (+0.018) |
 ///
 /// MacNeal-Harder reference: 0.0940; modest gain expected at R/t=250 4×4.
-/// Absolute ~50%/4×4 target parked with deferred task 4136.
+/// The absolute ~50%/4×4 target is the subject of decision gate #4136.
 #[test]
 fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
-    const R: f64 = 10.0;
-    const T: f64 = 0.04;
-    const NX: usize = 4; // polar angle (φ) divisions
-    const NY: usize = 4; // azimuthal angle (θ) divisions
-    const P: f64 = 2.0; // full load magnitude per load point (same as 4068/4069 tests)
-    const MACNEAL_HARDER_REF: f64 = 0.0940; // published reference radial displacement
-    const SMOKE_CEIL: f64 = 1.0; // runaway ceiling: 10× above reference
+    const SMOKE_CEIL: f64 = 1.0; // runaway ceiling: ~10.6× above reference
 
-    let mat = IsotropicElastic {
-        youngs_modulus: 6.825e7,
-        poisson_ratio: 0.3,
-    };
-
-    let (nodes, connectivity) = hemisphere_quadrant_mesh(NX, NY);
-    let n_nodes = nodes.len();
-
-    // Analytic outward radial directors: sphere centred at origin.
-    let directors: Vec<[f64; 3]> =
-        nodes.iter().map(|n| normalize3([n[0], n[1], n[2]])).collect();
-
-    // Antisymmetry BCs: x=0 / y=0 planes.
-    let tol = 0.5_f64;
-    let bcs = hemisphere_antisymmetry_bcs(&nodes, tol);
-
-    // Outward +x load P/4 at the equator corner (R, 0, 0) — same as 4068/4069 tests.
-    let load_node = hemisphere_load_node(&nodes, R, tol);
-    let point_loads = vec![(load_node * 6 + 0, P / 4.0)]; // F_x = +P/4 (outward)
+    // Same model as the 4068/4069 hemisphere tests: analytic outward radial
+    // directors, x=0 / y=0 mirror-symmetry BCs, P/2 at both load points; the
+    // response is u_x at (R, 0, 0).
+    let bench = hemisphere_benchmark(4);
 
     // ANS-inert baseline on the same mesh: bubble K_NB disabled.
     // Gating the non-regression check against the live baseline (not a frozen constant)
     // catches a future case where the inert substrate improves but the bubble coupling
-    // degrades — the frozen 0.10 gate would pass silently; the live gate would not.
-    let k_ans =
-        build_shell_stiffnesses_degenerate_ans(&nodes, &connectivity, &directors, T, &mat);
-    let e_ans = assembly_elements_for(&connectivity, &k_ans);
-    let u_ans = solve_shell_system(&e_ans, n_nodes, &bcs, &point_loads);
-    let radial_ans = u_ans[load_node * 6 + 0]; // u_x at (R,0,0): outward = positive
+    // degrades — a frozen constant would pass silently; the live baseline would not.
+    let k_ans = build_shell_stiffnesses_degenerate_ans(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_ans = bench.response(&k_ans); // u_x at (R,0,0): outward = positive
 
     // ANS+bubble degenerate substrate (task 4065).
-    let k_bubble =
-        build_shell_stiffnesses_degenerate_ans_bubble(&nodes, &connectivity, &directors, T, &mat);
-    let e_bubble = assembly_elements_for(&connectivity, &k_bubble);
-    let u_bubble = solve_shell_system(&e_bubble, n_nodes, &bcs, &point_loads);
-    let radial_bubble = u_bubble[load_node * 6 + 0]; // u_x at (R,0,0): outward = positive
+    let k_bubble = build_shell_stiffnesses_degenerate_ans_bubble(
+        &bench.nodes,
+        &bench.connectivity,
+        &bench.directors,
+        bench.thickness,
+        &bench.material,
+    );
+    let radial_bubble = bench.response(&k_bubble); // u_x at (R,0,0): outward = positive
 
-    let ratio = radial_bubble.abs() / MACNEAL_HARDER_REF;
+    let ratio = radial_bubble.abs() / bench.reference;
 
     // Finite and physically signed (outward, positive) under the outward radial load.
     assert!(
@@ -2621,7 +2870,7 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
         "ANS+bubble hemisphere: radial_disp = {radial_bubble:.4e} must be positive \
          (outward) under +F_x load; sign reversal indicates a B/BC/load bug"
     );
-    // Runaway ceiling: 10× above the MacNeal-Harder reference.
+    // Runaway ceiling: ~10.6× above the MacNeal-Harder reference.
     assert!(
         radial_bubble < SMOKE_CEIL,
         "ANS+bubble hemisphere: radial_disp = {radial_bubble:.4e} exceeds the \
@@ -2631,10 +2880,9 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
     // Schur/Loewner softening guarantees K*(bubble) ≼ K(ANS inert) ⇒ displacement
     // cannot decrease.  The 1e-9 relative tolerance absorbs floating-point
     // reproducibility noise without masking a real regression.
-    // Using the live radial_ans (not the frozen PRE_REFINEMENT constant) ensures this
-    // gate tracks the inert substrate — if the inert baseline later improves and the
-    // bubble coupling degrades below it, this assertion catches the regression.
-    // PRE_REFINEMENT_HEMISPHERE_RATIO is kept as an informational anchor only.
+    // Using the live radial_ans ensures this gate tracks the inert substrate — if
+    // the inert baseline later improves and the bubble coupling degrades below it,
+    // this assertion catches the regression.
     let regression_floor = radial_ans * (1.0 - 1e-9);
     assert!(
         radial_bubble >= regression_floor,
@@ -2642,11 +2890,10 @@ fn degenerate_shell_ans_bubble_hemisphere_honest_report() {
          live ANS-inert baseline {radial_ans:.4e} (floor {regression_floor:.4e}). \
          Schur/Loewner guarantees softening; a violation means K_NB has a sign error or \
          the bubble condensation is increasing stiffness. \
-         ratio={ratio:.6} (pre-refinement anchor: PRE_REFINEMENT_HEMISPHERE_RATIO=\
-         {PRE_REFINEMENT_HEMISPHERE_RATIO}).",
+         ratio={ratio:.6}.",
     );
-    // Surface the measured ratio for FE review (design doc §6 honest-report; absolute
-    // target parked with deferred task 4136). No band-gaming: only the non-regression
-    // gate is asserted; the measured value informs the 4136 deferral decision.
-    // OBSERVED 4×4: radial≈9.477e-3, ratio≈0.101 — see docstring for full table.
+    // Surface the measured ratio for FE review (design doc §6 honest-report; the
+    // absolute target is decision gate #4136's). No band-gaming: only the
+    // non-regression gate is asserted.
+    // OBSERVED 4×4: radial=3.6511e-2, ratio=0.3884 — see docstring for full table.
 }

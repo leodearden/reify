@@ -1,0 +1,48 @@
+module feature_datum_as_op_arg
+
+// feature_datum_as_op_arg.ri — IDIOM: to pattern around a hole's axis or mirror
+// about a face, pass the feature's datum straight to the op:
+//
+//     circular_pattern(peg, hub.axis, n_pegs, 360deg)
+//     mirror(block, side.plane)
+//
+// The datum's receiver is a let-bound geometry, or a selection over one, even
+// one written inline. Inline and let-bound build the same solid (spec §3.3.3).
+//
+// ANTI-PATTERN this replaces: rebuilding the datum by hand, such as
+// `axis_z(point3(20mm, 0mm, 0mm))` copying the hub's placement, a second copy
+// that drifts when the hub moves; or let-binding every datum before the op.
+//
+// The geometry-reading constraints need a realized kernel, so a kernel-less
+// engine reports them INDETERMINATE, as clearance_oracle.ri explains.
+
+structure def FeatureDatumAsOpArg {
+    param n_pegs : Int = 6
+
+    let hub = translate(cylinder(5mm, 10mm), 20mm, 0mm, 0mm)
+    let peg = translate(cylinder(2mm, 10mm), 35mm, 0mm, 0mm)
+    let ring = circular_pattern(peg, hub.axis, n_pegs, 360deg)
+    let hub_axis : Axis = hub.axis
+    let ring_let = circular_pattern(peg, hub_axis, n_pegs, 360deg)
+
+    let block = translate(box(10mm, 20mm, 30mm), 20mm, 0mm, 0mm)
+    let side = single(faces_by_normal(block, dir(1, 0, 0), 1deg))
+    let twin = mirror(block, side.plane)
+    let twin_inline = mirror(block, single(faces_by_normal(block, dir(1, 0, 0), 1deg)).plane)
+    let side_plane : Plane = side.plane
+    let twin_let = mirror(block, side_plane)
+
+    // A ring about the world z axis reaches into this; one about the hub's does not.
+    let keep_out = translate(box(20mm, 100mm, 100mm), -15mm, 0mm, 0mm)
+    // Let-bind the oracle reads: written inline in a constraint they are INDETERMINATE.
+    let ring_fouls = intersects(ring, keep_out)
+    let seam_gap = distance(twin, block)
+    let seam_gap_inline = distance(twin_inline, block)
+
+    constraint volume(ring) == volume(ring_let)
+    constraint volume(twin) == volume(twin_let)
+    constraint not ring_fouls
+    constraint seam_gap < 0.001mm
+    constraint seam_gap_inline < 0.001mm
+    constraint n_pegs > 2
+}

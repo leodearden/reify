@@ -60,6 +60,12 @@ export interface ClaudeState {
   messages: ChatMessage[];
   sessionStatus: SessionStatus;
   currentMessageId: string | null;
+  /**
+   * The turn the sidecar may still be running. Set by sendMessage; cleared only when that turn
+   * settles: its own done/error, failTurn, a sidecar crash, or clearSession. claudeAbort leaves it set,
+   * because the sidecar's invocation runs on until its terminal done/error arrives.
+   */
+  inFlightTurnId: string | null;
   pendingPermissionRequests: PendingPermissionRequest[];
 }
 
@@ -74,7 +80,11 @@ export interface ClaudeStoreOptions {
   onSend: (id: string, text: string, context: MessageContext) => void;
   onAbort: () => void;
   onPermissionDecision: (decision: { requestId: string } & PermissionDecision) => void;
+  onClearSession: () => void;
 }
+
+// The sidecar decides how often a notice fires; this table decides which notice codes reach the transcript, and with which SystemMessage errorType.
+const USER_FACING_NOTICE_TYPES: ReadonlyMap<string, string> = new Map([['sandbox_unavailable', 'sandbox']]);
 
 let messageCounter = 0;
 function generateId(): string {
@@ -86,6 +96,7 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
     messages: [],
     sessionStatus: 'idle',
     currentMessageId: null,
+    inFlightTurnId: null,
     pendingPermissionRequests: [],
   });
 
@@ -96,15 +107,13 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
 
   function flushBuffers() {
     rafHandle = null;
-    const currentId = state.currentMessageId;
-    if (!currentId) return;
-
     const textChunk = textBuffer.join('');
     const thinkingChunk = thinkingBuffer.join('');
     textBuffer = [];
     thinkingBuffer = [];
 
-    if (!textChunk && !thinkingChunk) return;
+    const currentId = state.currentMessageId;
+    if (!currentId || (!textChunk && !thinkingChunk)) return;
 
     setState(
       'messages',
@@ -145,6 +154,10 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
     return state.messages.findIndex(
       (m) => m.id === id && m.role === 'assistant',
     );
+  }
+
+  function settleTurn(id: string): void {
+    if (state.inFlightTurnId === id) setState('inFlightTurnId', null);
   }
 
   // --- Actions ---
@@ -212,6 +225,7 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
       case 'done': {
         cancelAndFlush();
         setState('sessionStatus', 'idle');
+        settleTurn(msg.id);
         // Clear any permission prompts that were outstanding during this turn —
         // their request_ids are now stale and showing them would be misleading.
         setState('pendingPermissionRequests', []);
@@ -230,21 +244,20 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
       }
 
       case 'notice': {
-        // Non-terminal diagnostic from the sidecar. Logs to console.warn for operator
-        // visibility (dev-tools / production logs) but does NOT cancel/flush the
-        // pending RAF, does NOT mutate sessionStatus, does NOT touch the in-flight
-        // assistant message, and does NOT add a SystemMessage to the chat transcript.
-        // The pre-regression behavior was stderr-only invisibility on the sidecar
-        // side; this upgrades to host-operator visibility while preserving the
-        // graceful-degradation lifecycle for the in-flight turn.
+        // Every notice is non-terminal: it logs to console.warn and leaves the
+        // in-flight turn (RAF buffers, sessionStatus, assistant message) alone.
+        // Codes listed in USER_FACING_NOTICE_TYPES also append a SystemMessage.
         // eslint-disable-next-line no-console
         console.warn(`[claudeStore] sidecar notice: code=${msg.code} id=${msg.id} message=${msg.message}`);
+        const errorType = USER_FACING_NOTICE_TYPES.get(msg.code);
+        if (errorType !== undefined) addSystemMessage(errorType, msg.message);
         break;
       }
 
       case 'error': {
         cancelAndFlush();
         setState('sessionStatus', 'idle');
+        settleTurn(msg.id);
         // Clear any permission prompts that were outstanding during this turn —
         // their request_ids are now stale and showing them would be misleading.
         setState('pendingPermissionRequests', []);
@@ -308,9 +321,29 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
     batch(() => {
       setState('messages', (msgs) => [...msgs, userMsg, assistantMsg]);
       setState('currentMessageId', id);
+      setState('inFlightTurnId', id);
     });
 
     options.onSend(id, text, context);
+  }
+
+  /** Settle a turn whose send was refused, so the sidecar will never end it: seal its reply with `error`. */
+  function failTurn(id: string, error: string): void {
+    batch(() => {
+      settleTurn(id);
+      const idx = findAssistantIdx(id);
+      if (idx === -1) return;
+      setState(
+        'messages',
+        idx,
+        produce((m: ChatMessage) => {
+          if (m.role !== 'assistant') return;
+          m.error = error;
+          m.complete = true;
+          m.thinkingComplete = true;
+        }),
+      );
+    });
   }
 
   function claudeAbort(): void {
@@ -352,8 +385,19 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
       setState('messages', []);
       setState('sessionStatus', 'idle');
       setState('currentMessageId', null);
+      setState('inFlightTurnId', null);
       setState('pendingPermissionRequests', []);
     });
+    options.onClearSession();
+  }
+
+  /**
+   * Whether a new conversation may start now: the transcript is non-empty and the sidecar is
+   * neither streaming nor still running a turn. A clear that lands mid-invocation is undone
+   * when that invocation finishes, because the sidecar then re-adopts the old session id.
+   */
+  function canClearSession(): boolean {
+    return state.messages.length > 0 && state.sessionStatus === 'idle' && state.inFlightTurnId === null;
   }
 
   /**
@@ -377,6 +421,7 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
       // content would be lost as the batch closes.
       cancelAndFlush();
       setState('sessionStatus', 'idle');
+      setState('inFlightTurnId', null);
       setState(
         'messages',
         (m: ChatMessage) => m.role === 'assistant' && !(m as AssistantMessage).complete,
@@ -396,9 +441,11 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
     state,
     handleOutboundMessage,
     sendMessage,
+    failTurn,
     addSystemMessage,
     claudeAbort,
     clearSession,
+    canClearSession,
     decidePermission,
     handleSidecarCrashed,
   };

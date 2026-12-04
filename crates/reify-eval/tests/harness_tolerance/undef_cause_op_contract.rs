@@ -1,5 +1,5 @@
 //! Integration tests for task 4323 (PRD undef-self-describing γ):
-//! op/builtin contract-failure reason sink — `record_op_contract_failures`.
+//! op/builtin contract-failure reason sink — `record_eval_time_undef_causes`.
 //!
 //! Signal assertions (real Engine::eval path, not synthetic snapshot construction):
 //! - BT5: `x = a + sqrt(neg)` with `a` unbound ⇒ tracer returns BOTH
@@ -10,11 +10,14 @@
 //! - G3/transparency: capture OFF ⇒ byte-identical (Value, DeterminacyState) per cell
 //!   AND empty undef_causes().
 //!
-//! RED until step-6 adds `record_op_contract_failures` to engine_eval.rs.
+//! RED until step-6 adds `record_eval_time_undef_causes` to engine_eval.rs.
 
 use reify_core::{DiagnosticCode, ValueCellId};
 use reify_eval::Engine;
 use reify_ir::UndefCause;
+use reify_ir::arg_acceptance::{
+    Acceptance, ArgSpec, accept_arg, length_spec, mass_spec, pressure_spec,
+};
 use reify_test_support::{MockConstraintChecker, collect_errors, compile_source_with_stdlib};
 
 // ── Helper: load and compile the γ fixture ────────────────────────────────────
@@ -35,19 +38,19 @@ fn op_contract_module() -> reify_compiler::CompiledModule {
 /// Cell `x = a + sqrt(neg)` with `a` unbound and `neg` determined negative:
 ///
 /// 1. The side-map records `OpContractFailed { code: OpContractViolation }` for `x`
-///    (γ's `record_op_contract_failures` re-evals `x`'s expr with a sink; the
+///    (γ's `record_eval_time_undef_causes` re-evals `x`'s expr with a sink; the
 ///    determined-input sqrt domain failure is the genuine cause).
 /// 2. `trace_undef_causes(x)` returns BOTH a `UndefCause::Unbound { param: a }` (via
 ///    the dep-walk from `a`'s side-map entry) AND the `OpContractFailed` from `x`'s
 ///    own entry — the tracer walks cell `x` itself first, then its dep edges.
 ///
-/// RED: step-6 (`record_op_contract_failures`) is not yet wired — `x` lacks an
+/// RED: step-6 (`record_eval_time_undef_causes`) is not yet wired — `x` lacks an
 /// `OpContractFailed` entry in the side-map.
 #[test]
 fn bt5_x_has_op_contract_failed_in_side_map_and_both_causes_in_tracer() {
     let module = op_contract_module();
 
-    let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     engine.set_capture_undef_causes(true);
     engine.eval(&module);
 
@@ -117,7 +120,7 @@ fn bt5_x_has_op_contract_failed_in_side_map_and_both_causes_in_tracer() {
 fn bt6_y_has_no_false_op_contract_failed() {
     let module = op_contract_module();
 
-    let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     engine.set_capture_undef_causes(true);
     engine.eval(&module);
 
@@ -162,7 +165,7 @@ fn bt6_y_has_no_false_op_contract_failed() {
 fn determined_control_ok_has_no_cause() {
     let module = op_contract_module();
 
-    let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     engine.set_capture_undef_causes(true);
     engine.eval(&module);
 
@@ -188,13 +191,13 @@ fn g3_transparency_capture_off_is_byte_identical() {
     let module = op_contract_module();
 
     // Engine with capture ON.
-    let mut engine_on = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine_on = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     engine_on.set_capture_undef_causes(true);
     engine_on.eval(&module);
     let snap_on = engine_on.snapshot().expect("snapshot present after eval");
 
     // Engine with capture OFF.
-    let mut engine_off = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine_off = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     engine_off.eval(&module);
     let snap_off = engine_off.snapshot().expect("snapshot present after eval");
 
@@ -249,19 +252,20 @@ fn g3_transparency_capture_off_is_byte_identical() {
 // MEASUREMENT behind the design — why this is a characterization floor and not a
 // reachability test of the never-overwrite gate itself:
 //
-//   `record_op_contract_failures` (crates/reify-eval/src/engine_eval.rs:4621) has
+//   `record_eval_time_undef_causes` (crates/reify-eval/src/engine_eval.rs) has
 //   the INV-SF-1 never-overwrite half as its second gate,
-//   `if causes.contains_key(id) { continue; }` (:4637). That gate is NOT
+//   `if causes.contains_key(id) { continue; }`. That gate is NOT
 //   reachable from `.ri` source:
 //
 //     - `AwaitingSolve` / `SolveFailed` both require `det ∈ {Auto, Provisional}`,
 //       which implies `kind.is_auto()`, which implies `default_expr: None` —
 //       `build_param_value_cell_decl` hard-sets it on the auto branch
-//       (crates/reify-compiler/src/entity.rs:6307-6340, pinned by the
-//       `build_param_value_cell_decl_auto_branch_skips_compile_default` test at
-//       entity.rs:7494-7534). A `None` default_expr is skipped by
-//       `record_op_contract_failures`'s THIRD gate anyway (:4646), so those two
-//       causes can never reach the `contains_key` check.
+//       (in crates/reify-compiler/src/member_cell_decls.rs, pinned by the
+//       `build_param_value_cell_decl_auto_branch_skips_compile_default` test in
+//       the same file). A `None` default_expr is skipped by
+//       `record_eval_time_undef_causes`'s THIRD gate anyway,
+//       `let Some(default_expr) = &decl.default_expr else { continue; }`, so
+//       those two causes can never reach the `contains_key` check.
 //     - `Unbound` is likewise a required param with no default → same third gate.
 //     - The one α cause that CAN co-occur with `Some(default_expr)` is
 //       `UserUndef` (`param u: Real = undef`), and its re-eval is a
@@ -270,12 +274,13 @@ fn g3_transparency_capture_off_is_byte_identical() {
 //
 //   Hitting the `contains_key` gate itself would require a synthetic
 //   `ValueCellDecl` injection (precedent:
-//   crates/reify-eval/tests/boundary5_engine.rs:1008-1034 pushes directly onto
+//   `evaluate_let_bindings_skips_let_cell_without_default_expr` in
+//   crates/reify-eval/tests/boundary5_engine.rs pushes directly onto
 //   `template.value_cells`) and is deliberately out of α's remit.
 //
 // Both fixtures reused here are already registered in
 // `DELIBERATELY_UNDEF_FIXTURES`
-// (crates/reify-eval/tests/no_stale_undef_invariant_gate.rs:668-674), which is
+// (crates/reify-eval/tests/no_stale_undef_invariant_gate.rs), which is
 // why they were chosen over authoring a new `.ri`: no new fixture, no new
 // registry row, no run-all-classification.manifest row, no nextest partition
 // entry is due.
@@ -309,16 +314,16 @@ fn layer1_module() -> reify_compiler::CompiledModule {
 ///     `DiagnosticCode::OpContractViolation` — the generic code that leaf β will
 ///     replace with a specific one.
 ///
-/// When β changes `push_op_contract_failure` (crates/reify-expr/src/lib.rs:3262;
-/// call sites :646 and :4282) to carry a classified code, `x`'s code changes and
-/// this test's `x` half is expected to be retargeted by β — but the `a` half must
-/// keep holding untouched. Any collateral relabelling of an α-classified cell
-/// turns this red.
+/// When β changes `push_op_contract_failure` (crates/reify-expr/src/lib.rs, and
+/// its `OpContractViolation` callers there) to carry a classified code, `x`'s
+/// code changes and this test's `x` half is expected to be retargeted by β —
+/// but the `a` half must keep holding untouched. Any collateral relabelling of
+/// an α-classified cell turns this red.
 #[test]
 fn classified_cause_is_never_relabelled_op_contract_failed() {
     let module = op_contract_module();
 
-    let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     engine.set_capture_undef_causes(true);
     engine.eval(&module);
 
@@ -360,7 +365,7 @@ fn classified_cause_is_never_relabelled_op_contract_failed() {
 }
 
 /// A6 floor, second α cause family: `UserUndef` and `AwaitingSolve` survive the
-/// `record_op_contract_failures` pass unrelabelled.
+/// `record_eval_time_undef_causes` pass unrelabelled.
 ///
 /// `UndefDemo` (`../fixtures/undef_causes_layer1.ri`) carries
 /// `param u: Real = undef` (UserUndef — the ONE α cause that co-occurs with
@@ -375,7 +380,7 @@ fn classified_cause_is_never_relabelled_op_contract_failed() {
 fn user_undef_and_awaiting_solve_survive_the_op_contract_pass() {
     let module = layer1_module();
 
-    let mut engine = Engine::new(Box::new(MockConstraintChecker::new()), None);
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
     engine.set_capture_undef_causes(true);
     engine.eval(&module);
 
@@ -393,7 +398,7 @@ fn user_undef_and_awaiting_solve_survive_the_op_contract_pass() {
     assert!(
         !matches!(causes.get(&u_id), Some(UndefCause::OpContractFailed { .. })),
         "UserUndef 'u' must never be relabelled OpContractFailed by the \
-         record_op_contract_failures pass; got {:?}",
+         record_eval_time_undef_causes pass; got {:?}",
         causes.get(&u_id)
     );
 
@@ -406,7 +411,264 @@ fn user_undef_and_awaiting_solve_survive_the_op_contract_pass() {
     assert!(
         !matches!(causes.get(&k_id), Some(UndefCause::OpContractFailed { .. })),
         "AwaitingSolve 'k' must never be relabelled OpContractFailed by the \
-         record_op_contract_failures pass; got {:?}",
+         record_eval_time_undef_causes pass; got {:?}",
         causes.get(&k_id)
+    );
+}
+
+// ── task 6922 ε / PRD-5 I5: a dimension rejection is loud and records its code ──
+
+/// Inline, not a `tests/fixtures/` file: the eval-invariant corpus sweep would
+/// flag the deliberate undefs.
+const MASS_DIMENSION_SOURCE: &str = "structure def MpDim {
+  let inertia = [[1kg*m^2,0kg*m^2,0kg*m^2],[0kg*m^2,1kg*m^2,0kg*m^2],[0kg*m^2,0kg*m^2,1kg*m^2]]
+  let wrong = mass_properties(2m, point3(0mm,0mm,0mm), inertia)
+  let right = mass_properties(2kg, point3(0mm,0mm,0mm), inertia)
+  let pm_wrong = point_mass(2m)
+}";
+
+/// `mass_properties(2m, …)` and `point_mass(2m)` are Undef with a
+/// `DimensionedArgRejected` Error in the eval diagnostics, and the recorded
+/// cause is that SPECIFIC code, not the generic `OpContractViolation` (PRD-5
+/// I5); the 2 kg twin is a clean `MassProperties`.
+#[test]
+fn a_length_mass_is_diagnosed_and_records_the_dimensioned_arg_cause() {
+    use reify_core::{DimensionVector, Severity};
+    use reify_ir::Value;
+
+    let module = compile_source_with_stdlib(MASS_DIMENSION_SOURCE);
+    let errors = collect_errors(&module.diagnostics);
+    assert!(
+        errors.is_empty(),
+        "MpDim must compile without errors: {errors:#?}"
+    );
+
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
+    engine.set_capture_undef_causes(true);
+    let result = engine.eval(&module);
+
+    let rejections: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Error && d.code == Some(DiagnosticCode::DimensionedArgRejected)
+        })
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        rejections.len(),
+        2,
+        "one rejection per wrong cell, got {rejections:#?}"
+    );
+    for builtin in ["mass_properties", "point_mass"] {
+        let expected = canonical_rejection(Value::length(2.0), &mass_spec(), builtin, "mass");
+        assert!(
+            rejections.contains(&expected.as_str()),
+            "{builtin}: expected {expected:?}, got {rejections:#?}"
+        );
+    }
+
+    let causes = engine.undef_causes();
+    for cell in ["wrong", "pm_wrong"] {
+        let id = ValueCellId::new("MpDim", cell);
+        assert!(
+            matches!(
+                causes.get(&id),
+                Some(UndefCause::OpContractFailed {
+                    code: DiagnosticCode::DimensionedArgRejected,
+                    ..
+                })
+            ),
+            "{cell}: expected OpContractFailed {{ DimensionedArgRejected }}, got {:?}",
+            causes.get(&id)
+        );
+    }
+
+    let right = ValueCellId::new("MpDim", "right");
+    assert!(
+        causes.get(&right).is_none(),
+        "the 2 kg twin records no cause"
+    );
+    let Some(Value::StructureInstance(mass_properties)) = result.values.get(&right) else {
+        panic!(
+            "right must be a MassProperties, got {:?}",
+            result.values.get(&right)
+        );
+    };
+    assert_eq!(
+        mass_properties.fields.get("mass"),
+        Some(&Value::Scalar {
+            si_value: 2.0,
+            dimension: DimensionVector::MASS,
+        })
+    );
+}
+
+/// Inline for the same reason as [`MASS_DIMENSION_SOURCE`]. A user struct is
+/// the `.ri`-reachable route to a wrong-dimension material field: the `prb_*`
+/// arguments are not type-checked, so `FakeMaterial`'s LENGTH `youngs_modulus`
+/// reaches the flexure reader, as does a bare geometry length.
+const FLEXURE_DIMENSION_SOURCE: &str = "structure def FakeMaterial {
+  param youngs_modulus : Length = 200mm
+}
+
+structure def FlexDim {
+  let wrong_e = prb_cantilever_beam(20mm, 5mm, 0.5mm, FakeMaterial(), point3(0mm,0mm,0mm), dir(0,1,0))
+  let bare_len = prb_cantilever_beam(0.02, 5mm, 0.5mm, Steel_AISI_1045(), point3(0mm,0mm,0mm), dir(0,1,0))
+  let right = prb_cantilever_beam(20mm, 5mm, 0.5mm, Steel_AISI_1045(), point3(0mm,0mm,0mm), dir(0,1,0))
+}";
+
+/// A flexure ctor refusing a wrong-dimension material field or a bare geometry
+/// length is diagnosed, and the recorded cause is the SPECIFIC
+/// `DimensionedArgRejected`, not the generic `OpContractViolation` (PRD-5 I5);
+/// the correctly-spelled twin is a joint with no cause.
+#[test]
+fn a_flexure_dimension_rejection_records_the_dimensioned_arg_cause() {
+    use reify_core::Severity;
+    use reify_ir::Value;
+
+    let module = compile_source_with_stdlib(FLEXURE_DIMENSION_SOURCE);
+    let errors = collect_errors(&module.diagnostics);
+    assert!(
+        errors.is_empty(),
+        "FlexDim must compile without errors: {errors:#?}"
+    );
+
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
+    engine.set_capture_undef_causes(true);
+    let result = engine.eval(&module);
+
+    let rejections: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Error && d.code == Some(DiagnosticCode::DimensionedArgRejected)
+        })
+        .map(|d| d.message.as_str())
+        .collect();
+    let expected = [
+        canonical_rejection(
+            Value::length(0.2),
+            &pressure_spec(),
+            "prb_cantilever_beam",
+            "material.youngs_modulus",
+        ),
+        canonical_rejection(Value::Real(0.02), &length_spec(), "prb_cantilever_beam", "length"),
+    ];
+    assert_eq!(
+        rejections.len(),
+        expected.len(),
+        "one rejection per wrong cell, got {rejections:#?}"
+    );
+    for message in &expected {
+        assert!(
+            rejections.contains(&message.as_str()),
+            "expected {message:?}, got {rejections:#?}"
+        );
+    }
+
+    let causes = engine.undef_causes();
+    for cell in ["wrong_e", "bare_len"] {
+        let id = ValueCellId::new("FlexDim", cell);
+        assert!(
+            matches!(
+                causes.get(&id),
+                Some(UndefCause::OpContractFailed {
+                    code: DiagnosticCode::DimensionedArgRejected,
+                    ..
+                })
+            ),
+            "{cell}: expected OpContractFailed {{ DimensionedArgRejected }}, got {:?}",
+            causes.get(&id)
+        );
+    }
+
+    let right = ValueCellId::new("FlexDim", "right");
+    assert!(
+        causes.get(&right).is_none(),
+        "the correctly-spelled twin records no cause"
+    );
+    assert!(
+        matches!(result.values.get(&right), Some(Value::Map(_))),
+        "right must be a joint Map, got {:?}",
+        result.values.get(&right)
+    );
+}
+
+/// The message the shared reader renders for `value` at `spec`, so these tests
+/// assert which builtin and argument were named without restating the wording.
+fn canonical_rejection(
+    value: reify_ir::Value,
+    spec: &ArgSpec,
+    builtin: &str,
+    arg_name: &str,
+) -> String {
+    let Acceptance::Rejected(rejection) = accept_arg(&value, spec) else {
+        unreachable!("{value:?} must be rejected at {}", spec.type_name);
+    };
+    rejection.message(builtin, arg_name)
+}
+
+/// Inline for the same reason as [`MASS_DIMENSION_SOURCE`].
+const PLANE_DIMENSION_SOURCE: &str = "structure def PlaneDim {
+  let wrong = plane_xy(2kg)
+  let right = plane_xy(2mm)
+}";
+
+/// The I5 cause is recorded for ANY builtin classifier's
+/// `DimensionedArgRejected`, not only the dynamics ones: a geometry builtin's
+/// rejected `offset` records that code too.
+#[test]
+fn a_mass_plane_offset_records_the_dimensioned_arg_cause() {
+    use reify_core::Severity;
+
+    let module = compile_source_with_stdlib(PLANE_DIMENSION_SOURCE);
+    let errors = collect_errors(&module.diagnostics);
+    assert!(
+        errors.is_empty(),
+        "PlaneDim must compile without errors: {errors:#?}"
+    );
+
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
+    engine.set_capture_undef_causes(true);
+    let result = engine.eval(&module);
+
+    let rejections: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.severity == Severity::Error && d.code == Some(DiagnosticCode::DimensionedArgRejected)
+        })
+        .map(|d| d.message.as_str())
+        .collect();
+    let mass = reify_ir::Value::Scalar {
+        si_value: 2.0,
+        dimension: reify_core::DimensionVector::MASS,
+    };
+    let expected = canonical_rejection(mass, &length_spec(), "plane_xy", "offset");
+    assert_eq!(
+        rejections,
+        [expected.as_str()],
+        "one plane_xy offset rejection"
+    );
+
+    let causes = engine.undef_causes();
+    let wrong = ValueCellId::new("PlaneDim", "wrong");
+    assert!(
+        matches!(
+            causes.get(&wrong),
+            Some(UndefCause::OpContractFailed {
+                code: DiagnosticCode::DimensionedArgRejected,
+                ..
+            })
+        ),
+        "expected OpContractFailed {{ DimensionedArgRejected }}, got {:?}",
+        causes.get(&wrong)
+    );
+    let right = ValueCellId::new("PlaneDim", "right");
+    assert!(
+        causes.get(&right).is_none(),
+        "the 2 mm twin records no cause, got {:?}",
+        causes.get(&right)
     );
 }

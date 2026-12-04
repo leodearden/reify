@@ -3,10 +3,9 @@
  *
  * Exports findUsesCommand — a CodeMirror Command factory that reads the cursor
  * from view.state.selection.main.head, sends a textDocument/references request
- * (declaration ∪ uses, scoped to the open document's enclosing entity body by
- * the α reference-collector), maps the resulting LSP Location[] into
- * ReferenceResult[], and forwards them to a callback so the GUI can populate
- * the Find-uses panel.
+ * (declaration ∪ uses across the workspace, imported files included), maps the
+ * resulting LSP Location[] into ReferenceResult[], and forwards them to a
+ * callback so the GUI can populate the Find-uses panel.
  *
  * Mirrors gotoDefinitionCommand (gotoDefinition.ts): no @codemirror/view or
  * @codemirror/state runtime imports are added here — the keymap.of wrapping
@@ -19,13 +18,15 @@
 import type { EditorView } from '@codemirror/view';
 import { askFresh, versionsDisagree, type VersionSkewGuard } from './versionSkew';
 import type { Location, LspClient } from './lspClient';
+import { canonicalizeKey, isSameFile } from '../utils/pathUtils';
+import type { SourceLocation } from '../types';
 
 /**
  * A single reference occurrence, in native LSP (0-based) coordinates.
  *
- * The +1 conversion to the editor's 1-based SourceLocation happens later, at
- * the App click handler that drives setScrollToLocation — not here, so the
- * panel and command stay in LSP-native coordinates end to end.
+ * The panel and command stay in LSP-native coordinates end to end; the
+ * conversion to the editor's 1-based, path-keyed SourceLocation is
+ * {@link referenceSourceLocation}, applied when a row is navigated to.
  */
 export interface ReferenceResult {
   uri: string;
@@ -33,18 +34,36 @@ export interface ReferenceResult {
   character: number;
   endLine: number;
   endCharacter: number;
+  /** The reference's source line; present only for a reference in the active document. */
   preview?: string;
+}
+
+/** The editor location of a reference: 1-based, keyed by the decoded store path rather than the URI. */
+export function referenceSourceLocation(r: ReferenceResult): SourceLocation {
+  return {
+    file_path: canonicalizeKey(r.uri),
+    line: r.line + 1,
+    column: r.character + 1,
+    end_line: r.endLine + 1,
+    end_column: r.endCharacter + 1,
+  };
 }
 
 /**
  * Best-effort, guarded preview of the source line a reference sits on.
  *
  * Returns the trimmed text of `doc.line(loc.range.start.line + 1)` (LSP is
- * 0-based, CodeMirror Line numbers are 1-based), or `undefined` if the line is
- * out of range / empty. Never throws: a bad single line must not drop the
- * whole result set.
+ * 0-based, CodeMirror Line numbers are 1-based) for a Location in the active
+ * document `activeUri`. Returns `undefined` for a Location in another file (the
+ * view holds no other file's text), and for an out-of-range or empty line.
+ * Never throws: a bad single line must not drop the whole result set.
  */
-function previewForLocation(view: EditorView, location: Location): string | undefined {
+function previewForLocation(
+  view: EditorView,
+  activeUri: string,
+  location: Location,
+): string | undefined {
+  if (!isSameFile(location.uri, activeUri)) return undefined;
   try {
     const trimmed = view.state.doc.line(location.range.start.line + 1).text.trim();
     return trimmed.length > 0 ? trimmed : undefined;
@@ -54,14 +73,18 @@ function previewForLocation(view: EditorView, location: Location): string | unde
 }
 
 /** One Location as the Find-uses panel shows it, with its best-effort preview. */
-function toReferenceResult(view: EditorView, location: Location): ReferenceResult {
+function toReferenceResult(
+  view: EditorView,
+  activeUri: string,
+  location: Location,
+): ReferenceResult {
   return {
     uri: location.uri,
     line: location.range.start.line,
     character: location.range.start.character,
     endLine: location.range.end.line,
     endCharacter: location.range.end.character,
-    preview: previewForLocation(view, location),
+    preview: previewForLocation(view, activeUri, location),
   };
 }
 
@@ -137,8 +160,8 @@ export function findUsesCommand(
       .then((locations) => {
         // Checked after the LAST await, guard or not: Editor forgets the old
         // URI's version on a switch, which leaves the version comparison blind.
-        if (!locations || uriGetter() !== uri) return;
-        onResults(locations.map((location) => toReferenceResult(view, location)));
+        if (!locations || !isSameFile(uriGetter(), uri)) return;
+        onResults(locations.map((location) => toReferenceResult(view, uri, location)));
       })
       .catch((err) => console.warn('findUses: failed to collect references', err));
 

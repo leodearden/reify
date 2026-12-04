@@ -22,6 +22,10 @@
 //   row 4    (B coexist):  file-level steel + purpose-nested aluminum coexist — no cross-scope dup
 //   e2e pos  (D gate):     each Bracket/Plate mass == 7850·V (OCCT-gated in eval gate)
 
+import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+
 // ── File-level ambient default ────────────────────────────────────────────────
 //
 // `steel` is NOT a stdlib top-level binding — the full Material(...) constructor
@@ -35,9 +39,9 @@ default Material = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 
 // steel default without triggering DuplicateAmbientDefault (DD5 is per-scope).
 // The resolver-unit innermost-wins leg is B's existing
 // `ambient_defaults.rs::purpose_entry_wins_over_file_entry_innermost`.
-// The positive-eval direction (a structure governed by this purpose evaluates
-// to aluminum) is deferred to #4639 — grammar forbids structures in purpose
-// bodies, so no structure here is governed by Exploration.
+// The positive-eval direction (a structure defined inside a purpose takes its
+// aluminum default) landed with #4639 (structure_in_purpose_ambient_eval.rs);
+// no structure here is defined inside Exploration.
 purpose Exploration() {
     default Material = Material(name: "aluminum", density: 2700kg/m^3, youngs_modulus: 69GPa)
 }

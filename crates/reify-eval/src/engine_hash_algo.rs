@@ -171,6 +171,10 @@ pub(crate) const WORKSPACE_CRATE_COVERAGE: &[WorkspaceCrateCoverage] = &[
         ]),
     },
     WorkspaceCrateCoverage {
+        crate_name: "reify-exec-lookup",
+        coverage: Coverage::NotHashed(NotHashedBecause::NotOnAPersistedDispatchPath),
+    },
+    WorkspaceCrateCoverage {
         crate_name: "reify-expr",
         coverage: Coverage::NotHashed(NotHashedBecause::UpstreamOfPersistentKey),
     },
@@ -233,6 +237,12 @@ pub(crate) const WORKSPACE_CRATE_COVERAGE: &[WorkspaceCrateCoverage] = &[
     WorkspaceCrateCoverage {
         crate_name: "tree-sitter-reify",
         coverage: Coverage::NotHashed(NotHashedBecause::UpstreamOfPersistentKey),
+    },
+    // The feature selection the engine's external dependencies compile with;
+    // the (name, version) pins alone miss a feature change.
+    WorkspaceCrateCoverage {
+        crate_name: "workspace-feature-union",
+        coverage: Coverage::Hashed(&["../workspace-feature-union/Cargo.toml"]),
     },
 ];
 
@@ -389,9 +399,8 @@ fn is_editor_debris(file_name: &OsStr) -> bool {
 /// Returns a 32-character lowercase hexadecimal string.
 ///
 /// **Production caller**: [`engine_version_hash_for`] calls this after
-/// accumulating all contributor walk parts (via [`walk_contributor`]). The function is `pub`
-/// so `persistent_cache::ENGINE_VERSION_HASH`'s doc comment can reference it
-/// by name, and so the algorithm-drift sentinel test
+/// accumulating all contributor walk parts (via [`walk_contributor`]). This file
+/// is `include!`d verbatim into `build.rs`, so the algorithm-drift sentinel test
 /// (`compose_engine_version_hash_pins_fixed_input_to_exact_hex_literal`)
 /// pins the single canonical algorithm shared by both the library and the
 /// build script.
@@ -414,9 +423,9 @@ pub fn compose_engine_version_hash(parts: &[&[u8]]) -> String {
 /// Returned by [`walk_contributor`]. Fields are populated in sorted
 /// (deterministic) order, ready for direct use by `build.rs` and the
 /// equivalence tests.
-// Used by `build.rs` (via `include!()`) and by `#[cfg(test)]` blocks in
-// `persistent_cache.rs`. Neither site is visible to the non-test lib
-// compiler, so we suppress the dead_code lint here.
+// Used by `build.rs` (via `include!()`) and by `engine_hash_tests.rs`
+// (`#[cfg(test)] mod engine_hash_tests` in lib.rs). Neither site is visible
+// to the non-test lib compiler, so we suppress the dead_code lint here.
 #[allow(dead_code)]
 pub struct ContributorWalk {
     /// Interleaved `(path_bytes, file_bytes)` pairs, each stored as a `Vec<u8>`.
@@ -469,9 +478,9 @@ pub struct ContributorWalk {
 /// Panics with an `ENGINE_VERSION_HASH:` prefix on any I/O error. Silent
 /// skips would let the cache key drift unnoticed if a contributor source
 /// becomes unreadable.
-// Used by `build.rs` (via `include!()`) and by `#[cfg(test)]` blocks in
-// `persistent_cache.rs`. Neither site is visible to the non-test lib
-// compiler, so we suppress the dead_code lint here.
+// Used by `build.rs` (via `include!()`) and by `engine_hash_tests.rs`
+// (`#[cfg(test)] mod engine_hash_tests` in lib.rs). Neither site is visible
+// to the non-test lib compiler, so we suppress the dead_code lint here.
 //
 // A previous `#[inline(never)]` workaround on `walk_contributor`,
 // `walk_recursive`, and `is_editor_debris` was removed in task 3429 (original
@@ -602,7 +611,8 @@ fn walk_recursive(label: &str, root: &Path, path: &Path, walk: &mut ContributorW
 // into build.rs, which is constrained to std + xxhash per the module header).
 // Each is `pub` + `#[allow(dead_code)]`, mirroring WORKSPACE_CRATE_COVERAGE /
 // walk_contributor: reachable from build.rs (via include!) and from
-// persistent_cache.rs `#[cfg(test)]`, but not from the non-test library build.
+// engine_hash_tests.rs (`#[cfg(test)] mod engine_hash_tests` in lib.rs), but
+// not from the non-test library build.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// One `[[package]]` stanza of a Cargo.lock file.
@@ -707,7 +717,7 @@ pub fn parse_cargo_lock_stanzas(lock_text: &str) -> Vec<LockPackage> {
 /// The `(name, version)` projection of [`parse_cargo_lock_stanzas`], in file
 /// order.
 #[allow(dead_code)]
-// G-allow: same-file caller only (cargo_lock_closure_pins, on build.rs's engine_version_hash_for path); pub for persistent_cache.rs unit tests; audit counts cross-file refs
+// G-allow: same-file caller only (cargo_lock_closure_pins, on build.rs's engine_version_hash_for path); pub for engine_hash_tests.rs unit tests; audit counts cross-file refs
 pub fn parse_cargo_lock_packages(lock_text: &str) -> Vec<(String, String)> {
     parse_cargo_lock_stanzas(lock_text)
         .into_iter()

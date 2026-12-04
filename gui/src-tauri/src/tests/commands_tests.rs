@@ -1,10 +1,11 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::tests::test_helpers::{
-    assert_rigid_mass_props_determined, assert_rigid_mass_props_final,
+    UNPARSEABLE_SRC, assert_rigid_mass_props_determined, assert_rigid_mass_props_final,
     assert_rigid_mass_props_not_final, bounded_bracket_source, cwd_lock,
-    find_moi_principal_constraint, rigid_mass_props_fixture_path, rigid_mass_props_session,
-    rigid_mass_props_session_seeded_then_failing, visible_realization_keys,
+    find_moi_principal_constraint, loaded_helper_session, rigid_mass_props_fixture_path,
+    rigid_mass_props_session, rigid_mass_props_session_seeded_then_failing,
+    visible_realization_keys,
 };
 
 use reify_constraints::SimpleConstraintChecker;
@@ -17,7 +18,7 @@ use crate::engine::EngineSession;
 fn make_session() -> EngineSession {
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    EngineSession::new(Box::new(checker), Some(Box::new(kernel)))
+    EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)))
 }
 
 /// [`make_session`] with `source` loaded under the module name `bracket`.
@@ -176,7 +177,7 @@ fn get_source_location_for_width() {
 fn export_writes_file() {
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    let mut session = EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut session = EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     session
         .load_from_source(bracket_source(), "bracket")
         .expect("initial load");
@@ -641,7 +642,7 @@ fn module_structure_all_public_types() {
 const MECHANISM_FIXTURE_SOURCE: &str = r#"
 structure Kinematic {
     param y_pos: Length = 100mm
-    let y_axis = prismatic(vec3(1, 0, 0), 0mm .. 800mm)
+    let y_axis = prismatic(dir(1, 0, 0), 0mm .. 800mm)
     let m0     = mechanism()
     let m1     = body(m0, "solid_a", y_axis)
     let snap   = snapshot(m1, [bind(y_axis, y_pos)])
@@ -654,7 +655,7 @@ fn get_mechanism_descriptors_impl_round_trips() {
 
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel = reify_test_support::MockGeometryKernel::new();
-    let mut session = EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut session = EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     session
         .load_from_source(MECHANISM_FIXTURE_SOURCE, "kinematic")
         .expect("load mechanism fixture");
@@ -706,7 +707,7 @@ fn get_mechanism_descriptors_impl_recovers_from_poisoned_mutex() {
     // an empty default.
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel = reify_test_support::MockGeometryKernel::new();
-    let mut session = EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut session = EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     session
         .load_from_source(MECHANISM_FIXTURE_SOURCE, "kinematic")
         .expect("load mechanism fixture");
@@ -1205,7 +1206,7 @@ fn mesh_stats_json_emits_populated_element_kind_histogram() {
     let source = include_str!("../../../../examples/fea_shell_flexure.ri");
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    let mut session = EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut session = EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     session
         .load_from_source(source, "FeaShellFlexure")
         .expect("load_from_source must succeed for fea_shell_flexure.ri");
@@ -1282,7 +1283,10 @@ fn mesh_stats_json_emits_populated_element_kind_histogram() {
 /// (#5195) beside an `aux` blank (T6) — the shapes whose engine verdict is
 /// hidden-by-default. Material literal as in engine_tests'
 /// `get_entity_tree_consumed_realizations_default_visible_false`.
-const AUX_AND_CONSUMED_FLANGE_SRC: &str = r#"structure def Flange : Rigid {
+const AUX_AND_CONSUMED_FLANGE_SRC: &str = r#"import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+structure def Flange : Rigid {
     param material : Material = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200GPa)
 
     let body = cylinder(60mm, 12mm)
@@ -1762,6 +1766,182 @@ fn update_source_impl_recovers_from_poisoned_mutex() {
     );
 }
 
+// ── Task 10939: an edit for a file that is not the session's entry is refused ──
+//
+// `EngineSession::update_source` compiles whatever text it is handed as the
+// session's entry, whatever path names it. So an edit for an imported module's
+// tab, typed or reloaded from disk, must be refused at the command door rather
+// than compiled as the entry.
+
+/// A new revision of the import, `helper.ri`, that the refused edits carry.
+const HELPER_V2: &str = "pub structure Helper { param x: Length = 99mm }\n";
+
+/// A new revision of the entry, `main.ri`, that the accepted edits carry.
+const MAIN_V2: &str =
+    "import helper\nstructure Top { sub h = Helper()\nparam top_size: Length = 20mm }\n";
+
+/// The two-file project of [`loaded_helper_session`] behind the engine mutex.
+struct EntryAndImport {
+    _dir: tempfile::TempDir,
+    engine: Arc<Mutex<EngineSession>>,
+    entry: std::path::PathBuf,
+    entry_content: String,
+    import: std::path::PathBuf,
+}
+
+fn entry_and_import() -> EntryAndImport {
+    let (dir, session, entry, entry_content) = loaded_helper_session();
+    let import = dir.path().join("helper.ri");
+    EntryAndImport {
+        _dir: dir,
+        engine: Arc::new(Mutex::new(session)),
+        entry,
+        entry_content,
+        import,
+    }
+}
+
+fn assert_refusal_names_both_files(refusal: &str, project: &EntryAndImport) {
+    for file in [&project.import, &project.entry] {
+        let file = file.to_string_lossy();
+        assert!(
+            refusal.contains(file.as_ref()),
+            "the refusal must name {file}, got: {refusal}"
+        );
+    }
+}
+
+/// A refusal is not a failed reload: nothing is recorded against the session.
+fn assert_not_stale(engine: &Mutex<EngineSession>) {
+    let (stale, reload_error) = crate::engine_lock::with_engine_lock(engine, |s| {
+        (s.is_stale(), s.reload_error().map(str::to_owned))
+    })
+    .expect("the engine lock");
+    assert!(!stale, "a refused edit must not leave the session stale");
+    assert_eq!(
+        reload_error, None,
+        "a refused edit must not record a reload error"
+    );
+}
+
+/// `Helper.x` as `(value, unit)` in the engine's current state.
+fn helper_x(engine: &Mutex<EngineSession>) -> Option<(String, String)> {
+    crate::commands::get_initial_state_impl(engine)
+        .expect("the current state")
+        .values
+        .into_iter()
+        .find(|v| v.entity_path == "Helper" && v.name == "x")
+        .map(|v| (v.value, v.unit))
+}
+
+#[test]
+fn update_source_target_matches_active_accepts_only_the_active_file() {
+    use crate::commands::update_source_target_matches_active;
+
+    let active = std::path::Path::new("/proj/main.ri");
+
+    // The active path verbatim.
+    assert!(update_source_target_matches_active(
+        Some(active),
+        "/proj/main.ri"
+    ));
+    // The stem-only module key `get_diagnostics` stamps — the spelling an
+    // AI client is most likely to echo back.
+    assert!(update_source_target_matches_active(Some(active), "main.ri"));
+
+    // A DIFFERENT file, in either spelling, is refused — this is the whole
+    // point of the guard.
+    assert!(!update_source_target_matches_active(
+        Some(active),
+        "/proj/lib.ri"
+    ));
+    assert!(!update_source_target_matches_active(Some(active), "lib.ri"));
+    // A same-stem file in another project is NOT the active file.
+    assert!(!update_source_target_matches_active(
+        Some(active),
+        "/elsewhere/main.ri"
+    ));
+
+    // No prior `load_file`: `update_source` honours the caller's path in
+    // that flow, so there is no redirect to guard against.
+    assert!(update_source_target_matches_active(None, "/anything.ri"));
+}
+
+#[test]
+fn update_source_target_matches_active_sees_through_on_disk_spellings() {
+    use crate::commands::update_source_target_matches_active;
+
+    // The `canonicalize` arm: a relative spelling of the active file
+    // resolves to it, so it must be ACCEPTED rather than refused for
+    // failing the string comparison.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("part.ri"), bracket_source()).unwrap();
+    let active = std::fs::canonicalize(dir.path().join("part.ri")).unwrap();
+    let indirect = format!("{}/./sub/../part.ri", dir.path().display());
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+
+    assert!(
+        update_source_target_matches_active(Some(&active), &indirect),
+        "a spelling that canonicalizes to the active file must be accepted"
+    );
+
+    // A path that does not exist cannot be proven equal, so it stays a
+    // refusal — the fallback never accepts on ambiguity.
+    assert!(!update_source_target_matches_active(
+        Some(&active),
+        &format!("{}/absent-elsewhere.txt", dir.path().display()),
+    ));
+}
+
+#[test]
+fn update_source_impl_refuses_an_edit_for_an_imported_file_and_accepts_the_entry() {
+    use crate::commands::{get_initial_state_impl, update_source_impl};
+
+    let project = entry_and_import();
+    let engine = &project.engine;
+
+    let refusal = update_source_impl(engine, &project.import.to_string_lossy(), HELPER_V2)
+        .expect_err("an edit for the import must be refused");
+    assert_refusal_names_both_files(&refusal, &project);
+    assert_not_stale(engine);
+
+    let state = get_initial_state_impl(engine).expect("the current state");
+    assert_eq!(
+        helper_x(engine),
+        Some(("10".to_string(), "mm".to_string())),
+        "the import's text must not have been compiled"
+    );
+    assert!(
+        !state.values.iter().any(|v| v.value == "99"),
+        "no value may come from the refused text, got: {:?}",
+        state.values
+    );
+    let entry_file = state
+        .files
+        .iter()
+        .find(|f| f.path == "main.ri")
+        .expect("the entry's file");
+    assert_eq!(entry_file.content, project.entry_content);
+    assert!(
+        !state
+            .compile_diagnostics
+            .iter()
+            .any(|d| d.severity == "Error"),
+        "a refusal publishes no error diagnostic, got: {:?}",
+        state.compile_diagnostics
+    );
+
+    let accepted = update_source_impl(engine, &project.entry.to_string_lossy(), MAIN_V2)
+        .expect("an edit for the entry must be evaluated");
+    assert!(accepted.values.iter().any(|v| v.name == "top_size"));
+    assert!(
+        accepted
+            .values
+            .iter()
+            .any(|v| v.entity_path == "Helper" && v.name == "x")
+    );
+}
+
 #[test]
 fn export_impl_recovers_from_poisoned_mutex() {
     use crate::commands::export_impl;
@@ -1914,6 +2094,202 @@ fn open_file_impl_errors_for_nonexistent_file() {
     );
 }
 
+// --- create_new_file_impl (task 9730, Start view / File→New) ---
+
+#[test]
+fn create_new_file_impl_writes_the_template_and_loads_clean() {
+    use crate::commands::{create_new_file_impl, open_file_engine_impl};
+    use crate::new_file_template::new_file_template;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("flange_part.ri");
+
+    let created = create_new_file_impl(target.to_str().unwrap()).expect("create should succeed");
+
+    let canonical = std::fs::canonicalize(&target).expect("the created file must exist");
+    assert_eq!(created.path, canonical.to_string_lossy());
+    assert_eq!(created.content, new_file_template("flange_part"));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), created.content);
+
+    let engine = Mutex::new(make_session());
+    let state = open_file_engine_impl(&engine, &created.path).expect("the new file must load");
+    let errors: Vec<_> = state
+        .compile_diagnostics
+        .iter()
+        .filter(|d| d.severity == "Error")
+        .collect();
+    assert!(errors.is_empty(), "a new file must compile clean, got: {errors:?}");
+    assert!(
+        !state.compile_diagnostics.iter().any(|d| {
+            d.message.contains("W_MODULE_DECL_MISSING")
+                || d.code.as_deref() == Some("W_MODULE_DECL_MISSING")
+        }),
+        "a declarable stem's new file must carry its module line, got: {:?}",
+        state.compile_diagnostics
+    );
+}
+
+/// A design using GPa, which comes from the generated std.si_units and is no
+/// builtin unit, so it resolves only through an import.
+const PLATE_BODY: &str = "structure def Plate {\n    param e : Pressure = 200GPa\n}\n";
+
+/// Create `file_name` in `dir` through New…, append [`PLATE_BODY`] to what New…
+/// wrote, open it, and return the Error diagnostics.
+fn errors_of_a_new_file_using_gpa(dir: &std::path::Path, file_name: &str) -> Vec<String> {
+    use crate::commands::{create_new_file_impl, open_file_engine_impl};
+
+    let target = dir.join(file_name);
+    let created = create_new_file_impl(target.to_str().unwrap()).expect("create should succeed");
+    std::fs::write(&target, format!("{}{PLATE_BODY}", created.content)).unwrap();
+
+    let engine = Mutex::new(make_session());
+    let state = open_file_engine_impl(&engine, &created.path).expect("the new file must load");
+    state
+        .compile_diagnostics
+        .iter()
+        .filter(|d| d.severity == "Error")
+        .map(|d| format!("{d:?}"))
+        .collect()
+}
+
+#[test]
+fn a_new_file_design_uses_a_std_prelude_name_without_writing_an_import() {
+    use crate::commands::open_file_engine_impl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let errors = errors_of_a_new_file_using_gpa(dir.path(), "plate_part.ri");
+    assert!(
+        errors.is_empty(),
+        "a New… file's design must see std.prelude's GPa, got: {errors:?}"
+    );
+
+    let bare = dir.path().join("plate_bare.ri");
+    std::fs::write(&bare, format!("module plate_bare\n\n{PLATE_BODY}")).unwrap();
+    let bare_engine = Mutex::new(make_session());
+    match open_file_engine_impl(&bare_engine, bare.to_str().unwrap()) {
+        Err(message) => assert!(message.contains("GPa"), "{message}"),
+        Ok(bare_state) => assert!(
+            bare_state
+                .compile_diagnostics
+                .iter()
+                .any(|d| d.severity == "Error" && d.message.contains("GPa")),
+            "without an import GPa must be invisible, got: {:?}",
+            bare_state.compile_diagnostics
+        ),
+    }
+}
+
+#[test]
+fn a_new_file_whose_stem_cannot_be_declared_still_sees_std_prelude() {
+    let dir = tempfile::tempdir().unwrap();
+    let errors = errors_of_a_new_file_using_gpa(dir.path(), "my-part.ri");
+    assert!(
+        errors.is_empty(),
+        "a New… file with no module line must still see std.prelude's GPa, got: {errors:?}"
+    );
+}
+
+#[test]
+fn create_new_file_impl_appends_the_ri_extension() {
+    use crate::commands::create_new_file_impl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bare = dir.path().join("part");
+
+    let created = create_new_file_impl(bare.to_str().unwrap()).expect("create should succeed");
+
+    let with_ext = dir.path().join("part.ri");
+    assert!(with_ext.is_file(), "create must write {}", with_ext.display());
+    assert!(!bare.exists(), "create must not write the extension-less path");
+    assert_eq!(
+        created.path,
+        std::fs::canonicalize(&with_ext).unwrap().to_string_lossy()
+    );
+}
+
+#[test]
+fn create_new_file_impl_refuses_to_clobber_an_existing_file() {
+    use crate::commands::create_new_file_impl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("keep.ri");
+    std::fs::write(&existing, "// precious design\n").unwrap();
+
+    let err = create_new_file_impl(existing.to_str().unwrap())
+        .expect_err("an existing file must be refused");
+
+    assert!(
+        err.contains(existing.to_str().unwrap()),
+        "the error must name the path, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "// precious design\n",
+        "the existing file must be left untouched"
+    );
+}
+
+#[test]
+fn create_new_file_impl_errors_for_a_missing_directory() {
+    use crate::commands::create_new_file_impl;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("no_such_dir").join("part.ri");
+
+    let err =
+        create_new_file_impl(target.to_str().unwrap()).expect_err("a missing directory must fail");
+
+    assert!(
+        err.contains(target.to_str().unwrap()),
+        "the error must name the path, got: {err}"
+    );
+}
+
+// The `create_new_file` command's async seam (task 9878): the same create,
+// awaited on a large-stack thread so the template parse — possibly the
+// process's first stdlib compile — never runs on the GTK main thread.
+
+#[tokio::test]
+async fn create_new_file_on_large_stack_writes_the_template_and_returns_the_canonical_file() {
+    use crate::commands::create_new_file_on_large_stack;
+    use crate::new_file_template::new_file_template;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("flange_part.ri");
+
+    let created = create_new_file_on_large_stack(target.to_str().unwrap().to_owned())
+        .await
+        .expect("create should succeed");
+
+    let canonical = std::fs::canonicalize(&target).expect("the created file must exist");
+    assert_eq!(created.path, canonical.to_string_lossy());
+    assert_eq!(created.content, new_file_template("flange_part"));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), created.content);
+}
+
+#[tokio::test]
+async fn create_new_file_on_large_stack_passes_the_refusal_through() {
+    use crate::commands::create_new_file_on_large_stack;
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("keep.ri");
+    std::fs::write(&existing, "// precious design\n").unwrap();
+
+    let err = create_new_file_on_large_stack(existing.to_str().unwrap().to_owned())
+        .await
+        .expect_err("an existing file must be refused");
+
+    assert!(
+        err.contains(existing.to_str().unwrap()),
+        "the refusal must reach the caller naming the path, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "// precious design\n",
+        "the existing file must be left untouched"
+    );
+}
+
 // --- open_file_engine_impl canonicalisation tests (step-5) ---
 //
 // The plan's step 5 description states that GuiState.files[0].path should be
@@ -1941,7 +2317,7 @@ fn open_file_engine_impl_files_path_is_canonical_absolute() {
 
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel = reify_test_support::MockGeometryKernel::new();
-    let session = crate::engine::EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
+    let session = crate::engine::EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     let engine = std::sync::Mutex::new(session);
 
     let _guard = cwd_lock().lock().unwrap();
@@ -1961,6 +2337,49 @@ fn open_file_engine_impl_files_path_is_canonical_absolute() {
         state.files[0].path, expected,
         "GuiState.files[0].path should be the canonical absolute realpath, not a module-key form"
     );
+}
+
+/// A file that reads but whose source the engine rejects opens as an
+/// uncompiled document carrying its diagnostics; only an unreadable file
+/// fails the open.
+#[test]
+fn open_file_engine_impl_opens_a_rejected_source_with_its_diagnostics() {
+    use crate::commands::open_file_engine_impl;
+    use crate::types::FileData;
+
+    let engine = make_test_engine_for_commands();
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().join("broken.ri");
+    std::fs::write(&broken, UNPARSEABLE_SRC).unwrap();
+    let expected_path = std::fs::canonicalize(&broken)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let state = open_file_engine_impl(&engine, broken.to_str().unwrap())
+        .expect("a readable file opens even when the engine rejects its source");
+
+    assert_eq!(
+        state.files,
+        vec![FileData {
+            path: expected_path,
+            content: UNPARSEABLE_SRC.to_owned(),
+        }]
+    );
+    assert!(state.meshes.is_empty(), "a rejected source has no geometry");
+    assert!(
+        !state.compile_diagnostics.is_empty()
+            && state
+                .compile_diagnostics
+                .iter()
+                .all(|d| d.severity == "Error"),
+        "the open carries the rejection's errors, got {:?}",
+        state.compile_diagnostics
+    );
+
+    let missing = dir.path().join("missing.ri");
+    open_file_engine_impl(&engine, missing.to_str().unwrap())
+        .expect_err("an unreadable file still fails the open");
 }
 
 // ── Queued engine-call payloads (task 7442) ──────────────────────────────────
@@ -2161,7 +2580,7 @@ fn pending_solve_cancel_cancelled_by_consumer_during_solve() {
 fn make_test_engine_for_commands() -> Arc<Mutex<EngineSession>> {
     let checker = SimpleConstraintChecker;
     let kernel = MockGeometryKernel::new();
-    let mut session = EngineSession::new(Box::new(checker), Some(Box::new(kernel)));
+    let mut session = EngineSession::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)));
     session
         .load_from_source(bracket_source(), "bracket")
         .expect("initial load should succeed");
@@ -2182,6 +2601,7 @@ fn make_test_engine_on_disk() -> (tempfile::TempDir, std::path::PathBuf, Arc<Mut
     std::fs::write(&path, bracket_source()).expect("write bracket.ri should succeed");
 
     let mut session = EngineSession::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(SimpleConstraintChecker),
         Some(Box::new(MockGeometryKernel::new())),
     );
@@ -3177,7 +3597,10 @@ fn rigid_mass_props_determined_across_all_gui_load_paths() {
 /// one fixture serves all three consumers; an earlier round carried a second,
 /// literal-armed copy of this source on a constant-cone premise that hoisting does
 /// not in fact disturb.
-const RIGID_TWO_BODY_SRC: &str = r#"structure def RigidBodyA : Rigid {
+const RIGID_TWO_BODY_SRC: &str = r#"import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+structure def RigidBodyA : Rigid {
     param depth : Length = 300mm
     param geometry : Solid = box(100mm, 100mm, depth)
     param material : Material = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200GPa)
@@ -3192,7 +3615,10 @@ structure def RigidBodyB : Rigid {
 /// `SELECTIVE_MULTIBODY_SRC`): `geometry` realizes as `#realization[0]`, the
 /// extra `let` box as `#realization[1]`. Hiding just `[1]` is the PARTIAL hide
 /// the entity-granular prune deliberately does not catch.
-const RIGID_TWO_REALIZATION_SRC: &str = r#"structure def RigidTwoRealizations : Rigid {
+const RIGID_TWO_REALIZATION_SRC: &str = r#"import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+structure def RigidTwoRealizations : Rigid {
     param geometry : Solid = box(100mm, 100mm, 300mm)
     param material : Material = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200GPa)
     let aux = box(50mm, 50mm, 50mm)
@@ -3365,8 +3791,7 @@ fn multi_realization_partial_hide_retains_at_entity_granularity() {
 /// (`fail_after_n_dispatches`, `crates/reify-test-support/src/mocks.rs`,
 /// task #6471), so the failure is guaranteed by construction and the test no
 /// longer needs a downstream precondition block inspecting the mock's
-/// operation log to confirm it took effect. Implemented under ticket
-/// `tkt_0RSRP1HKTPG0E9XB0YWQVC0RT0`.
+/// operation log to confirm it took effect.
 ///
 /// Pre-amendment this test FAILS: the edited rebuild's `Undef` was read as a
 /// delta gap and the pre-edit mass was re-surfaced `determined` / `final` /
@@ -3483,7 +3908,10 @@ fn degenerate_geometry_after_rebuild_clears_the_retained_mass_props() {
 /// At load `density_scale = 1.0`, so the density is bits-exact `7850.0` — which is
 /// what `with_inertia_tensor_result` keys on (test_helpers.rs) — and the cold load
 /// resolves normally.
-const RIGID_DENSITY_SCALE_SRC: &str = r#"structure def RigidDensityScale : Rigid {
+const RIGID_DENSITY_SCALE_SRC: &str = r#"import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+structure def RigidDensityScale : Rigid {
     param depth : Length = 300mm
     param density_scale : Real = 1.0
     param geometry : Solid = box(100mm, 100mm, depth)
@@ -3658,7 +4086,10 @@ fn warm_edit_does_not_collaterally_drop_another_bodys_retained_mass_props() {
 ///
 /// The placement mirrors `get_entity_tree_aux_sub_inherits_default_visible_false`
 /// (engine_tests.rs), the existing composed-path fixture.
-const RIGID_CONTAINED_SUB_SRC: &str = r#"structure def RigidPart : Rigid {
+const RIGID_CONTAINED_SUB_SRC: &str = r#"import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+structure def RigidPart : Rigid {
     param geometry : Solid = box(100mm, 100mm, 300mm)
     param material : Material = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200GPa)
 }
@@ -3693,8 +4124,7 @@ structure Asm {
 /// The residual is that #5338's retention never applies to contained bodies, which
 /// costs nothing while their selective demand resolves to an empty scene anyway.
 /// Both halves live upstream of this crate (reify-eval's realization-node keying
-/// vs. the composed mesh path), so closing them is filed under ticket
-/// `tkt_0RSRP0RVHF2SMG12S7QB1F9VHT` rather than smuggled into an amendment pass.
+/// vs. the composed mesh path); closing them is owned by #6470.
 #[test]
 fn contained_rigid_sub_part_is_not_served_as_final_under_the_composed_key() {
     let mut session = rigid_mass_props_session();
@@ -3805,7 +4235,10 @@ fn contained_rigid_sub_part_retention_works_once_the_demand_key_resolves() {
 /// Module A's `Body : Rigid`: density 7850kg/m^3, the value
 /// `with_inertia_tensor_result` is seeded on (test_helpers.rs), so ALL FOUR
 /// mass-prop cells resolve and enter the retention cache.
-const COLLIDING_BODY_SRC_A: &str = r#"structure def Body : Rigid {
+const COLLIDING_BODY_SRC_A: &str = r#"import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+structure def Body : Rigid {
     param geometry : Solid = box(100mm, 100mm, 300mm)
     param material : Material = Material(name: "steel", density: 7850kg/m^3, youngs_modulus: 200GPa)
 }"#;
@@ -3818,7 +4251,10 @@ const COLLIDING_BODY_SRC_A: &str = r#"structure def Body : Rigid {
 ///
 /// Both halves matter: the first catches a stale `mass` value being replayed, the
 /// second catches a stale tensor being served where module B has no value at all.
-const COLLIDING_BODY_SRC_B: &str = r#"structure def Body : Rigid {
+const COLLIDING_BODY_SRC_B: &str = r#"import std.materials.mechanical
+import std.si_units
+import std.structural.physical
+structure def Body : Rigid {
     param geometry : Solid = box(50mm, 50mm, 50mm)
     param material : Material = Material(name: "alu", density: 3925kg/m^3, youngs_modulus: 70GPa)
 }"#;
@@ -3926,15 +4362,20 @@ mod queued_requests {
     use reify_constraints::SimpleConstraintChecker;
     use reify_test_support::{MockGeometryKernel, bracket_source};
 
-    use super::{make_test_engine_for_commands, make_test_engine_on_disk};
+    use super::{
+        EntryAndImport, HELPER_V2, MAIN_V2, assert_not_stale, assert_refusal_names_both_files,
+        entry_and_import, helper_x, make_test_engine_for_commands, make_test_engine_on_disk,
+    };
     use crate::commands::{
-        active_fea_case_evaluation, commit_parameter_edit, disk_reload_edit, editor_source_edit,
-        initial_file_evaluation, initial_state_evaluation, open_file_evaluation,
-        preview_parameter_edit,
+        InitialFileLoadFailure, InitialFileLoadFailureSlot, active_fea_case_evaluation,
+        commit_parameter_edit, disk_reload_edit, editor_source_edit, initial_file_evaluation,
+        initial_state_evaluation, open_file_evaluation, preview_parameter_edit,
     };
     use crate::engine::EngineSession;
     use crate::eval_queue::{EditOrder, EvalQueue, EvalRequest};
-    use crate::tests::test_helpers::{ManualQueue, Observed, RecordingObserver, settled};
+    use crate::tests::test_helpers::{
+        ManualQueue, Observed, RecordingObserver, UNPARSEABLE_SRC, settled,
+    };
 
     const WIDTH: &str = "Bracket.width";
 
@@ -3955,6 +4396,7 @@ mod queued_requests {
 
     fn fresh_engine() -> Arc<Mutex<EngineSession>> {
         Arc::new(Mutex::new(EngineSession::new(
+            reify_eval::SolverPosture::SolverFree,
             Box::new(SimpleConstraintChecker),
             Some(Box::new(MockGeometryKernel::new())),
         )))
@@ -4086,6 +4528,88 @@ mod queued_requests {
         );
     }
 
+    /// The `(value, unit)` the newest published delta gave `Top.top_size`.
+    fn published_top_size(observer: &RecordingObserver) -> Option<(String, String)> {
+        observer
+            .published_value("Top.top_size")
+            .map(|top_size| (top_size.value, top_size.unit))
+    }
+
+    #[test]
+    fn a_queued_editor_sync_of_an_imported_file_is_refused_and_publishes_nothing() {
+        let project = entry_and_import();
+        let EntryAndImport {
+            engine,
+            entry,
+            import,
+            ..
+        } = &project;
+        let rig = ManualQueue::new();
+
+        let refused = rig.queue.submit(editor_source_edit(
+            Arc::clone(engine),
+            import.to_string_lossy().into_owned(),
+            HELPER_V2.into(),
+            order(1),
+        ));
+        rig.executor.run_pending();
+
+        let refusal = settled(refused).expect_err("an edit for the import must be refused");
+        assert_refusal_names_both_files(&refusal, &project);
+        assert!(
+            rig.observer.deltas().is_empty(),
+            "a refusal publishes nothing"
+        );
+        assert_not_stale(engine);
+
+        let accepted = rig.queue.submit(editor_source_edit(
+            Arc::clone(engine),
+            entry.to_string_lossy().into_owned(),
+            MAIN_V2.into(),
+            order(2),
+        ));
+        rig.executor.run_pending();
+
+        assert_eq!(settled(accepted), Ok(()));
+        assert_eq!(published_top_size(&rig.observer), mm("20"));
+    }
+
+    #[test]
+    fn a_queued_disk_reload_of_an_imported_file_is_refused_and_publishes_nothing() {
+        let project = entry_and_import();
+        let EntryAndImport {
+            engine,
+            entry,
+            import,
+            ..
+        } = &project;
+        let rig = ManualQueue::new();
+
+        std::fs::write(import, HELPER_V2).expect("rewrite helper.ri");
+        let refused = rig
+            .queue
+            .submit(disk_reload_edit(Arc::clone(engine), import.clone()));
+        rig.executor.run_pending();
+
+        let refusal = settled(refused).expect_err("a reload of the import must be refused");
+        assert_refusal_names_both_files(&refusal, &project);
+        assert!(
+            rig.observer.deltas().is_empty(),
+            "a refusal publishes nothing"
+        );
+        assert_not_stale(engine);
+        assert_eq!(helper_x(engine), mm("10"));
+
+        std::fs::write(entry, MAIN_V2).expect("rewrite main.ri");
+        let accepted = rig
+            .queue
+            .submit(disk_reload_edit(Arc::clone(engine), entry.clone()));
+        rig.executor.run_pending();
+
+        assert_eq!(settled(accepted), Ok(()));
+        assert_eq!(published_top_size(&rig.observer), mm("20"));
+    }
+
     /// The reload reads the file when it RUNS, so a reload queued behind a long
     /// evaluation never recompiles stale disk content.
     #[test]
@@ -4189,10 +4713,9 @@ mod queued_requests {
         let canonical = std::fs::canonicalize(&path).expect("canonicalize");
         let rig = ManualQueue::new();
 
-        let ticket = rig.queue.submit(open_file_evaluation(
-            fresh_engine(),
-            path.to_string_lossy().into_owned(),
-        ));
+        let (_, request) =
+            open_file_evaluation(fresh_engine(), path.to_string_lossy().into_owned());
+        let ticket = rig.queue.submit(request);
         rig.executor.run_pending();
 
         let published = settled(ticket).expect("the open should succeed");
@@ -4211,14 +4734,49 @@ mod queued_requests {
     }
 
     #[test]
+    fn a_queued_file_open_names_the_canonical_path_the_session_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("sub")).expect("create sub/");
+        bracket_file(&dir);
+        let spelled = dir.path().join("sub").join("..").join("bracket.ri");
+        let engine = fresh_engine();
+        let rig = ManualQueue::new();
+
+        let (watched, request) =
+            open_file_evaluation(Arc::clone(&engine), spelled.to_string_lossy().into_owned());
+        let ticket = rig.queue.submit(request);
+        rig.executor.run_pending();
+        settled(ticket).expect("the open should succeed");
+
+        assert_eq!(
+            watched,
+            std::fs::canonicalize(&spelled).expect("canonicalize")
+        );
+        let held = crate::engine_lock::with_engine_lock(&engine, |session| {
+            session
+                .canonical_file_path()
+                .map(std::path::Path::to_path_buf)
+        })
+        .expect("engine lock");
+        assert_eq!(
+            Some(watched),
+            held,
+            "the returned path must be the one the opened session holds"
+        );
+    }
+
+    #[test]
     fn a_queued_initial_file_load_replies_the_resolved_state_and_publishes_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let canonical = std::fs::canonicalize(bracket_file(&dir)).expect("canonicalize");
+        let failure_slot = Arc::new(InitialFileLoadFailureSlot::default());
         let rig = ManualQueue::new();
 
-        let ticket = rig
-            .queue
-            .submit(initial_file_evaluation(fresh_engine(), canonical.clone()));
+        let ticket = rig.queue.submit(initial_file_evaluation(
+            fresh_engine(),
+            canonical.clone(),
+            Arc::clone(&failure_slot),
+        ));
         rig.executor.run_pending();
 
         let published = settled(ticket).expect("the load should succeed");
@@ -4228,6 +4786,86 @@ mod queued_requests {
             assert_eq!(std::path::Path::new(&file.path), canonical.as_path());
         }
         assert_eq!(published_width(&rig.observer), mm("80"));
+        assert_eq!(
+            failure_slot.take(),
+            None,
+            "a successful load records no failure"
+        );
+    }
+
+    #[test]
+    fn a_queued_initial_file_load_that_fails_records_why_for_the_frontend() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("missing.ri");
+        let failure_slot = Arc::new(InitialFileLoadFailureSlot::default());
+        let rig = ManualQueue::new();
+
+        let ticket = rig.queue.submit(initial_file_evaluation(
+            fresh_engine(),
+            path.clone(),
+            Arc::clone(&failure_slot),
+        ));
+        rig.executor.run_pending();
+
+        let error = settled(ticket).expect_err("loading a missing file must fail");
+        assert_eq!(
+            failure_slot.take(),
+            Some(InitialFileLoadFailure {
+                path: path.to_string_lossy().into_owned(),
+                error: error.clone(),
+            }),
+            "the slot must carry the file and the same error the ticket replied"
+        );
+        assert_eq!(failure_slot.take(), None, "the failure is handed out once");
+    }
+
+    #[test]
+    fn a_queued_initial_file_load_of_a_rejected_source_opens_it_and_records_no_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let broken = dir.path().join("broken.ri");
+        std::fs::write(&broken, UNPARSEABLE_SRC).expect("write broken.ri");
+        let canonical = std::fs::canonicalize(&broken).expect("canonicalize");
+        let failure_slot = Arc::new(InitialFileLoadFailureSlot::default());
+        let rig = ManualQueue::new();
+
+        let ticket = rig.queue.submit(initial_file_evaluation(
+            fresh_engine(),
+            canonical,
+            Arc::clone(&failure_slot),
+        ));
+        rig.executor.run_pending();
+
+        let published = settled(ticket).expect("a rejected source still opens");
+        assert!(
+            !published.state().compile_diagnostics.is_empty(),
+            "the opened buffer carries its diagnostics"
+        );
+        assert_eq!(
+            rig.observer.deltas().len(),
+            1,
+            "the cold-start state is published"
+        );
+        assert_eq!(
+            failure_slot.take(),
+            None,
+            "a rejected source is an open, not a launch failure"
+        );
+    }
+
+    #[test]
+    fn an_initial_file_load_failure_serializes_as_path_and_error() {
+        let failure = InitialFileLoadFailure {
+            path: "/d/broken.ri".into(),
+            error: "Error reading /d/broken.ri: denied".into(),
+        };
+
+        assert_eq!(
+            serde_json::to_value(&failure).expect("serialize"),
+            serde_json::json!({
+                "path": "/d/broken.ri",
+                "error": "Error reading /d/broken.ri: denied",
+            })
+        );
     }
 
     #[test]
@@ -4303,11 +4941,10 @@ mod queued_requests {
         let observer = Arc::new(RecordingObserver::default());
         let queue = EvalQueue::on_engine_lane(Arc::new(Mutex::new(None)), observer.clone());
 
+        let (_, request) =
+            open_file_evaluation(fresh_engine(), path.to_string_lossy().into_owned());
         let published = queue
-            .submit(open_file_evaluation(
-                fresh_engine(),
-                path.to_string_lossy().into_owned(),
-            ))
+            .submit(request)
             .await
             .expect("the open should succeed");
 

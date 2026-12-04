@@ -268,33 +268,15 @@ unsafe extern "C" {
     /// `void gmshModelMeshSetRecombine(int dim, int tag, double angle, int* ierr)`
     pub fn gmshModelMeshSetRecombine(dim: c_int, tag: c_int, angle: f64, ierr: *mut c_int);
 
-    /// `void gmshModelMeshSetSize(int* dimTags, size_t dimTags_n, double size, int* ierr)`
-    ///
-    /// Sets the characteristic mesh size associated with each (dim, tag) pair in
-    /// `dimTags`. The `dimTags` array is a flat list of `(dim, tag)` pairs, so
-    /// `dimTags_n` is twice the number of entities. With
-    /// `Mesh.MeshSizeFromPoints=1`, sizes set on 0D entities (dim=0) drive
-    /// interpolated mesh sizing across the entire domain.
-    // At time of writing, consumed by same-file Rust wrapper
-    // `mesh_set_size_at_entity`, called from the per-vertex size-hint loop
-    // inside `reify_kernel_gmsh::refine_volume_with_size_field`. The
-    // G-tool flags same-file callers as orphans; the call chain is live.
-    // G-allow: same-file consumer `mesh_set_size_at_entity` -> the per-vertex size-hint loop in refine_volume_with_size_field (refine_volume.rs) (G-tool same-file-caller heuristic limitation).
-    pub fn gmshModelMeshSetSize(
-        dimTags: *const c_int,
-        dimTags_n: usize,
-        size: f64,
-        ierr: *mut c_int,
-    );
-
     // ---- post-processing views + mesh size fields ----
     //
     // Together these bind the BACKGROUND SIZE FIELD path: a view carries the
     // size values, a `"PostView"` field reads the view, and that field becomes
-    // the model's background mesh size field. Unlike `gmshModelMeshSetSize`
-    // above, this transports a value per TETRAHEDRON of a caller-supplied
-    // sizing mesh, so an interior minimum survives — which the 0D-entity path
-    // structurally cannot represent (see `refine_volume`'s module doc).
+    // the model's background mesh size field. It transports a value per
+    // TETRAHEDRON of a caller-supplied sizing mesh, so an interior minimum
+    // survives — which per-0D-entity sizing (gmsh's `gmshModelMeshSetSize`,
+    // deliberately left unbound) structurally cannot represent (see
+    // `refine_volume`'s module doc).
 
     /// `int gmshViewAdd(const char* name, const int tag, int* ierr)` — gmshc.h:3112
     ///
@@ -749,7 +731,10 @@ pub fn get_nodes_all() -> Result<(Vec<u64>, Vec<f64>), GeometryError> {
 /// boundaries from the mesh edges using the supplied dihedral angle as
 /// the feature-edge threshold.
 ///
-/// `angle`: dihedral angle in radians (e.g. `π/2` = 90° splits cube faces).
+/// `angle`: feature-edge dihedral threshold in radians. gmsh's sharp-edge
+///   test is strictly-greater-than, so the threshold must be strictly below a
+///   feature's dihedral angle to split at it; a box (dihedral exactly `π/2`)
+///   needs `< π/2`. Production uses [`crate::CLASSIFY_FEATURE_ANGLE`] (#6200).
 /// `boundary`: nonzero to create boundary edges.
 /// `for_reparam`: nonzero to also build a parametric representation suitable
 ///   for `gmshModelMeshCreateGeometry` to attach a B-rep.
@@ -962,25 +947,6 @@ pub fn mesh_set_recombine(dim: i32, tag: i32, angle: f64) -> Result<(), Geometry
         ierr,
         gmshModelMeshSetRecombine(dim, tag, angle, &mut ierr)
     )
-}
-
-/// Set the target characteristic mesh size for a single model entity
-/// identified by `(dim, tag)`.
-///
-/// With `Mesh.MeshSizeFromPoints=1`, sizes on 0D entities (dim=0) drive
-/// interpolated mesh sizing across the domain. Returns an error if gmsh
-/// rejects the entity (e.g. the entity doesn't exist in the current model).
-///
-/// Internally calls `gmshModelMeshSetSize` with a two-element flat
-/// `[dim, tag]` array — the same format as passing one entry to the
-/// vectorised API.
-pub fn mesh_set_size_at_entity(dim: i32, tag: i32, size: f64) -> Result<(), GeometryError> {
-    let dim_tags = [dim, tag];
-    let mut ierr: c_int = 0;
-    unsafe {
-        gmshModelMeshSetSize(dim_tags.as_ptr(), 2, size, &mut ierr);
-    }
-    check_ierr("gmshModelMeshSetSize", ierr)
 }
 
 /// Read the mesh nodes that belong to a specific model entity `(dim, tag)`.

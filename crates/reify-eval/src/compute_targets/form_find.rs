@@ -52,11 +52,10 @@
 //! set, out of scope here). The trampoline never panics and never returns a
 //! silently-wrong result.
 //!
-//! # StructureTypeId sentinel
+//! # Registry-free result
 //!
 //! The trampoline has no `StructureRegistry` access, so the returned
-//! `FormFindResult` uses `StructureTypeId(u32::MAX)` as a synthetic sentinel —
-//! the same convention as the elastic-static / buckling trampolines.
+//! `FormFindResult` is minted by `StructureInstanceData::registry_free`.
 //!
 //! # Placement rationale
 //!
@@ -65,14 +64,16 @@
 //! reify-stdlib` dep chain rules the latter out).
 
 use reify_core::{Diagnostic, DimensionVector};
-use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use reify_ir::{OpaqueState, PersistentMap, StructureInstanceData, Value};
 use reify_solver_elastic::{
-    ForceDensitySpec, FormFindError, FormFindSolve, FreeFormError, MemberKind,
-    form_find_anchored_surfaces, form_find_free, form_find_free_surfaces,
+    ForceDensityInputError, ForceDensitySpec, FormDefect, FormFindError, FormFindSolve,
+    FreeFormError, GroupSpecDefect, RealInput, SpectrumError, form_find_anchored_surfaces,
+    form_find_free, form_find_free_surfaces,
 };
+use std::borrow::Cow;
 
 use super::tensegrity_crack::{
-    check_index, crack_dimensionless_list, crack_index_pairs, crack_index_triples, crack_nodes,
+    KernelTopology, crack_dimensionless_list, crack_node_index, crack_tensegrity,
 };
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
 
@@ -133,7 +134,12 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
         ));
     }
 
-    let (nodes, members, kinds, surfaces) = crack_tensegrity(&value_inputs[0])?;
+    let KernelTopology {
+        nodes,
+        members,
+        kinds,
+        surfaces,
+    } = crack_tensegrity(&value_inputs[0], "form_find", CODE)?;
     let q = crack_reals(&value_inputs[1], "force_densities")?;
     let anchors = crack_anchors(&value_inputs[2], nodes.len())?;
 
@@ -146,11 +152,11 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
     // lengths (SurfaceCountMismatch).
     //
     // A present-but-`Undef` 4th slot is treated as empty (line-only), mirroring
-    // how `crack_index_triples` tolerates a missing/Undef `surfaces` field. This
-    // keeps the optional surface path symmetric: if engine capture/default-padding
-    // ever materializes `value_inputs[3]` as `Value::Undef`, legacy 3-arg callers
-    // fall back to the line-only solve instead of failing with a spurious
-    // E_FormFindInfeasible.
+    // how the Tensegrity decoder reads a missing/Undef `surfaces` field as no
+    // surfaces. This keeps the optional surface path symmetric: if engine
+    // capture/default-padding ever materializes `value_inputs[3]` as
+    // `Value::Undef`, legacy 3-arg callers fall back to the line-only solve
+    // instead of failing with a spurious E_FormFindInfeasible.
     let surface_stresses = if value_inputs.len() >= 4 && !matches!(value_inputs[3], Value::Undef) {
         crack_reals(&value_inputs[3], "surface_stresses")?
     } else {
@@ -173,57 +179,10 @@ fn run(value_inputs: &[Value]) -> Result<Value, String> {
 
 // ── input cracking ────────────────────────────────────────────────────────────
 //
-// Topology cracking (nodes, struts/cables index pairs, scalar/index validation)
-// is shared with the tensegrity-load trampoline via `super::tensegrity_crack`.
+// Topology cracking (the one Tensegrity decoder, and the node-index range check
+// for anchors) is shared with the load trampolines via `super::tensegrity_crack`.
 // The crackers below are specific to this trampoline's form-find inputs
 // (anchors, force-density reals, group ids / reference group).
-
-/// Cracked Tensegrity topology: node coordinates, member index pairs in
-/// struts-then-cables order, the matching per-member [`MemberKind`] tags, and the
-/// surface triangle corner index-triples (empty on a line-only tensegrity).
-type CrackedTopology = (
-    Vec<[f64; 3]>,
-    Vec<(usize, usize)>,
-    Vec<MemberKind>,
-    Vec<(usize, usize, usize)>,
-);
-
-/// Crack the Tensegrity StructureInstance into node coordinates, members in
-/// struts-then-cables order with their matching [`MemberKind`] tags, and surface
-/// triangles. Every member and surface index is range-checked here so the kernel
-/// never indexes out of bounds. `surfaces` is the γ membrane connectivity source
-/// (read from the structure, not supplied as a call argument); a missing/empty
-/// `surfaces` field yields an empty triangle list — the line-only path.
-fn crack_tensegrity(v: &Value) -> Result<CrackedTopology, String> {
-    let fields = match v {
-        Value::StructureInstance(d) if d.type_name == "Tensegrity" => &d.fields,
-        other => {
-            return Err(format!(
-                "E_FormFindInfeasible: form_find expected a Tensegrity structure, got {other:?}"
-            ));
-        }
-    };
-
-    let nodes = crack_nodes(fields.get(&"nodes".to_string()), CODE)?;
-    let n = nodes.len();
-    let struts = crack_index_pairs(fields.get(&"struts".to_string()), "struts", n, CODE)?;
-    let cables = crack_index_pairs(fields.get(&"cables".to_string()), "cables", n, CODE)?;
-    // Surface connectivity (γ / NFDM). Missing field ⇒ empty ⇒ line-only.
-    let surfaces = crack_index_triples(fields.get(&"surfaces".to_string()), "surfaces", n, CODE)?;
-
-    // Struts first, then cables — `force_densities[i]` aligns with this order.
-    let mut members = Vec::with_capacity(struts.len() + cables.len());
-    let mut kinds = Vec::with_capacity(struts.len() + cables.len());
-    for pair in struts {
-        members.push(pair);
-        kinds.push(MemberKind::Strut);
-    }
-    for pair in cables {
-        members.push(pair);
-        kinds.push(MemberKind::Cable);
-    }
-    Ok((nodes, members, kinds, surfaces))
-}
 
 /// Crack a `List<Int>` of node indices (the anchors), range-checked against `n`.
 fn crack_anchors(v: &Value, n: usize) -> Result<Vec<usize>, String> {
@@ -238,7 +197,7 @@ fn crack_anchors(v: &Value, n: usize) -> Result<Vec<usize>, String> {
     let mut out = Vec::with_capacity(list.len());
     for (i, item) in list.iter().enumerate() {
         match item {
-            Value::Int(a) => out.push(check_index(*a, n, &format!("anchors[{i}]"), CODE)?),
+            Value::Int(a) => out.push(crack_node_index(*a, n, &format!("anchors[{i}]"), CODE)?),
             other => {
                 return Err(format!(
                     "E_FormFindInfeasible: anchors[{i}] must be an integer node index, got {other:?}"
@@ -313,43 +272,103 @@ fn build_result(solve: &FormFindSolve) -> Value {
     .into_iter()
     .collect();
 
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "FormFindResult".to_string(),
-        version: 1,
+    Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+        "FormFindResult",
         fields,
-    }))
+    )))
+}
+
+/// The cause shared by [`describe`] and [`describe_free`] for a node index past
+/// the node list — unreachable through the crackers, which range-check first.
+const INDEX_OUT_OF_RANGE: &str = "index out of range — a member endpoint, anchor or \
+     surface corner indexes past the node list";
+
+/// The cause shared by [`describe`] and [`describe_free`] for an anisotropic
+/// surface whose warp direction fixes no frame — unreachable on these isotropic
+/// trampolines.
+const DEGENERATE_MATERIAL_FRAME: &str = "degenerate material frame — a surface's warp \
+     direction is zero or non-finite, so it fixes no warp/weft axes";
+
+/// The cause shared by [`describe`] and [`describe_free`] for a NaN or
+/// infinite input value, naming where it was read.
+fn describe_non_finite(what: RealInput, index: usize) -> String {
+    match what {
+        RealInput::NodeCoordinate => format!(
+            "non-finite node coordinate — nodes[{index}] has a NaN or infinite coordinate; \
+             every node needs finite coordinates"
+        ),
+    }
+}
+
+/// The cause shared by [`describe`] and [`describe_free`] for a `GroupRatios`
+/// spec that cannot seed the search — reachable only on the free-standing path.
+fn describe_group_spec(defect: GroupSpecDefect) -> &'static str {
+    match defect {
+        GroupSpecDefect::GroupIdsNotPerMember => {
+            "dimension mismatch — group_ids length does not match the member count \
+             (struts + cables)"
+        }
+        GroupSpecDefect::UnseededGroup { .. } => {
+            "dimension mismatch — a group_ids entry names a group past the end of \
+             seed_ratios; every group id needs a seed ratio"
+        }
+        GroupSpecDefect::UnseededReferenceGroup => {
+            "dimension mismatch — reference_group names a group past the end of seed_ratios"
+        }
+        GroupSpecDefect::ZeroSeed { .. } => {
+            "zero seed ratio — a group's seed ratio fixes its sense (cable groups > 0, \
+             strut groups < 0), so it cannot be zero"
+        }
+    }
 }
 
 /// Human-readable cause for a kernel [`FormFindError`] (appended after the
 /// `E_FormFindInfeasible:` prefix).
-fn describe(e: FormFindError) -> &'static str {
+fn describe(e: FormFindError) -> Cow<'static, str> {
     match e {
-        FormFindError::SignViolation => {
+        FormFindError::Input(ForceDensityInputError::SignViolation { .. }) => {
             "sign violation — every cable requires q > 0 (tension) and every strut requires q < 0 (compression)"
+                .into()
         }
         FormFindError::SingularReducedStiffness => {
             "singular reduced stiffness — the free-node system is rank-deficient \
              (a free node with no member path to an anchor, or a disconnected component)"
+                .into()
         }
         FormFindError::EmptyFreeSet => {
-            "every node is anchored — there is no free node to solve for"
+            "every node is anchored — there is no free node to solve for".into()
         }
-        FormFindError::DimensionMismatch => {
-            "force_densities length does not match the member count (struts + cables)"
+        FormFindError::Input(ForceDensityInputError::DimensionMismatch) => {
+            "force_densities length does not match the member count (struts + cables)".into()
         }
-        FormFindError::DegenerateTriangle => {
+        FormFindError::Input(ForceDensityInputError::IndexOutOfRange { .. }) => {
+            INDEX_OUT_OF_RANGE.into()
+        }
+        FormFindError::DegenerateTriangle
+        | FormFindError::Input(ForceDensityInputError::DegenerateTriangle { .. }) => {
             "degenerate surface triangle — collinear or zero-area corners make the \
              cotangent weights diverge (2·Area → 0); check the surfaces connectivity \
              and node coordinates"
+                .into()
         }
-        FormFindError::NonTensionSurfaceStress => {
+        FormFindError::Input(ForceDensityInputError::NonTensionSurfaceStress { .. }) => {
             "non-tension surface stress — every membrane surface requires σ > 0 \
              (tension); a slack or compressed surface (σ ≤ 0) is infeasible prestress"
+                .into()
         }
-        FormFindError::SurfaceCountMismatch => {
+        FormFindError::Input(ForceDensityInputError::SurfaceCountMismatch) => {
             "surface_stresses length does not match the surface count — each triangle \
              in `surfaces` needs exactly one isotropic σ"
+                .into()
+        }
+        FormFindError::Input(ForceDensityInputError::NonFinite { what, index }) => {
+            describe_non_finite(what, index).into()
+        }
+        FormFindError::Input(ForceDensityInputError::DegenerateMaterialFrame { .. }) => {
+            DEGENERATE_MATERIAL_FRAME.into()
+        }
+        FormFindError::Input(ForceDensityInputError::MalformedGroupSpec(defect)) => {
+            describe_group_spec(defect).into()
         }
     }
 }
@@ -402,7 +421,12 @@ fn run_free(value_inputs: &[Value]) -> Result<Value, String> {
         ));
     }
 
-    let (nodes, members, kinds, surfaces) = crack_tensegrity(&value_inputs[0])?;
+    let KernelTopology {
+        nodes,
+        members,
+        kinds,
+        surfaces,
+    } = crack_tensegrity(&value_inputs[0], "form_find", CODE)?;
     let raw_group_ids = crack_group_ids(&value_inputs[1])?;
     let seed_ratios = crack_reals(&value_inputs[2], "seed_ratios")?;
     let reference_group = crack_usize(&value_inputs[3], "reference_group")?;
@@ -508,52 +532,117 @@ fn build_result_free(
     .into_iter()
     .collect();
 
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "FormFindResult".to_string(),
-        version: 1,
+    Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+        "FormFindResult",
         fields,
-    }))
+    )))
 }
 
 /// Human-readable cause for a kernel [`FreeFormError`] (appended after the
 /// `E_FormFindInfeasible:` prefix).
-fn describe_free(e: FreeFormError) -> &'static str {
+fn describe_free(e: FreeFormError) -> Cow<'static, str> {
     match e {
-        FreeFormError::SignViolation => {
+        FreeFormError::Input(ForceDensityInputError::SignViolation { .. }) => {
             "sign violation — cable groups require positive seed ratios (q > 0) \
              and strut groups require negative seed ratios (q < 0)"
+                .into()
         }
-        FreeFormError::NullityMismatch { .. } => {
-            "nullity mismatch — the force-density matrix D must be rank-deficient by \
-             exactly d+1 = 4 for a valid 3-D free-standing form; the supplied q does not \
-             achieve this"
+        FreeFormError::NotAForm(defect) => format!(
+            "not a free-standing form — the solve settled on a {}; a disconnected \
+             piece adds a translation mode of its own",
+            describe_defect(defect)
+        )
+        .into(),
+        FreeFormError::Input(ForceDensityInputError::DimensionMismatch) => {
+            "dimension mismatch — the members and their kinds disagree in length".into()
         }
-        FreeFormError::DimensionMismatch => {
-            "dimension mismatch — group_ids, seed_ratios, or reference_group length \
-             disagrees with the member count or contains out-of-range ids"
+        FreeFormError::Input(ForceDensityInputError::MalformedGroupSpec(defect)) => {
+            describe_group_spec(defect).into()
         }
-        FreeFormError::SearchDidNotConverge => {
-            "search did not converge — the adaptive GroupRatios search exhausted its \
-             iteration budget without reaching a nullity-4 configuration; verify that \
-             the seed signs are consistent (struts compressive, cables tensile)"
+        FreeFormError::SearchDidNotConverge {
+            defect: Some(defect),
+        } => format!(
+            "search did not converge — the adaptive GroupRatios search or the combined \
+             fixed point stopped on a {}; verify that the seed signs are consistent \
+             (struts compressive, cables tensile) and that no node or piece is \
+             disconnected from the rest",
+            describe_defect(defect)
+        )
+        .into(),
+        FreeFormError::SearchDidNotConverge { defect: None } => {
+            "search did not converge — the combined fixed point's force-density matrix \
+             is a valid free-standing form, but its geometry did not reach equilibrium \
+             before the iteration budget ran out; try an initial node placement closer \
+             to the expected form"
+                .into()
         }
+        FreeFormError::GeometryRelaxationStalled {
+            surface_to_line_ratio,
+        } => format!(
+            "geometry relaxation stalled — the densities make the combined force-density \
+             matrix a valid free-standing form, but the node geometry stopped moving short \
+             of equilibrium, so the solve stopped early; the largest surface stress is \
+             {surface_to_line_ratio:.3}× the smallest line force density, and when that \
+             ratio is large the membrane dominates the line prestress and stalls the \
+             relaxation this way: lower the surface stresses relative to the seed ratios, \
+             or start from a node placement closer to the expected form"
+        )
+        .into(),
         FreeFormError::SingularRecovery => {
             "singular recovery — null-space coordinate recovery failed to produce a \
              3-D realisation; try a less degenerate initial node placement"
+                .into()
         }
-        FreeFormError::DegenerateTriangle => {
+        FreeFormError::Spectrum(SpectrumError::NonFinite { row, col }) => format!(
+            "non-finite force-density matrix — D[{row},{col}] is NaN or infinite, so D \
+             has no spectrum to classify; try smaller force densities"
+        )
+        .into(),
+        FreeFormError::Spectrum(SpectrumError::NoConvergence) => {
+            "force-density matrix D has no dense spectrum — its eigendecomposition did \
+             not converge; check for extreme or near-degenerate force densities"
+                .into()
+        }
+        FreeFormError::Input(ForceDensityInputError::IndexOutOfRange { .. }) => {
+            INDEX_OUT_OF_RANGE.into()
+        }
+        FreeFormError::DegenerateTriangle
+        | FreeFormError::Input(ForceDensityInputError::DegenerateTriangle { .. }) => {
             "degenerate surface triangle — collinear or zero-area corners make the \
              cotangent weights diverge (2·Area → 0); check the surfaces connectivity \
              and node coordinates"
+                .into()
         }
-        FreeFormError::NonTensionSurfaceStress => {
+        FreeFormError::Input(ForceDensityInputError::NonTensionSurfaceStress { .. }) => {
             "non-tension surface stress — every membrane surface requires σ > 0 \
              (tension); a slack or compressed surface (σ ≤ 0) is infeasible prestress"
+                .into()
         }
-        FreeFormError::SurfaceCountMismatch => {
+        FreeFormError::Input(ForceDensityInputError::SurfaceCountMismatch) => {
             "surface_stresses length does not match the surface count — each triangle \
              in `surfaces` needs exactly one isotropic σ"
+                .into()
+        }
+        FreeFormError::Input(ForceDensityInputError::NonFinite { what, index }) => {
+            describe_non_finite(what, index).into()
+        }
+        FreeFormError::Input(ForceDensityInputError::DegenerateMaterialFrame { .. }) => {
+            DEGENERATE_MATERIAL_FRAME.into()
         }
     }
+}
+
+/// The observed shape of a force-density matrix that is not a free-standing
+/// form, against what a form needs.
+fn describe_defect(defect: FormDefect) -> String {
+    let FormDefect {
+        nullity,
+        components,
+    } = defect;
+    let pieces = if components == 1 { "piece" } else { "pieces" };
+    format!(
+        "force-density matrix D with nullity {nullity} over {components} connected \
+         {pieces}, where a 3-D free-standing form needs nullity d+1 = 4 on ONE \
+         connected structure"
+    )
 }

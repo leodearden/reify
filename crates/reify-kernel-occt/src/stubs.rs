@@ -1,14 +1,25 @@
-//! Stub types for when OCCT libraries are not available at build time.
+//! OCCT-free stand-ins for `OcctKernel` and `OcctKernelHandle`, compiled only
+//! under `not(has_occt)`.
 //!
-//! These provide the same public API surface as the real OcctKernel and
-//! OcctKernelHandle, but all operations return errors. This allows
-//! downstream crates to compile and fail gracefully at runtime.
+//! They mirror what code compiled without OCCT reaches: `OCCT_AVAILABLE`
+//! (lib.rs; `false` here), `OcctKernelHandle::spawn`, the `GeometryKernel`
+//! impl on `OcctKernelHandle` and the `WarmStartable` impls. Every geometry
+//! operation through them returns an error.
+//!
+//! Their other inherent methods are conveniences with no parity claim. The
+//! real crate has public items these lack, such as
+//! `OcctKernelHandle::make_compound` and `OcctKernelHandle::query_many` and
+//! the crate-root `ChannelDied` re-export, so a caller of one fails to compile
+//! in an OCCT-free build: loudly, not silently.
+//!
+//! No gate compiles this configuration (the INV-GEO-4 note in
+//! `docs/invariants.md`).
 
 use crate::{
     BooleanOpHistoryRecords, Curvature, LocalFeatureOpHistoryRecords, LoftOpHistoryRecords,
     SweepOpHistoryRecords,
 };
-use reify_ir::{AttributeHistory, ExportError, ExportFormat, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, TessError, Value, WarmStartable};
+use reify_ir::{AttributeHistory, ExportError, ExportFormat, GeometryError, GeometryHandle, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, Mesh, OpaqueState, QueryError, TessError, TessellatedBody, Value, WarmStartable};
 
 /// Stub topology cache build counts (OCCT not available).
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +84,14 @@ impl OcctKernel {
         _tolerance: f64,
     ) -> Result<Mesh, TessError> {
         Err(TessError::TessellationFailed(NOT_AVAILABLE.into()))
+    }
+
+    pub fn tessellate_with_topology(
+        &self,
+        _handle: GeometryHandleId,
+        _tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        Err(GeometryError::OperationFailed(NOT_AVAILABLE.into()))
     }
 
     /// Returns [`GeometryError::InvalidReference`] for every handle.
@@ -362,6 +381,14 @@ impl OcctKernelHandle {
         Err(TessError::TessellationFailed(NOT_AVAILABLE.into()))
     }
 
+    pub fn tessellate_with_topology(
+        &self,
+        _handle: GeometryHandleId,
+        _tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        Err(GeometryError::OperationFailed(NOT_AVAILABLE.into()))
+    }
+
     /// Stub `boolean_fuse_with_history` — always errors because OCCT is
     /// unavailable. Mirrors the real `OcctKernelHandle::boolean_fuse_with_history`
     /// signature so call sites compile under both `has_occt` and `!has_occt`.
@@ -526,6 +553,14 @@ impl GeometryKernel for OcctKernelHandle {
 
     fn tessellate(&self, handle: GeometryHandleId, tolerance: f64) -> Result<Mesh, TessError> {
         OcctKernelHandle::tessellate(self, handle, tolerance)
+    }
+
+    fn tessellate_with_topology(
+        &self,
+        handle: GeometryHandleId,
+        tolerance: f64,
+    ) -> Result<TessellatedBody, GeometryError> {
+        OcctKernelHandle::tessellate_with_topology(self, handle, tolerance)
     }
 
     /// Override the trait default to surface the OCCT-unavailable message
@@ -736,6 +771,12 @@ mod tests {
         if let Err(e) =
             check_tess_failed(kernel.tessellate(GeometryHandleId(1), 0.1), "tessellate")
         {
+            failures.push(e);
+        }
+        if let Err(e) = check_operation_failed(
+            kernel.tessellate_with_topology(GeometryHandleId(1), 0.1),
+            "tessellate_with_topology",
+        ) {
             failures.push(e);
         }
 
@@ -1004,6 +1045,32 @@ mod tests {
         if let Err(e) = check_query_failed(
             handle.extract_vertices(GeometryHandleId(1)),
             "extract_vertices",
+        ) {
+            failures.push(e);
+        }
+
+        assert_no_check_failures(failures);
+    }
+
+    /// `OcctKernelHandle::tessellate_with_topology` reports OCCT absence on
+    /// both the inherent path (what a direct call resolves to) and the
+    /// `dyn GeometryKernel` path the meshing consumers use, which the shared
+    /// `assert_kernel_contract!` suite does not probe.
+    #[test]
+    fn stub_handle_tessellate_with_topology_returns_not_available_error() {
+        let handle = OcctKernelHandle::spawn();
+        let mut failures = Vec::new();
+
+        if let Err(e) = check_operation_failed(
+            handle.tessellate_with_topology(GeometryHandleId(1), 0.1),
+            "tessellate_with_topology (inherent)",
+        ) {
+            failures.push(e);
+        }
+        let kernel: &dyn GeometryKernel = &handle;
+        if let Err(e) = check_operation_failed(
+            kernel.tessellate_with_topology(GeometryHandleId(1), 0.1),
+            "tessellate_with_topology (trait)",
         ) {
             failures.push(e);
         }

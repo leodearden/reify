@@ -112,11 +112,16 @@
 #       third exit code — dark-factory wires this as a non-gating advisory
 #       consult, and an environment fault must not be able to make it gate.
 #   R4  Fail-safe degradation. An unreadable store, an id absent from the
-#       tag's non-terminal set, an unresolvable ref, a failed diff or a failed
-#       SQL engine degrades the affected row (or the whole report) to UNKNOWN
-#       with a stderr warning — never an abort, never a changed exit code.
-#       Degradation is decided BEFORE measurement, so a degraded row carries
-#       "-" in every column and can never be read as a benign verdict.
+#       tag's non-terminal set, an unresolvable ref, a failed diff, a failed
+#       SQL engine, or a commit citation whose verdict could not be computed
+#       (a grep in scripts/lib_task_citation.sh failed or could not be fed its
+#       input) degrades the affected row (or the whole report) to UNKNOWN with
+#       a stderr warning — never an abort, never a changed exit code. Every
+#       one of them goes through the one funnel _row_unknown, so a degraded
+#       row carries "-" in every column and can never be read as a benign
+#       verdict. The citation cause alone is found DURING measurement; the
+#       funnel discards what was already measured, so it yields the same
+#       all-"-" row.
 #       Fleet mode's "emit no row at all" is NOT a degradation channel for any
 #       ref it can see: a ref is dropped only on the store's POSITIVE evidence
 #       about it (terminal, absent, non-numeric — each with its own counter),
@@ -582,7 +587,10 @@ _measure_branch() {
     R_COMMITS="$commits"
     R_CHANGED="$(tr -cd '\0' < "$_CHANGED_FILE" | wc -c | tr -d '[:space:]')"
     _classify_scope "$id"
-    _census_commits "$id" "$tip"
+    if ! _census_commits "$id" "$tip"; then
+        warn "Cannot adjudicate a commit citation on $ref — reporting scope=UNKNOWN for task $id."
+        _row_unknown "$id"
+    fi
     return 0
 }
 
@@ -618,8 +626,12 @@ _measure_branch() {
 # commits behind main (p25 878, p75 3781, p90 5324) and 345 of 351 are >= 50
 # behind, so any staleness threshold would fire on ~98% of the pool and
 # separate nothing.
+#
+# Returns non-zero when a citation verdict is unknown (a grep in
+# scripts/lib_task_citation.sh failed or could not be fed its input), and the
+# caller degrades the row.
 _census_commits() {
-    local id="$1" tip="$2" log msg peer_id
+    local id="$1" tip="$2" log msg peer_id own peers
     R_PEER_COMMITS=0
 
     log="$(_git log --format="%s%x1f" "${_MAIN_SHA}..${tip}" 2>/dev/null || true)"
@@ -633,9 +645,14 @@ _census_commits() {
         msg="${msg#$'\n'}"
         [ -n "${msg//[[:space:]]/}" ] || continue
         # (c) its own id anywhere in the subject exempts the whole commit.
-        if task_citation_message_cites "$msg" "$id" "$_BRANCH_PREFIX_RE"; then
-            continue
-        fi
+        own=0
+        task_citation_message_cites "$msg" "$id" "$_BRANCH_PREFIX_RE" || own=$?
+        case "$own" in
+            0) continue ;;
+            1) ;;
+            *) return 1 ;;
+        esac
+        peers="$(task_citation_peer_ids "$msg" "$_BRANCH_PREFIX_RE")" || return 1
         found=0
         while IFS= read -r peer_id; do
             [ -n "$peer_id" ] || continue
@@ -644,7 +661,7 @@ _census_commits() {
             _is_live "$peer_id" || continue
             found=1
             commit_peers="$commit_peers$peer_id"$'\n'
-        done < <(task_citation_peer_ids "$msg" "$_BRANCH_PREFIX_RE")
+        done <<<"$peers"
         [ "$found" -eq 0 ] || R_PEER_COMMITS=$((R_PEER_COMMITS + 1))
     done <<< "$log"
 
@@ -664,8 +681,11 @@ _census_commits() {
 # Resolution order IS the invariant, and it is total — every branch lands in
 # exactly one bucket:
 #
-#   1. UNKNOWN       the git measurement failed. Decided in _measure_branch,
-#                    which returns before ever reaching here.
+#   1. UNKNOWN       the git measurement failed, or a citation verdict was
+#                    unavailable. Decided in _measure_branch: a failed
+#                    measurement returns before ever reaching here, and an
+#                    unavailable verdict overwrites this verdict through
+#                    _row_unknown.
 #   2. UNDECLARED    this task declares no files. NEVER downgraded to
 #                    OUT-OF-SCOPE: 186 of the store's 1345 non-terminal tasks
 #                    declare none (the documented defer-to-architect value), so

@@ -33,6 +33,8 @@
 #             of task-id numbers, or "-" when unmeasured
 #   task 7377 — Block 12: fleet rows ascend by task id under any
 #             --branch-prefix, and a same-named tag hides no branch
+#   task 7614 — Block 13: a citation grep error degrades the row to UNKNOWN,
+#             never clears it
 #
 # Auto-discovered by tests/infra/run_all.sh via the test_*.sh glob.
 
@@ -48,6 +50,12 @@ SCRIPT="$REPO_ROOT/scripts/task-branch-contamination-sweep.sh"
 }
 # shellcheck source=tests/infra/test_helpers.sh
 source "$SCRIPT_DIR/test_helpers.sh"
+[ -f "$SCRIPT_DIR/grep_stub_fixture_lib.sh" ] || {
+    echo "ERROR: grep_stub_fixture_lib.sh not found at $SCRIPT_DIR/grep_stub_fixture_lib.sh"
+    exit 1
+}
+# shellcheck source=tests/infra/grep_stub_fixture_lib.sh
+source "$SCRIPT_DIR/grep_stub_fixture_lib.sh"
 
 echo "=== scripts/task-branch-contamination-sweep.sh hermetic tests (task 7244) ==="
 
@@ -1547,5 +1555,122 @@ run_helper --audit --db "$O_DB" --repo "$O_REPO"
 _assert_row_order "O4: a tag named like a branch does not hide the branch's row"
 _assert_summary "O4: ...nor count it as non-numeric" skipped_nonnumeric 0
 unset _p _id
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Block 13 (task 7614) — a citation grep error degrades the row, never clears it
+#
+# The census asks scripts/lib_task_citation.sh two questions per subject: does
+# it cite this task, and which peers does it cite. When a grep inside either
+# fails, the answer is unknown. Reading it as "does not cite" drops the peer,
+# and Block 8's contaminated branch then reports peer_commits=0 and signature
+# "-": a benign verdict. The row must degrade to UNKNOWN through the same
+# all-"-" shape every other measurement failure takes (R4), and the script
+# must still exit 0 (R3).
+#
+# Block 8's fixture is reused as-is; its D0 assertions are this block's
+# positive control. The store WAS read here, so unlike _assert_degraded's
+# cases the row keeps the store's status, `pending`. The V prefix (verdict
+# unknown) keeps these labels apart from Block 4's S series.
+# ─────────────────────────────────────────────────────────────────────────────
+echo ""
+echo "--- Block 13: a citation grep error degrades the row ---"
+
+GREP_STUB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/task-branch-sweep-grepstub-XXXXXX")"
+_TMPDIRS+=("$GREP_STUB_DIR")
+grep_stub_install "$GREP_STUB_DIR"
+
+# run_helper_grep_stub <needle> <args...> — run_helper with the grep stub first
+# on the SUT's PATH only, failing every grep whose arguments contain <needle>.
+# A caller's `GREP_STUB_ONCE_FILE=<path> run_helper_grep_stub …` reaches the
+# stub too, and then fails only the first of them.
+run_helper_grep_stub() {
+    local needle="$1" rc=0
+    shift
+    > "$ERR_FILE"
+    OUT="$(PATH="$GREP_STUB_DIR:$PATH" GREP_STUB_FAIL_ON="$needle" \
+        bash "$SCRIPT" "$@" 2>"$ERR_FILE")" || rc=$?
+    ERR_OUT="$(cat "$ERR_FILE")"
+    RC=$rc
+}
+
+# '[^0-9])#' is in the library's '#<id>' ERE and in no other grep argument.
+# "chore: carries work for #901" reaches that arm in the own-id check, after
+# the merge and conventional-commit arms have answered "no" truthfully.
+V_HASH_ARM_NEEDLE='[^0-9])#'
+
+run_helper_grep_stub "$V_HASH_ARM_NEEDLE" --task "$D_TASK" --db "$D_DB" --repo "$D_REPO"
+assert "V1: a citation grep error still exits 0 (R3)" test "$RC" -eq 0
+assert "V1: ...and warns on stderr (R4)"              test -n "$ERR_OUT"
+_assert_field "V1: the store's status survives"       "$D_TASK" status       pending
+_assert_field "V1: scope is UNKNOWN"                  "$D_TASK" scope        UNKNOWN
+_assert_field "V1: signature is not a verdict"        "$D_TASK" signature    "-"
+_assert_field "V1: peer_commits unmeasured"           "$D_TASK" peer_commits "-"
+_assert_field "V1: peers unmeasured"                  "$D_TASK" peers        "-"
+_assert_field "V1: foreign unmeasured"                "$D_TASK" foreign      "-"
+_assert_field "V1: peer_files unmeasured"             "$D_TASK" peer_files   "-"
+assert "V1: no half-measured column survives" \
+    bash -c 'row="$1"
+for k in merge_base behind commits changed; do
+    v="$(printf "%s\n" "$row" | tr " " "\n" | sed -n "s/^$k=//p")"
+    [ "$v" = "-" ] || { printf "%s=%s\n" "$k" "$v"; exit 1; }
+done' _ "$(_row "$D_TASK")"
+
+run_helper_grep_stub "$V_HASH_ARM_NEEDLE" --task "$D_TASK" --db "$D_DB" --repo "$D_REPO" \
+    --format json
+assert "V2: json — a citation grep error still exits 0 (R3)" test "$RC" -eq 0
+assert "V2: json carries the same degraded row" \
+    bash -c 'printf "%s" "$1" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+b = d[\"branches\"]
+assert len(b) == 1, b
+b = b[0]
+assert b[\"task\"] == int(sys.argv[1]), b
+assert b[\"status\"] == \"pending\", b
+assert b[\"scope\"] == \"UNKNOWN\", b
+for k in (\"merge_base\", \"behind\", \"commits\", \"peer_commits\", \"changed\",
+          \"foreign\", \"peer_files\", \"peers\", \"signature\"):
+    assert b[k] == \"-\", (k, b)
+" "$2"' _ "$OUT" "$D_TASK"
+
+run_helper_grep_stub "$V_HASH_ARM_NEEDLE" --audit --db "$D_DB" --repo "$D_REPO"
+assert "V3: --audit under a citation grep error exits 0 (R3)" test "$RC" -eq 0
+_assert_summary "V3: the branch is counted unknown"       unknown 1
+_assert_summary "V3: ...and not as suspect: an UNKNOWN row carries no signature" suspect 0
+
+# V4 — the own-id check's error arm on its own. Under V1-V3 every matching grep
+# fails, so the peer harvest after the own-id check fails as well and would
+# degrade the row by itself. Here only the FIRST merge-arm grep fails: the
+# own-id check on the newest subject, "chore: carries work for #901". Every
+# later grep answers truthfully, so the row degrades only if that one unknown
+# verdict is honoured. Read as "does not cite", the census would go on to
+# harvest #901 and report the commit as a peer commit.
+V_MERGE_ARM_NEEDLE='^Merge '
+
+# _stub_fails_once — called twice with its needle under one once-file, the
+# stub exits 2 the first time and runs the real grep (a match: 0) the second.
+_stub_fails_once() {
+    local once="$GREP_STUB_DIR/once-control" first=0 second=0
+    rm -f "$once"
+    GREP_STUB_ONCE_FILE="$once" GREP_STUB_FAIL_ON=zz \
+        "$GREP_STUB_DIR/grep" -q zz <<<zz 2>/dev/null || first=$?
+    GREP_STUB_ONCE_FILE="$once" GREP_STUB_FAIL_ON=zz \
+        "$GREP_STUB_DIR/grep" -q zz <<<zz 2>/dev/null || second=$?
+    [ "$first" -eq 2 ] && [ "$second" -eq 0 ] && return 0
+    printf 'first=%s second=%s (want 2, then 0)\n' "$first" "$second"
+    return 1
+}
+
+assert "V4a: control — the once-stub fails its first matching call and passes the next to grep" \
+    _stub_fails_once
+
+V_ONCE_FILE="$GREP_STUB_DIR/once-v4"
+GREP_STUB_ONCE_FILE="$V_ONCE_FILE" run_helper_grep_stub "$V_MERGE_ARM_NEEDLE" \
+    --task "$D_TASK" --db "$D_DB" --repo "$D_REPO"
+assert "V4b: control — the stub fired on a merge-arm grep" test -e "$V_ONCE_FILE"
+assert "V4: an own-id grep error alone still exits 0 (R3)" test "$RC" -eq 0
+_assert_field "V4: scope is UNKNOWN"                   "$D_TASK" scope        UNKNOWN
+_assert_field "V4: signature is not a verdict"         "$D_TASK" signature    "-"
+_assert_field "V4: peer_commits unmeasured"            "$D_TASK" peer_commits "-"
 
 test_summary

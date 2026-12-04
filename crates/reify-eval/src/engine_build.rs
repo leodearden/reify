@@ -1,5 +1,6 @@
 // Split from lib.rs (task 2032) — build methods.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,8 @@ use reify_ir::{
     CompiledFunction, ElementOrderTag, ErrorRef, ExportFormat, FeatureId, Freshness,
     GeometryError, GeometryHandleId, GeometryKernel, GeometryOp, GeometryQuery, KernelHandle,
     KernelId, LocalFeatureOpHistoryRecords, LoftOpHistoryRecords, Operation, ReprKind, Role,
-    SweepOpHistoryRecords, TopologyAttribute, TopologyAttributeTable, ValueMap, VolumeMesh,
+    SweepOpHistoryRecords, TopologyAttribute, TopologyAttributeTable, UndefCause, ValueMap,
+    VolumeMesh,
 };
 use reify_ir::geometry::{ParentRole, descriptor_for};
 use reify_shell_extract::{MidSurfaceMesh, ShellTetInterface};
@@ -24,14 +26,19 @@ use reify_solver_elastic::{
 use crate::cache::{CacheStore, CachedResult, FAILED_REALIZATION_STUB_HANDLE, NodeCache, NodeId};
 use crate::deps::{DependencyTrace, extract_realization_dependencies};
 use crate::dispatcher::{DispatchPlan, dispatch, per_stage_tolerance_for_plan};
-use crate::geometry_ops::compile_geometry_op;
+use crate::geometry_ops::compile_geometry_op_in;
 use crate::journal::{EvalEvent, EventJournal, EventKind};
 use crate::kernel_owner::{export_kernel_for_owners, resolve_owning_kernel_name};
+use crate::op_env::OpEnv;
 use crate::primitive_attribute_seed::{
     is_seedable_primitive, parse_bbox_xyz_min, record_solid_attribute,
     seed_primitive_attributes_for_handle,
 };
-use crate::realization_cache::{ConversionSlot, NO_OPTIONS, RealizationCache};
+use crate::realization_cache::{
+    ConversionSlot, NO_OPTIONS, RealizationCache, RealizationCacheEntry,
+};
+use crate::realized_world::{RealizedWalk, RealizedWorld};
+use crate::sub_instance_scope::{direct_sub_instances, instance_value_overlay};
 use crate::sweep_classifier::{
     SweptKind, SweptKindTable, classify_swept_body, swept_kind_to_sweep_params,
 };
@@ -41,7 +48,7 @@ use crate::topology_attribute_propagation::{
     populate_sweep_attributes, propagate_attributes_via_brepalgoapi_history,
 };
 use crate::volume_mesh_sources::{MeshedVolume, VolumeMeshSources};
-use crate::{BuildResult, Engine, EvaluationState, MeshSurface, TessellateResult};
+use crate::{BuildResult, DefEnv, Engine, EvaluationState, MeshSurface, TessellateResult};
 
 /// The four build/tessellate entry-point "surfaces" whose per-build engine
 /// state is reset unconditionally by [`Engine::reset_per_build_state`]
@@ -104,6 +111,24 @@ pub(crate) enum BuildSurface {
 /// reify-ir / reify-config `KernelId` consolidation.
 fn kernel_id_for_registry_name(name: &str) -> KernelId {
     KernelId::from_registry_name(name).unwrap_or(KernelId::Occt)
+}
+
+/// The kernel-map key serving a conversion stage sourced on `source`, or
+/// `None` when no entry serves it.
+///
+/// Narrower than [`resolve_owning_kernel_name`]: its default-kernel fallback
+/// is taken only for the default kernel's own identity, so a stage sourced on
+/// any other kernel missing from the map fails rather than running on an
+/// unrelated kernel's handle-id space.
+fn conversion_source_key<'a, V>(
+    kernels: &BTreeMap<String, V>,
+    source: KernelId,
+    default_kernel_name: &'a str,
+) -> Option<&'a str> {
+    let key = resolve_owning_kernel_name(kernels, source, default_kernel_name);
+    let serves_source = key == source.as_registry_name()
+        || source == kernel_id_for_registry_name(default_kernel_name);
+    serves_source.then_some(key)
 }
 
 /// Forward a solid-level `TopologyAttribute` entry across the OCCT->Manifold
@@ -311,7 +336,7 @@ struct RealizationOpsInput<'a> {
     realization_name: Option<&'a str>,
     realization_span: SourceSpan,
     kernel_error_out: &'a mut Option<ErrorRef>,
-    realization_cache: &'a mut RealizationCache<KernelHandle>,
+    realization_cache: &'a mut RealizationCache<RealizationCacheEntry>,
     demanded_tol: Option<f64>,
     // Task 4050 step-8: the realization's requested terminal [`ReprKind`]
     // (υ-derived in build/build_snapshot; `ReprKind::BRep` everywhere else).
@@ -352,17 +377,19 @@ struct RealizationOpsInput<'a> {
     // descriptor supports the demanded (op, repr); absent/unsatisfiable
     // falls through to the existing lex-min scan (PRD §5 "warning, not
     // error"). Callers on the build/tessellate entry-point paths supply
-    // `module.kernel_pragma.as_deref()`; the tolerance-budget query and
-    // the `DispatchTestState` pragma-agnostic tests pass `None`.
+    // `module.kernel_pragma.map(KernelId::as_registry_name)`; the
+    // tolerance-budget query and the `DispatchTestState` pragma-agnostic
+    // tests pass `None`.
     prefer_kernel: Option<&'a str>,
     // Task 3437 (ζ): only the TERMINAL realization of an entity (the one
-    // with the highest index, i.e. `r_idx + 1 == template.realizations.len()`)
-    // should probe or insert into the `RealizationCache`. Intermediate
-    // realizations all share the same `entity` cache key; if we probe/insert
-    // for them we get false hits (realization N finds realization N-1's
-    // result for the same entity key) which violates the per-build
-    // reset invariant and produces wrong geometry (the intermediate let-
-    // binding gets the terminal's handle instead of its own).
+    // `terminal_realization_index` picks) should probe or insert into the
+    // `RealizationCache`. All of an entity's realizations share the same
+    // `entity` cache key; if a non-terminal probes/inserts we get false hits
+    // (one realization finds another's result for the same entity key) which
+    // violates the per-build reset invariant and produces wrong geometry (an
+    // intermediate let-binding gets the terminal's handle instead of its own).
+    // The same flag selects the one realization whose result the post-loop
+    // VolumeMesh conversion (morph, else remesh) converts.
     is_terminal_realization: bool,
     // Task 4744 β (step-16): bundled morph-dispatch inputs. When a producer
     // + prior source + new-BRep graph are all present, the VolumeMesh
@@ -393,19 +420,20 @@ struct RealizationOpsInput<'a> {
     // `values_contain_selector(values)` probe. Hoisting it here also removes
     // the per-realization recompute of what is a module-global answer.
     module_binds_selector: bool,
-    // Task 5208: per-realization repr snapshot consulted by the inline
-    // curated-selector pre-hydration (`prehydrate_inline_curated_selector_args`)
-    // for the fail-closed region-capability gate (task #4812, P0β) inside
-    // `resolve_selector_to_list`. `None` (the default) means "no snapshot" and
-    // is fail-OPEN — an absent repr skips the gate and falls through to the
-    // generic-error path, exactly as the tessellate-path hydration call site
-    // already does (`tessellate_from_values`' `realized_reprs_tess`). The
-    // `build` surface (`build_with_geometry_output`) overrides it with the same
-    // `realized_reprs_snapshot` it already threads into
-    // `hydrate_value_cell_in_loop`, so a cell-hydrated selector and an
-    // inline-argument selector are gated identically there. `build_snapshot`
-    // runs no `HydrateCell` walk at all, so it keeps the fail-open default.
+    // The per-realization repr snapshot that each op compile's realized world
+    // reads for the fail-closed region-capability gate (task #4812, P0β) a
+    // curated selection resolves through. `None` (the default) means
+    // "no snapshot" and is fail-OPEN: an absent repr skips the gate, exactly as
+    // the tessellate path's `realized_reprs_tess` does. The two build surfaces
+    // (`build_with_geometry_output`, `build_snapshot`) override it with the same
+    // `realized_reprs_snapshot` they thread into `hydrate_value_cell_in_loop`,
+    // so a selector resolved at a cell's slot and one resolved at an op's slot
+    // are gated identically.
     realized_reprs: Option<&'a HashMap<RealizationNodeId, ReprKind>>,
+    // Realized-world α (task 10154): the driver's walk, whose memo and
+    // realization outcomes every op compile's realized world reads. `None`
+    // (the default) gives this call a walk of its own.
+    realized_walk: Option<&'a RealizedWalk>,
 }
 
 impl<'a> RealizationOpsInput<'a> {
@@ -428,7 +456,7 @@ impl<'a> RealizationOpsInput<'a> {
         realization_id: &'a RealizationNodeId,
         realization_span: SourceSpan,
         kernel_error_out: &'a mut Option<ErrorRef>,
-        realization_cache: &'a mut RealizationCache<KernelHandle>,
+        realization_cache: &'a mut RealizationCache<RealizationCacheEntry>,
         dispatch_count: &'a mut usize,
         dispatch_count_by_realization: &'a mut HashMap<RealizationNodeId, usize>,
     ) -> Self {
@@ -484,6 +512,7 @@ impl<'a> RealizationOpsInput<'a> {
             // Fail-open default (no snapshot → region-capability gate skipped
             // for inline curated selectors); see this field's doc above.
             realized_reprs: None,
+            realized_walk: None,
         }
     }
 
@@ -570,6 +599,12 @@ impl<'a> RealizationOpsInput<'a> {
         self.realized_reprs = v;
         self
     }
+
+    /// Share the driver's realization walk (default: a walk of this call's own).
+    fn with_realized_walk(mut self, v: &'a RealizedWalk) -> Self {
+        self.realized_walk = Some(v);
+        self
+    }
 }
 
 /// One ordered action in a template's per-build schedule walk (task 4358 ε).
@@ -588,6 +623,154 @@ enum BuildStep {
     /// Hydrate the named value cell at its scheduled slot (selector / geometry
     /// query) so a later realization in the schedule sees its resolved value.
     HydrateCell(reify_core::ValueCellId),
+}
+
+/// Order one template's realizations and value cells for the build walk.
+///
+/// With a UnifiedDag `schedule`, the order is `run_unified_pass`'s global Kahn
+/// order filtered to THIS template's nodes, so a curated selector cell is
+/// hydrated before the realization that consumes it. Any realization the
+/// schedule does not cover (residue downstream of a cycle, a node with no trace
+/// entry) is then appended in declaration order, so every realization still runs
+/// exactly once. `demanded_rids` guards that fallback (β, task 4738): on the
+/// selective path a hidden body's realization is deliberately absent from the
+/// schedule, and re-adding it would execute it and defeat the kernel-time
+/// saving; `None` (full scope) appends all.
+///
+/// Without a schedule (LegacyMultiPass) the walk is declaration order with no
+/// `HydrateCell` steps.
+fn template_build_steps(
+    template: &reify_compiler::TopologyTemplate,
+    schedule: Option<&[NodeId]>,
+    demanded_rids: Option<&HashSet<&RealizationNodeId>>,
+) -> Vec<BuildStep> {
+    let Some(schedule) = schedule else {
+        return (0..template.realizations.len())
+            .map(BuildStep::Realize)
+            .collect();
+    };
+    let mut steps: Vec<BuildStep> = Vec::new();
+    let mut realized: HashSet<usize> = HashSet::new();
+    for node in schedule {
+        match node {
+            NodeId::Realization(rid) if rid.entity == template.name => {
+                if let Some(r_idx) = template.realizations.iter().position(|r| r.id == *rid) {
+                    steps.push(BuildStep::Realize(r_idx));
+                    realized.insert(r_idx);
+                }
+            }
+            NodeId::Value(vid) if vid.entity == template.name => {
+                steps.push(BuildStep::HydrateCell(vid.clone()));
+            }
+            _ => {}
+        }
+    }
+    for (r_idx, realization) in template.realizations.iter().enumerate() {
+        if !realized.contains(&r_idx)
+            && demanded_rids.is_none_or(|rids| rids.contains(&realization.id))
+        {
+            steps.push(BuildStep::Realize(r_idx));
+        }
+    }
+    steps
+}
+
+/// Every template's build walk (see [`template_build_steps`]), index-aligned with
+/// `templates`.
+///
+/// `demand_seed` is the selective-warm seed from
+/// [`Engine::demand_scoped_unified_pass`]; `None` (full scope, or
+/// LegacyMultiPass) keeps the uncovered-realization fallback append-all. Its
+/// realization ids are borrowed once here, not cloned per uncovered realization
+/// (β, task 4738 amend).
+fn template_build_walks(
+    templates: &[reify_compiler::TopologyTemplate],
+    schedule: Option<&[NodeId]>,
+    demand_seed: Option<&HashSet<NodeId>>,
+) -> Vec<Vec<BuildStep>> {
+    let demanded_rids: Option<HashSet<&RealizationNodeId>> = demand_seed.map(|seed| {
+        seed.iter()
+            .filter_map(|n| {
+                if let NodeId::Realization(r) = n {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    });
+    templates
+        .iter()
+        .map(|template| template_build_steps(template, schedule, demanded_rids.as_ref()))
+        .collect()
+}
+
+/// The index of `template`'s terminal realization: the only one that may probe
+/// or fill the realization cache under the template's entity key.
+///
+/// It is the highest-declared realization that no sibling consumes through a
+/// bare (undotted) `GeomRef::Sub` name, or the highest-declared one when every
+/// realization is consumed (a realization cycle). It is a pure function of the
+/// template, so every build walk, full or demand-pruned, agrees on it. `None`
+/// for a template with no realizations.
+fn terminal_realization_index(template: &reify_compiler::TopologyTemplate) -> Option<usize> {
+    let last = template.realizations.len().checked_sub(1)?;
+    let consumed: HashSet<&str> = template
+        .realizations
+        .iter()
+        .flat_map(|realization| {
+            realization
+                .operations
+                .iter()
+                .flat_map(sub_refs_in_op)
+                .filter(move |name| {
+                    !name.contains('.') && realization.name.as_deref() != Some(*name)
+                })
+        })
+        .collect();
+    let unconsumed = template.realizations.iter().rposition(|r| {
+        r.name
+            .as_deref()
+            .is_none_or(|name| !consumed.contains(name))
+    });
+    Some(unconsumed.unwrap_or(last))
+}
+
+/// The realizations a build walk executes, in execution order.
+#[cfg(debug_assertions)]
+fn realization_exec_order(
+    templates: &[reify_compiler::TopologyTemplate],
+    template_steps: &[Vec<BuildStep>],
+) -> Vec<RealizationNodeId> {
+    templates
+        .iter()
+        .zip(template_steps)
+        .flat_map(|(template, steps)| {
+            steps.iter().filter_map(move |step| match step {
+                BuildStep::Realize(r_idx) => Some(template.realizations[*r_idx].id.clone()),
+                BuildStep::HydrateCell(_) => None,
+            })
+        })
+        .collect()
+}
+
+/// Everything [`Engine::hydrate_value_cell_in_loop`] reads to resolve one value
+/// cell of `template` at its `HydrateCell` step; each build walk fills it from
+/// its own sources.
+struct CellHydrationInputs<'a> {
+    template: &'a reify_compiler::TopologyTemplate,
+    named_steps: &'a HashMap<String, KernelHandle>,
+    /// The kernel the ladder runs on, looked up in the walk's kernel map.
+    kernel_name: &'a str,
+    functions: &'a [CompiledFunction],
+    meta_map: &'a HashMap<String, HashMap<String, String>>,
+    table: &'a TopologyAttributeTable,
+    /// The cells evaluated with the walk's realized world before any other
+    /// rung: see [`crate::deps::derived_member_cells`].
+    derived_member_cells: &'a HashSet<reify_core::ValueCellId>,
+    swept_kinds: &'a SweptKindTable,
+    realized_reprs: &'a HashMap<RealizationNodeId, ReprKind>,
+    walk: &'a RealizedWalk,
 }
 
 /// Task 3441 / 3814: seed compound-key entries `<sub>.<member> → handle` from
@@ -616,8 +799,9 @@ enum BuildStep {
 ///   regression test.
 ///
 /// No entries are produced for collection subs (compile-side blocks those),
-/// or for subs whose child template isn't yet in `module_named_steps`
-/// (forward-declared / recursive; fall through to the runtime error path).
+/// for subs whose child template isn't yet in `module_named_steps`
+/// (forward-declared / recursive; fall through to the runtime error path),
+/// or for a guarded sub whose guard eval declined.
 ///
 /// On the override path, kernel errors / compile errors for a realization's
 /// ops append a `Diagnostic::error` to `diagnostics` (mirroring
@@ -660,10 +844,8 @@ fn seed_cross_sub_named_steps(
     functions: &[CompiledFunction],
     meta_map: &HashMap<String, HashMap<String, String>>,
     diagnostics: &mut Vec<Diagnostic>,
-    templates: &[reify_compiler::TopologyTemplate],
+    env: DefEnv<'_>,
 ) {
-    use reify_core::identity::ValueCellId;
-
     // Same-call dedup: (child_template_name, args_fingerprint, realization_name) → handle.
     // Two subs of the same child with identical override declarations share one
     // kernel-op sequence per invocation of this helper.  Uses Debug format of
@@ -681,23 +863,33 @@ fn seed_cross_sub_named_steps(
             // ── no-args path (existing behaviour) ───────────────────────────
             if let Some(child_snapshot) = module_named_steps.get(&sub.structure_name) {
                 for (member, handle) in child_snapshot {
-                    named_steps.insert(format!("{}.{}", sub.name, member), *handle);
+                    named_steps.insert(
+                        crate::sub_instance_scope::scoped_step_key(&sub.name, member),
+                        *handle,
+                    );
                 }
             }
         } else {
             // ── override path: per-instance re-realization ─────────────────
             //
-            // 1. Locate the child template.  If it isn't in the module (e.g.
-            //    an external or forward-declared structure) skip silently —
-            //    the missing-structure diagnostic was already emitted during
-            //    compilation.
-            let child_template = match reify_compiler::find_template(templates, &sub.structure_name)
-            {
-                Some(t) => t,
-                None => continue,
+            // 1. Locate the child template.  A structure that does not
+            //    resolve in `env` is skipped: check-time conformance and graph
+            //    build already diagnose it (`UnknownSubStructure`).
+            let Some(child_template) = env.resolve_template(&sub.structure_name) else {
+                continue;
             };
 
-            // 2. Obtain the default kernel.  The entry-point guards in
+            // 2. Build the per-instance overlay: `values` with each arg's
+            //    `"<parent>.<sub>"` scoped cell moved onto the child template's
+            //    own param cell.  A guard-declined sub has no instance, so
+            //    nothing to re-realize.
+            let Some(values_override) =
+                instance_value_overlay(&template.name, sub, child_template, values)
+            else {
+                continue;
+            };
+
+            // 3. Obtain the default kernel.  The entry-point guards in
             //    `build` / `build_snapshot` / `tessellate_from_values` all
             //    verify `kernels.contains_key(default_kernel_name)` before
             //    entering the template loop, so this is unreachable when the
@@ -707,46 +899,7 @@ fn seed_cross_sub_named_steps(
                 None => continue,
             };
 
-            // 3. Build per-instance overlay: clone the global `values` map
-            //    and overwrite `ValueCellId(child_template.name, param_name)`
-            //    with the scoped override value already computed by
-            //    `unfold.rs::elaborate_child_instance` and stored at
-            //    `ValueCellId("<parent>.<sub_name>", param_name)`.
-            //
-            //    Invariant: for every `(param_name, _)` in `sub.args`, a
-            //    scoped cell `ValueCellId("<parent>.<sub>", param_name)` MUST
-            //    exist in `values` — `elaborate_child_params_only` in
-            //    `crates/reify-eval/src/unfold.rs:292-358` populates it
-            //    unconditionally (override present → override value; absent →
-            //    default value from child template).  A missing key means the
-            //    eval phase failed to populate that cell before `build` was
-            //    called, which would be a bug in the eval pipeline.
-            let mut values_override = values.clone();
             let args_fingerprint = format!("{:?}", sub.args);
-            for (param_name, _) in &sub.args {
-                let scoped_key = ValueCellId::new(
-                    format!("{}.{}", template.name, sub.name),
-                    param_name.as_str(),
-                );
-                // `elaborate_child_params_only` guarantees this key exists.
-                // The debug_assert catches regressions in test builds; in
-                // release the silent fallback keeps child-template defaults.
-                debug_assert!(
-                    values.contains(&scoped_key),
-                    "expected scoped override cell {:?} in values map (populated by \
-                     unfold.rs::elaborate_child_params_only for sub {}.{} param {}); \
-                     missing cell means eval phase failed to seed this param before build",
-                    scoped_key,
-                    template.name,
-                    sub.name,
-                    param_name,
-                );
-                if let Some(val) = values.get(&scoped_key) {
-                    let child_key =
-                        ValueCellId::new(child_template.name.as_str(), param_name.as_str());
-                    values_override.insert(child_key, val.clone());
-                }
-            }
 
             // 4. Re-execute each named realization against the override values.
             //    Delegates to `realize_overridden_instance_into` — the shared
@@ -768,6 +921,65 @@ fn seed_cross_sub_named_steps(
                 named_steps,
             );
         }
+    }
+}
+
+/// `error`, coded [`reify_core::DiagnosticCode::AwaitingRealization`] when an
+/// argument of the op that failed to compile awaited a realized world, which
+/// the override paths never have (realized-world PRD D10).
+fn coded_if_awaiting_realization(
+    error: Diagnostic,
+    undef_causes: &RefCell<Vec<UndefCause>>,
+) -> Diagnostic {
+    if undef_causes
+        .borrow()
+        .contains(&UndefCause::AwaitingRealization)
+    {
+        error.with_code(reify_core::DiagnosticCode::AwaitingRealization)
+    } else {
+        error
+    }
+}
+
+/// The identity a handle of `realization` carries over `values`: its
+/// upstream-values fold. A Realize step computes it once, and keys by it the
+/// walk's outcome, the realization node's input-cone hash and the handle it
+/// stamps, so a symbolic receiver finds the outcome of its realization.
+fn realization_identity(
+    realization: &reify_compiler::RealizationDecl,
+    values: &ValueMap,
+    functions: &[CompiledFunction],
+    meta_map: &HashMap<String, HashMap<String, String>>,
+) -> [u8; 32] {
+    compute_realization_upstream_values_hash(
+        realization,
+        &crate::eval_ctx_with_meta(values, functions, meta_map),
+    )
+}
+
+/// Record in `walk` how `realization` ended, under `upstream_values_hash`,
+/// the identity its symbolic handle carries ([`realization_identity`]): the
+/// terminal handle it `produced`, or, when it produced none, the cause a
+/// member whose receiver it is carries (realized-world PRD §5.3).
+fn record_realization_outcome(
+    walk: &RealizedWalk,
+    realization: &reify_compiler::RealizationDecl,
+    produced: &[KernelHandle],
+    upstream_values_hash: [u8; 32],
+) {
+    if realization.operations.is_empty() {
+        return;
+    }
+    match produced.last() {
+        Some(&handle) => walk.record_success(&realization.id, upstream_values_hash, handle),
+        None => walk.record_failure(
+            &realization.id,
+            upstream_values_hash,
+            UndefCause::OpContractFailed {
+                code: reify_core::DiagnosticCode::ReceiverRealizationFailed,
+                span: realization.span,
+            },
+        ),
     }
 }
 
@@ -816,7 +1028,10 @@ fn realize_overridden_instance_into(
             realization_name.to_string(),
         );
         if let Some(&cached) = per_call_dedup.get(&dedup_key) {
-            named_steps.insert(format!("{}.{}", binding_prefix, realization_name), cached);
+            named_steps.insert(
+                crate::sub_instance_scope::scoped_step_key(binding_prefix, realization_name),
+                cached,
+            );
             continue;
         }
 
@@ -828,24 +1043,24 @@ fn realize_overridden_instance_into(
         let child_named_steps: HashMap<String, KernelHandle> = HashMap::new();
 
         for op in &realization.operations {
-            let geom_op = match compile_geometry_op(
+            let undef_causes = RefCell::new(Vec::new());
+            let geom_op = match compile_geometry_op_in(
                 op,
-                values_override,
+                &OpEnv::new(values_override, functions, meta_map).with_undef_causes(&undef_causes),
                 &per_instance_step_handles,
-                functions,
-                meta_map,
                 &child_named_steps,
                 diagnostics,
             ) {
                 Ok(g) => g,
                 Err(msg) => {
-                    diagnostics.push(
+                    diagnostics.push(coded_if_awaiting_realization(
                         Diagnostic::error(format!(
                             "per-instance re-realization compile error for {}.{}.{}: {}",
                             parent_name, binding_prefix, realization_name, msg
                         ))
                         .with_label(DiagnosticLabel::new(span, label_msg)),
-                    );
+                        &undef_causes,
+                    ));
                     realization_ok = false;
                     break;
                 }
@@ -874,7 +1089,10 @@ fn realize_overridden_instance_into(
                 kernel: kernel_id_for_registry_name(default_kernel_name),
                 id: final_handle_id,
             };
-            named_steps.insert(format!("{}.{}", binding_prefix, realization_name), final_handle);
+            named_steps.insert(
+                crate::sub_instance_scope::scoped_step_key(binding_prefix, realization_name),
+                final_handle,
+            );
             per_call_dedup.insert(dedup_key, final_handle);
         }
     }
@@ -915,10 +1133,9 @@ fn realize_overridden_instance_into(
 /// handles via `resolve_geometry_handle_arg`'s `IndexAccess` arm (which
 /// already reconstructs `"<binding>.<member>"`).
 ///
-/// Forward-declared or external defs not yet present in
-/// `module_named_steps` are skipped silently on the no-args path, and
-/// handled via [`reify_compiler::find_template`] on the args path (which
-/// searches the full templates slice regardless of order).
+/// Defs not yet present in `module_named_steps` (declared later, or outside
+/// the module) are skipped on the no-args path, and resolved in `env` on the
+/// args path (regardless of declaration order).
 ///
 /// # Scope boundary
 ///
@@ -939,7 +1156,7 @@ fn seed_cross_let_named_steps(
     functions: &[CompiledFunction],
     meta_map: &HashMap<String, HashMap<String, String>>,
     diagnostics: &mut Vec<Diagnostic>,
-    templates: &[reify_compiler::TopologyTemplate],
+    env: DefEnv<'_>,
 ) {
     use reify_core::identity::ValueCellId;
 
@@ -968,19 +1185,21 @@ fn seed_cross_let_named_steps(
             // ── no-args path: copy the def's shared snapshot ────────────────
             if let Some(child_snapshot) = module_named_steps.get(def_name.as_str()) {
                 for (member, handle) in child_snapshot {
-                    named_steps.insert(format!("{}.{}", binding_name, member), *handle);
+                    named_steps.insert(
+                        crate::sub_instance_scope::scoped_step_key(binding_name, member),
+                        *handle,
+                    );
                 }
             }
         } else {
             // ── override path: per-instance re-realization ─────────────────
 
-            // 1. Locate the child template.  If absent (forward-declared / external
-            //    def) skip silently — same policy as seed_cross_sub_named_steps.
-            let child_template =
-                match reify_compiler::find_template(templates, def_name.as_str()) {
-                    Some(t) => t,
-                    None => continue,
-                };
+            // 1. Locate the child template.  A def that does not resolve in
+            //    `env` is skipped — its constructor was already diagnosed at
+            //    compile time; same policy as seed_cross_sub_named_steps.
+            let Some(child_template) = env.resolve_template(def_name.as_str()) else {
+                continue;
+            };
 
             // 2. Obtain the default kernel.  The build() entry-point guards verify
             //    `kernels.contains_key(default_kernel_name)` before entering the
@@ -1049,7 +1268,8 @@ fn seed_cross_let_named_steps(
 /// When `sub b = Bar(len: 600mm)` is surfaced via the containment walk, the
 /// child's default Phase-A handles (built against `len = 200mm`) give the wrong
 /// geometry.  This helper re-executes every realization in `child_template`
-/// against a per-instance value overlay (same override-scope construction as
+/// against the per-instance value overlay
+/// (`sub_instance_scope::instance_value_overlay`, shared with
 /// `seed_cross_sub_named_steps`) and returns one `Option<KernelHandle>` per
 /// realization index, aligned with `terminal_handles[child_idx]`.
 ///
@@ -1059,8 +1279,14 @@ fn seed_cross_let_named_steps(
 /// is deferred.
 ///
 /// Returns `None` for realizations that fail (compile or kernel error) or
-/// produce no geometry.  On success, the terminal `KernelHandle` is tagged
+/// produce no geometry, and for every realization of a guarded sub whose
+/// guard eval declined.  On success, the terminal `KernelHandle` is tagged
 /// with the default kernel's `KernelId` via `kernel_id_for_registry_name`.
+///
+/// The row alone does not tell a declined instance from one with no
+/// geometry, so the walk still recurses into a declined sub's subtree.
+/// Returning the verdict, so the walk can skip that subtree, is owned by
+/// #9547.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn realize_sub_override_handles(
     parent_name: &str,
@@ -1073,8 +1299,6 @@ pub(crate) fn realize_sub_override_handles(
     meta_map: &HashMap<String, HashMap<String, String>>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<Option<KernelHandle>> {
-    use reify_core::identity::ValueCellId;
-
     debug_assert!(
         !sub.args.is_empty(),
         "realize_sub_override_handles called for arg-free sub {}.{}; \
@@ -1085,24 +1309,15 @@ pub(crate) fn realize_sub_override_handles(
 
     let n = child_template.realizations.len();
 
+    let Some(values_override) = instance_value_overlay(parent_name, sub, child_template, values)
+    else {
+        return vec![None; n];
+    };
+
     let kernel = match geometry_kernels.get_mut(default_kernel_name) {
         Some(k) => k.as_mut(),
         None => return vec![None; n],
     };
-
-    // Build per-instance value overlay: clone the global map and overlay
-    // `ValueCellId(parent.sub, param)` → `ValueCellId(child, param)` for
-    // each constructor arg.  `elaborate_child_instance` guarantees the
-    // scoped cells exist; a missing key keeps the child's existing default.
-    let mut values_override = values.clone();
-    for (param_name, _) in &sub.args {
-        let scoped_key =
-            ValueCellId::new(format!("{}.{}", parent_name, sub.name), param_name.as_str());
-        if let Some(val) = values.get(&scoped_key) {
-            let child_key = ValueCellId::new(child_template.name.as_str(), param_name.as_str());
-            values_override.insert(child_key, val.clone());
-        }
-    }
 
     // v0.1 boundary: empty child named-steps (no nested sub-of-sub propagation).
     let child_named_steps: HashMap<String, KernelHandle> = HashMap::new();
@@ -1114,18 +1329,17 @@ pub(crate) fn realize_sub_override_handles(
         let mut realization_ok = true;
 
         for op in &realization.operations {
-            let geom_op = match compile_geometry_op(
+            let undef_causes = RefCell::new(Vec::new());
+            let geom_op = match compile_geometry_op_in(
                 op,
-                &values_override,
+                &OpEnv::new(&values_override, functions, meta_map).with_undef_causes(&undef_causes),
                 &per_instance_step_handles,
-                functions,
-                meta_map,
                 &child_named_steps,
                 diagnostics,
             ) {
                 Ok(g) => g,
                 Err(msg) => {
-                    diagnostics.push(
+                    diagnostics.push(coded_if_awaiting_realization(
                         Diagnostic::error(format!(
                             "per-instance re-realization compile error for {}.{}: {}",
                             parent_name, sub.name, msg
@@ -1134,7 +1348,8 @@ pub(crate) fn realize_sub_override_handles(
                             sub.span,
                             "sub-component override declared here",
                         )),
-                    );
+                        &undef_causes,
+                    ));
                     realization_ok = false;
                     break;
                 }
@@ -2193,12 +2408,8 @@ fn conversion_slot(
 /// **No `Convert` arm.** `Operation::Convert { from }` is the only
 /// `Operation` shape that does not correspond to a `GeometryOp` variant:
 /// representation conversion (BRep→Mesh tessellation, Mesh→Sdf rasterisation,
-/// …) is *not* an op the compiler emits today. Conversion-stage execution is
-/// deferred to task ζ (#3437, Manifold execute arm) + new cross-kernel
-/// mesh-ingest trait surface. ε surfaces non-empty dispatch plans as a
-/// diagnostic rather than executing them (see PRD §8 design decision).
-// Wired into `execute_realization_ops` in step-8 (#3436).
-#[allow(dead_code)]
+/// …) is *not* an op the compiler emits today. Conversion stages run inside
+/// the dispatch plan, in `execute_realization_ops`'s conversion executor.
 fn geometry_op_to_operation(op: &GeometryOp) -> Operation {
     // Classification is pure data: look up the L1 descriptor table and read
     // `operation`. Split's row has `operation: None`, which reproduces the
@@ -2535,7 +2746,8 @@ impl Engine {
     /// `solve_load_cases`) is absent from a compiled user module's
     /// `functions` table — `compile_with_stdlib` keeps stdlib fns in a
     /// separate prelude — but present in `self.functions` once `build()` →
-    /// `check()` merges module + prelude (`merge_functions`), which runs
+    /// `check()` builds the environment's table (`DefEnv::function_table`),
+    /// which runs
     /// BEFORE this pass. Scanning `module.functions` alone therefore misses
     /// every stdlib consumer. `self.functions` is a superset of
     /// `module.functions` on the build path, but names dedup in the
@@ -2598,8 +2810,8 @@ impl Engine {
         // `functions` table — `compile_with_stdlib` keeps stdlib fns in a
         // separate prelude — so scanning `module.functions` alone misses it and
         // the demand never fires. `self.functions: Arc<[CompiledFunction]>`
-        // (`lib.rs:674`) holds the merged prelude+module table populated by
-        // `build()` → `check()` (`merge_functions`), which runs BEFORE this
+        // (`lib.rs:674`) holds the prelude+module table populated by
+        // `build()` → `check()` (`DefEnv::function_table`), which runs BEFORE this
         // demand pass (`build_with_geometry_output`'s `self.check(module)`
         // precedes its `compute_demanded_reprs` call) — so it is already
         // populated here on the real build path. `self.functions` is a
@@ -3200,6 +3412,42 @@ fn resolve_instance_color(
 /// (`build_with_geometry_output` and `build_snapshot`) and threaded through
 /// every call that loop makes.
 ///
+/// The redispatch-once signal lives here too, for the same reason: see
+/// [`RedispatchPassState::redispatched`], whose doc is the one statement of
+/// how it differs from the node's `realization_inputs`.
+///
+/// COST OF THAT SCOPE, stated as plainly as `failed_pretessellations`' cost is
+/// above. Build-scoping makes the redispatch UNCONDITIONAL PER BUILD: every
+/// compute node with a kernel-backed geometry arg is re-dispatched once on
+/// every `build_snapshot`, whether or not anything upstream moved.
+/// `run_compute_dispatch` has no in-memory result cache: its only
+/// short-circuit is the persistent lookup (`persistent_lookup`), and that is
+/// live in production, because reify-cli's `configured_eval_engine` attaches a
+/// persistent cache by default. The cost therefore has two shapes:
+///
+///   * No cache attached: an idle warm rebuild re-runs every
+///     geometry-consuming `@optimized` trampoline (an FEA solve, a mesh morph)
+///     from scratch, O(such nodes) per tick.
+///   * Cache attached: this pass dispatches every node under ONE shared
+///     persistent key (the `ContentHash(0)` at its `run_compute_dispatch`
+///     call). For a target in `PERSISTABLE_TARGETS` such as
+///     `solver::elastic_static`, the warm redispatch would hit the entry the
+///     cold build persisted and silently return the pre-tick result. This is
+///     reasoned from the code path, not measured.
+///
+/// Neither shape is a live regression: `build_snapshot` has no non-test
+/// callers today, and the shared key's cold-path hazard predates this scope.
+/// Before `build_snapshot` acquires a production caller, two things must
+/// happen, in order. First, the shared key is fixed, owned by #7052. Second,
+/// the per-build cost is paid down by a FRESHNESS gate (recorded in #7576, and
+/// not being built in this code: the old evaluation orchestration is being
+/// replaced, docs/notes/old-evaluation-core-hold.md): skip when the output
+/// cell's cache freshness is `Final` and no realization in the node's
+/// `realization_inputs` moved on this tick. That record is a superset of
+/// what the node reads (see `redispatched`), so such a gate errs toward
+/// re-dispatching. It must NOT be built by widening `redispatched`'s lifetime:
+/// a signal that outlives the build closes later builds to the node.
+///
 /// COVERAGE, stated honestly. `failed_pretessellations` and
 /// `contentless_skips` are each pinned by a counterfactual test in
 /// `reify-eval/tests/harness_engine/redispatch_template_order_regression.rs`
@@ -3224,6 +3472,30 @@ struct RedispatchPassState {
     /// each dispatches to. Deduplicated by node id — a node skipped by three
     /// trailing templates is recorded once.
     contentless_skips: HashMap<reify_core::ComputeNodeId, String>,
+    /// Compute nodes this BUILD has already redispatched: the Phase-1 candidate
+    /// gate of [`Engine::redispatch_geometry_consuming_compute_nodes`], and the
+    /// only "already done" signal that pass reads. Build-lifetime by
+    /// construction, so the next build re-admits every node.
+    ///
+    /// The same write also extends the node's
+    /// `ComputeNodeData::realization_inputs`, which answers a different
+    /// question on a different lifetime. That field is the GRAPH-lifetime
+    /// DEPENDENCY RECORD: `deps.rs` builds reverse edge #10 (Realization →
+    /// Compute) from it, and `compute_cache_key` folds it into the key. Nothing
+    /// may read it as an "already done" flag. The graph outlives the build:
+    /// `edit_param` carries it forward, and `build_snapshot` reuses it without
+    /// calling `eval()`. Such a read would therefore close every later build to
+    /// the node.
+    ///
+    /// The record is a SUPERSET of what the node currently reads, not an exact
+    /// copy. The write unions rather than replaces, because a replacing write
+    /// would drop the edge of an arg that went symbolic on this build and
+    /// under-evict on a later edit. A realization that a value-selected arg
+    /// stopped reading therefore stays recorded: for example
+    /// `order_probe(if flag then a else b)` after `edit_param(flag)` keeps `a`.
+    /// That errs toward over-eviction, the safe direction. A reader that needs
+    /// exact consumption must not take it from that field.
+    redispatched: HashSet<reify_core::ComputeNodeId>,
 }
 
 impl RedispatchPassState {
@@ -3377,10 +3649,10 @@ impl Engine {
             geometry_kernels: _,   // registered kernels
             default_kernel_name: _, // default-kernel selection
             repr_capable_kernel: _, // construction-recorded kernel capability (task 6169)
-            solver: _,             // fallback constraint solver
+            solve_stage: _,        // constructor-named solve profile + fallback solver
             cache: _,              // node cache (engine-scoped config)
             prelude: _,            // 'static compiled prelude
-            prelude_functions: _,  // pre-flattened prelude fns
+            loaded_program: _,     // Engine::load's program (resolution environment)
             structure_registry: _, // SIR structure meta (eval state)
             param_overrides: _,    // set_param_and_invalidate overrides
             eval_state: _,         // consolidated eval state
@@ -3555,6 +3827,28 @@ impl Engine {
         self.mark_demand_pruned_pending();
         let state = self.eval_state.as_ref()?;
 
+        // Under UnifiedDag, walk the FULL `run_unified_pass` schedule so a
+        // curated selector cell is hydrated before the realization consuming it,
+        // as build() does. Not demand-scoped: build_snapshot realizes every
+        // realization. The pass's E_EVAL_CYCLE / E_EVAL_UNRESOLVED diagnostics
+        // are forwarded below, as build() forwards them: a snapshot need not
+        // follow a build(), and a cycle's residue realizations still run here
+        // in declaration order.
+        let unified_pass = match self.build_scheduler {
+            crate::engine_fixpoint::BuildScheduler::UnifiedDag => Some(
+                crate::engine_fixpoint::run_unified_pass(&state.snapshot.graph, &state.trace_map),
+            ),
+            crate::engine_fixpoint::BuildScheduler::LegacyMultiPass => None,
+        };
+        let (unified_schedule, unified_pass_diagnostics) = match unified_pass {
+            Some(pass) => (Some(pass.schedule), pass.diagnostics),
+            None => (None, Vec::new()),
+        };
+        let derived_member_cells = match unified_schedule {
+            Some(_) => self.derived_member_cells(module),
+            None => HashSet::new(),
+        };
+
         // Build ValueMap from snapshot values
         let mut values = ValueMap::new();
         for (id, (val, _det)) in state.snapshot.values.iter() {
@@ -3564,6 +3858,7 @@ impl Engine {
         // Check constraints (guard-aware)
         let (constraint_results, mut diagnostics) =
             self.check_constraints_against_templates(module, &values, Some(&state.snapshot.values));
+        diagnostics.extend(unified_pass_diagnostics);
 
         // Task 2874: emit imported-tolerance-promise diagnostics
         // (`ImportedTolerancePromiseInsufficient` / `InputTolerancePromiseIsZero`)
@@ -3691,6 +3986,12 @@ impl Engine {
             // and deliberately keeps a non-projectable node a candidate across
             // all of them — see `RedispatchPassState`.
             let mut redispatch_pass_state = RedispatchPassState::default();
+            let env_scope = self.env_of(module);
+            let env = env_scope.env();
+            // Realized-world α (task 10154): one walk per invocation, read by
+            // every Realize slot in it; never an `Engine` field, so a nested
+            // build keeps its own (PRD D8).
+            let realized_walk = RealizedWalk::new();
             for (t_idx, template) in module.templates.iter().enumerate() {
                 // `named_steps` is scoped per-template so that two structures
                 // that each declare `let body = …` cannot clobber each other's
@@ -3714,9 +4015,37 @@ impl Engine {
                     &self.functions,
                     &self.meta_map,
                     &mut diagnostics,
-                    &module.templates,
+                    env,
                 );
-                for (r_idx, realization) in template.realizations.iter().enumerate() {
+                let build_steps = template_build_steps(template, unified_schedule.as_deref(), None);
+                let terminal_idx = terminal_realization_index(template);
+                let realized_reprs_for_hydration =
+                    Engine::realized_reprs_snapshot(&self.eval_state);
+                for build_step in &build_steps {
+                    let (r_idx, realization) = match build_step {
+                        BuildStep::Realize(r_idx) => (*r_idx, &template.realizations[*r_idx]),
+                        BuildStep::HydrateCell(cell_id) => {
+                            Engine::hydrate_value_cell_in_loop(
+                                cell_id,
+                                &CellHydrationInputs {
+                                    template,
+                                    named_steps: &named_steps,
+                                    kernel_name: name,
+                                    functions: &self.functions,
+                                    meta_map: &self.meta_map,
+                                    table: &self.topology_attribute_table,
+                                    derived_member_cells: &derived_member_cells,
+                                    swept_kinds: &self.swept_kind_table,
+                                    realized_reprs: &realized_reprs_for_hydration,
+                                    walk: &realized_walk,
+                                },
+                                &mut values,
+                                &mut self.geometry_kernels,
+                                &mut diagnostics,
+                            );
+                            continue;
+                        }
+                    };
                     // Task 2874, step-6 wiring: per-realization demanded
                     // tolerance for the cache-key triple `(entity_id,
                     // ReprKind::BRep, demanded_tol)`. Priority chain is
@@ -3792,8 +4121,8 @@ impl Engine {
                         )
                         // Task #3443: thread module-scope #kernel(...) pragma
                         // from the public entry point into the per-op dispatcher.
-                        .with_prefer_kernel(module.kernel_pragma.as_deref())
-                        .with_is_terminal_realization(r_idx + 1 == template.realizations.len())
+                        .with_prefer_kernel(module.kernel_pragma.map(KernelId::as_registry_name))
+                        .with_is_terminal_realization(Some(r_idx) == terminal_idx)
                         // Task 4744 β step-20: feed the real morph inputs
                         // (producer + prior-tick source + new BRep graph),
                         // bound to `morph_io` just above the call.
@@ -3807,7 +4136,10 @@ impl Engine {
                         // L2 selector gate, resolved once above the template
                         // loop. Only the build paths opt in; tessellate/query
                         // keep the fail-open `true` default.
-                        .with_module_binds_selector(module_binds_selector_flag),
+                        .with_module_binds_selector(module_binds_selector_flag)
+                        // Same repr snapshot as the HydrateCell arm above, as in build().
+                        .with_realized_reprs(Some(&realized_reprs_for_hydration))
+                        .with_realized_walk(&realized_walk),
                         RealizationOutputs::new(
                             &mut step_handles,
                             &mut named_steps,
@@ -3816,6 +4148,14 @@ impl Engine {
                             &mut self.swept_kind_table,
                             &mut produced_repr_out,
                         ),
+                    );
+                    let identity =
+                        realization_identity(realization, &values, &self.functions, &self.meta_map);
+                    record_realization_outcome(
+                        &realized_walk,
+                        realization,
+                        &step_handles[handle_start_snap..],
+                        identity,
                     );
                     // θ (task 4361): record this realization's terminal handle
                     // by (t_idx, r_idx) for the Phase-B export walk.
@@ -3848,25 +4188,12 @@ impl Engine {
                         if step_handles.len() > handle_start_snap {
                             node.produced_kernel = step_handles.last().map(|h| h.kernel);
                         }
-                        // Task 4728 α: compute inside the guard so the work is
-                        // skipped when the node is absent (eval_state None or
-                        // realization not yet in the graph). `self.functions` and
-                        // `self.meta_map` are disjoint fields from `eval_state`
-                        // so the NLL borrow checker allows the immutable borrows
-                        // here alongside the existing `&mut state` / `&mut node`.
-                        // The [u8;32] result is Copy — no lifetime escapes the block.
-                        // Unconditional on cache-hit vs cache-miss: the INPUT hash
-                        // is well-defined regardless of whether ops ran.
+                        // Task 4728 α: the input-cone hash is the identity the
+                        // walk recorded the outcome under. Unconditional on
+                        // cache-hit vs cache-miss: the INPUT hash is
+                        // well-defined regardless of whether ops ran.
                         // Consumer: task β recompute-then-compare seeding.
-                        let input_cone_hash_snap = {
-                            let ctx = crate::eval_ctx_with_meta(
-                                &values,
-                                &self.functions,
-                                &self.meta_map,
-                            );
-                            compute_realization_upstream_values_hash(realization, &ctx)
-                        };
-                        node.input_cone_hash = Some(input_cone_hash_snap);
+                        node.input_cone_hash = Some(identity);
                     }
                     // Arch §9.1 lines 868–877: kernel error on a realization →
                     // mark realization NodeId as Failed { error } and emit one
@@ -3887,6 +4214,9 @@ impl Engine {
                     // the executor's disjoint field borrows have all released.
                     if let Some(src) = executed.morph_source {
                         self.store_morph_source(realization.id.clone(), src);
+                    }
+                    if unified_schedule.is_some() {
+                        self.hydrate_after_realize(template, &named_steps, &mut values, version_id);
                     }
                 }
                 // Step-8 (task ε / 3436): the post-process helpers operate on
@@ -3971,14 +4301,22 @@ impl Engine {
                     &self.topology_attribute_table,
                     &self.swept_kind_table,
                     &realized_reprs,
+                    &realized_walk,
                     &mut diagnostics,
-                    &module.templates,
+                    env,
                 );
                 // task 4222 δ: re-evaluate Undef Let cells with containment hook.
                 // Mirrors the identical call in `build()` — see that site for the
                 // rationale (post_process_derived_lets updates `restricted` but
                 // evaluates v_in without containment → Undef; this pass fixes it).
                 self.post_process_containment_samples(template, &mut values);
+                self.revise_awaiting_realization_causes(
+                    template,
+                    &values,
+                    name,
+                    &realized_reprs,
+                    &realized_walk,
+                );
                 // Task 3441: snapshot this template's `named_steps` so a
                 // later template that subs from it can seed compound-key
                 // entries.  Placed AFTER the post-process queries so the
@@ -3996,7 +4334,7 @@ impl Engine {
             // content guard skipped and that no later template's pass rescued.
             // Emitted here — after the loop — so a node redispatched for real
             // during its own template is not reported.
-            self.emit_contentless_redispatch_warnings(&redispatch_pass_state, &mut diagnostics);
+            Self::emit_contentless_redispatch_warnings(&redispatch_pass_state, &mut diagnostics);
 
             if step_handles.is_empty() {
                 // Only emit the summary diagnostic when ops were actually declared
@@ -4219,19 +4557,6 @@ impl Engine {
         // build until the per-realization op loop, so the dispatch reset here
         // is byte-identical to the prior pre-`check()` placement.
         self.reset_per_build_state(BuildSurface::Build);
-        // Task 4355 β: capture declaration-order execution order for the
-        // assert_dag_complete gate.  Realizations are visited in the same
-        // order as the build loop below (templates × realizations in
-        // declaration order, which compile_builder/entities_phase guarantees
-        // is topological for non-recursive structures).  Captured here, once,
-        // before any kernel work, so the assert can fire even when the
-        // geometry block is skipped (no kernel registered).
-        #[cfg(debug_assertions)]
-        let exec_order: Vec<RealizationNodeId> = module
-            .templates
-            .iter()
-            .flat_map(|t| t.realizations.iter().map(|r| r.id.clone()))
-            .collect();
         // PLACEMENT: AFTER check() — task 3103 consolidated the lifecycle so
         // eval() preserves active_purpose_bindings across the call, making the
         // pre-check workaround obsolete. All four surfaces (build /
@@ -4378,20 +4703,26 @@ impl Engine {
         // LegacyMultiPass → (None, None), byte-unchanged.
         let (unified_pass, demand_seed_build) = self.demand_scoped_unified_pass(&HashSet::new());
 
-        // Task 4358 ε: the value cells read by ANY realization (the union of every
-        // realization trace's `reads`). A selector cell in this set is consumed as
-        // a curated fillet/chamfer/draft edge/face list, so
-        // `hydrate_value_cell_in_loop` resolves it one step past its
-        // `Value::Selector` descriptor to a concrete `List<Geometry>`; selector
-        // cells consumed only by selector-composition value cells are absent here
-        // and keep their descriptor form (so `reconstruct_selector_value` still
-        // sees a `Value::Selector` child). Empty under LegacyMultiPass — the whole
-        // schedule-driven hydration is gated on `unified_pass.is_some()`.
-        // Empty under LegacyMultiPass (unified_pass is None → loop below never
-        // uses the cells).  Delegate to the shared helper to avoid duplicating
-        // the trace_map iteration.
-        let realization_read_cells: HashSet<reify_core::ValueCellId> = if unified_pass.is_some() {
-            self.realization_read_cells()
+        // Each template's build walk (see `template_build_walks`), index-aligned
+        // with `module.templates`. Computed once so the realization loop below and
+        // the debug assert_dag_complete gate are driven by the SAME order. Under
+        // build() full_scope is always true → `demand_seed_build` is None → the
+        // fallback appends every uncovered realization (byte-identical, step-3(b)
+        // guard preserved); the defensive selective branch (`Some(seed)`) prunes
+        // hidden ones.
+        let template_steps = template_build_walks(
+            &module.templates,
+            unified_pass.as_ref().map(|p| p.schedule.as_slice()),
+            demand_seed_build.as_ref(),
+        );
+        // Task 4355 β: the assert_dag_complete gate checks the walk the loop below
+        // performs; computed outside the geometry block so it still fires with no
+        // kernel registered.
+        #[cfg(debug_assertions)]
+        let exec_order = realization_exec_order(&module.templates, &template_steps);
+
+        let derived_member_cells: HashSet<reify_core::ValueCellId> = if unified_pass.is_some() {
+            self.derived_member_cells(module)
         } else {
             HashSet::new()
         };
@@ -4456,26 +4787,6 @@ impl Engine {
             // (task 4358 ε step-8) so it survives to the post-geometry Constraint
             // re-check; it is still populated here by `snapshot_named_steps`.
 
-            // β (task 4738) amend: pre-extract demanded realization IDs as
-            // references to avoid a per-iteration `RealizationNodeId` clone in
-            // the uncovered-realization fallback.  Under build() full_scope is
-            // always true → `demand_seed_build` is None → `demanded_rids_build`
-            // is None → the fallback short-circuits via `is_none_or` and appends
-            // all (byte-identical, step-3(b) guard preserved).  The defensive
-            // selective branch is still covered without per-iteration alloc.
-            let demanded_rids_build: Option<HashSet<&RealizationNodeId>> =
-                demand_seed_build.as_ref().map(|seed| {
-                    seed.iter()
-                        .filter_map(|n| {
-                            if let NodeId::Realization(r) = n {
-                                Some(r)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                });
-
             // GR-034: resolve once per eval-loop entry; threaded per-iteration.
             let long_chain_threshold = crate::dispatcher::long_chain_threshold_from_env();
             // Task #5105 δ (INV-GEO-1): same shape — snapshot the Engine's
@@ -4494,6 +4805,12 @@ impl Engine {
             // and deliberately keeps a non-projectable node a candidate across
             // all of them — see `RedispatchPassState`.
             let mut redispatch_pass_state = RedispatchPassState::default();
+            let env_scope = self.env_of(module);
+            let env = env_scope.env();
+            // Realized-world α (task 10154): one walk per invocation, read by
+            // every Realize slot in it; never an `Engine` field, so a nested
+            // build keeps its own (PRD D8).
+            let realized_walk = RealizedWalk::new();
             for (t_idx, template) in module.templates.iter().enumerate() {
                 // `named_steps` is scoped per-template so that two structures
                 // that each declare `let body = …` cannot clobber each other's
@@ -4517,7 +4834,7 @@ impl Engine {
                     &self.functions,
                     &self.meta_map,
                     &mut diagnostics,
-                    &module.templates,
+                    env,
                 );
                 // Task 4628: seed per-binding cross-`let` handles. Runs on both
                 // schedulers (same as seed_cross_sub_named_steps); named_steps entries
@@ -4533,59 +4850,14 @@ impl Engine {
                     &self.functions,
                     &self.meta_map,
                     &mut diagnostics,
-                    &module.templates,
+                    env,
                 );
-                // Task 4358 ε: order this template's realizations + selector/query
-                // value-cells for the build walk. Under UnifiedDag the order is
-                // `run_unified_pass`'s global Kahn schedule filtered to THIS
-                // template's nodes (so a curated selector cell is hydrated before
-                // the realization that consumes it); any realization not covered by
-                // the schedule (e.g. residue downstream of a cycle, or a node with
-                // no trace entry) is appended in declaration order so every
-                // realization still runs exactly as legacy would. Under
-                // LegacyMultiPass the order is simply declaration order with NO
-                // interleaved HydrateCell steps — byte-identical to before.
-                let build_steps: Vec<BuildStep> = match unified_pass.as_ref() {
-                    Some(pass) => {
-                        let mut steps: Vec<BuildStep> = Vec::new();
-                        let mut realized: HashSet<usize> = HashSet::new();
-                        for node in &pass.schedule {
-                            match node {
-                                NodeId::Realization(rid) if rid.entity == template.name => {
-                                    if let Some(r_idx) =
-                                        template.realizations.iter().position(|r| r.id == *rid)
-                                    {
-                                        steps.push(BuildStep::Realize(r_idx));
-                                        realized.insert(r_idx);
-                                    }
-                                }
-                                NodeId::Value(vid) if vid.entity == template.name => {
-                                    steps.push(BuildStep::HydrateCell(vid.clone()));
-                                }
-                                _ => {}
-                            }
-                        }
-                        for r_idx in 0..template.realizations.len() {
-                            if !realized.contains(&r_idx) {
-                                // β (task 4738) step-4: demand guard mirrors the one
-                                // in tessellate_from_values. Under build() full_scope
-                                // is always true → demanded_rids_build=None → append
-                                // all (byte-identical, step-3(b) guard). The
-                                // defensive selective branch: skip hidden realizations
-                                // not in the demand cone.  `demanded_rids_build` is
-                                // pre-extracted above so no per-iteration clone.
-                                let rid = &template.realizations[r_idx].id;
-                                if demanded_rids_build.as_ref().is_none_or(|rids| rids.contains(rid)) {
-                                    steps.push(BuildStep::Realize(r_idx));
-                                }
-                            }
-                        }
-                        steps
-                    }
-                    None => (0..template.realizations.len())
-                        .map(BuildStep::Realize)
-                        .collect(),
-                };
+                // Task 4358 ε: this template's realizations + selector/query
+                // value-cells in build-walk order (see `template_build_steps`).
+                // Under build() full_scope is always true → demand_seed_build
+                // is None → every uncovered realization is appended.
+                let build_steps = &template_steps[t_idx];
+                let terminal_idx = terminal_realization_index(template);
                 // Fail-closed region gate (task #4812, P0β): build the repr
                 // snapshot once before the step loop. Reprs from bodies in PRIOR
                 // templates are already in eval_state at this point. Reprs
@@ -4597,7 +4869,7 @@ impl Engine {
                 // O(cells × realizations) per-HydrateCell rebuild.
                 let realized_reprs_for_hydration =
                     Engine::realized_reprs_snapshot(&self.eval_state);
-                for build_step in &build_steps {
+                for build_step in build_steps {
                     let (r_idx, realization) = match build_step {
                         BuildStep::Realize(r_idx) => (*r_idx, &template.realizations[*r_idx]),
                         BuildStep::HydrateCell(cell_id) => {
@@ -4610,37 +4882,22 @@ impl Engine {
                             // ended); the post-process block below re-runs the same
                             // passes over all cells, so this is an additive early
                             // hydration, not the sole resolution site.
-                            //
-                            // Robustness (reviewer): degrade to SKIPPING this early
-                            // hydration rather than aborting the whole build if the
-                            // default kernel is somehow absent mid-walk. The invariant
-                            // holds today — `name` was `contains_key`-checked at the top
-                            // of this geometry_output block — so a miss is only reachable
-                            // via a future refactor that removes a kernel mid-walk, not a
-                            // runtime condition; `debug_assert!` surfaces it in dev/test.
-                            // Skipping is safe precisely because the hydration is additive:
-                            // the whole-template post-process below re-runs the same passes
-                            // over every cell, so the cell still resolves before export —
-                            // only the in-loop timing is lost (a downstream curated fillet
-                            // would fall back to its all-edges path, the pre-ε behaviour).
-                            let Some(kernel) = self.geometry_kernels.get_mut(name) else {
-                                debug_assert!(
-                                    false,
-                                    "default kernel must remain in the map across the schedule walk"
-                                );
-                                continue;
-                            };
                             Engine::hydrate_value_cell_in_loop(
-                                template,
                                 cell_id,
-                                &named_steps,
+                                &CellHydrationInputs {
+                                    template,
+                                    named_steps: &named_steps,
+                                    kernel_name: name,
+                                    functions: &self.functions,
+                                    meta_map: &self.meta_map,
+                                    table: &self.topology_attribute_table,
+                                    derived_member_cells: &derived_member_cells,
+                                    swept_kinds: &self.swept_kind_table,
+                                    realized_reprs: &realized_reprs_for_hydration,
+                                    walk: &realized_walk,
+                                },
                                 &mut values,
-                                &self.functions,
-                                &self.meta_map,
-                                kernel.as_mut(),
-                                &self.topology_attribute_table,
-                                &realization_read_cells,
-                                &realized_reprs_for_hydration,
+                                &mut self.geometry_kernels,
                                 &mut diagnostics,
                             );
                             continue;
@@ -4713,8 +4970,8 @@ impl Engine {
                         )
                         // Task #3443: thread module-scope #kernel(...) pragma
                         // from the public entry point into the per-op dispatcher.
-                        .with_prefer_kernel(module.kernel_pragma.as_deref())
-                        .with_is_terminal_realization(r_idx + 1 == template.realizations.len())
+                        .with_prefer_kernel(module.kernel_pragma.map(KernelId::as_registry_name))
+                        .with_is_terminal_realization(Some(r_idx) == terminal_idx)
                         // Task 4744 β step-20: feed the real morph inputs
                         // (producer + prior-tick source + new BRep graph),
                         // bound to `morph_io` just above the call.
@@ -4733,7 +4990,8 @@ impl Engine {
                         // `hydrate_value_cell_in_loop` above, so an inline
                         // curated selector argument is region-capability-gated
                         // identically to a named-let selector cell.
-                        .with_realized_reprs(Some(&realized_reprs_for_hydration)),
+                        .with_realized_reprs(Some(&realized_reprs_for_hydration))
+                        .with_realized_walk(&realized_walk),
                         RealizationOutputs::new(
                             &mut step_handles,
                             &mut named_steps,
@@ -4742,6 +5000,14 @@ impl Engine {
                             &mut self.swept_kind_table,
                             &mut produced_repr_out,
                         ),
+                    );
+                    let identity =
+                        realization_identity(realization, &values, &self.functions, &self.meta_map);
+                    record_realization_outcome(
+                        &realized_walk,
+                        realization,
+                        &step_handles[handle_start..],
+                        identity,
                     );
                     // T7 (task 3905): record this realization's terminal handle
                     // by (t_idx, r_idx) for the Phase-B export walk.
@@ -4773,20 +5039,10 @@ impl Engine {
                         if step_handles.len() > handle_start {
                             node.produced_kernel = step_handles.last().map(|h| h.kernel);
                         }
-                        // Task 4728 α: mirrors build_snapshot above. Compute
-                        // inside the guard to skip when the node is absent.
-                        // `self.functions`/`self.meta_map` are disjoint fields
-                        // (NLL allows the borrows alongside `&mut state`/`node`).
+                        // Task 4728 α: mirrors build_snapshot above; the
+                        // identity the walk recorded the outcome under.
                         // Unconditional on cache-hit vs cache-miss (INPUT hash).
-                        let input_cone_hash_out = {
-                            let ctx = crate::eval_ctx_with_meta(
-                                &values,
-                                &self.functions,
-                                &self.meta_map,
-                            );
-                            compute_realization_upstream_values_hash(realization, &ctx)
-                        };
-                        node.input_cone_hash = Some(input_cone_hash_out);
+                        node.input_cone_hash = Some(identity);
                     }
                     // Arch §9.1 lines 868–877: kernel error on a realization →
                     // mark realization NodeId as Failed { error } and emit one
@@ -4808,43 +5064,8 @@ impl Engine {
                     if let Some(src) = executed.morph_source {
                         self.store_morph_source(realization.id.clone(), src);
                     }
-                    // Task 4358 ε: per-realization geometry-handle hydration slice
-                    // (UnifiedDag only). `post_process_geometry_handle_cells` skips
-                    // realizations whose name is not yet in `named_steps`, so calling
-                    // it after EACH realization hydrates only the just-completed
-                    // ones — making a freshly-produced body's `values` cell visible
-                    // to a selector / geometry-query cell scheduled next (the
-                    // HydrateCell step above). It writes no diagnostics and re-inserts
-                    // the same handle, so it is idempotent with the whole-template
-                    // call in the post-process block below. Skipped under
-                    // LegacyMultiPass (`unified_pass` is `None`), so that path keeps
-                    // its single post-loop hydration and stays byte-identical.
-                    //
-                    // COST (reviewer): the helper loops over ALL of the template's
-                    // realizations each call (short-circuiting those not yet in
-                    // `named_steps`), so invoking it after every Realize makes the
-                    // per-realization hydration O(R²)-over-realizations across a
-                    // template with R realizations, vs. Legacy's single O(R) post-loop
-                    // call. The re-work is purely idempotent (re-inserting already
-                    // resolved handles + re-recording the same freshness cache nodes),
-                    // so it is correctness-neutral, and acceptable for the typical
-                    // small-R template. If profiling ever shows it dominating on a
-                    // many-realization, many-handle-cell template, restrict this call
-                    // to the just-completed realization (the helper would need a
-                    // single-realization filter param threaded through its 3 call
-                    // sites — build / build_snapshot / tessellate_from_values) rather
-                    // than rescanning the full realization list each iteration.
                     if unified_pass.is_some() {
-                        Engine::post_process_geometry_handle_cells(
-                            template,
-                            &named_steps,
-                            &mut values,
-                            &self.functions,
-                            &self.meta_map,
-                            &mut self.cache,
-                            &mut self.realization_handles,
-                            version_id,
-                        );
+                        self.hydrate_after_realize(template, &named_steps, &mut values, version_id);
                     }
                 }
                 // GHR-γ step-6: hydrate Type::Geometry value cells with real
@@ -4936,8 +5157,9 @@ impl Engine {
                     &self.topology_attribute_table,
                     &self.swept_kind_table,
                     &realized_reprs,
+                    &realized_walk,
                     &mut diagnostics,
-                    &module.templates,
+                    env,
                 );
                 // task 4222 δ: re-evaluate Undef Let cells with the live
                 // containment hook so `sample(restrict(field, region), point)`
@@ -4948,6 +5170,13 @@ impl Engine {
                 // sample(restricted,...) without containment → Undef. This pass
                 // re-evaluates remaining Undef Let cells with `.with_containment(self)`.
                 self.post_process_containment_samples(template, &mut values);
+                self.revise_awaiting_realization_causes(
+                    template,
+                    &values,
+                    name,
+                    &realized_reprs,
+                    &realized_walk,
+                );
                 // Task 3441: snapshot this template's `named_steps` so a
                 // later template that subs from it can seed compound-key
                 // entries.  Placed AFTER the post-process queries so the
@@ -4965,7 +5194,7 @@ impl Engine {
             // content guard skipped and that no later template's pass rescued.
             // Emitted here — after the loop — so a node redispatched for real
             // during its own template is not reported.
-            self.emit_contentless_redispatch_warnings(&redispatch_pass_state, &mut diagnostics);
+            Self::emit_contentless_redispatch_warnings(&redispatch_pass_state, &mut diagnostics);
 
             if step_handles.is_empty() {
                 // No geometry handles available — nothing to export.
@@ -5042,14 +5271,16 @@ impl Engine {
         // No-op when eval_state is None (empty module or compile-only build).
         //
         // SKIP when the unified planner detected a CYCLE: cyclic (and downstream-
-        // stranded) nodes land in `unified_pass.residue` and are excluded from
-        // `exec_order`, so `check_dag_complete` would flag the cycle's unavoidable
-        // backward edge as a false "incomplete DAG" violation. A cycle is NOT a
-        // completeness bug — the executor diagnoses it via E_EVAL_CYCLE /
-        // unresolvable-Sub (appended just below). Post-γ (#4954) geometry lets carry
-        // value cells, so a mutual geometry `let` cycle (`a = translate(b)`,
-        // `b = rotate(a)`) now surfaces a value-cell/realization cycle here where
-        // pre-γ it had no value-cell trace (geometry_sibling_realization_cycle_*).
+        // stranded) nodes land in `unified_pass.residue`, which `schedule` omits;
+        // `template_build_steps`' fallback then appends their realizations after
+        // the scheduled ones, so they ARE in `exec_order` — and no order satisfies a
+        // cycle, so `check_dag_complete` would flag its unavoidable edge as a false
+        // `BackwardEdge`. A cycle is NOT a completeness bug — the executor
+        // diagnoses it via E_EVAL_CYCLE / unresolvable-Sub (appended just below).
+        // Post-γ (#4954) geometry lets carry value cells, so a mutual geometry
+        // `let` cycle (`a = translate(b)`, `b = rotate(a)`) now surfaces a
+        // value-cell/realization cycle here where pre-γ it had no value-cell trace
+        // (geometry_sibling_realization_cycle_*).
         #[cfg(debug_assertions)]
         if let Some(state) = self.eval_state.as_ref() {
             let cycle_detected = unified_pass
@@ -5251,8 +5482,8 @@ impl Engine {
     ///    and run constraints. Its serialized `geometry_output` is discarded —
     ///    export is driven by the recognized occurrences below, not that format.
     /// 2. Walk `module.templates × sub_components` in declaration order. Each
-    ///    `sub`'s occurrence template is resolved module-first, then via the
-    ///    stdlib prelude ([`crate::engine_eval::find_template_with_prelude`]) —
+    ///    `sub`'s occurrence template is resolved in the module's environment
+    ///    ([`crate::DefEnv::resolve_template`]), stdlib prelude included —
     ///    stdlib `Output` templates (`STLOutput` et al.) live in the prelude, not
     ///    `CompiledModule::templates`. An occurrence is an `Output` iff it is an
     ///    `EntityKind::Occurrence` AND its trait bounds transitively conform to
@@ -5294,15 +5525,14 @@ impl Engine {
         //     argument is irrelevant when `emit_geometry_output == false`.
         let r = self.build_with_geometry_output(module, ExportFormat::Step, false);
 
-        // Merge module trait defs with the prelude's: the `trait Output : Sink`
-        // lattice lives in the prelude std.io module, and `module.trait_defs` is
-        // empty for user modules. Built once; supports transitive user-defined
-        // Output occurrences (`occurrence def Foo : MyExport`, `trait MyExport :
-        // Output`). The direct `["Output"]` bound greens even without the merge.
-        let mut merged_trait_defs: Vec<reify_compiler::CompiledTrait> = module.trait_defs.clone();
-        for pm in self.prelude {
-            merged_trait_defs.extend(pm.trait_defs.iter().cloned());
-        }
+        // The environment's bound traits: the `trait Output : Sink` lattice
+        // lives in the prelude std.io module. Built once; supports transitive
+        // user-defined Output occurrences (`occurrence def Foo : MyExport`,
+        // `trait MyExport : Output`). The direct `["Output"]` bound greens even
+        // without the lattice.
+        let env_scope = self.env_of(module);
+        let env = env_scope.env();
+        let bound_traits: Vec<reify_compiler::CompiledTrait> = env.traits().cloned().collect();
 
         let default_kernel_name = self.default_kernel_name.clone();
         let mut artifacts: Vec<crate::ExportArtifact> = Vec::new();
@@ -5385,12 +5615,8 @@ impl Engine {
         //     emit one artifact per recognized Output occurrence (step-10).
         for template in &module.templates {
             for sub in &template.sub_components {
-                // Resolve the occurrence template — module first, then prelude.
-                let Some(occ_template) = crate::engine_eval::find_template_with_prelude(
-                    module,
-                    self.prelude,
-                    &sub.structure_name,
-                ) else {
+                // Resolve the occurrence template in the module's environment.
+                let Some(occ_template) = env.resolve_template(&sub.structure_name) else {
                     continue;
                 };
                 // Gate: Output == an `occurrence def … : Output` (trait-bound
@@ -5398,7 +5624,7 @@ impl Engine {
                 if occ_template.entity_kind != reify_compiler::EntityKind::Occurrence {
                     continue;
                 }
-                if !conforms_to_output(&occ_template.trait_bounds, &merged_trait_defs) {
+                if !conforms_to_output(&occ_template.trait_bounds, &bound_traits) {
                     continue;
                 }
 
@@ -5756,6 +5982,13 @@ impl Engine {
         // per-iteration.
         let mesh_contract_mode = self.mesh_contract_mode;
 
+        let env_scope = self.env_of(module);
+
+        let env = env_scope.env();
+        // Realized-world α (task 10154): one walk per invocation, read by
+        // every Realize slot in it; never an `Engine` field, so a nested
+        // build keeps its own (PRD D8).
+        let realized_walk = RealizedWalk::new();
         for (t_idx, template) in module.templates.iter().enumerate() {
             let mut named_steps: HashMap<String, KernelHandle> = HashMap::new();
             // Task 5033 Gap #2 Gap A: by-name repr sibling of `named_steps`.
@@ -5771,8 +6004,9 @@ impl Engine {
                 &self.functions,
                 &self.meta_map,
                 &mut diagnostics,
-                &module.templates,
+                env,
             );
+            let terminal_idx = terminal_realization_index(template);
             for (r_idx, realization) in template.realizations.iter().enumerate() {
                 let demanded_tol = demanded_tols
                     .get(t_idx)
@@ -5818,7 +6052,7 @@ impl Engine {
                     // Task #3443: the distance query path is outside the
                     // user's design pragma scope — pass None (lex-min default).
                     .with_prefer_kernel(None)
-                    .with_is_terminal_realization(r_idx + 1 == template.realizations.len())
+                    .with_is_terminal_realization(Some(r_idx) == terminal_idx)
                     // Task 4744 β step-16: distance query never demands
                     // VolumeMesh, so the morph arm never fires here.
                     .with_morph_io(crate::morph_producer::MorphDispatchIo::disabled())
@@ -5826,7 +6060,8 @@ impl Engine {
                     .with_long_chain_threshold(long_chain_threshold)
                     // Task #5105 δ (INV-GEO-1): mesh-contract posture for the
                     // tessellate→ingest handoff, resolved once at entry (see above).
-                    .with_mesh_contract_mode(mesh_contract_mode),
+                    .with_mesh_contract_mode(mesh_contract_mode)
+                    .with_realized_walk(&realized_walk),
                     RealizationOutputs::new(
                         &mut step_handles,
                         &mut named_steps,
@@ -5835,6 +6070,12 @@ impl Engine {
                         &mut scratch_swept_kinds,
                         &mut produced_repr_out,
                     ),
+                );
+                record_realization_outcome(
+                    &realized_walk,
+                    realization,
+                    &step_handles[handle_start..],
+                    realization_identity(realization, &values, &self.functions, &self.meta_map),
                 );
                 if let Some(terminal) = self.volume_mesh_sources.record_and_resolve_terminal(
                     &step_handles[handle_start..],
@@ -5974,9 +6215,7 @@ impl Engine {
                 terminal_handles,
                 geometry_kernels,
                 name,
-                values,
-                functions,
-                meta_map,
+                &OpEnv::new(values, functions, meta_map),
                 &skip,
                 pre_filter,
                 &mut export_bodies,
@@ -6001,9 +6240,7 @@ impl Engine {
                 terminal_handles,
                 geometry_kernels,
                 name,
-                values,
-                functions,
-                meta_map,
+                &OpEnv::new(values, functions, meta_map),
                 &skip,
                 pre_filter,
                 &mut export_bodies,
@@ -6031,12 +6268,16 @@ impl Engine {
     /// All three build/tessellate sites call this helper (step-2 wires the two
     /// tessellate sites; step-4 wires `build_with_geometry_output`) so the
     /// demand-seam is single and future changes touch one place.
+    /// `build_snapshot` deliberately bypasses it and walks the full schedule,
+    /// since it realizes every realization regardless of demand.
     /// Compute the demand-scoped unified pass schedule and seed.
     ///
-    /// `hash_exempt`: realizations whose input-cone hash is unchanged (returned
-    /// by `refresh_and_gate_demanded_realizations`). On the selective path these
-    /// are excluded from the seed so `tessellate_from_values` skips them and
-    /// avoids redundant re-dispatch. Empty on the full-scope / cold path.
+    /// `hash_exempt`: realizations the hash gate's verdict
+    /// (`realization_staleness::hash_gate_verdict`, applied by
+    /// `refresh_and_gate_demanded_realizations`) lets this pass skip. On the
+    /// selective path these are excluded from the seed so
+    /// `tessellate_from_values` skips them and avoids redundant re-dispatch.
+    /// Empty on the full-scope / cold path.
     fn demand_scoped_unified_pass(
         &self,
         hash_exempt: &HashSet<NodeId>,
@@ -6070,7 +6311,7 @@ impl Engine {
             // absent from the seed and excluded from the schedule.
             //
             // δ (task 4740) step-6: also exclude `hash_exempt` realizations —
-            // those whose input-cone hash is unchanged (populated by
+            // those the hash gate's verdict exempts (populated by
             // refresh_and_gate_demanded_realizations). Excluding them means
             // tessellate_from_values skips their kernel ops, achieving "reuse"
             // without requiring a populated realization cache.
@@ -6118,27 +6359,54 @@ impl Engine {
         }
     }
 
-    /// Returns the union of all realization traces' read [`reify_core::ValueCellId`]s.
-    ///
-    /// Used by [`hydrate_value_cell_in_loop`] for eager selector resolution at
-    /// scheduled `HydrateCell` steps.  **Not** restricted to the demand cone:
-    /// cells shared between demanded and hidden realizations must still be
-    /// available for hydration.
-    ///
-    /// Returns an empty set when `eval_state` is absent (pre-eval or
-    /// `LegacyMultiPass` with no eval state).  Callers gate on
-    /// `unified_pass.is_some()` before calling to preserve the "empty under
-    /// LegacyMultiPass" invariant while sharing the iteration.
-    fn realization_read_cells(&self) -> HashSet<reify_core::ValueCellId> {
-        let Some(state) = self.eval_state.as_ref() else {
-            return HashSet::new();
+    /// When undef causes are captured, revise `template`'s
+    /// `AwaitingRealization` causes against the realization outcomes of the
+    /// walk that just ran it (see
+    /// [`crate::engine_eval::revise_awaiting_realization_causes`]). The
+    /// revision reports nothing, so it asks over a scratch of the walk: a
+    /// failure it meets first stays reportable by a later template's slot.
+    fn revise_awaiting_realization_causes(
+        &mut self,
+        template: &reify_compiler::TopologyTemplate,
+        values: &ValueMap,
+        kernel_name: &str,
+        realized_reprs: &HashMap<RealizationNodeId, ReprKind>,
+        walk: &RealizedWalk,
+    ) {
+        if !self.capture_undef_causes {
+            return;
+        }
+        let Some(kernel) = self.geometry_kernels.get_mut(kernel_name) else {
+            return;
         };
-        state
-            .trace_map
-            .iter()
-            .filter(|(node, _)| matches!(node, NodeId::Realization(_)))
-            .flat_map(|(_, tr)| tr.reads.iter().cloned())
-            .collect()
+        let scratch = walk.scratch();
+        let world = RealizedWorld::new(
+            kernel.as_mut(),
+            &self.swept_kind_table,
+            &self.topology_attribute_table,
+            realized_reprs,
+            &scratch,
+        );
+        crate::engine_eval::revise_awaiting_realization_causes(
+            &mut self.last_undef_causes,
+            template,
+            values,
+            &self.functions,
+            &self.meta_map,
+            &world,
+        );
+    }
+
+    /// [`crate::deps::derived_member_cells`] of every template, over the last
+    /// evaluation's graph: the cells a walk's `HydrateCell` steps evaluate with
+    /// its realized world. Empty when `eval_state` is absent.
+    fn derived_member_cells(&self, module: &CompiledModule) -> HashSet<reify_core::ValueCellId> {
+        match self.eval_state.as_ref() {
+            Some(state) => {
+                crate::deps::derived_member_cells(&state.snapshot.graph, &module.templates)
+            }
+            None => HashSet::new(),
+        }
     }
 
     /// Tessellate all realizations in the module for GUI mesh rendering.
@@ -6240,21 +6508,19 @@ impl Engine {
         // demand_seed_tess = None → byte-identical to pre-β.
         let (unified_pass_tess, demand_seed_tess) =
             self.demand_scoped_unified_pass(&HashSet::new());
-        // realization_read_cells: union of all realization traces' reads (used by
-        // hydrate_value_cell_in_loop to decide eager vs. descriptor resolution).
-        // Empty under LegacyMultiPass (unified_pass_tess is None).  Delegated
-        // to the shared helper to avoid duplicating the trace_map iteration.
-        let realization_read_cells_tess: HashSet<reify_core::ValueCellId> =
+        let derived_member_cells_tess: HashSet<reify_core::ValueCellId> =
             if unified_pass_tess.is_some() {
-                self.realization_read_cells()
+                self.derived_member_cells(module)
             } else {
                 HashSet::new()
             };
+        let env_scope = self.env_of(module);
+        let env = env_scope.env();
         let meshes = Self::tessellate_from_values(
             &mut self.geometry_kernels,
             &registry_borrowed,
             self.default_kernel_name.as_deref(),
-            module,
+            env,
             &mut values,
             &self.functions,
             &mut diagnostics,
@@ -6270,7 +6536,7 @@ impl Engine {
             self.capture_repr_tol,
             &mut self.achieved_repr_tol,
             unified_pass_tess.as_ref(),
-            &realization_read_cells_tess,
+            &derived_member_cells_tess,
             demand_seed_tess.as_ref(),
             // Task #5105 δ (INV-GEO-1): forward the Engine's posture so the
             // `set_mesh_contract_mode` seam governs the tessellate path too.
@@ -6596,14 +6862,16 @@ impl Engine {
         geometry_kernels: &mut BTreeMap<String, Box<dyn GeometryKernel>>,
         registry: &BTreeMap<String, &CapabilityDescriptor>,
         default_kernel_name: Option<&str>,
-        module: &CompiledModule,
+        // The module to tessellate is `env.module()`; its subs and
+        // let-bound instances resolve in `env`.
+        env: DefEnv<'_>,
         values: &mut ValueMap,
         functions: &[CompiledFunction],
         diagnostics: &mut Vec<Diagnostic>,
         meta_map: &HashMap<String, HashMap<String, String>>,
         topology_attribute_table: &mut TopologyAttributeTable,
         swept_kind_table: &mut SweptKindTable,
-        realization_cache: &mut RealizationCache<KernelHandle>,
+        realization_cache: &mut RealizationCache<RealizationCacheEntry>,
         volume_mesh_sources: &mut VolumeMeshSources,
         demanded_tols: &[Vec<Option<f64>>],
         tessellation_budgets: &[Vec<f64>],
@@ -6637,11 +6905,10 @@ impl Engine {
         // the existing declaration-order loop (LegacyMultiPass — byte-identical
         // to the pre-θ behaviour).
         unified_pass: Option<&crate::engine_fixpoint::UnifiedPassResult>,
-        // θ (task 4361) step-6: value cells read by ANY realization (the union
-        // of every trace's `reads`). Used by `hydrate_value_cell_in_loop` to
-        // decide whether a selector cell is resolved eagerly (realization-read)
-        // or kept as a descriptor (composition-only). Empty under LegacyMultiPass.
-        realization_read_cells: &HashSet<reify_core::ValueCellId>,
+        // Realized-world α (task 10154): the cells `hydrate_value_cell_in_loop`
+        // evaluates with the walk's realized world (`Engine::derived_member_cells`).
+        // Empty under LegacyMultiPass.
+        derived_member_cells: &HashSet<reify_core::ValueCellId>,
         // β (task 4738) step-2: demand seed threaded from
         // `demand_scoped_unified_pass`. `Some(seed)` on the selective-warm
         // branch → the build_steps fallback is demand-gated (hidden
@@ -6663,6 +6930,7 @@ impl Engine {
         // cannot abort a build; this one can.)
         mesh_contract_mode: reify_ir::geometry::MeshContractMode,
     ) -> Vec<MeshSurface> {
+        let module = env.module();
         let mut meshes = Vec::new();
 
         // Task ε (3436): the engine's default kernel is fetched by name from
@@ -6707,25 +6975,22 @@ impl Engine {
             .map(|t| vec![None; t.realizations.len()])
             .collect();
 
-        // β (task 4738) amend: pre-extract demanded realization IDs as references
-        // to avoid a per-iteration `RealizationNodeId` clone in the uncovered-
-        // realization fallback loop.  Under full scope (`demand_seed = None`)
-        // this is `None` → the fallback takes the `is_none_or` short-circuit
-        // and appends all, byte-identical to pre-β.
-        let demanded_rids: Option<HashSet<&RealizationNodeId>> = demand_seed.map(|seed| {
-            seed.iter()
-                .filter_map(|n| {
-                    if let NodeId::Realization(r) = n {
-                        Some(r)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        });
+        // Each template's tessellate walk (see `template_build_walks`), index-
+        // aligned with `module.templates`. Under full scope (`demand_seed = None`)
+        // the fallback appends every uncovered realization, byte-identical to
+        // pre-β.
+        let template_steps = template_build_walks(
+            &module.templates,
+            unified_pass.map(|p| p.schedule.as_slice()),
+            demand_seed,
+        );
         // GR-034: resolve once per eval-loop entry; threaded per-iteration.
         let long_chain_threshold = crate::dispatcher::long_chain_threshold_from_env();
 
+        // Realized-world α (task 10154): one walk per invocation, read by
+        // every Realize slot in it; never an `Engine` field, so a nested
+        // build keeps its own (PRD D8).
+        let realized_walk = RealizedWalk::new();
         for (t_idx, template) in module.templates.iter().enumerate() {
             // Task 5033 Gap D: the isosurface-pipeline exception to this
             // function's hardcoded-BRep dispatch demand — see
@@ -6754,94 +7019,41 @@ impl Engine {
                 functions,
                 meta_map,
                 diagnostics,
-                &module.templates,
+                env,
             );
-            // θ (task 4361) step-6: order this template's realizations + selector/
-            // query value-cells for the tessellate walk.  Under UnifiedDag the order
-            // is `run_unified_pass`'s global Kahn schedule filtered to THIS template's
-            // nodes; any realization not covered by the schedule is appended in
-            // declaration order so every realization still runs exactly once.
-            // Under LegacyMultiPass the order is declaration order with NO interleaved
-            // HydrateCell steps — byte-identical to the pre-θ behaviour.
-            // Mirrors build()'s and build_snapshot()'s `build_steps` pattern.
-            let build_steps: Vec<BuildStep> = match unified_pass {
-                Some(pass) => {
-                    let mut steps: Vec<BuildStep> = Vec::new();
-                    let mut realized: HashSet<usize> = HashSet::new();
-                    for node in &pass.schedule {
-                        match node {
-                            NodeId::Realization(rid) if rid.entity == template.name => {
-                                if let Some(r_idx) =
-                                    template.realizations.iter().position(|r| r.id == *rid)
-                                {
-                                    steps.push(BuildStep::Realize(r_idx));
-                                    realized.insert(r_idx);
-                                }
-                            }
-                            NodeId::Value(vid) if vid.entity == template.name => {
-                                steps.push(BuildStep::HydrateCell(vid.clone()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    for r_idx in 0..template.realizations.len() {
-                        if !realized.contains(&r_idx) {
-                            // β (task 4738) step-2: demand guard on the
-                            // "uncovered realization" fallback. Under
-                            // selective demand a hidden body's realization is
-                            // deliberately excluded from the seed/schedule;
-                            // the unguarded append would re-add and execute
-                            // it, defeating the kernel-time saving. Guard:
-                            // `demanded_rids = None` (full scope / build) →
-                            // append all (byte-identical); `Some(rids)` →
-                            // append only if the realization is in the cone.
-                            // `demanded_rids` is pre-extracted above so this
-                            // lookup requires no per-iteration clone.
-                            let rid = &template.realizations[r_idx].id;
-                            if demanded_rids.as_ref().is_none_or(|rids| rids.contains(rid)) {
-                                steps.push(BuildStep::Realize(r_idx));
-                            }
-                        }
-                    }
-                    steps
-                }
-                None => (0..template.realizations.len())
-                    .map(BuildStep::Realize)
-                    .collect(),
-            };
-            for build_step in &build_steps {
+            // θ (task 4361) step-6: this template's realizations + selector/
+            // query value-cells in tessellate-walk order — the same
+            // `template_build_steps` build() and build_snapshot() use.
+            let build_steps = &template_steps[t_idx];
+            let terminal_idx = terminal_realization_index(template);
+            // tessellate_from_values is a static fn without snapshot access, so
+            // the hydration ladder gets an empty repr map (fail-open: the gate is
+            // skipped for an unknown repr, preserving today's tessellation
+            // behaviour).
+            let realized_reprs_tess: HashMap<RealizationNodeId, ReprKind> = HashMap::new();
+            let mut recorded_identities: HashMap<RealizationNodeId, [u8; 32]> = HashMap::new();
+            for build_step in build_steps {
                 let (r_idx, realization) = match build_step {
                     BuildStep::Realize(r_idx) => (*r_idx, &template.realizations[*r_idx]),
                     BuildStep::HydrateCell(cell_id) => {
                         // θ (4361 step-6): early hydration of selector / geometry-query
                         // value cells before consuming realizations (UnifiedDag only).
-                        // Mirrors build_snapshot's HydrateCell handling; degrade to
-                        // SKIP rather than abort if the kernel is absent (additive
-                        // hydration — the per-template post-process block below
-                        // re-runs the same passes over every cell).
-                        let Some(kernel) = geometry_kernels.get_mut(default_kernel_name) else {
-                            debug_assert!(
-                                false,
-                                "default kernel must remain in the map across the schedule walk"
-                            );
-                            continue;
-                        };
-                        // tessellate_from_values is a static fn without snapshot
-                        // access; pass an empty map (fail-open: gate skipped for
-                        // unknown repr, preserving today's tessellation behaviour).
-                        let realized_reprs_tess: HashMap<RealizationNodeId, ReprKind> =
-                            HashMap::new();
                         Engine::hydrate_value_cell_in_loop(
-                            template,
                             cell_id,
-                            &named_steps,
+                            &CellHydrationInputs {
+                                template,
+                                named_steps: &named_steps,
+                                kernel_name: default_kernel_name,
+                                functions,
+                                meta_map,
+                                table: topology_attribute_table,
+                                derived_member_cells,
+                                swept_kinds: swept_kind_table,
+                                realized_reprs: &realized_reprs_tess,
+                                walk: &realized_walk,
+                            },
                             values,
-                            functions,
-                            meta_map,
-                            kernel.as_mut(),
-                            topology_attribute_table,
-                            realization_read_cells,
-                            &realized_reprs_tess,
+                            geometry_kernels,
                             diagnostics,
                         );
                         continue;
@@ -6930,8 +7142,8 @@ impl Engine {
                     .with_demanded_boundary(false)
                     // Task #3443: thread module-scope #kernel(...) pragma
                     // from the tessellate entry point into the per-op dispatcher.
-                    .with_prefer_kernel(module.kernel_pragma.as_deref())
-                    .with_is_terminal_realization(r_idx + 1 == template.realizations.len())
+                    .with_prefer_kernel(module.kernel_pragma.map(KernelId::as_registry_name))
+                    .with_is_terminal_realization(Some(r_idx) == terminal_idx)
                     // Task 4744 β step-16: tessellate path never demands
                     // VolumeMesh, so the morph arm never fires here.
                     .with_morph_io(crate::morph_producer::MorphDispatchIo::disabled())
@@ -6939,7 +7151,8 @@ impl Engine {
                     .with_long_chain_threshold(long_chain_threshold)
                     // Task #5105 δ (INV-GEO-1): mesh-contract posture for the
                     // tessellate→ingest handoff, resolved once at entry (see above).
-                    .with_mesh_contract_mode(mesh_contract_mode),
+                    .with_mesh_contract_mode(mesh_contract_mode)
+                    .with_realized_walk(&realized_walk),
                     RealizationOutputs::new(
                         &mut step_handles,
                         &mut named_steps,
@@ -6949,6 +7162,23 @@ impl Engine {
                         &mut produced_repr_out,
                     ),
                 );
+                let identity = realization_identity(realization, values, functions, meta_map);
+                record_realization_outcome(
+                    &realized_walk,
+                    realization,
+                    &step_handles[handle_start..],
+                    identity,
+                );
+                recorded_identities.insert(realization.id.clone(), identity);
+                if unified_pass.is_some() {
+                    Engine::stamp_after_realize(
+                        template,
+                        realization,
+                        &named_steps,
+                        values,
+                        &recorded_identities,
+                    );
+                }
 
                 // T5 step-4 (Phase A): record this realization's terminal
                 // handle positionally instead of tessellating here. The mesh
@@ -7021,8 +7251,9 @@ impl Engine {
                 topology_attribute_table,
                 &*swept_kind_table,
                 &realized_reprs_tess,
+                &realized_walk,
                 diagnostics,
-                &module.templates,
+                env,
             );
             // Task 3441: snapshot this template's `named_steps` so a later
             // template that subs from it can seed compound-key entries.
@@ -7059,9 +7290,7 @@ impl Engine {
                 geometry_kernels,
                 default_kernel_name,
                 tessellation_budgets,
-                values,
-                functions,
-                meta_map,
+                &OpEnv::new(values, functions, meta_map),
                 &mut meshes,
                 diagnostics,
                 capture_repr_tol,
@@ -7096,9 +7325,7 @@ impl Engine {
                 geometry_kernels,
                 default_kernel_name,
                 tessellation_budgets,
-                values,
-                functions,
-                meta_map,
+                &OpEnv::new(values, functions, meta_map),
                 &mut meshes,
                 diagnostics,
                 capture_repr_tol,
@@ -7146,7 +7373,7 @@ impl Engine {
     /// 1. **Probes ONLY when `is_terminal_realization && demanded_tol.is_some()
     ///    && realization_name.is_some()`.** A guard-fail (or a plain cache
     ///    miss) returns `false` with zero side effects on `outputs` — no
-    ///    push/insert on any output view, and the fail-closed
+    ///    push/insert on any output view (`swept_kind_table` included), and the fail-closed
     ///    `topology_attribute_table` debug_assert (invariant #4) never runs.
     ///    Pinned by
     ///    `probe_realization_cache_guard_requires_terminal_named_and_tol`.
@@ -7156,15 +7383,21 @@ impl Engine {
     ///    cache's tol partial order (`cached_tol ≤ requested_tol`
     ///    satisfies). Pinned by
     ///    `probe_realization_cache_falls_back_to_brep_and_honors_tol_partial_order`.
-    /// 3. **On a hit, the FULL cold-path side-effect set — and nothing
+    /// 3. **On a hit, the cold-path side-effect set — and nothing
     ///    else.** `step_handles` push, `named_steps` + `named_step_reprs`
     ///    insert, `produced_repr_out` write, the `debug_assert_eq!`
-    ///    consistency guard; dispatch counters are left at their entry
-    ///    values, and the function returns before the op loop ever runs.
-    ///    Pinned by
+    ///    consistency guard, and the entry's swept kind (if any) recorded into
+    ///    `swept_kind_table` under the cached handle's id; dispatch counters
+    ///    are left at their entry values, and the function returns before the
+    ///    op loop ever runs. One exception: a terminal that a post-loop
+    ///    VolumeMesh/Voxel edge replaced caches `swept_kind: None`, so the
+    ///    cold-only entry at the meshed-from body's id is not restored (the
+    ///    egress-body facet, owned by S2 κ #9263). Pinned by
     ///    `probe_realization_cache_primary_hit_applies_full_side_effect_set`
-    ///    (single hit) and, cold-vs-warm,
-    ///    `probe_realization_cache_cold_warm_side_effect_set_parity`.
+    ///    and `probe_realization_cache_hit_on_entry_without_swept_kind_records_none`
+    ///    (single hit), cold-vs-warm over a Box and a swept fixture by
+    ///    `probe_realization_cache_cold_warm_side_effect_set_parity`, and the
+    ///    exception by `voxel_replaced_terminal_caches_and_restores_no_swept_kind`.
     /// 4. **On a hit, the cache-served handle has NO `topology_attribute_table`
     ///    entry — enforced fail-closed.** After #4351's `KernelHandle`
     ///    re-key, cross-kernel collision at this table is impossible by
@@ -7188,7 +7421,7 @@ impl Engine {
     ///    evicted).
     #[allow(clippy::too_many_arguments)]
     fn probe_realization_cache(
-        realization_cache: &RealizationCache<KernelHandle>,
+        realization_cache: &RealizationCache<RealizationCacheEntry>,
         realization_id: &RealizationNodeId,
         realization_name: Option<&str>,
         demanded_repr: ReprKind,
@@ -7203,7 +7436,8 @@ impl Engine {
         // requires a name to write into the map), probe the per-engine
         // `RealizationCache` at `(entity_id, cache_repr, demanded_tol)`. On
         // hit we push the cached terminal handle, write
-        // `named_steps[name] = cached_handle`, and return `true` —
+        // `named_steps[name] = cached_handle`, record the entry's swept kind,
+        // and return `true` —
         // preserving the post-condition the success path establishes in the
         // caller, [`Self::execute_realization_ops`]. On miss (or when either
         // guard is `None`) we return `false`; the caller then falls through
@@ -7268,17 +7502,18 @@ impl Engine {
         {
             let cache_probe = realization_cache
                 .lookup(&realization_id.entity, cache_repr, tol, NO_OPTIONS)
-                .map(|&handle| (handle, cache_repr))
+                .map(|entry| (entry, cache_repr))
                 .or_else(|| {
                     if cache_repr != ReprKind::BRep {
                         realization_cache
                             .lookup(&realization_id.entity, ReprKind::BRep, tol, NO_OPTIONS)
-                            .map(|&handle| (handle, ReprKind::BRep))
+                            .map(|entry| (entry, ReprKind::BRep))
                     } else {
                         None
                     }
                 });
-            if let Some((cached_handle, resolved_repr)) = cache_probe {
+            if let Some((entry, resolved_repr)) = cache_probe {
+                let cached_handle = entry.handle;
                 // Fail-closed cross-kernel collision assert (task 4349,
                 // retired to this form by task θ / #5064): `TopologyAttributeTable`
                 // is keyed by the full `KernelHandle` (kernel + kernel-local
@@ -7326,6 +7561,9 @@ impl Engine {
                 // realization's cross-realization `GeomRef::Sub` parent must
                 // be resolved by name rather than by bare handle-id.
                 outputs.named_step_reprs.insert(name.to_string(), resolved_repr);
+                if let Some(kind) = &entry.swept_kind {
+                    outputs.swept_kind_table.record(cached_handle.id, kind.clone());
+                }
                 // Step-10 (task ε / 3436): the [`RealizationCache`] key includes
                 // the repr (see the post-success `realization_cache.insert` call
                 // at the bottom of this function), so the cached terminal handle
@@ -7373,7 +7611,7 @@ impl Engine {
     /// on partial failure.
     ///
     /// Captures `handle_start = step_handles.len()` on entry.  For each op in
-    /// `operations`, evaluates it via `compile_geometry_op` and dispatches to
+    /// `operations`, evaluates it via `compile_geometry_op_in` and dispatches to
     /// the kernel:
     ///
     /// - `Ok(geom_op)` — dispatches to the kernel; on success pushes
@@ -7422,8 +7660,8 @@ impl Engine {
     /// helper delegates to [`Self::probe_realization_cache`], which — on a
     /// hit — applies the realization's cold-path success side effects
     /// (`step_handles` push, `named_steps` + `named_step_reprs` insert,
-    /// `produced_repr_out` write, and the fail-closed
-    /// `topology_attribute_table` debug_assert) and returns early, before
+    /// `produced_repr_out` write, the cached swept-kind record, and the
+    /// fail-closed `topology_attribute_table` debug_assert) and returns early, before
     /// this helper's `RealizationOutputs` destructure ever runs. See that
     /// method's `# Invariants` doc (INV-BUILD-3) for the full
     /// guard/fallback/side-effect/assert contract and its pinning tests.
@@ -7472,6 +7710,7 @@ impl Engine {
             mesh_contract_mode,
             module_binds_selector: module_binds_selector_flag,
             realized_reprs,
+            realized_walk,
         } = input;
         if Self::probe_realization_cache(
             realization_cache,
@@ -7665,52 +7904,50 @@ impl Engine {
         // `realized_reprs_tess: HashMap<_,_> = HashMap::new()` comment).
         let empty_realized_reprs: HashMap<RealizationNodeId, ReprKind> = HashMap::new();
         let realized_reprs_for_ops = realized_reprs.unwrap_or(&empty_realized_reprs);
-        // Task 5208: memo for the inline-curated-selector pre-hydration below,
-        // scoped to exactly this realization walk (see `InlineSelectorMemo`'s
-        // key-sufficiency argument — it holds only while `named_steps` /
-        // `values` / `topology_attribute_table` / `realized_reprs_for_ops` stay
-        // fixed, which is precisely this function body). The same authored op
-        // re-dispatches once per parent realization; without this each repeat
-        // pays another out-of-process kernel topology query.
-        let mut inline_selector_memo = crate::geometry_ops::InlineSelectorMemo::new();
+        let own_walk;
+        let walk = match realized_walk {
+            Some(walk) => walk,
+            None => {
+                own_walk = RealizedWalk::new();
+                &own_walk
+            }
+        };
         for (op_idx, op) in operations.iter().enumerate() {
-            // Task 5208: an INLINE curated edge/face selector argument (e.g.
-            // `fillet(b, edges_parallel_to(b, up, 1deg), 3mm)`) is not a value
-            // cell, so no `HydrateCell` step resolves it and the pure eval arm
-            // sees `Undef`. Resolve it HERE — at the realization slot where this
-            // op's parent solid is already realized — via the SAME
-            // `resolve_selector_to_list` policy `hydrate_value_cell_in_loop`
-            // applies to a named-let selector cell, and run the op with the
-            // resolved list substituted. Returns `None` (→ `op` unchanged, and
-            // no kernel work at all) for every op without an unresolved inline
-            // curated selector, so every pre-5208 path stays byte-identical.
-            //
-            // The `&mut` borrow of `kernels` is scoped to this statement: the
-            // dispatch block below re-borrows the map by name.
-            let prehydrated = kernels.get_mut(default_kernel_name).and_then(|k| {
-                crate::geometry_ops::prehydrate_inline_curated_selector_args(
+            // The Realize slot (realized-world PRD §5.5): the op's arguments are
+            // evaluated with a realized world over this walk, so a member they
+            // read (a feature datum, the geometry a curated selection selects)
+            // resolves at the slot. The world borrows the
+            // default kernel for this statement only; the dispatch below
+            // re-borrows the map by name.
+            let geom_op = {
+                let world = kernels.get_mut(default_kernel_name).map(|kernel| {
+                    RealizedWorld::new(
+                        kernel.as_mut(),
+                        swept_kind_table,
+                        topology_attribute_table,
+                        realized_reprs_for_ops,
+                        walk,
+                    )
+                });
+                let env = OpEnv::new(values, functions, meta_map);
+                let compiled = compile_geometry_op_in(
                     op,
+                    &match &world {
+                        Some(world) => env.with_realized(world),
+                        None => env,
+                    },
+                    &realization_step_ids,
                     named_steps,
-                    values,
-                    functions,
-                    meta_map,
-                    k.as_mut(),
-                    topology_attribute_table,
-                    realized_reprs_for_ops,
-                    &mut inline_selector_memo,
                     diagnostics,
-                )
-            });
-            let op = prehydrated.as_ref().unwrap_or(op);
-            let geom_op = compile_geometry_op(
-                op,
-                values,
-                &realization_step_ids,
-                functions,
-                meta_map,
-                named_steps,
-                diagnostics,
-            );
+                );
+                if let Some(world) = &world {
+                    diagnostics.extend(world.take_diagnostics());
+                    if compiled.is_err() {
+                        diagnostics.extend(world.take_selection_failures());
+                    }
+                }
+                compiled
+            };
             match geom_op {
                 Ok(mut geom_op) => {
                     // Step-8 (task ε / 3436): per-op dispatch routing.
@@ -8005,7 +8242,7 @@ impl Engine {
                                 // ── Phase 1: validate stages + find source ────────
                                 // Walk the chain as a VALIDATION gate. Each stage
                                 // must classify as a known ConversionProjection:
-                                // - Tessellate: records the source kernel name (the
+                                // - Tessellate: records the source kernel (the
                                 //   kernel that tessellates BRep → Mesh).
                                 // - Voxelize: realised by ingest_mesh on plan.kernel
                                 //   below; no separate action needed here.
@@ -8015,13 +8252,13 @@ impl Engine {
                                 // chains (e.g. Mesh→Voxel before BRep→Mesh) would
                                 // silently mis-key the intermediate cache under the
                                 // single-recipe executor.
-                                let mut tessellate_source: Option<&'static str> = None;
+                                let mut tessellate_source: Option<KernelId> = None;
                                 // Task γ (5001): the MarchingCubes counterpart of
                                 // `tessellate_source` above — records the source
                                 // kernel of an at-most-one Voxel→Mesh stage. Phase 2
                                 // below picks whichever of the two is `Some` (the
                                 // gate after this loop guarantees exactly one is).
-                                let mut marching_cubes_source: Option<&'static str> = None;
+                                let mut marching_cubes_source: Option<KernelId> = None;
                                 // prev_to tracks the prior stage's output repr for
                                 // the contiguity check below.
                                 let mut prev_to: Option<ReprKind> = None;
@@ -8080,8 +8317,7 @@ impl Engine {
                                                      in v0.3-β",
                                                 ));
                                             } else {
-                                                tessellate_source =
-                                                    Some((*stage_kernel).as_registry_name());
+                                                tessellate_source = Some(*stage_kernel);
                                             }
                                         }
                                         Some(ConversionProjection::Voxelize) => {
@@ -8119,8 +8355,7 @@ impl Engine {
                                                      in v0.3-γ",
                                                 ));
                                             } else {
-                                                marching_cubes_source =
-                                                    Some((*stage_kernel).as_registry_name());
+                                                marching_cubes_source = Some(*stage_kernel);
                                             }
                                         }
                                     }
@@ -8172,16 +8407,22 @@ impl Engine {
                                 if conversion_error.is_none() {
                                     // Phase 1's gate above guarantees exactly one of
                                     // these is `Some`.
-                                    let (source_name, from_marching_cubes) =
+                                    let (source_kernel, from_marching_cubes) =
                                         match (tessellate_source, marching_cubes_source) {
-                                            (Some(name), None) => (name, false),
-                                            (None, Some(name)) => (name, true),
+                                            (Some(kernel), None) => (kernel, false),
+                                            (None, Some(kernel)) => (kernel, true),
                                             _ => unreachable!(
                                                 "checked above: exactly one of \
                                                  tessellate_source/marching_cubes_source \
                                                  is Some"
                                             ),
                                         };
+                                    let source_name = source_kernel.as_registry_name();
+                                    let source_key = conversion_source_key(
+                                        kernels,
+                                        source_kernel,
+                                        default_kernel_name,
+                                    );
                                     // Task γ (5001): extract the marching-cubes
                                     // options from `geom_op` when it is the
                                     // options-carrying `GeometryOp::Surface` (task
@@ -8208,12 +8449,15 @@ impl Engine {
                                     // per-parent loop since it does not depend on
                                     // `pid`.
                                     let options_hash = if from_marching_cubes {
-                                        kernels.get(source_name).map_or(NO_OPTIONS, |src| {
-                                            src.surface_options_content_hash(
-                                                surface_iso_level,
-                                                surface_adaptive,
-                                            )
-                                        })
+                                        source_key.and_then(|key| kernels.get(key)).map_or(
+                                            NO_OPTIONS,
+                                            |src| {
+                                                src.surface_options_content_hash(
+                                                    surface_iso_level,
+                                                    surface_adaptive,
+                                                )
+                                            },
+                                        )
                                     } else {
                                         NO_OPTIONS
                                     };
@@ -8224,7 +8468,7 @@ impl Engine {
                                         // `conversion_slot`).
                                         let slot = conversion_slot(pid, &realization_step_ids);
                                         let intermediate_key =
-                                            RealizationCache::<KernelHandle>::intermediate_key(
+                                            RealizationCache::<RealizationCacheEntry>::intermediate_key(
                                                 &realization_id.entity,
                                                 slot,
                                             );
@@ -8252,59 +8496,17 @@ impl Engine {
                                         // non-primitive parent), degrading
                                         // gracefully to the existing Discarded path.
                                         //
-                                        // Robustness note (reviewer amendment,
-                                        // task #4636): the source `KernelHandle`
-                                        // built below assumes
-                                        // `kernel_id_for_registry_name(source_name)`
-                                        // equals the `op_kernel` the seed site
-                                        // (above, `record_solid_attribute`)
-                                        // recorded `pid`'s entry under — if
-                                        // those ever disagree for the same
-                                        // `pid`, `forward_solid_attribute_on_ingest`'s
-                                        // `table.lookup` silently misses,
-                                        // indistinguishable from a legitimately
-                                        // non-seeded parent (zero signal either
-                                        // way). `source_name` is always
-                                        // `stage_kernel.as_registry_name()` for
-                                        // a real `KernelId` drawn from
-                                        // `plan.conversions` above (never an
-                                        // arbitrary/unregistered string), and
-                                        // `KernelId::as_registry_name` /
-                                        // `from_registry_name` are documented
-                                        // exact inverses (reify-core
-                                        // `kernel.rs`) — so the debug_assert
-                                        // below pins that
-                                        // `kernel_id_for_registry_name`'s
-                                        // `unwrap_or(KernelId::Occt)` fallback
-                                        // never actually fires here. What it
-                                        // canNOT verify locally is the deeper
-                                        // half of the invariant: that the
-                                        // dispatcher's chosen `stage_kernel`
-                                        // for converting `pid` is the SAME
-                                        // kernel that originally produced/
-                                        // seeded `pid`. That correspondence is
-                                        // a property of the dispatcher's
-                                        // planning logic (`src/dispatcher.rs`),
-                                        // out of this loop's scope to assert —
-                                        // a future dispatcher change that
-                                        // planned a conversion stage against a
-                                        // different source kernel than the one
-                                        // that produced a given parent would
-                                        // still silently degrade this forward.
-                                        debug_assert!(
-                                            KernelId::from_registry_name(source_name).is_some(),
-                                            "conversion source kernel name {source_name:?} is not \
-                                             a registered KernelId — kernel_id_for_registry_name \
-                                             would silently fall back to KernelId::Occt here, \
-                                             degrading attribute forwarding below with zero signal",
-                                        );
+                                        // The forward assumes `pid` was seeded
+                                        // under `source_kernel`, the dispatcher's
+                                        // stage kernel. That correspondence is the
+                                        // dispatcher's to keep and is not checked
+                                        // here; a mismatch degrades to a silent
+                                        // lookup miss.
                                         let mut forward_and_track =
                                             |target: KernelHandle,
                                              diagnostics: &mut Vec<Diagnostic>| {
                                                 let source = KernelHandle {
-                                                    kernel: kernel_id_for_registry_name(
-                                                        source_name,
-                                                    ),
+                                                    kernel: source_kernel,
                                                     id: pid,
                                                 };
                                                 // Release-mode-visible companion to
@@ -8352,12 +8554,15 @@ impl Engine {
                                         // hit returns the previously-ingested
                                         // target-kernel handle (Copy); reuse its id
                                         // and skip the redundant production+ingest.
-                                        if let Some(&cached) = realization_cache.lookup(
-                                            &intermediate_key,
-                                            terminal_to,
-                                            per_stage_tol,
-                                            options_hash,
-                                        ) {
+                                        if let Some(cached) = realization_cache
+                                            .lookup(
+                                                &intermediate_key,
+                                                terminal_to,
+                                                per_stage_tol,
+                                                options_hash,
+                                            )
+                                            .map(|entry| entry.handle)
+                                        {
                                             // Task #4636 (LINK1): topology_attribute_table
                                             // is per-build, unlike realization_cache (which
                                             // persists the intermediate handle itself
@@ -8377,7 +8582,9 @@ impl Engine {
                                         // different error types (`TessError` /
                                         // `GeometryError`), so each arm maps its error
                                         // to `String` before the two branches unify.
-                                        let mesh = match kernels.get(source_name) {
+                                        let mesh_source =
+                                            source_key.and_then(|key| kernels.get(key));
+                                        let mesh = match mesh_source {
                                             Some(src) => {
                                                 let produced = if from_marching_cubes {
                                                     src.realize_mesh_from_voxel(
@@ -8515,7 +8722,10 @@ impl Engine {
                                                     terminal_to,
                                                     per_stage_tol,
                                                     options_hash,
-                                                    intermediate_handle,
+                                                    RealizationCacheEntry {
+                                                        handle: intermediate_handle,
+                                                        swept_kind: None,
+                                                    },
                                                 );
                                                 intermediate_cache_inserts.push((
                                                     slot,
@@ -9022,7 +9232,9 @@ impl Engine {
             //    tolerance was threaded in. The bucket's partial-order rule
             //    may reject this insert if a tighter or equal entry is
             //    already cached; either way the post-condition "a satisfying
-            //    entry exists at `(entity, BRep, tol)`" holds.
+            //    entry exists at `(entity, BRep, tol)`" holds. The entry carries
+            //    the terminal's own swept kind from (1), and None when a
+            //    post-loop VolumeMesh/Voxel edge replaced that terminal.
             //
             //    **Symmetric insert↔lookup gate (task 3176)**: we only insert
             //    when BOTH `demanded_tol.is_some()` AND
@@ -9041,10 +9253,10 @@ impl Engine {
             //    Pinned by
             //    `anonymous_realization_does_not_populate_realization_cache_when_lookup_gate_requires_name`
             //    in tests/tolerance_wiring_e2e.rs.
-            if let Some(kind) = classify_swept_body(&realization_ops, &realization_step_ids)
-                && let Some(&last_id) = realization_step_ids.last()
-            {
-                swept_kind_table.record(last_id, kind);
+            let classified_terminal = classify_swept_body(&realization_ops, &realization_step_ids)
+                .zip(step_handles[handle_start..].last().copied());
+            if let Some((kind, terminal)) = &classified_terminal {
+                swept_kind_table.record(terminal.id, kind.clone());
             }
             // task #5196 L2 gate: the tie-scan below is about *selector-
             // resolution* stability, so it is vacuous work when this module
@@ -9705,12 +9917,18 @@ impl Engine {
                     // and cached new geometry. The conversion-intermediate insert
                     // (search `intermediate_cache_inserts`) uses the uncounted
                     // `insert_intermediate` and is deliberately NOT counted.
+                    let swept_kind = classified_terminal
+                        .filter(|(_, terminal)| *terminal == last)
+                        .map(|(kind, _)| kind);
                     realization_cache.insert_terminal(
                         &realization_id.entity,
                         resolved_repr,
                         tol,
                         NO_OPTIONS,
-                        last,
+                        RealizationCacheEntry {
+                            handle: last,
+                            swept_kind,
+                        },
                     );
                 }
                 // Step-14 (task ε / 3436): surface the terminal op's output
@@ -9959,28 +10177,73 @@ impl Engine {
         }
     }
 
+    /// Task 4358 ε: hydrate the bodies realized so far into `values`, right after
+    /// a `Realize` step of a UnifiedDag build walk, so a selector or
+    /// geometry-query cell scheduled next (its `HydrateCell` step) sees the
+    /// freshly produced body.
+    ///
+    /// Callers run it only while walking a UnifiedDag schedule. Under
+    /// LegacyMultiPass the walk keeps its single post-loop
+    /// [`Engine::post_process_geometry_handle_cells`] call and stays
+    /// byte-identical.
+    ///
+    /// `post_process_geometry_handle_cells` skips a realization whose name is not
+    /// yet in `named_steps`, writes no diagnostics and re-inserts the same
+    /// handle, so this slice is idempotent with the whole-template call each walk
+    /// makes after its loop.
+    ///
+    /// COST: every call rescans all of the template's realizations, so a walk
+    /// over R realizations does O(R²) work against Legacy's single O(R) pass.
+    /// The repeated work only re-inserts resolved handles and re-records the
+    /// same freshness cache nodes, so it does not change the result, and R is
+    /// small in practice. If profiling ever shows it dominating, restrict this
+    /// slice to the just-completed realization here rather than rescanning the
+    /// whole list.
+    fn hydrate_after_realize(
+        &mut self,
+        template: &reify_compiler::TopologyTemplate,
+        named_steps: &HashMap<String, KernelHandle>,
+        values: &mut ValueMap,
+        version: VersionId,
+    ) {
+        Engine::post_process_geometry_handle_cells(
+            template,
+            named_steps,
+            values,
+            &self.functions,
+            &self.meta_map,
+            &mut self.cache,
+            &mut self.realization_handles,
+            version,
+        );
+    }
+
     /// Post-hydration re-dispatch pass for `@optimized` ComputeNodes that
     /// consume a Solid body (task #4726 / esc-3787-23 root cause).
     ///
     /// Called immediately AFTER `post_process_geometry_handle_cells` in both
     /// `build()` and `build_snapshot()`. Finds ComputeNodes in the snapshot
-    /// graph with EMPTY `realization_inputs` (because the body arg was `Undef`
-    /// at the original dispatch — geometry lets have no value cell until
-    /// `post_process_geometry_handle_cells` hydrates them) and whose re-evaluated
-    /// args now include at least one `Value::GeometryHandle`. For each such
-    /// node it:
+    /// graph not yet redispatched in this build
+    /// (`RedispatchPassState::redispatched`) whose re-evaluated args include at
+    /// least one kernel-backed `Value::GeometryHandle` (on a cold build the
+    /// body arg was `Undef` at the original dispatch — geometry lets have no
+    /// value cell until `post_process_geometry_handle_cells` hydrates them).
+    /// For each such node it:
     ///
     ///   1. Re-evaluates the arg_values from the cell's `default_expr`.
     ///   2. Re-builds `realization_inputs` via `build_compute_realization_inputs`.
-    ///   3. Updates the existing `ComputeNodeData.realization_inputs` in the
-    ///      snapshot graph (step-1 assertion: non-empty after build).
+    ///   3. Unions them into the existing `ComputeNodeData.realization_inputs`
+    ///      in the snapshot graph (step-1 assertion: non-empty after build).
     ///   4. Re-runs `run_compute_dispatch` and overwrites the cell value in both
     ///      `values` and `eval_state.snapshot.values` (step-3: non-degraded field).
     ///
-    /// Gate (narrow regression scope): only nodes with `realization_inputs.is_empty()`
-    /// AND at least one arg evaluating to a KERNEL-BACKED
+    /// Gate (narrow regression scope): only nodes this BUILD has not already
+    /// redispatched (`pass_state.redispatched`) AND with at least one arg
+    /// evaluating to a KERNEL-BACKED
     /// `Value::GeometryHandle { kernel_handle: Some(_), .. }` are re-dispatched.
     /// Non-geometry `@optimized` nodes (FEA scalar-dims, dynamics) are untouched.
+    /// The first half of that gate is build-scoped; see
+    /// [`RedispatchPassState::redispatched`].
     ///
     /// The `kernel_handle: Some(_)` requirement states the intent of task
     /// #5951's fix (A) at the gate. MEASURED, it is a REDUNDANT narrowing:
@@ -9991,7 +10254,8 @@ impl Engine {
     /// and caught by the `realization_inputs.is_empty()` bail, and a
     /// kernel-backed-but-contentless node is caught by the content guard. Keep
     /// it as the cheap early-out that names the invariant; do NOT rely on it as
-    /// the only thing standing between a symbolic handle and the latch. The
+    /// the only thing standing between a symbolic handle and a content-free
+    /// write. The
     /// half of fix (A) that IS independently load-bearing is the downgrade —
     /// see the `realization_probe_args` call below, pinned by
     /// `a_symbolic_sibling_arg_is_kept_out_of_realization_inputs`.
@@ -10002,14 +10266,14 @@ impl Engine {
     /// a geometry-consuming one, this runs while that consumer's body is still
     /// a SYMBOLIC `kernel_handle: None` placeholder (minted by
     /// `mint_symbolic_geometry_handles_into_values`). Accepting such a
-    /// placeholder as "hydrated" wrote a content-free `realization_inputs`,
-    /// which tripped the one-shot `realization_inputs.is_empty()` candidate
-    /// gate above and permanently stranded the node's degraded first-dispatch
-    /// result — silently, because the `ReprKind::BRep` arm of
+    /// placeholder as "hydrated" would write a content-free
+    /// `realization_inputs` and mark the node redispatched, stranding it on its
+    /// degraded first-dispatch result for the rest of the build. The strand
+    /// would be silent, because the `ReprKind::BRep` arm of
     /// `project_realization_read_handle` is identity-only by design (PRD §4 D1)
-    /// and emits no diagnostic. Skipping the candidate instead leaves
-    /// `realization_inputs` EMPTY, so the later post-hydration pass for the
-    /// consumer's own template still fires.
+    /// and emits no diagnostic. Skipping the candidate instead leaves the node
+    /// un-redispatched, so the later post-hydration pass for the consumer's own
+    /// template still fires.
     ///
     /// `pass_state` is the BUILD-scoped [`RedispatchPassState`] — created once
     /// before the per-template loop and threaded through every call it makes.
@@ -10055,9 +10319,8 @@ impl Engine {
 
             let mut cands: Vec<Candidate> = Vec::new();
             for (c_id, node_data) in state.snapshot.graph.compute_nodes.iter() {
-                // Only re-dispatch nodes that got EMPTY realization_inputs at
-                // the original dispatch (body was Undef → no handle).
-                if !node_data.realization_inputs.is_empty() {
+                // At most once per BUILD; see `RedispatchPassState::redispatched`.
+                if pass_state.redispatched.contains(c_id) {
                     continue;
                 }
                 if node_data.output_value_cells.is_empty() {
@@ -10127,10 +10390,11 @@ impl Engine {
             // placeholder minted by `mint_symbolic_geometry_handles_into_values`
             // for a body that has not realized yet — which is exactly what this
             // per-template pass sees for a consumer declared AFTER the template
-            // currently being built. Treating it as hydrated wrote a
-            // content-free `realization_inputs` and latched the Phase-1
-            // candidate gate, stranding the node forever. `continue`ing leaves
-            // that gate untripped so a later pass can do the real work.
+            // currently being built. Treating it as hydrated would write a
+            // content-free `realization_inputs` and mark the node
+            // redispatched, stranding it for the rest of the build.
+            // `continue`ing leaves it unmarked so a later pass can do the real
+            // work.
             //
             // This narrowing is DEFENCE IN DEPTH, not the load-bearing half of
             // the fix — see the fn doc for the measurement. It is kept because
@@ -10268,26 +10532,28 @@ impl Engine {
             // Task #5951: the second precondition on the write below, and the
             // durable invariant behind it.
             //
-            // Phase 1's `realization_inputs.is_empty()` candidate gate is a
-            // ONE-SHOT LATCH: the moment this pass records non-empty inputs,
-            // every later per-template call skips the node forever. So the
-            // latch must only ever be tripped by a write that actually carried
-            // realized content. If every rebuilt handle projects to `None`,
-            // this pass has nothing to deliver — Part A's pre-tessellation
-            // above could not populate the projection store, so the trampoline
-            // would run on an empty body exactly as it did at first dispatch.
-            // Writing anyway buys nothing and costs everything: the node is
-            // stranded on its degraded first-dispatch result (for the stdlib
-            // inline-fallback shape, a silently empty result), permanently and
-            // with NO diagnostic — the `ReprKind::BRep` arm of
+            // Phase 1's candidate gate is tripped by the write below and by
+            // nothing else, so that write ends this node's redispatch for the
+            // rest of the build. The invariant is therefore that the gate is
+            // ONLY EVER TRIPPED BY A WRITE THAT ACTUALLY CARRIED REALIZED
+            // CONTENT.
+            //
+            // If every rebuilt handle projects to `None`, this pass has nothing
+            // to deliver — Part A's pre-tessellation above could not populate
+            // the projection store, so the trampoline would run on an empty
+            // body exactly as it did at first dispatch. Writing anyway buys
+            // nothing and costs everything: the node is stranded on its
+            // degraded first-dispatch result for the rest of the build (for
+            // the stdlib inline-fallback shape, a silently empty result) with
+            // NO diagnostic — the `ReprKind::BRep` arm of
             // `project_realization_read_handle` is identity-only by design
             // (PRD §4 D1) and `degrade_projection`'s Warning is never reached.
             //
             // `continue`ing instead leaves the node a redispatch candidate, so
             // a later per-template call — or a later build tick — can still do
-            // the real work. That converts a permanent silent strand into a
-            // retried one, and it holds for ANY future path into this pass,
-            // not just the symbolic-handle door the gate above closes.
+            // the real work. That converts a silent strand into a retried one,
+            // and it holds for ANY future path into this pass, not just the
+            // symbolic-handle door the gate above closes.
             //
             // `proj_diags` are extended above and deliberately left alone: this
             // guard suppresses a WRITE, never a diagnostic the projection
@@ -10325,17 +10591,42 @@ impl Engine {
                 continue;
             }
 
-            // Step 1: update the snapshot ComputeNodeData's realization_inputs.
-            // This is the non-empty-realization_inputs gate (step-1 test).
+            // Record the dispatch on both lifetimes: the node's graph-lifetime
+            // dependency record, and this build's `redispatched` set (see
+            // `RedispatchPassState::redispatched` for why they are separate
+            // and why the record is a superset). Both sit AFTER the content
+            // guard above, so a contentless node stays a candidate for trailing
+            // templates. Both sit BEFORE `run_compute_dispatch` below, so a
+            // dispatch that fails in its `Err(_)` arm is not retried by a
+            // trailing template.
+            //
+            // The record is UNIONED, never replaced. The incoming set comes
+            // from `realization_probe_args`, which drops any arg whose handle
+            // is symbolic, so a replacing write would narrow a mixed-arg node's
+            // record from [A, B] to [A] on a build where B failed to realize.
+            // `deps.rs` builds reverse edge #10 from this field, so a later
+            // `edit_param` moving B would then under-evict this node.
+            //
+            // The union keeps no id the field did not already hold, so it adds
+            // no `compute_cache_key` lookup a write-once record would not have
+            // made. The `contains` check keeps the list duplicate-free, which
+            // that function's `debug_assert!` requires.
             if let Some(state) = self.eval_state.as_mut()
                 && let Some(node) = state.snapshot.graph.get_compute_node_mut(&cand.c_id)
             {
-                node.realization_inputs = realization_inputs;
+                for rid in realization_inputs {
+                    if !node.realization_inputs.contains(&rid) {
+                        node.realization_inputs.push(rid);
+                    }
+                }
+                pass_state.redispatched.insert(cand.c_id.clone());
             }
             // `state` mut-borrow dropped.
 
-            // Re-dispatch.  Use ContentHash(0) for the persistent-cache key:
-            // the cache dir is None in all current tests so the key is inert.
+            // Re-dispatch under this pass's shared `ContentHash(0)` persistent
+            // key. That key is NOT inert: reify-cli attaches a persistent cache
+            // by default. The fix is owned by #7052; see `RedispatchPassState`'s
+            // cost note.
             let cancel = crate::graph::CancellationHandle::new();
             match self.run_compute_dispatch(
                 &cand.c_id,
@@ -10381,9 +10672,15 @@ impl Engine {
     /// `build_with_geometry_output` and `build_snapshot` — not from inside the
     /// pass, which runs per template. A node skipped while an earlier template
     /// was building may well be redispatched for real during its own
-    /// template's call; only a node whose `realization_inputs` are STILL empty
-    /// at the end of the build is genuinely stranded, so only that node is
-    /// reported. One `Severity::Warning` per node, never per template call.
+    /// template's call, so the reported set is `contentless_skips` MINUS
+    /// `redispatched`: skipped in this build and never rescued in this build.
+    /// One `Severity::Warning` per node, never per template call.
+    ///
+    /// Both terms are build-scoped. The node's `realization_inputs` must not
+    /// stand in for either (see [`RedispatchPassState::redispatched`]): a node
+    /// that tessellated in an earlier build and projects nothing in this one
+    /// still carries the earlier record, yet is stranded for this whole build.
+    /// Pinned by `a_warm_rebuild_that_loses_tessellation_still_reports_the_strand`.
     ///
     /// Why this exists: the guard's stated intent is that the strand becomes
     /// *retried* rather than permanent. For a body that can never project
@@ -10399,27 +10696,16 @@ impl Engine {
     /// Emission order is sorted by `(entity, index)`: `compute_nodes` is an
     /// `im::HashMap`, whose iteration order is not stable across processes.
     fn emit_contentless_redispatch_warnings(
-        &self,
         pass_state: &RedispatchPassState,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         if pass_state.contentless_skips.is_empty() {
             return;
         }
-        let Some(state) = self.eval_state.as_ref() else {
-            return;
-        };
         let mut stranded: Vec<(&reify_core::ComputeNodeId, &String)> = pass_state
             .contentless_skips
             .iter()
-            .filter(|(c_id, _)| {
-                state
-                    .snapshot
-                    .graph
-                    .compute_nodes
-                    .get(*c_id)
-                    .is_some_and(|n| n.realization_inputs.is_empty())
-            })
+            .filter(|(c_id, _)| !pass_state.redispatched.contains(*c_id))
             .collect();
         stranded
             .sort_by(|(a, _), (b, _)| a.entity.cmp(&b.entity).then_with(|| a.index.cmp(&b.index)));
@@ -10590,34 +10876,76 @@ impl Engine {
         functions: &[CompiledFunction],
         meta_map: &HashMap<String, HashMap<String, String>>,
     ) {
+        Engine::stamp_realized_handles(&template.realizations, named_steps, values, |r, values| {
+            Some(realization_identity(r, values, functions, meta_map))
+        });
+    }
+
+    /// Realized-world D11 (task 10154): right after a `Realize` step of a
+    /// UnifiedDag tessellate walk, publish `realization`'s handle into
+    /// `values`, so a cell scheduled next reads the realized body, as it does
+    /// on the build entries (`hydrate_after_realize`). A list element
+    /// publishes its list once every element has realized. Each handle carries
+    /// the identity its Realize step recorded in `recorded_identities`.
+    ///
+    /// Values only: no oracle entry, no cache node and no compute dispatch.
+    fn stamp_after_realize(
+        template: &reify_compiler::TopologyTemplate,
+        realization: &reify_compiler::RealizationDecl,
+        named_steps: &HashMap<String, KernelHandle>,
+        values: &mut ValueMap,
+        recorded_identities: &HashMap<RealizationNodeId, [u8; 32]>,
+    ) {
+        let list = realization.list_binding.as_ref().map(|b| &b.list_name);
+        let same_cell = |other: &&reify_compiler::RealizationDecl| match list {
+            None => other.id == realization.id,
+            Some(name) => other
+                .list_binding
+                .as_ref()
+                .is_some_and(|b| &b.list_name == name),
+        };
+        Engine::stamp_realized_handles(
+            template.realizations.iter().filter(same_cell),
+            named_steps,
+            values,
+            |r, _| recorded_identities.get(&r.id).copied(),
+        );
+    }
+
+    /// Writes into `values` the handle of each of `realizations` that has one
+    /// in `named_steps` and an `identity` (its upstream-values fold, see
+    /// [`realization_identity`]): a `Value::GeometryHandle` under its named
+    /// cell or regrouped into its geometry-list cell (task #5385, the same
+    /// regrouping as `post_process_geometry_handle_cells`).
+    fn stamp_realized_handles<'r>(
+        realizations: impl IntoIterator<Item = &'r reify_compiler::RealizationDecl> + Clone,
+        named_steps: &HashMap<String, KernelHandle>,
+        values: &mut ValueMap,
+        identity: impl Fn(&reify_compiler::RealizationDecl, &ValueMap) -> Option<[u8; 32]>,
+    ) {
         use reify_core::identity::ValueCellId;
         use reify_ir::Value;
 
         let mut entries: Vec<(ValueCellId, Value)> = Vec::new();
-        // Same geometry-list regrouping as `post_process_geometry_handle_cells`
-        // (task #5385), so the tessellate surface exposes the same
-        // `List<Geometry>` cell the build surface does.
-        let mut geometry_lists = GeometryListCellAccumulator::declaring(&template.realizations);
-        {
-            let ctx = crate::eval_ctx_with_meta(values, functions, meta_map);
-            for realization in &template.realizations {
-                let name = match &realization.name {
-                    Some(n) => n.as_str(),
-                    None => continue,
-                };
-                let kernel_handle = match named_steps.get(name) {
-                    Some(kh) => kh.id,
-                    None => continue,
-                };
-                let upstream_values_hash =
-                    compute_realization_upstream_values_hash(realization, &ctx);
-                let value = Value::GeometryHandle {
-                    realization_ref: realization.id.clone(),
-                    upstream_values_hash,
-                    kernel_handle: Some(kernel_handle),
-                };
-                geometry_lists.route(realization, name, value, &mut entries);
-            }
+        let mut geometry_lists = GeometryListCellAccumulator::declaring(realizations.clone());
+        for realization in realizations {
+            let name = match &realization.name {
+                Some(n) => n.as_str(),
+                None => continue,
+            };
+            let kernel_handle = match named_steps.get(name) {
+                Some(kh) => kh.id,
+                None => continue,
+            };
+            let Some(upstream_values_hash) = identity(realization, values) else {
+                continue;
+            };
+            let value = Value::GeometryHandle {
+                realization_ref: realization.id.clone(),
+                upstream_values_hash,
+                kernel_handle: Some(kernel_handle),
+            };
+            geometry_lists.route(realization, name, value, &mut entries);
         }
         entries.extend(geometry_lists.into_entries());
         for (cell_id, value) in entries {
@@ -10696,12 +11024,9 @@ impl Engine {
     /// an in-walk symbolic `GeometryHandle` with a byte-identical
     /// `upstream_values_hash` (GHR-β invariant preserved).
     ///
-    /// The lookup key is `RealizationNodeData.geometry_cell`, set at
-    /// graph-construction time in `EvaluationGraph::from_templates`. It answers
-    /// only for a SCALAR `Type::Geometry` cell. A geometry-list cell is linked
-    /// N:1 (task #5385), and for length 1 that is indistinguishable from 1:1 by
-    /// link count; its value is never one element's handle, but is assembled by
-    /// the list regroup and by `tessellate_snapshot`'s baseline mint.
+    /// The cell's realization comes from
+    /// [`crate::graph::EvaluationGraph::scalar_geometry_cell_realization`], which
+    /// answers only for a scalar geometry cell.
     pub(crate) fn mint_symbolic_geometry_handle_for_cell_from_graph(
         cell_id: &reify_core::identity::ValueCellId,
         graph: &crate::graph::EvaluationGraph,
@@ -10718,24 +11043,13 @@ impl Engine {
         ) {
             return None;
         }
-        if graph
-            .value_cells
-            .get(cell_id)
-            .is_none_or(|cell| cell.cell_type != reify_core::Type::Geometry)
-        {
-            return None;
-        }
-        // Find the realization whose geometry_cell link points at this cell.
-        let (rid, rnode) = graph
-            .realizations
-            .iter()
-            .find(|(_, rnode)| rnode.geometry_cell.as_ref() == Some(cell_id))?;
+        let realization = graph.scalar_geometry_cell_realization(cell_id)?;
 
         let ctx = crate::eval_ctx_with_meta(values, functions, meta_map);
         let upstream_values_hash =
-            compute_realization_upstream_values_hash_from_ops(&rnode.operations, &ctx);
+            compute_realization_upstream_values_hash_from_ops(&realization.operations, &ctx);
         Some(Value::GeometryHandle {
-            realization_ref: rid.clone(),
+            realization_ref: realization.id.clone(),
             upstream_values_hash,
             kernel_handle: None,
         })
@@ -11058,34 +11372,33 @@ impl Engine {
     /// `fillet(solid, edges, radius)` reads the resolved edge `List` rather than
     /// `Undef`).
     ///
-    /// # Selector cells consumed by a realization resolve to a `List`, not a `Selector`
+    /// # A derived member evaluates with the realized world first
     ///
-    /// A curated edge/face selector (`edges_at_height`, `faces_by_normal`, …) is a
-    /// `Value::Selector`-typed cell whose `try_eval_topology_selector` result is a
-    /// kernel-FREE `Value::Selector` DESCRIPTOR (task 4118 γ). A consuming curated
-    /// `fillet(solid, edges, radius)` realization, however, reads its `edges` arg
-    /// as a `Value::List<Geometry>` — the legacy `compile_geometry_op` Fillet arm
-    /// errors ("the edge selector did not resolve to a concrete edge list …") on
-    /// a bare descriptor — the P2-before-P4 gap tasks 4360/4358 opened and task
-    /// 5208 closed for the production `.ri` pipeline (that `Err` now fires only
-    /// for a selector that genuinely cannot resolve). So
-    /// when this selector cell is read by ANY realization (`realization_read_cells`
-    /// = the union of every realization trace's `reads`), the descriptor is
-    /// resolved one step further to its concrete sub-handle `List` via
-    /// `resolve_selector_to_list` (the kernel-bearing query runs HERE, at the
-    /// scheduled slot where the parent solid is already realized). Selector cells
-    /// consumed ONLY by selector-composition value cells
-    /// (`union`/`intersect`/`difference`, whose `reconstruct_selector_value`
-    /// REQUIRES a `Value::Selector` child) are NOT in `realization_read_cells`, so
-    /// they keep their descriptor form and composition stays correct. The negative
-    /// side of this gate (composition-only child selectors keep their descriptors so
-    /// a curated fillet over `union(e1, e2)` still resolves non-empty edges in-loop)
-    /// is pinned by `tests/unified_dag_geometry_executors.rs::
-    /// unified_dag_curated_fillet_over_selector_composition_resolves_edges`.
+    /// A cell in `inputs.derived_member_cells` (a let whose cone reaches
+    /// geometry) is first evaluated with a [`RealizedWorld`] over the walk, so a
+    /// feature datum anywhere in its expression resolves (realized-world PRD
+    /// §5.5). Its value is written only when it is realized and determined
+    /// ([`crate::realized_world::is_realized_determined`], D7); otherwise the
+    /// rungs below run as before. The evaluation attaches no diagnostics or
+    /// undef-cause sink, as `post_process_derived_lets` does, so the pure pass's
+    /// warnings are not repeated. What the world reports is kept either way: a
+    /// datum failure no later rung handles, reported once per walk through the
+    /// walk's memo.
+    ///
+    /// # A selector cell keeps its descriptor
+    ///
+    /// A curated edge/face selector cell (`edges_at_height`, `faces_by_normal`,
+    /// …) holds the kernel-free `Value::Selector` descriptor its
+    /// `try_eval_topology_selector` result is (task 4118 γ), whoever reads it. A
+    /// curated op that consumes it reads the geometry it selects through the
+    /// compiler's `ResolveSelector` around the op's curated slot, which the op's
+    /// Realize slot answers from the walk's realized world; a selector
+    /// composition (`union`/`intersect`/`difference`) reads the descriptor
+    /// itself, as `reconstruct_selector_value` requires.
     ///
     /// Resolution order otherwise matches `run_post_processes` (geometry query →
-    /// selector→list → topology selector → resolve-selector coercion → feature
-    /// accessor); the first helper that returns `Some` wins. A cell whose
+    /// topology selector → resolve-selector coercion → feature accessor); the
+    /// first helper that returns `Some` wins. A cell whose
     /// `default_expr` is not a recognised query/selector is left untouched. Only
     /// the *timing* (before vs.
     /// after the consuming realization) differs from the whole-template
@@ -11096,58 +11409,72 @@ impl Engine {
     /// in [`Engine::run_post_processes`] MUST change together — see the matching
     /// "SYNC REQUIREMENT" note on that function. A divergence would change which
     /// helper wins for a given cell only under UnifiedDag, only in-loop.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// # A missing kernel skips the cell
+    ///
+    /// If `inputs.kernel_name` is not in `geometry_kernels`, the cell is skipped
+    /// rather than the walk aborted. Today that cannot happen (every walk checks
+    /// the kernel is registered before it starts, and the executor never removes
+    /// one), so a miss is a refactor bug and is `debug_assert!`ed. Skipping is
+    /// safe because this hydration is additive: each walk's whole-template
+    /// post-process re-runs the same ladder over every cell, so only the in-loop
+    /// timing is lost and a downstream curated fillet falls back to its pre-ε
+    /// all-edges path.
     fn hydrate_value_cell_in_loop(
-        template: &reify_compiler::TopologyTemplate,
         cell_id: &reify_core::ValueCellId,
-        named_steps: &HashMap<String, KernelHandle>,
+        inputs: &CellHydrationInputs<'_>,
         values: &mut ValueMap,
-        functions: &[CompiledFunction],
-        meta_map: &HashMap<String, HashMap<String, String>>,
-        kernel: &mut dyn GeometryKernel,
-        table: &TopologyAttributeTable,
-        realization_read_cells: &HashSet<reify_core::ValueCellId>,
-        realized_reprs: &HashMap<RealizationNodeId, ReprKind>,
+        geometry_kernels: &mut BTreeMap<String, Box<dyn GeometryKernel>>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        let CellHydrationInputs {
+            template,
+            named_steps,
+            kernel_name,
+            functions,
+            meta_map,
+            table,
+            derived_member_cells,
+            swept_kinds,
+            realized_reprs,
+            walk,
+        } = *inputs;
+        let Some(kernel) = geometry_kernels.get_mut(kernel_name) else {
+            debug_assert!(
+                false,
+                "default kernel must remain in the map across the schedule walk"
+            );
+            return;
+        };
+        let kernel = kernel.as_mut();
         let Some(cell) = template.value_cells.iter().find(|c| &c.id == cell_id) else {
             return;
         };
         let Some(default_expr) = cell.default_expr.as_ref() else {
             return;
         };
+        if derived_member_cells.contains(&cell.id)
+            && !default_expr.contains_cross_sub_geometry_ref()
+        {
+            let world = RealizedWorld::new(&mut *kernel, swept_kinds, table, realized_reprs, walk);
+            let value = OpEnv::new(values, functions, meta_map)
+                .with_realized(&world)
+                .eval(default_expr);
+            diagnostics.extend(world.take_diagnostics());
+            if crate::realized_world::is_realized_determined(&value) {
+                values.insert(cell.id.clone(), value);
+                return;
+            }
+        }
         // (a) whole-handle geometry query (volume/area/centroid/bounding_box,
         //     incl. the nested operand-cell case). Read-only kernel access.
         if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
             default_expr,
             named_steps,
-            values,
-            functions,
-            meta_map,
+            &OpEnv::new(values, functions, meta_map),
             &*kernel,
             diagnostics,
         ) {
-            values.insert(cell.id.clone(), value);
-            return;
-        }
-        // (b) selector cell consumed by a realization → resolve the descriptor to
-        //     its concrete `List<Geometry>` sub-handles so the consuming curated
-        //     fillet/chamfer/draft realization reads a List (see the doc comment).
-        //     Gated on `realization_read_cells` so composition-only selector cells
-        //     keep their `Value::Selector` descriptor. `resolve_selector_to_list`
-        //     returns `None` for a non-selector expr, so a non-selector
-        //     realization-read cell (e.g. a scalar param) falls through to (c)/(d).
-        if realization_read_cells.contains(&cell.id)
-            && let Some(value) = crate::geometry_ops::resolve_selector_to_list(
-                default_expr,
-                named_steps,
-                values,
-                kernel,
-                table,
-                realized_reprs,
-                diagnostics,
-            )
-        {
             values.insert(cell.id.clone(), value);
             return;
         }
@@ -11245,9 +11572,7 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
                 default_expr,
                 named_steps,
-                values,
-                functions,
-                meta_map,
+                &OpEnv::new(values, functions, meta_map),
                 kernel,
                 diagnostics,
             ) {
@@ -11317,15 +11642,16 @@ impl Engine {
     /// The UnifiedDag schedule-driven build loop hydrates a SINGLE value cell at
     /// its scheduled slot via [`Engine::hydrate_value_cell_in_loop`], which mirrors
     /// the per-cell resolution ladder this whole-template pass applies (geometry
-    /// query → selector→list → topology selector → resolve-selector coercion →
-    /// feature accessor). The two sites MUST stay in sync: if the ORDER or the SET
+    /// query → topology selector → resolve-selector coercion → feature
+    /// accessor). The two sites MUST stay in sync: if the ORDER or the SET
     /// of helpers below changes, the in-loop single-cell ladder in
     /// `hydrate_value_cell_in_loop` must change identically, or a cell's
     /// resolution would diverge (which helper "wins") only under UnifiedDag, only
     /// when that cell is hydrated in-loop ahead of a consuming realization. See
     /// that function's doc comment for the matching ladder and the rationale for
-    /// the one deliberate divergence (a realization-consumed selector is resolved
-    /// one step further, to a `List`).
+    /// its one deliberate divergence: a derived member is first evaluated with
+    /// the walk's realized world, a rung this pass has no twin of, since its
+    /// datum and derived-let passes resolve the same cells after the walk.
     //
     // `functions` + `meta_map` (added by GHR-ζ for the geometry-query EvalContext)
     // push this consolidator to 8 args; matches the sibling post-process helpers'
@@ -11341,8 +11667,9 @@ impl Engine {
         table: &TopologyAttributeTable,
         swept_kinds: &SweptKindTable,
         realized_reprs: &HashMap<RealizationNodeId, ReprKind>,
+        walk: &RealizedWalk,
         diagnostics: &mut Vec<Diagnostic>,
-        templates: &[reify_compiler::TopologyTemplate],
+        env: DefEnv<'_>,
     ) {
         // GHR-ζ (task 3608): whole-handle geometry-query dispatch
         // (volume / area / centroid / bounding_box). Added here — rather than a
@@ -11376,11 +11703,12 @@ impl Engine {
         // so the receiver body handles (`let cyl = revolve(...)`) are populated as
         // `Value::GeometryHandle` cells, and BEFORE post_process_derived_lets so a
         // pure let depending on a projected datum sees the patched value.
+        // It asks the walk's world, so a datum the in-loop slots already
+        // reported is not reported again (PRD L4).
         Engine::post_process_feature_datum_projections(
             template,
             values,
-            kernel,
-            swept_kinds,
+            &RealizedWorld::new(kernel, swept_kinds, table, realized_reprs, walk),
             diagnostics,
         );
         // task 4725: fold scoped scalar cross-sub value cells
@@ -11397,7 +11725,18 @@ impl Engine {
             meta_map,
             &*kernel,
             diagnostics,
-            templates,
+            env,
+        );
+        // Sub-instance copies of kinematic-query cells. Must run BEFORE
+        // `post_process_derived_lets` so a parent let over
+        // `self.<sub>.<kinematic-cell>` folds in the same fixpoint.
+        Engine::post_process_cross_sub_kinematic_queries(
+            template,
+            named_steps,
+            values,
+            kernel,
+            diagnostics,
+            env,
         );
         // task 4229: re-evaluate Let cells whose expressions depend on
         // topology-selector-derived cells (e.g. `moi_principal =
@@ -11506,13 +11845,17 @@ impl Engine {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         // Iterate `values` directly without snapshotting (parallels the
-        // `post_process_kinematic_queries` sibling above). Safe because
-        // topology-selector helpers do not chain through value cells —
-        // each helper's args resolve to either a let-bound `Value::Point`
-        // already populated by `eval_expr` or a `named_steps` handle
-        // populated by `execute_realization_ops`, never to another
-        // topology-selector cell, so an earlier patch in this loop cannot
-        // influence a later dispatch's input.
+        // `post_process_kinematic_queries` sibling above), so a patch made
+        // earlier in this loop IS visible to a later dispatch. That matters
+        // because relational selectors chain through value cells: a face
+        // argument (`adjacent_faces(b, top)`, `shared_edges(top, f)`) and a
+        // `flat_map` list argument read another selector cell's resolved value
+        // from `values`. Here such a read sees the resolved value only when the
+        // producing cell is declared first. Under UnifiedDag the HydrateCell
+        // walk has already resolved every cell in schedule (dependency) order,
+        // so this pass only re-runs it; under LegacyMultiPass this pass is the
+        // sole resolution and a consumer declared before its producer keeps
+        // its pure-eval value.
         for cell in &template.value_cells {
             let default_expr = match &cell.default_expr {
                 Some(e) => e,
@@ -11531,9 +11874,8 @@ impl Engine {
                 // node (and `IndexAccess` over a selector) resolves a typed
                 // `Value::Selector` cell to a `Value::List<Geometry>` HERE. The
                 // inner selector is reconstructed INLINE from its nested
-                // FunctionCall, so the "do not chain through value cells"
-                // invariant above is preserved — no dependency on another
-                // selector cell already being patched in this loop.
+                // FunctionCall, so the coercion itself adds no dependency on
+                // another selector cell already being patched in this loop.
                 //
                 // Task 4536: `table` carries the realized body's recorded
                 // topology attributes so a `mid_surface(body)` (`ByRole`) leaf
@@ -11560,10 +11902,11 @@ impl Engine {
     /// reach the kernel, the construction history, or the dedup primitive, so it
     /// leaves the cell at `Value::Undef`. This pass resolves each still-`Undef`
     /// cell via [`crate::geometry_ops::try_eval_feature_datum_projection`], which
-    /// builds the feature's deduplicated datum bundle (analytic ∪ the
-    /// `swept_kinds` construction history) and refines it to the requested
-    /// projection — a unique datum ⇒ its `Value`, a zero/many group ⇒ a
-    /// select-a-subfeature `FeatureDatumAmbiguous` error + `Value::Undef`.
+    /// asks `world` — the walk's one resolver, so a datum the walk's slots have
+    /// already resolved or reported is answered from its memo — for the
+    /// feature's datum: a unique datum ⇒ its `Value`, a zero/many group ⇒ a
+    /// select-a-subfeature `FeatureDatumAmbiguous` error, once per walk, and
+    /// `Value::Undef`.
     ///
     /// Cells whose dispatch returns `None` (non-projection initializer, or a
     /// receiver that is not a realized geometry handle — e.g. a β datum receiver
@@ -11576,8 +11919,7 @@ impl Engine {
     fn post_process_feature_datum_projections(
         template: &reify_compiler::TopologyTemplate,
         values: &mut ValueMap,
-        kernel: &mut dyn GeometryKernel,
-        swept_kinds: &SweptKindTable,
+        world: &RealizedWorld<'_>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         // Collect (cell id, expr) for still-`Undef` cells first, to avoid holding
@@ -11599,8 +11941,7 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_feature_datum_projection(
                 &expr,
                 values,
-                kernel,
-                swept_kinds,
+                world,
                 diagnostics,
             ) {
                 values.insert(cell_id, value);
@@ -11623,13 +11964,12 @@ impl Engine {
     /// material.density`) — but a geometry-query leaf can't resolve without a
     /// kernel there, so the cell folds to `Value::Undef`.
     ///
-    /// This pass re-attempts that fold with kernel access. For each
-    /// non-collection sub-component, for each of the child template's OWN
-    /// value cells that is still `Undef` at its scoped id, this takes the
-    /// child cell's `default_expr` and rescopes every `ValueRef` (via
-    /// [`reify_ir::CompiledExpr::map_value_refs`]) whose entity is the child
-    /// template's own name to the sub-instance's scoped entity, then
-    /// dispatches the rescoped expression exactly like the per-DEF fold
+    /// This pass re-attempts that fold with kernel access. For each direct
+    /// sub instance ([`crate::sub_instance_scope`] owns the enumeration and
+    /// the rescoping rule), for each of the child template's OWN value cells
+    /// that is still `Undef` at its scoped id, this rescopes the child cell's
+    /// `default_expr` onto the instance, then dispatches the rescoped
+    /// expression exactly like the per-DEF fold
     /// ([`crate::geometry_ops::try_eval_geometry_query`]):
     ///
     ///   - A rescoped geometry-query leaf's arg (e.g.
@@ -11660,49 +12000,25 @@ impl Engine {
         meta_map: &HashMap<String, HashMap<String, String>>,
         kernel: &dyn GeometryKernel,
         diagnostics: &mut Vec<Diagnostic>,
-        templates: &[reify_compiler::TopologyTemplate],
+        env: DefEnv<'_>,
     ) {
         // Collect (scoped_cell_id, rescoped_expr) candidates first to avoid
         // holding a borrow on `values` while also inserting into it (parallels
         // `post_process_derived_lets` / `post_process_feature_datum_projections`).
         let mut candidates: Vec<(reify_core::ValueCellId, reify_ir::CompiledExpr)> = Vec::new();
 
-        for sub in &template.sub_components {
-            // Collection subs have no single scoped entity to fold into (each
-            // element would need its own indexed scope); out of scope here,
-            // mirroring `seed_cross_sub_named_steps`'s no-collection-subs
-            // contract.
-            if sub.is_collection {
-                continue;
-            }
-            let Some(child_template) =
-                reify_compiler::find_template(templates, &sub.structure_name)
-            else {
-                continue;
-            };
-            let scoped_entity = format!("{}.{}", template.name, sub.name);
-            let child_entity = child_template.name.as_str();
-
-            for child_cell in &child_template.value_cells {
+        for instance in direct_sub_instances(template, env, values) {
+            for child_cell in &instance.child_template().value_cells {
                 let Some(default_expr) = &child_cell.default_expr else {
                     continue;
                 };
-                let scoped_id = reify_core::ValueCellId::new(
-                    scoped_entity.clone(),
-                    child_cell.id.member.as_str(),
-                );
+                let scoped_id = instance.scoped_id(&child_cell.id.member);
                 if values.get(&scoped_id).is_some_and(|v| !v.is_undef()) {
                     // Already folded (e.g. a Param cell populated by
                     // `elaborate_child_params_only`) — nothing to do.
                     continue;
                 }
-                let rescoped = default_expr.clone().map_value_refs(&mut |id| {
-                    if id.entity == child_entity {
-                        reify_core::ValueCellId::new(scoped_entity.clone(), id.member)
-                    } else {
-                        id
-                    }
-                });
+                let rescoped = instance.rescope(default_expr);
                 // Skip CrossSubGeometryRef expressions — same guard as
                 // `post_process_derived_lets`; that variant `unreachable!()`s in
                 // `reify_expr::eval_expr` outside a bare-let top level.
@@ -11717,14 +12033,65 @@ impl Engine {
             if let Some(value) = crate::geometry_ops::try_eval_geometry_query(
                 &rescoped_expr,
                 named_steps,
-                values,
-                functions,
-                meta_map,
+                &OpEnv::new(values, functions, meta_map),
                 kernel,
                 diagnostics,
             ) {
                 values.insert(scoped_id, value);
             }
+        }
+    }
+
+    /// Dispatch the kinematic-query helpers for each direct sub instance's
+    /// copies of its child template's cells, writing at the instance-scoped id
+    /// `ValueCellId("<parent>.<sub>", member)`. The pure eval pass leaves those
+    /// copies `Undef` because kernel values only exist in the build phase. Each
+    /// instance resolves against its own handles, so a param override is
+    /// honoured. One level deep, collection subs excluded; the rescoping rule
+    /// lives in [`crate::sub_instance_scope`].
+    ///
+    /// Each instance re-runs expressions the child template's own
+    /// [`Engine::post_process_kinematic_queries`] already ran, so its
+    /// diagnostics go through [`merge_sub_instance_diagnostics`].
+    fn post_process_cross_sub_kinematic_queries(
+        template: &reify_compiler::TopologyTemplate,
+        named_steps: &HashMap<String, KernelHandle>,
+        values: &mut ValueMap,
+        kernel: &mut dyn GeometryKernel,
+        diagnostics: &mut Vec<Diagnostic>,
+        env: DefEnv<'_>,
+    ) {
+        let mut pose_cache: HashMap<
+            (reify_ir::GeometryHandleId, [u64; 4], [u64; 3]),
+            reify_ir::GeometryHandleId,
+        > = HashMap::new();
+        for instance in direct_sub_instances(template, env, values) {
+            let steps = instance.named_steps_view(named_steps);
+            let mut instance_diagnostics = Vec::new();
+            for cell in &instance.child_template().value_cells {
+                let Some(default_expr) = cell
+                    .default_expr
+                    .as_ref()
+                    .filter(|e| calls_kinematic_query(e))
+                else {
+                    continue;
+                };
+                if let Some(value) = crate::geometry_ops::try_eval_kinematic_query(
+                    &instance.rescope(default_expr),
+                    &steps,
+                    values,
+                    kernel,
+                    &mut instance_diagnostics,
+                    &mut pose_cache,
+                ) {
+                    values.insert(instance.scoped_id(&cell.id.member), value);
+                }
+            }
+            merge_sub_instance_diagnostics(
+                diagnostics,
+                instance_diagnostics,
+                instance.scoped_entity(),
+            );
         }
     }
 
@@ -12056,25 +12423,21 @@ impl Engine {
     /// The refreshed values are written back to `snapshot.values` so the copy loop
     /// in `tessellate_snapshot` picks up the CURRENT param-derived scalars.
     ///
-    /// **Part C — hash gate:** for each DEMANDED realization, computes the current
-    /// input-cone hash (`compute_realization_upstream_values_hash`) against the just-
-    /// refreshed snapshot values and compares to the stored
-    /// `RealizationNodeData.input_cone_hash`.  If the hashes DIFFER (inputs changed),
-    /// `realization_cache.evict_family` drops stale geometry (terminal and owned
-    /// conversion intermediates) so
-    /// `tessellate_from_values` is forced to re-execute.  If SAME, the cached
-    /// geometry is still valid and is reused (no re-dispatch → `last_dispatch_count`
-    /// stays 0).  The stored hash is updated to the current value in both cases.
+    /// **Part C — hash gate:** comparing each DEMANDED realization's current
+    /// input-cone hash (`compute_realization_upstream_values_hash`, over the
+    /// just-refreshed snapshot values) with its stored
+    /// `RealizationNodeData.input_cone_hash` yields the `moved` set, and every
+    /// demanded hash is re-stamped. `realization_staleness::hash_gate_verdict`
+    /// closes `moved` over `GeomRef::Sub` consumers, their producers and hidden
+    /// stale realizations; its families are evicted, its hidden stale stamps
+    /// cleared, and its exempt set returned for the
+    /// `demand_scoped_unified_pass` seed filter (the "reuse" branch).
     ///
     /// **NOTE (esc-4740-29, resolved by γ #4730):** edits no longer flush the
     /// whole cache; they evict only the families their own compare found stale
     /// and retain the rest. A mismatch found HERE — for instance on a cell Part B
     /// just refreshed, which the edit-time compare saw as `Pending` — therefore
     /// evicts genuinely retained geometry.
-    /// Returns exempt realizations: those whose input-cone hash is UNCHANGED
-    /// (`stored == Some(current_hash)`). These are excluded from the
-    /// `demand_scoped_unified_pass` seed so they are not re-dispatched when
-    /// inputs haven't changed (the "reuse" branch of the hash gate).
     fn refresh_and_gate_demanded_realizations(
         &mut self,
         module: &CompiledModule,
@@ -12226,24 +12589,11 @@ impl Engine {
         };
 
         // Two-phase: collect decisions, then apply mutations.
-        //
-        // `entities_to_clear` uses a HashSet keyed on `realization_decl.id.entity`
-        // (the actual cache key — see the cross-realization keying invariant at
-        // engine_build.rs:1663) rather than `tmpl.name`.  For simple top-level
-        // templates the two are identical, but for sub/indexed entities they may
-        // diverge, and using the wrong key would silently miss the cache entry the
-        // edit's selective eviction (γ #4730) retained.  The HashSet also
-        // deduplicates: a template with N demanded realizations all having stale
-        // inputs would otherwise produce N identical `evict_family` calls.
-        let mut entities_to_clear: HashSet<String> = HashSet::new();
+        let mut demanded: HashSet<reify_core::RealizationNodeId> = HashSet::new();
+        let mut moved: HashSet<reify_core::RealizationNodeId> = HashSet::new();
         let mut hash_updates: Vec<(reify_core::RealizationNodeId, [u8; 32])> = Vec::new();
-        // Exempt realizations: those whose input-cone hash is UNCHANGED
-        // (stored == Some(current_hash)). Returned to the caller so
-        // demand_scoped_unified_pass can exclude them from the selective seed,
-        // preventing unnecessary re-dispatch when inputs haven't changed.
-        let mut exempt: HashSet<NodeId> = HashSet::new();
 
-        {
+        let verdict = {
             // Immutable borrows: eval_state, demand, functions, meta_map —
             // all disjoint; NLL allows their simultaneous use.
             let state = self.eval_state.as_ref().unwrap();
@@ -12267,26 +12617,25 @@ impl Engine {
                         .get(&realization_decl.id)
                         .and_then(|n| n.input_cone_hash);
                     if stored != Some(current_hash) {
-                        // Inputs changed (or no stored hash yet): invalidate stale
-                        // geometry so tessellate_from_values re-executes. Edits
-                        // retain unaffected families (γ #4730), so this evicts
-                        // real entries (esc-4740-29).
-                        // Key on `realization_decl.id.entity` — the actual cache key
-                        // (invariant at engine_build.rs:1663), NOT `tmpl.name`.
-                        entities_to_clear.insert(realization_decl.id.entity.clone());
-                    } else {
-                        // Inputs unchanged: exempt from re-dispatch this tessellate.
-                        exempt.insert(node);
+                        moved.insert(realization_decl.id.clone());
                     }
+                    demanded.insert(realization_decl.id.clone());
                     // Always record the new hash (even if hash was unchanged, to
                     // ensure the stored hash is set after the first tessellate).
                     hash_updates.push((realization_decl.id.clone(), current_hash));
                 }
             }
-        }
+            crate::realization_staleness::hash_gate_verdict(
+                &demanded,
+                &moved,
+                &state.reverse_index,
+                &state.snapshot.graph,
+            )
+        };
 
-        // Apply: clear stale cache entries + update stored hashes.
-        for entity in &entities_to_clear {
+        // Apply: evict stale families, stamp the demanded realizations, and
+        // clear the stamps of stale realizations this pass will not run.
+        for entity in &verdict.evict_entities {
             self.realization_cache.evict_family(entity);
         }
         if let Some(state) = self.eval_state.as_mut() {
@@ -12295,8 +12644,17 @@ impl Engine {
                     node_data.input_cone_hash = Some(new_hash);
                 }
             }
+            for real_id in &verdict.unstamp {
+                if let Some(node_data) = state.snapshot.graph.realizations.get_mut(real_id) {
+                    node_data.input_cone_hash = None;
+                }
+            }
         }
-        exempt
+        verdict
+            .exempt
+            .into_iter()
+            .map(NodeId::Realization)
+            .collect()
     }
 
     /// Tessellate realizations from the current snapshot values, without
@@ -12343,8 +12701,8 @@ impl Engine {
         // realization recompute on the input-cone hash.  Must run AFTER
         // `mark_demand_pruned_pending` (which identifies Pending cells) and BEFORE
         // the snapshot-values copy below (so the copy picks up fresh scalars).
-        // Returns the exempt set (realizations with unchanged input-cone hash) for
-        // the demand_scoped_unified_pass seed filter below.
+        // Returns the hash gate's exempt set for the demand_scoped_unified_pass
+        // seed filter below.
         let hash_exempt = self.refresh_and_gate_demanded_realizations(module);
         let state = self.eval_state.as_ref()?;
 
@@ -12368,15 +12726,9 @@ impl Engine {
         // `state`'s last use (line ~8298), which NLL confirms.
         let (unified_pass_snap, demand_seed_snap) =
             self.demand_scoped_unified_pass(&hash_exempt);
-        // realization_read_cells: union of all realization traces' reads. Used by
-        // hydrate_value_cell_in_loop for eager selector resolution at scheduled
-        // HydrateCell steps. Not restricted to the demand cone: cells shared
-        // between demanded and hidden realizations must still be available.
-        // Empty under LegacyMultiPass (unified_pass_snap is None).  Delegated
-        // to the shared helper to avoid duplicating the trace_map iteration.
-        let realization_read_cells_snap: HashSet<reify_core::ValueCellId> =
+        let derived_member_cells_snap: HashSet<reify_core::ValueCellId> =
             if unified_pass_snap.is_some() {
-                self.realization_read_cells()
+                self.derived_member_cells(module)
             } else {
                 HashSet::new()
             };
@@ -12400,8 +12752,15 @@ impl Engine {
         );
 
         // Check constraints (guard-aware)
-        let (constraint_results, mut diagnostics) =
+        let (mut constraint_results, mut diagnostics) =
             self.check_constraints_against_templates(module, &values, Some(&state.snapshot.values));
+        // The measurements this surface never takes (engine_viewport_attribution.rs).
+        self.attribute_viewport_unmeasured(
+            module,
+            &values,
+            &mut constraint_results,
+            &mut diagnostics,
+        );
 
         // Task 2874 (amendment): emit imported-tolerance-promise diagnostics
         // (`ImportedTolerancePromiseInsufficient` / `InputTolerancePromiseIsZero`)
@@ -12433,11 +12792,13 @@ impl Engine {
             registry_owned.iter().map(|(k, v)| (k.clone(), v)).collect();
         // (Per-build attribute tables + `achieved_repr_tol` were reset at the
         // TOP of this surface by `reset_per_build_state(TessellateSnapshot)`.)
+        let env_scope = self.env_of(module);
+        let env = env_scope.env();
         let meshes = Self::tessellate_from_values(
             &mut self.geometry_kernels,
             &registry_borrowed,
             self.default_kernel_name.as_deref(),
-            module,
+            env,
             &mut values,
             &self.functions,
             &mut diagnostics,
@@ -12453,7 +12814,7 @@ impl Engine {
             self.capture_repr_tol,
             &mut self.achieved_repr_tol,
             unified_pass_snap.as_ref(),
-            &realization_read_cells_snap,
+            &derived_member_cells_snap,
             demand_seed_snap.as_ref(),
             // Task #5105 δ (INV-GEO-1): mirror of the `tessellate_realizations`
             // forward above.
@@ -13813,6 +14174,46 @@ fn arg_contains_cross_sub_geometry_ref(expr: &reify_ir::CompiledExpr) -> bool {
     found
 }
 
+/// Returns `true` if `expr` calls a kinematic-query helper
+/// ([`reify_compiler::GEOMETRY_KINEMATIC_QUERY_NAMES`]) at any depth. That
+/// covers every shape [`crate::geometry_ops::try_eval_kinematic_query`]
+/// dispatches, a direct helper call or a `flat_map` whose lambda wraps one,
+/// so a cell that fails this test is not worth rescoping for it.
+fn calls_kinematic_query(expr: &reify_ir::CompiledExpr) -> bool {
+    let mut found = false;
+    expr.walk(&mut |e| {
+        if let reify_ir::CompiledExprKind::FunctionCall { function, .. } = &e.kind
+            && reify_compiler::GEOMETRY_KINEMATIC_QUERY_NAMES.contains(&function.name.as_str())
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Folds one sub instance's diagnostics into `diagnostics`. A diagnostic that
+/// is already there (same severity and message, usually from the child
+/// template's own pass over the same expression) is dropped. Any other is
+/// kept, with `scoped_entity` added to its message so the reader knows which
+/// instance raised it.
+fn merge_sub_instance_diagnostics(
+    diagnostics: &mut Vec<Diagnostic>,
+    instance_diagnostics: Vec<Diagnostic>,
+    scoped_entity: &str,
+) {
+    for mut diagnostic in instance_diagnostics {
+        let tagged = format!("{} (sub-instance `{scoped_entity}`)", diagnostic.message);
+        let already_reported = diagnostics.iter().any(|d| {
+            d.severity == diagnostic.severity
+                && (d.message == diagnostic.message || d.message == tagged)
+        });
+        if !already_reported {
+            diagnostic.message = tagged;
+            diagnostics.push(diagnostic);
+        }
+    }
+}
+
 /// Returns `true` if `expr` is a top-level `FunctionCall` to `fits_build_volume`.
 ///
 /// Used by [`Engine::harvest_dfm_let_diagnostics`] to identify DFMSeverityBridge
@@ -13972,6 +14373,12 @@ mod populate_local_feature_tests;
 #[cfg(test)]
 mod dispatch_volume_mesh_tests;
 
+#[cfg(test)]
+mod conversion_source_key_tests;
+
+#[cfg(test)]
+mod terminal_realization_index_tests;
+
 /// Produce an info-level diagnostic when a swept body is meshed with P1
 /// hex/wedge despite the user requesting `element_order = P2`.
 ///
@@ -14112,7 +14519,7 @@ mod reset_per_build_state_tests {
     /// A fresh kernel-less `Engine` with one seeded entry in every per-build
     /// reset class plus representative must-survive fields.
     fn seeded_engine() -> Engine {
-        let mut engine = Engine::new(Box::new(SimpleConstraintChecker), None);
+        let mut engine = Engine::new(crate::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None);
         let rid = RealizationNodeId::new("Seed", 0);
 
         // ── reset-EVERY-surface ───────────────────────────────────────────
@@ -14170,9 +14577,12 @@ mod reset_per_build_state_tests {
             ReprKind::BRep,
             1e-6,
             NO_OPTIONS,
-            KernelHandle {
-                kernel: KernelId::Occt,
-                id: GeometryHandleId(1),
+            RealizationCacheEntry {
+                handle: KernelHandle {
+                    kernel: KernelId::Occt,
+                    id: GeometryHandleId(1),
+                },
+                swept_kind: None,
             },
         );
         engine.next_snapshot_id = 42;

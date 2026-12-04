@@ -1,24 +1,27 @@
-//! Tests for `compile_entry_with_stdlib_cfg` — the `reify check` compiler entry
-//! point that seeds the full stdlib prelude AND walks a `#cfg(...)`-gated
-//! user-import DAG (Task δ / Slice D).
-//!
-//! This is the bridge that neither existing entry point provides alone:
-//! - `compile_with_stdlib` seeds the stdlib prelude but has no user-import DAG.
-//! - `compile_project_with_entry_source_cfg` gates imports by cfg but does NOT
-//!   seed the stdlib prelude.
+//! Tests for `program::compile_program_with_parsed_entry` — the `reify check`
+//! compiler entry point, handed the entry's parse as the CLI hands it — which
+//! walks a `#cfg(...)`-gated import DAG, its declared `std.*` imports included
+//! (Task δ / Slice D; promoted to the program compile by #5516; strict stdlib
+//! visibility since stdlib-namespace κ #5503).
 //!
 //! The user-observable signal: an entity referencing a pub name defined ONLY in
 //! `platform_linux` resolves under `target = "linux"` (import followed) and
 //! fails to resolve under `target = "wasm"` (import gated out). A stdlib symbol
-//! referenced by the same entry resolves under BOTH targets, proving the stdlib
-//! prelude is always seeded regardless of the active target.
+//! referenced by the same entry, whose `import std.io` carries no `#cfg`,
+//! resolves under BOTH targets, proving an ungated std import is followed
+//! regardless of the active target.
 
 use std::fs;
 use std::path::Path;
 
+use reify_compiler::TopologyTemplate;
 use reify_compiler::cfg::CfgSet;
-use reify_compiler::module_dag::{ModuleResolver, compile_entry_with_stdlib_cfg};
-use reify_core::Severity;
+use reify_compiler::module_dag::ModuleResolver;
+use reify_compiler::program::{CompiledProgram, compile_program_with_parsed_entry};
+use reify_compiler::program_scope::bind_program;
+use reify_core::{DiagnosticCode, Severity};
+use reify_ir::Satisfaction;
+use reify_test_support::mocks::MockConstraintChecker;
 
 /// A `CfgSet` with only `target` set (no flags / kv).
 fn target_cfg(target: &str) -> CfgSet {
@@ -50,8 +53,8 @@ fn dump_diags(module: &reify_compiler::CompiledModule) -> Vec<String> {
 /// - `main.ri`: gated linux/wasm imports; the entry references `LinuxOnly` in
 ///   **type position** (`param marker : LinuxOnly`) — a pub structure defined
 ///   ONLY in `platform_linux`, so the name resolves at compile time iff that
-///   import is followed. It also instantiates `DisplayStyle` (a stdlib-only
-///   structure, present iff the stdlib prelude is seeded).
+///   import is followed. It also instantiates `DisplayStyle` (a structure only
+///   `std.io` defines, present iff its ungated `import std.io` is followed).
 /// - `platform_linux.ri` / `platform_wasm.ri`: each exports one pub structure.
 ///
 /// A type-position reference is used (not `sub style = LinuxOnly(...)`) because
@@ -61,10 +64,11 @@ fn dump_diags(module: &reify_compiler::CompiledModule) -> Vec<String> {
 /// error would collide with the cfg-import-gating signal).  The type-position
 /// `param marker : LinuxOnly` still gives the `unresolved type` compile error
 /// this test keys on.  The existing `sub style = DisplayStyle(...)` is accepted
-/// because `DisplayStyle` resolves via the always-seeded stdlib prelude.
+/// because `DisplayStyle` resolves via the ungated `import std.io`.
 fn write_entry_fixtures(dir: &Path) {
     let entry_src = "#cfg(target = \"linux\")\nimport platform_linux\n\
                      #cfg(target = \"wasm\")\nimport platform_wasm\n\
+                     import std.io\n\
                      \n\
                      structure def Entry {\n\
                      \x20   sub style = DisplayStyle(opacity: 0.5, wireframe: true)\n\
@@ -83,10 +87,17 @@ fn write_entry_fixtures(dir: &Path) {
     .unwrap();
 }
 
-/// Parse `main.ri` from `dir` with the stdlib enum pre-seed, asserting it is
-/// free of parse errors, and return the `ParsedModule`.
-fn parse_entry(dir: &Path) -> reify_ast::ParsedModule {
-    let entry_src = fs::read_to_string(dir.join("main.ri")).unwrap();
+/// Compile `main.ri` from `dir` under `cfg` and return the program's entry.
+fn compile_main(dir: &Path, cfg: &CfgSet) -> reify_compiler::CompiledModule {
+    compile_main_program(dir, cfg).entry().clone()
+}
+
+/// Compile `main.ri` from `dir` under `cfg`, first asserting the entry source
+/// parses cleanly (with the stdlib enum pre-seed) so a fixture typo cannot
+/// masquerade as a gating result.
+fn compile_main_program(dir: &Path, cfg: &CfgSet) -> CompiledProgram {
+    let entry_path = dir.join("main.ri");
+    let entry_src = fs::read_to_string(&entry_path).unwrap();
     let parsed =
         reify_compiler::parse_with_stdlib(&entry_src, reify_core::ModulePath::single("main"));
     assert!(
@@ -94,21 +105,27 @@ fn parse_entry(dir: &Path) -> reify_ast::ParsedModule {
         "fixture entry should parse cleanly, got parse errors: {:?}",
         parsed.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
     );
-    parsed
+    let resolver = ModuleResolver::new(dir, dir.join("stdlib"));
+    compile_program_with_parsed_entry(
+        &entry_path,
+        &entry_src,
+        &parsed,
+        &resolver,
+        cfg,
+        &MockConstraintChecker::new().with_default(Satisfaction::Indeterminate),
+    )
 }
 
 /// Under `target = "linux"`, the gated linux import is followed: `LinuxOnly`
 /// resolves (no error), and the stdlib symbol `DisplayStyle` resolves too
-/// (stdlib prelude seeded).
+/// (its ungated `import std.io` followed).
 #[test]
 fn entry_target_linux_resolves_linux_import_and_stdlib() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_entry_fixtures(dir);
 
-    let parsed = parse_entry(dir);
-    let resolver = ModuleResolver::new(dir, dir.join("stdlib"));
-    let compiled = compile_entry_with_stdlib_cfg(&parsed, &resolver, &target_cfg("linux"));
+    let compiled = compile_main(dir, &target_cfg("linux"));
 
     assert!(
         !has_error_containing(&compiled, "LinuxOnly"),
@@ -118,24 +135,22 @@ fn entry_target_linux_resolves_linux_import_and_stdlib() {
     );
     assert!(
         !has_error_containing(&compiled, "DisplayStyle"),
-        "the stdlib prelude must be seeded, so 'DisplayStyle' must resolve with no \
-         Error; diagnostics: {:?}",
+        "the ungated `import std.io` must be followed, so 'DisplayStyle' must \
+         resolve with no Error; diagnostics: {:?}",
         dump_diags(&compiled)
     );
 }
 
 /// Under `target = "wasm"`, the linux import is gated out: `LinuxOnly` no longer
 /// resolves (an Error references it). The stdlib symbol `DisplayStyle` still
-/// resolves — stdlib seeding is independent of the active target.
+/// resolves — an ungated std import is followed under every target.
 #[test]
 fn entry_target_wasm_gates_out_linux_import_but_keeps_stdlib() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_entry_fixtures(dir);
 
-    let parsed = parse_entry(dir);
-    let resolver = ModuleResolver::new(dir, dir.join("stdlib"));
-    let compiled = compile_entry_with_stdlib_cfg(&parsed, &resolver, &target_cfg("wasm"));
+    let compiled = compile_main(dir, &target_cfg("wasm"));
 
     assert!(
         has_error_containing(&compiled, "LinuxOnly"),
@@ -145,8 +160,8 @@ fn entry_target_wasm_gates_out_linux_import_but_keeps_stdlib() {
     );
     assert!(
         !has_error_containing(&compiled, "DisplayStyle"),
-        "the stdlib prelude is seeded regardless of target, so 'DisplayStyle' must \
-         still resolve under target=wasm; diagnostics: {:?}",
+        "an ungated `import std.io` is followed regardless of target, so \
+         'DisplayStyle' must still resolve under target=wasm; diagnostics: {:?}",
         dump_diags(&compiled)
     );
 }
@@ -156,43 +171,47 @@ fn entry_has_template(module: &reify_compiler::CompiledModule, name: &str) -> bo
     module.templates.iter().any(|t| t.name == name)
 }
 
-/// Pub templates from a cfg-satisfied import are merged into the entry's
-/// `compiled.templates` so cross-module entities resolve for downstream eval.
+/// The names of the templates `program` binds, in precedence order.
+fn bound_template_names(program: &CompiledProgram) -> Vec<&str> {
+    bind_program::<TopologyTemplate>(program, &[])
+        .winners()
+        .map(|t| t.name.as_str())
+        .collect()
+}
+
+/// The names of the templates the entry itself holds.
+fn entry_template_names(program: &CompiledProgram) -> Vec<&str> {
+    program
+        .entry()
+        .templates
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect()
+}
+
+/// A cfg-satisfied import's pub templates bind in the program, after the
+/// entry's own, while the entry's template list holds only its own templates.
 ///
 /// `platform_linux` exports `pub structure def LinuxOnly`. Under `target="linux"`
-/// the import is followed and `LinuxOnly` is merged into the entry's templates;
-/// under `target="wasm"` the import is gated out and `LinuxOnly` is absent.
+/// the import is followed and `LinuxOnly` binds from it; under `target="wasm"`
+/// the import is gated out and `LinuxOnly` binds nowhere.
 #[test]
-fn entry_merges_pub_templates_from_cfg_satisfied_import() {
+fn a_cfg_satisfied_imports_pub_template_binds_through_the_program() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_entry_fixtures(dir);
 
-    let parsed = parse_entry(dir);
-    let resolver = ModuleResolver::new(dir, dir.join("stdlib"));
+    let linux = compile_main_program(dir, &target_cfg("linux"));
+    assert_eq!(entry_template_names(&linux), vec!["Entry"]);
+    assert_eq!(bound_template_names(&linux), vec!["Entry", "LinuxOnly"]);
+    assert_eq!(linux.imports[0].import_path, "platform_linux");
 
-    let compiled_linux = compile_entry_with_stdlib_cfg(&parsed, &resolver, &target_cfg("linux"));
-    assert!(
-        entry_has_template(&compiled_linux, "LinuxOnly"),
-        "under target=linux the pub structure 'LinuxOnly' from the followed \
-         platform_linux import must be merged into entry.templates; templates: {:?}",
-        compiled_linux
-            .templates
-            .iter()
-            .map(|t| &t.name)
-            .collect::<Vec<_>>()
-    );
-
-    let compiled_wasm = compile_entry_with_stdlib_cfg(&parsed, &resolver, &target_cfg("wasm"));
-    assert!(
-        !entry_has_template(&compiled_wasm, "LinuxOnly"),
-        "under target=wasm the platform_linux import is gated out, so 'LinuxOnly' \
-         must NOT be in entry.templates; templates: {:?}",
-        compiled_wasm
-            .templates
-            .iter()
-            .map(|t| &t.name)
-            .collect::<Vec<_>>()
+    let wasm = compile_main_program(dir, &target_cfg("wasm"));
+    assert_eq!(entry_template_names(&wasm), vec!["Entry"]);
+    assert_eq!(
+        bound_template_names(&wasm),
+        vec!["Entry", "WasmOnly"],
+        "under target=wasm the platform_linux import is gated out"
     );
 }
 
@@ -200,7 +219,7 @@ fn entry_merges_pub_templates_from_cfg_satisfied_import() {
 /// structure `Widget`, triggering the cross-import first-wins collision path.
 ///
 /// Both imports are gated on `#cfg(target = "linux")`, so compiling under
-/// `target = "linux"` follows both and the merge sees a name collision.
+/// `target = "linux"` follows both and the program binds a name twice.
 fn write_collision_fixtures(dir: &Path) {
     let entry_src = "#cfg(target = \"linux\")\nimport helper_a\n\
                      #cfg(target = \"linux\")\nimport helper_b\n\
@@ -222,60 +241,46 @@ fn write_collision_fixtures(dir: &Path) {
 }
 
 /// Two cfg-satisfied imports that both declare `pub structure Widget` collide:
-/// the merge keeps the first declarer (first-wins, `Widget` merged exactly once)
-/// and pushes a `Warning` naming both module origins. Exercises the
-/// cross-import collision branch of `merge_imported_pub_templates`.
+/// the program binds the first declarer (first-wins, `Widget` bound exactly
+/// once), and the entry carries one coded `DefinitionCollision` Warning naming
+/// both module origins, the winner first.
 #[test]
 fn entry_collision_between_two_cfg_satisfied_imports_emits_first_wins_warning() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     write_collision_fixtures(dir);
 
-    let parsed = parse_entry(dir);
-    let resolver = ModuleResolver::new(dir, dir.join("stdlib"));
-    let compiled = compile_entry_with_stdlib_cfg(&parsed, &resolver, &target_cfg("linux"));
+    let program = compile_main_program(dir, &target_cfg("linux"));
 
-    // First-wins: 'Widget' is merged exactly once despite two declarers.
-    let widget_count = compiled
-        .templates
-        .iter()
-        .filter(|t| t.name == "Widget")
-        .count();
-    assert_eq!(
-        widget_count,
-        1,
-        "first-wins: 'Widget' must be merged exactly once; templates: {:?}",
-        compiled
-            .templates
-            .iter()
-            .map(|t| &t.name)
-            .collect::<Vec<_>>()
+    assert_eq!(bound_template_names(&program), vec!["Entry", "Widget"]);
+    let widget = bind_program::<TopologyTemplate>(&program, &[])
+        .get("Widget")
+        .expect("Widget binds");
+    assert!(
+        std::ptr::eq(widget, &program.imports[0].module.templates[0]),
+        "first-wins: 'Widget' binds helper_a's declaration"
     );
 
-    // A kind-neutral first-wins Warning names both colliding module origins.
-    let warning = compiled
+    let compiled = program.entry();
+    let warnings: Vec<&reify_core::Diagnostic> = compiled
         .diagnostics
         .iter()
-        .find(|d| {
-            d.severity == Severity::Warning
-                && d.message.contains("imported pub template")
-                && d.message.contains("Widget")
-                && d.message.contains("first-wins")
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "expected a first-wins collision Warning for 'Widget'; diagnostics: {:?}",
-                dump_diags(&compiled)
-            )
-        });
-    for origin in ["helper_a", "helper_b"] {
-        assert!(
-            warning.message.contains(&format!("'{}'", origin)),
-            "collision warning should name module '{}' in quoted form; got: {}",
-            origin,
-            warning.message
-        );
-    }
+        .filter(|d| d.message.contains("Widget"))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "expected exactly one collision report for 'Widget'; diagnostics: {:?}",
+        dump_diags(compiled)
+    );
+    let warning = warnings[0];
+    assert_eq!(warning.severity, Severity::Warning);
+    assert_eq!(warning.code, Some(DiagnosticCode::DefinitionCollision));
+    assert_eq!(
+        warning.message,
+        "structure 'Widget' declared in both 'helper_a' and 'helper_b'; \
+         first-wins: 'helper_a' binds"
+    );
 }
 
 /// Write a project whose entry follows an import of a module that does NOT exist
@@ -303,9 +308,7 @@ fn entry_followed_import_missing_module_surfaces_error_diagnostic() {
     let dir = tmp.path();
     write_missing_import_fixtures(dir);
 
-    let parsed = parse_entry(dir);
-    let resolver = ModuleResolver::new(dir, dir.join("stdlib"));
-    let compiled = compile_entry_with_stdlib_cfg(&parsed, &resolver, &target_cfg("linux"));
+    let compiled = compile_main(dir, &target_cfg("linux"));
 
     // The followed-but-missing import surfaces an Error diagnostic naming it.
     assert!(

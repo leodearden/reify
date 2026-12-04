@@ -7,16 +7,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use reify_core::{ContentHash, DiagnosticCode, RealizationNodeId, Severity};
+use reify_core::{ContentHash, DiagnosticCode, DimensionVector, RealizationNodeId, Severity};
 use reify_eval::{
     CancellationHandle, ComputeFn, ComputeOutcome, RealizationReadHandle, RealizedContent,
     register_shell_extract_compute_fns, shell_extract_compute_fn,
 };
-use reify_ir::{
-    InterpolationKind, OpaqueState, PersistentMap, SampledField, SampledGridKind,
-    StructureInstanceData, StructureTypeId, Value,
-};
+use reify_ir::{InterpolationKind, OpaqueState, SampledField, SampledGridKind, Value};
+use reify_shell_extract::{PruneOptions, SegmentationOptions};
 use reify_test_support::make_simple_engine;
+use reify_test_support::stdlib_defaults::{stdlib_default_instance, with_fields};
 
 /// Shared builder for synthetic thin-slab `SampledField` fixtures (5×5×3 grid).
 ///
@@ -63,6 +62,11 @@ fn synthetic_large_slab_field() -> SampledField {
     slab_field("synthetic_large_slab", 0.5)
 }
 
+/// The ctor-built `ElasticOptions()`: every option at its declared default.
+fn default_options() -> Value {
+    stdlib_default_instance("ElasticOptions")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Step-1 test (registration)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -91,7 +95,8 @@ fn register_shell_extract_compute_fns_registers_extract_target() {
 /// with the five expected top-level keys.
 ///
 /// PRD §8.1 row 3 ("Synthetic-geometry extraction"):
-/// - Dispatching with `Value::Undef` options exercises the default-options path.
+/// - Dispatching with the ctor-built `ElasticOptions()` exercises the
+///   default-options path.
 /// - The result must carry `type_name == "ShellExtractionResult"`.
 /// - The field map must contain `mid_surface`, `segmentation`, `naming`,
 ///   `solve_time_ms`, and `diagnostics`.
@@ -106,7 +111,7 @@ fn shell_extract_dispatch_on_synthetic_slab_materializes_shell_extraction_result
     register_shell_extract_compute_fns(&mut engine);
 
     let field = synthetic_slab_field();
-    let options = Value::Undef;
+    let options = default_options();
     let sdf_value = Value::SampledField(field);
 
     let outcome = engine.dispatch_compute_node(
@@ -182,12 +187,7 @@ fn shell_extract_invalid_threshold_returns_failed_with_e_shell_bad_threshold_cod
     register_shell_extract_compute_fns(&mut engine);
 
     // Build ElasticOptions with an invalid shell_threshold = 0.0 (must be > 0).
-    let bad_options = Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(0),
-        type_name: "ElasticOptions".to_string(),
-        version: 1,
-        fields: PersistentMap::from_iter([("shell_threshold".to_string(), Value::Real(0.0))]),
-    }));
+    let bad_options = with_fields(default_options(), &[("shell_threshold", Value::Real(0.0))]);
 
     let field = synthetic_slab_field();
     let sdf_value = Value::SampledField(field);
@@ -223,6 +223,137 @@ fn shell_extract_invalid_threshold_returns_failed_with_e_shell_bad_threshold_cod
         msg.contains("= 0"),
         "expected diagnostic message to contain \"= 0\" (value-after-equals per PRD §7); \
          got: {msg:?}"
+    );
+}
+
+/// A non-positive `shell_branch_prune_ratio` is refused by `prune_branches` at
+/// entry, so the trampoline fails with exactly one `ShellPruneFailed` error.
+#[test]
+fn shell_extract_invalid_prune_ratio_fails_with_shell_prune_failed() {
+    let mut engine = make_simple_engine();
+    register_shell_extract_compute_fns(&mut engine);
+
+    let bad_options = with_fields(
+        default_options(),
+        &[("shell_branch_prune_ratio", Value::Real(0.0))],
+    );
+
+    let result = engine.dispatch_compute_node(
+        "shell-extract::extract",
+        &[bad_options, Value::SampledField(synthetic_slab_field())],
+        &[],
+        &Value::Undef,
+        None,
+    );
+
+    let diagnostics =
+        result.expect_err("dispatch_compute_node returned Ok; expected Err for prune ratio 0.0");
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "expected one diagnostic; got: {diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0].severity, Severity::Error);
+    assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ShellPruneFailed));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// S15 β (task 8679): the options are decoded, never defaulted
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Run the trampoline on the synthetic slab with `options` at [0].
+fn extract_slab_with(options: Value) -> ComputeOutcome {
+    shell_extract_compute_fn(
+        &[options, Value::SampledField(synthetic_slab_field())],
+        &[],
+        &Value::Undef,
+        None,
+        &CancellationHandle::new(),
+    )
+}
+
+/// The ctor-built `ElasticOptions()` extracts what the producer's own
+/// defaults extract, so reading the `.ri` defaults where the library's
+/// stood in changes no extraction.
+#[test]
+fn shell_extract_with_the_ctor_built_defaults_extracts_as_the_producer_defaults() {
+    let defaults = default_options();
+    let producer_defaults = with_fields(
+        defaults.clone(),
+        &[
+            (
+                "shell_threshold",
+                Value::Real(SegmentationOptions::default().shell_threshold),
+            ),
+            (
+                "shell_branch_prune_ratio",
+                Value::Real(PruneOptions::default().shell_branch_prune_ratio),
+            ),
+        ],
+    );
+    let extracted = |options: Value| match extract_slab_with(options) {
+        ComputeOutcome::Completed {
+            result: Value::StructureInstance(data),
+            ..
+        } => data,
+        other => panic!("expected a ShellExtractionResult, got {other:?}"),
+    };
+    let (by_ri, by_producer) = (extracted(defaults), extracted(producer_defaults));
+    for key in ["mid_surface", "segmentation", "naming"] {
+        assert_eq!(
+            by_ri.fields.get(&key.to_string()),
+            by_producer.fields.get(&key.to_string()),
+            "{key}"
+        );
+    }
+}
+
+/// Unresolved options fail quietly instead of extracting on producer
+/// defaults.
+#[test]
+fn shell_extract_with_undef_options_fails_quietly() {
+    match extract_slab_with(Value::Undef) {
+        ComputeOutcome::Failed {
+            diagnostics,
+            structured_detail,
+        } => {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert!(structured_detail.is_empty(), "{structured_detail:?}");
+        }
+        other => panic!("expected a quiet Failed, got {other:?}"),
+    }
+}
+
+/// A dimensioned `shell_branch_prune_ratio` is the shared rejection naming
+/// the field, never ignored in favour of the producer default.
+#[test]
+fn shell_extract_rejects_a_dimensioned_prune_ratio_naming_it() {
+    let options = with_fields(
+        default_options(),
+        &[(
+            "shell_branch_prune_ratio",
+            Value::Scalar {
+                si_value: 1.0,
+                dimension: DimensionVector::LENGTH,
+            },
+        )],
+    );
+    let ComputeOutcome::Failed { diagnostics, .. } = extract_slab_with(options) else {
+        panic!("a Length prune ratio must fail the extraction");
+    };
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.severity, Severity::Error);
+    assert_eq!(
+        diagnostic.code,
+        Some(DiagnosticCode::DimensionedArgRejected)
+    );
+    assert!(
+        diagnostic
+            .message
+            .contains("ElasticOptions.shell_branch_prune_ratio"),
+        "{diagnostic:?}"
     );
 }
 
@@ -313,7 +444,7 @@ fn shell_extract_cache_entry_is_byte_stable_across_redispatches() {
     );
 
     let field = synthetic_slab_field();
-    let options = Value::Undef;
+    let options = default_options();
     let sdf_value = Value::SampledField(field);
     let value_inputs = vec![options, sdf_value];
 
@@ -465,45 +596,31 @@ fn shell_extract_double_registration_panics_naming_target() {
 //
 // Coverage note (esc-3837 reviewer suggestion 2)
 // ──────────────────────────────────────────────
-// Five of the seven §7 error-code arms are tested by integration tests in this
-// file or the e2e fixture tests:
+// Every shell-extract failure arm a caller-supplied SDF or option can reach is
+// driven through `shell_extract_compute_fn` in this file or the e2e fixtures:
 //
-//   ShellBadThreshold   — step-5 test above (invalid threshold = 0.0)
-//   ShellNoVoxelGrid    — step-9 test below (empty axis grid → Phase 1 fails)
-//   ShellNoMedial       — shell_extract_empty_medial_mask_returns_failed_with_shell_no_medial_code
-//                         below (uniform far-outside SDF → empty medial mask)
-//   ShellTooThick       — shell_too_thick_at_shell_annotation_errors.rs (e2e)
-//                         and shell_too_thick_at_auto_falls_back.rs (e2e)
+//   ShellNoBodySdf          — shell_extract_fails_when_neither_realization_nor_slab_present
+//   ShellNoVoxelGrid        — step-9 test below (empty axis grid → Phase 1 fails)
+//   ShellMalformedVoxelGrid — shell_extract_malformed_voxel_grid_fails_with_one_shell_malformed_voxel_grid_error
+//   ShellNoMedial           — shell_extract_empty_medial_mask_returns_failed_with_shell_no_medial_code
+//   ShellPruneFailed        — shell_extract_invalid_prune_ratio_fails_with_shell_prune_failed
+//   ShellBadThreshold       — step-5 test above (invalid threshold = 0.0)
+//   ShellTooThick           — shell_too_thick_at_shell_annotation_errors.rs (e2e)
+//                             and shell_too_thick_at_auto_falls_back.rs (e2e)
 //
-// Three arms are intentionally NOT driven by integration tests because no clean
-// synthetic SDF input reliably reaches those producer states in the current
-// pipeline (as documented in the task ε design decisions, §"All six §7 codes"):
-//
-//   ShellMedialMaskOob  — requires `medial_mask` to contain indices outside the
-//     (MidSurface::       SDF grid bounds, which indicates an internal
-//      MaskVoxelOut       mask/grid size mismatch — not triggerable by a
-//      OfBounds)          caller-supplied SDF alone; the medial-mask and grid
-//                         are both derived from the same SDF, so they share
-//                         extent by construction.
-//
-//   ShellPruneFailed    — requires the branch-pruning step to fail on the
-//     (any PruneError)    raw mid-surface mesh.  Pruning validates configuration
-//                         parameters (ratio, max-iterations, alignment tolerance)
-//                         AFTER phases 1 and 2 succeed, but passing invalid
-//                         prune options via ElasticOptions currently propagates
-//                         no PruneError (the default options are always valid
-//                         and the parser clamps/ignores out-of-range values).
-//
-//   ShellMeshQuality    — requires the mesher to produce a mesh whose worst
-//     (Mesher::Quality    element quality is below threshold.  This is a property
-//      BelowThreshold)    of the SDF geometry, not of the caller-supplied options;
-//                         a synthetically well-behaved slab always produces a
-//                         quality mesh within the default threshold.
-//
-// These three arms are wired by inspection and rely on the `with_code(...)` call
-// being visually verifiable in the source.  A future task that adds shell-extract
-// fuzz/property-based testing may be able to drive them.  The serde/constructible
-// tests in diagnostics.rs confirm the variants exist and serialize correctly.
+// The remaining arms are not driven through the seam here: the medial mask and
+// the grid both derive from the same SDF, the trampoline fixes MesherOptions,
+// and the meshes handed between phases are consistent for an SDF whose
+// axis_grids coordinates are all finite. One exception reaches the seam: grid
+// validation does not check that finiteness, so a non-finite axis_grids
+// coordinate can surface as MesherError::NonFiniteVertex, coded
+// ShellPipelineInvariantViolated. The arms are
+// MidSurfaceError::MaskVoxelOutOfBounds (ShellMedialMaskOob), MaskGridMismatch,
+// every MesherError (ShellMeshQuality and the pipeline-invariant arms),
+// SegmentationError::MeshLengthMismatch and the ShellExtractionResult length
+// invariant. The unit table in
+// `crates/reify-eval/src/shell_extract_compute/phase_diagnostics.rs` covers
+// each of them by code.
 
 /// Build a `SampledField` whose first axis grid is empty, which triggers
 /// `GridValidationError::EmptyAxisGrid { axis: 0 }` in Phase 1 (medial-mask).
@@ -543,7 +660,7 @@ fn empty_axis_grid_field() -> SampledField {
 #[test]
 fn shell_extract_empty_axis_grid_returns_failed_with_shell_no_voxel_grid_code() {
     let field = empty_axis_grid_field();
-    let options_value = Value::Undef;
+    let options_value = default_options();
     let sdf_value = Value::SampledField(field);
 
     let outcome = shell_extract_compute_fn(
@@ -571,6 +688,52 @@ fn shell_extract_empty_axis_grid_returns_failed_with_shell_no_voxel_grid_code() 
         "expected at least one diagnostic with code=DiagnosticCode::ShellNoVoxelGrid; \
          got: {diagnostics:?}"
     );
+}
+
+/// A present SDF that is not a usable Regular3D voxel grid fails with exactly
+/// one `ShellMalformedVoxelGrid` error, whichever validation it trips.
+#[test]
+fn shell_extract_malformed_voxel_grid_fails_with_one_shell_malformed_voxel_grid_error() {
+    type Mutation = fn(&mut SampledField);
+    let mutations: [(&str, Mutation); 4] = [
+        ("unsupported grid kind", |f| {
+            f.kind = SampledGridKind::Regular2D
+        }),
+        ("axis length mismatch", |f| f.spacing = vec![0.25, 0.25]),
+        ("zero spacing", |f| f.spacing[0] = 0.0),
+        ("short data", |f| {
+            f.data.pop();
+        }),
+    ];
+
+    for (label, mutate) in mutations {
+        let mut field = synthetic_slab_field();
+        mutate(&mut field);
+
+        let outcome = shell_extract_compute_fn(
+            &[default_options(), Value::SampledField(field)],
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+
+        let diagnostics = match outcome {
+            ComputeOutcome::Failed { diagnostics, .. } => diagnostics,
+            other => panic!("{label}: expected ComputeOutcome::Failed, got: {other:?}"),
+        };
+        assert_eq!(diagnostics.len(), 1, "{label}: got {diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].severity,
+            Severity::Error,
+            "{label}: severity"
+        );
+        assert_eq!(
+            diagnostics[0].code,
+            Some(DiagnosticCode::ShellMalformedVoxelGrid),
+            "{label}: got {diagnostics:?}"
+        );
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -621,7 +784,7 @@ fn solid_no_medial_field() -> SampledField {
 #[test]
 fn shell_extract_empty_medial_mask_returns_failed_with_shell_no_medial_code() {
     let field = solid_no_medial_field();
-    let options_value = Value::Undef;
+    let options_value = default_options();
     let sdf_value = Value::SampledField(field);
 
     let outcome = shell_extract_compute_fn(
@@ -754,7 +917,7 @@ fn shell_extract_dual_source_prefers_realization_sdf_over_slab() {
     let small_slab = Value::SampledField(synthetic_slab_field());
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef, small_slab],
+        &[default_options(), small_slab],
         &[handle],
         &Value::Undef,
         None,
@@ -802,7 +965,7 @@ fn shell_extract_uses_realization_sdf_when_value_input_slab_absent() {
 
     // value_inputs = [options only]; no index 1 (no slab value).
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[default_options()],
         &[handle],
         &Value::Undef,
         None,
@@ -839,7 +1002,7 @@ fn shell_extract_uses_realization_sdf_when_value_input_slab_absent() {
 fn shell_extract_fails_when_neither_realization_nor_slab_present() {
     // No realization handle (empty slice), no value_inputs[1] slab.
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef],
+        &[default_options()],
         &[],
         &Value::Undef,
         None,
@@ -866,6 +1029,15 @@ fn shell_extract_fails_when_neither_realization_nor_slab_present() {
          and 'value_inputs[1]' (dual-source contract); got: {diagnostics:?}. \
          (RED until step-4 rewrites the error diagnostic)"
     );
+
+    // (3) Exactly one diagnostic, an Error coded ShellNoBodySdf.
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "expected one diagnostic; got: {diagnostics:?}"
+    );
+    assert_eq!(diagnostics[0].severity, Severity::Error);
+    assert_eq!(diagnostics[0].code, Some(DiagnosticCode::ShellNoBodySdf));
 }
 
 /// Assert that the trampoline falls back to value_inputs[1] and completes
@@ -891,7 +1063,7 @@ fn shell_extract_falls_back_to_slab_when_realization_sdf_none() {
     let slab = Value::SampledField(synthetic_slab_field());
 
     let outcome = shell_extract_compute_fn(
-        &[Value::Undef, slab],
+        &[default_options(), slab],
         &[none_handle],
         &Value::Undef,
         None,
@@ -914,5 +1086,29 @@ fn shell_extract_falls_back_to_slab_when_realization_sdf_none() {
         max_x <= 1.01,
         "expected max mid-surface vertex x ≤ 1.01 (slab [0,1.0]² fallback footprint); \
          got max_x = {max_x:.4}. If max_x > 1.0, some other geometry source was used."
+    );
+}
+
+/// A handle cancelled before dispatch stops the trampoline at its first phase
+/// poll, so a valid slab yields `ComputeOutcome::Cancelled`.
+#[test]
+fn shell_extract_pre_cancelled_handle_returns_cancelled() {
+    let cancellation = CancellationHandle::new();
+    cancellation.cancel();
+
+    let outcome = shell_extract_compute_fn(
+        &[
+            default_options(),
+            Value::SampledField(synthetic_slab_field()),
+        ],
+        &[],
+        &Value::Undef,
+        None,
+        &cancellation,
+    );
+
+    assert!(
+        matches!(outcome, ComputeOutcome::Cancelled),
+        "expected ComputeOutcome::Cancelled for a pre-cancelled handle; got: {outcome:?}"
     );
 }

@@ -10,11 +10,15 @@
 //! needs `--admit-new`.
 
 use reify_audit::plinecite_baseline::{BASELINE_PATH, CiteRow, render_baseline};
-use reify_audit::{AuditContext, Finding, MockJCodemunchOps, RealGitOps};
+use reify_audit::{AuditContext, Finding, GitOps, MockJCodemunchOps, RealGitOps};
+use reify_test_support::test_package;
 use rusqlite::Connection;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Output};
+
+#[path = "common/remedy_command.rs"]
+mod remedy_command;
 
 /// `git` on PATH. `false` means "skipped", with the reason already on stderr.
 fn git_available(check: &str) -> bool {
@@ -26,10 +30,10 @@ fn git_available(check: &str) -> bool {
 }
 
 /// Run `git` in `root`, panicking on failure. Built through
-/// `reify_audit::git_env` so an ambient `GIT_INDEX_FILE` (exported by
+/// `reify_git_env` so an ambient `GIT_INDEX_FILE` (exported by
 /// `hooks/pre-commit`) cannot redirect staging into the parent repository.
 fn git_in(root: &Path, args: &[&str]) {
-    let out = reify_audit::git_env::command(root)
+    let out = reify_git_env::command(root)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("git {args:?} failed to spawn: {e}"));
@@ -59,33 +63,26 @@ fn staged_fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
     dir
 }
 
-/// `plinecite::check` over `root` through `RealGitOps` — PLINECITE reads only
-/// `ls_files` and the working tree, so the sqlite and jcodemunch seams are
-/// inert.
+/// `plinecite::check` over `root` through `RealGitOps` and its `git ls-files`
+/// listing — PLINECITE reads only the listing and the working tree, so the
+/// sqlite and jcodemunch seams are inert.
 fn check_real(root: &Path) -> Vec<Finding> {
     let git = RealGitOps::new(root.to_path_buf());
+    let tracked = git
+        .ls_files()
+        .unwrap_or_else(|e| panic!("the fixture must be a tree git can list: {e}"));
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
-    let ctx = AuditContext {
-        project_root: root.to_path_buf(),
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
-    reify_audit::plinecite::check(&ctx)
+    let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
+    reify_audit::plinecite::check(&ctx, &tracked)
 }
 
 /// The real generator aimed at `root`. Sanitized directly: the program is a
 /// reify binary that runs git internally, not git itself.
 fn run_generator(root: &Path, extra: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_plinecite-baseline-gen"));
+    let mut cmd = Command::new(test_package::bin_exe("plinecite-baseline-gen"));
     cmd.arg("--project-root").arg(root).args(extra);
-    reify_audit::git_env::sanitize(&mut cmd);
+    reify_git_env::sanitize(&mut cmd);
     cmd.output().expect("plinecite-baseline-gen spawns")
 }
 
@@ -160,10 +157,9 @@ fn the_generator_rejects_an_unknown_argument() {
     }
 }
 
-/// An empty scope is what any git failure degrades to, so it must exit 3
-/// with NOTHING on stdout: the documented `… > plinecite-baseline.txt` recipe
-/// has already truncated the ledger, and even a header-only render IS the
-/// wipe.
+/// A tree with no tracked file in scope must exit 3 with NOTHING on stdout:
+/// the documented `… > plinecite-baseline.txt` recipe has already truncated
+/// the ledger, and even a header-only render IS the wipe.
 #[test]
 fn the_generator_refuses_a_tree_with_nothing_in_scope() {
     if !git_available("the_generator_refuses_a_tree_with_nothing_in_scope") {
@@ -174,19 +170,45 @@ fn the_generator_refuses_a_tree_with_nothing_in_scope() {
         ("docs/notes/n.md", "// see kept.rs:1\n"),
         (BASELINE_PATH, &committed),
     ]);
-    let not_a_repo = tempfile::tempdir().expect("tempdir");
 
-    for root in [staged.path(), not_a_repo.path()] {
-        let out = run_generator(root, &[]);
+    let out = run_generator(staged.path(), &[]);
 
-        assert_eq!(out.status.code(), Some(3), "{root:?}: {}", stderr_of(&out));
-        assert!(out.stdout.is_empty(), "{root:?}: got:\n{}", stdout_of(&out));
-        assert!(
-            stderr_of(&out).contains(BASELINE_PATH),
-            "the refusal must name the ledger it declined to overwrite; got:\n{}",
-            stderr_of(&out)
-        );
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    assert!(out.stdout.is_empty(), "got:\n{}", stdout_of(&out));
+    assert!(
+        stderr_of(&out).contains(BASELINE_PATH),
+        "the refusal must name the ledger it declined to overwrite; got:\n{}",
+        stderr_of(&out)
+    );
+}
+
+/// A root git cannot enumerate exits 3 with NOTHING on stdout, and says so:
+/// the failure is the enumeration, not an empty scope.
+#[test]
+fn the_generator_refuses_a_root_git_cannot_enumerate() {
+    if !git_available("the_generator_refuses_a_root_git_cannot_enumerate") {
+        return;
     }
+    let not_a_repo = tempfile::tempdir().expect("tempdir");
+    write_file(
+        not_a_repo.path(),
+        "crates/reify-compiler/stdlib/a.ri",
+        "// see kept.rs:1\n",
+    );
+
+    let out = run_generator(not_a_repo.path(), &[]);
+    let stderr = stderr_of(&out);
+
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
+    assert!(out.stdout.is_empty(), "got:\n{}", stdout_of(&out));
+    assert!(
+        stderr.contains("cannot enumerate the tree") && stderr.contains("ls-files"),
+        "stderr must name the enumeration failure; got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("no tracked file is in PLINECITE's scope"),
+        "a tree git could not list is not an empty scope; got:\n{stderr}"
+    );
 }
 
 /// The default regeneration writes `Ledger::kept()`: the stale row goes, and
@@ -246,9 +268,9 @@ fn a_shrink_only_run_refuses_a_ledger_its_own_redirect_truncated() {
     let ledger_file = dir.path().join(BASELINE_PATH);
     let redirect = std::fs::File::create(&ledger_file).expect("truncating redirect");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_plinecite-baseline-gen"));
+    let mut cmd = Command::new(test_package::bin_exe("plinecite-baseline-gen"));
     cmd.arg("--project-root").arg(dir.path()).stdout(redirect);
-    reify_audit::git_env::sanitize(&mut cmd);
+    reify_git_env::sanitize(&mut cmd);
     let out = cmd.output().expect("plinecite-baseline-gen spawns");
 
     assert_eq!(out.status.code(), Some(3), "stderr:\n{}", stderr_of(&out));
@@ -288,5 +310,43 @@ fn admit_new_ledgers_all_live_debt_and_the_ratchet_accepts_it() {
         findings.is_empty(),
         "a freshly admitted ledger must satisfy its own ratchet: no line-cite and \
          no stale-baseline-entry; got {findings:#?}"
+    );
+}
+
+fn stale_entries(root: &Path) -> Vec<Finding> {
+    check_real(root)
+        .into_iter()
+        .filter(|f| f.kind().token() == "stale-baseline-entry")
+        .collect()
+}
+
+/// The stale-baseline-entry remedy, typed exactly as the finding quotes it
+/// from the repo root, must rewrite the ledger to the kept rows in place.
+#[test]
+fn the_stale_entry_remedy_run_verbatim_clears_the_stale_row() {
+    if !git_available("the_stale_entry_remedy_run_verbatim_clears_the_stale_row") {
+        return;
+    }
+    let dir = ledger_fixture();
+    let stale = stale_entries(dir.path());
+    let [finding] = stale.as_slice() else {
+        panic!("the fixture holds exactly one stale row; got {stale:#?}");
+    };
+
+    let command = remedy_command::quoted_cargo_run(finding.detail());
+    let out = remedy_command::run_cargo_run(command, dir.path());
+
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{}", stderr_of(&out));
+    let written =
+        std::fs::read_to_string(dir.path().join(BASELINE_PATH)).expect("the ledger is readable");
+    assert_eq!(
+        written,
+        render_baseline(&[row("kept.rs:1")].into()),
+        "the remedy `{command}` must rewrite the ledger in place"
+    );
+    let still_stale = stale_entries(dir.path());
+    assert!(
+        still_stale.is_empty(),
+        "after `{command}` no row may be stale; got {still_stale:#?}"
     );
 }

@@ -63,6 +63,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=cpp/occt_wrapper.h");
     println!("cargo:rerun-if-changed=cpp/occt_wrapper.cpp");
+    println!("cargo:rerun-if-changed=cpp/boolean_safe_frame.h");
+    println!("cargo:rerun-if-changed=cpp/boolean_safe_frame.cpp");
     println!("cargo:rerun-if-changed=src/ffi.rs");
 
     // Build the cxx bridge + C++ wrapper
@@ -70,6 +72,7 @@ fn main() {
     let mut build = cxx_build::bridge("src/ffi.rs");
     build
         .file("cpp/occt_wrapper.cpp")
+        .file("cpp/boolean_safe_frame.cpp")
         .include(&include_dir)
         .include(crate_dir.join("cpp"))
         .include(&out_dir)
@@ -120,10 +123,6 @@ fn main() {
         "TKShHealing",
         "TKBool",
         "TKOffset",
-        // BEGIN occt-xde-toolkits
-        "TKXCAF",
-        "TKLCAF",
-        // END occt-xde-toolkits
     ];
 
     // Pin OCCT linkage to the exact SONAME filename in `lib_dir` instead of
@@ -133,7 +132,8 @@ fn main() {
     // `/opt/reify-deps/lib` to the link search path. The conda env ships OCCT
     // 7.9 there as a transitive of gmsh=4.15.2, so ld would otherwise resolve
     // OCCT against 7.9 and the resulting binary would NEED `libTKernel.so.7.9`
-    // — which only exists under `/etc/ld.so.conf.d/reify-deps.conf`. Pinning
+    // — whose SONAME lives only in the `/opt/reify-deps/lib` conda prefix, on
+    // no default loader path (docs/notes/native-dep-loader-path.md). Pinning
     // to the OCCT-detected lib_dir's exact filename (e.g. `:libTKernel.so.7.8`
     // on the system path) makes the link impervious to the gmsh-induced `-L`.
     //
@@ -158,7 +158,8 @@ fn main() {
         );
         "7.8".to_string()
     });
-    for lib in &occt_libs {
+    let xde_toolkits = NativeDep::Occt.xde_toolkits().iter().map(String::as_str);
+    for lib in occt_libs.into_iter().chain(xde_toolkits) {
         // `dylib:+verbatim` passes the literal name to the linker without the
         // usual `lib<NAME>` / `.so` rewrites — ld then accepts the exact
         // filename match. Without `+verbatim`, rustc rejects the leading `:`

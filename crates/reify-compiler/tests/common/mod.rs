@@ -12,9 +12,12 @@
 //!   (typed `param` or untyped `let`) and return the cell's (si_value, dimension)
 //! - `units_module` / `assert_simple_unit` — read a named unit's dimension/factor/offset from
 //!   the cached `std/units` module
+//! - `stdlib_build_panic_message` — the panic message of a stdlib build that must fail
 //! - `assert_eq_rel` / `UNIT_EPSILON` — relative-tolerance float comparison and its default epsilon
 //! - `assert_trait_constraint_binop` — assert a trait's constraint default has an expected `BinOp` shape
+//! - `render` / `first_differing_line` — compare two compiles' full outputs (scenario C4)
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use reify_compiler::{CompiledModule, module_dag::ModuleResolver, stdlib_loader};
@@ -132,6 +135,20 @@ pub fn units_module() -> &'static CompiledModule {
         .iter()
         .find(|m| format!("{}", m.path) == "std/units")
         .expect("std/units module not found")
+}
+
+/// Drive the production stdlib build, `stdlib_loader::build_stdlib_modules`,
+/// on `sources` and return its panic message.
+///
+/// Panics (failing the test) if the build did NOT panic, or if the payload is
+/// neither `String` nor `&'static str`. Callers assert on the message CONTENT,
+/// so an unrelated build failure cannot satisfy them.
+#[allow(dead_code)] // used by some, but not all, test binaries that include this module
+#[track_caller]
+pub fn stdlib_build_panic_message(sources: &[(&str, &str)]) -> String {
+    reify_test_support::panic_message_of(|| {
+        stdlib_loader::build_stdlib_modules(sources);
+    })
 }
 
 /// Assert `a ≈ b` within `max(|a|, |b|) * rel_tol`.
@@ -388,4 +405,39 @@ pub fn assert_trait_constraint_binop(
         rhs_epsilon,
         coefficient_value
     );
+}
+
+/// The module's full `Debug` render, with each template's two unordered
+/// collections moved into ordered ones so two compiles render alike.
+#[allow(dead_code)] // used by some, but not all, test binaries that include this module
+pub fn render(module: &CompiledModule) -> String {
+    let mut module = module.clone();
+    let ordered: Vec<_> = module
+        .templates
+        .iter_mut()
+        .map(|template| {
+            let mut controlling: Vec<_> = std::mem::take(&mut template.structure_controlling)
+                .into_iter()
+                .collect();
+            controlling.sort();
+            let meta: BTreeMap<_, _> = std::mem::take(&mut template.meta).into_iter().collect();
+            (template.name.clone(), controlling, meta)
+        })
+        .collect();
+    format!("{module:#?}\n{ordered:#?}")
+}
+
+/// The first line at which two renders differ, as `(line number, kept,
+/// cleared)`. A render that has already ended shows `None` on that side, so a
+/// difference in length alone still names the first extra line.
+#[allow(dead_code)] // used by some, but not all, test binaries that include this module
+pub fn first_differing_line<'a>(
+    kept: &'a str,
+    cleared: &'a str,
+) -> Option<(usize, Option<&'a str>, Option<&'a str>)> {
+    let (mut kept, mut cleared) = (kept.lines(), cleared.lines());
+    (1..)
+        .map(|number| (number, kept.next(), cleared.next()))
+        .take_while(|(_, kept, cleared)| kept.is_some() || cleared.is_some())
+        .find(|(_, kept, cleared)| kept != cleared)
 }

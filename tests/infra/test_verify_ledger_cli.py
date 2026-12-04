@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -288,6 +289,31 @@ class JournalFixture:
         )
 
 
+def c2(event, pid=1, **fields):
+    """One C2 event-channel record line (tests/infra/README.md "Verify event channel")."""
+    return json.dumps({"v": 1, "ts_ns": 1, "pid": pid, "event": event, **fields})
+
+
+def c2_member_finish(member, attempt, verdict, rc, queued_ns, started_ns, ended_ns, pid=1):
+    return c2(
+        "member_finish",
+        pid=pid,
+        member=member,
+        attempt=attempt,
+        rc=rc,
+        verdict=verdict,
+        duration_ms=None,
+        queued_ns=queued_ns,
+        started_ns=started_ns,
+        ended_ns=ended_ns,
+        fail_detail=[],
+        fail_detail_omitted=0,
+    )
+
+
+S = 1_700_000_000_000_000_000
+
+
 def ledger_records(ledger_dir):
     path = Path(ledger_dir) / "verify-runs.jsonl"
     if not path.exists():
@@ -379,6 +405,142 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(record["signal"], "TERM")
         self.assertEqual(record["steps"][0]["began_at"], 1000.0)
         self.assertIsNone(record["steps"][0]["ended_at"])
+
+    def test_step_file_records_fold_into_the_run_all_block(self):
+        journal = JournalFixture(self, BASE_PLAN)
+        journal.run_steps(8)
+        lines = [
+            c2("run_start", run_id="ra-1", scope="all", branch="pool", discovered=3),
+            c2("member_start", member="test_a.sh", attempt=1, mode="capture"),
+            c2_member_finish("test_a.sh", 1, "PASS", 0, S, S + 500_000_000, S + 2_000_000_000),
+            c2("phase_finish", phase="pool", started_ns=S, ended_ns=S + 3_000_000_000),
+            c2_member_finish(
+                "test_b.sh", 2, "FLAKY_PASS", 0, None, S + 4_000_000_000, S + 4_250_000_000
+            ),
+            c2_member_finish("test_c.sh", 0, "SKIP", None, None, None, None),
+            c2("phase_finish", phase="serial", started_ns=S + 3_000_000_000, ended_ns=S + 3_500_000_000),
+            c2(
+                "slot_timeout",
+                reason="probe",
+                slots=1,
+                waited=1,
+                disposition="soft",
+                lock="/tmp/l",
+                emitter="run_all_pool",
+            ),
+            c2("phase_finish", phase="retry", started_ns=S + 3_500_000_000, ended_ns=S + 4_500_000_000),
+            c2("run_finish", discovered=3, failures=0, failed=[], flaky=["test_b.sh"],
+               skipped=["test_c.sh"], interrupted=False, names_omitted=0),
+            '{"v":1,"ev',
+            json.dumps({"v": 2, "ts_ns": 1, "pid": 1, "event": "member_finish", "member": "test_z.sh"}),
+        ]
+        (journal.dir / "step-0.run-all.jsonl").write_text("\n".join(lines) + "\n")
+        (journal.dir / "step-2.run-all.jsonl").write_text(
+            c2_member_finish("test_d.sh", 1, "PASS", 0, None, S, S) + "\n"
+        )
+        proc = journal.finalize(self.ledger, 0)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (record,) = ledger_records(self.ledger)
+        steps = record["steps"]
+        self.assertEqual(
+            steps[0]["run_all"],
+            {
+                "summary": {
+                    "run_id": "ra-1",
+                    "branch": "pool",
+                    "discovered": 3,
+                    "phases": {
+                        "pool": {"began_at": 1700000000.0, "ended_at": 1700000003.0},
+                        "serial": {"began_at": 1700000003.0, "ended_at": 1700000003.5},
+                        "retry": {"began_at": 1700000003.5, "ended_at": 1700000004.5},
+                    },
+                },
+                "members": [
+                    {
+                        "name": "test_a.sh",
+                        "attempt": 1,
+                        "verdict": "PASS",
+                        "rc": 0,
+                        "queued_at": 1700000000.0,
+                        "started_at": 1700000000.5,
+                        "ended_at": 1700000002.0,
+                    },
+                    {
+                        "name": "test_b.sh",
+                        "attempt": 2,
+                        "verdict": "FLAKY_PASS",
+                        "rc": 0,
+                        "queued_at": None,
+                        "started_at": 1700000004.0,
+                        "ended_at": 1700000004.25,
+                    },
+                    {
+                        "name": "test_c.sh",
+                        "attempt": 0,
+                        "verdict": "SKIP",
+                        "rc": None,
+                        "queued_at": None,
+                        "started_at": None,
+                        "ended_at": None,
+                    },
+                ],
+            },
+        )
+        self.assertNotIn("run_all", steps[1])
+        self.assertIsNone(steps[2]["run_all"]["summary"])
+        self.assertEqual([m["name"] for m in steps[2]["run_all"]["members"]], ["test_d.sh"])
+
+    def test_a_step_file_holding_several_runs_folds_only_the_first(self):
+        journal = JournalFixture(self, BASE_PLAN)
+        journal.run_steps(8)
+        first, nested, later = 100, 200, 300
+
+        def phase(name, pid, at_secs):
+            started_ns = S + at_secs * 1_000_000_000
+            return c2("phase_finish", pid=pid, phase=name, started_ns=started_ns,
+                      ended_ns=started_ns + 1_000_000_000)
+
+        def member(name, pid):
+            return c2_member_finish(name, 1, "PASS", 0, None, S, S, pid=pid)
+
+        def run_finish(pid):
+            return c2("run_finish", pid=pid, discovered=1, failures=0, failed=[], flaky=[],
+                      skipped=[], interrupted=False, names_omitted=0)
+
+        lines = [
+            c2("run_start", pid=first, run_id="ra-first", scope="all", branch="pool", discovered=2),
+            member("test_first_a.sh", first),
+            phase("pool", first, 0),
+            c2("run_start", pid=nested, run_id="ra-nested", scope="all", branch="serial", discovered=1),
+            member("test_nested.sh", nested),
+            phase("serial", nested, 10),
+            run_finish(nested),
+            phase("serial", first, 20),
+            member("test_first_b.sh", first),
+            run_finish(first),
+            c2("run_start", pid=later, run_id="ra-later", scope="all", branch="pool", discovered=1),
+            member("test_later.sh", later),
+            phase("retry", later, 30),
+            c2("run_start", pid=first, run_id="ra-pid-reused", scope="all", branch="pool", discovered=1),
+            member("test_pid_reused.sh", first),
+            phase("retry", first, 40),
+        ]
+        (journal.dir / "step-0.run-all.jsonl").write_text("\n".join(lines) + "\n")
+        proc = journal.finalize(self.ledger, 0)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (record,) = ledger_records(self.ledger)
+        run_all = record["steps"][0]["run_all"]
+        self.assertEqual(run_all["summary"]["run_id"], "ra-first")
+        self.assertEqual(
+            run_all["summary"]["phases"],
+            {
+                "pool": {"began_at": 1700000000.0, "ended_at": 1700000001.0},
+                "serial": {"began_at": 1700000020.0, "ended_at": 1700000021.0},
+            },
+        )
+        self.assertEqual(
+            [m["name"] for m in run_all["members"]], ["test_first_a.sh", "test_first_b.sh"]
+        )
 
     def test_finalize_is_once_only(self):
         journal = JournalFixture(self, BASE_PLAN)
@@ -767,11 +929,11 @@ def stats_with(hits, misses, not_cacheable):
     }
 
 
-def conc(other_runs):
+def conc(other_runs, agent_cargo=0):
     return {
         "other_verify_runs": other_runs,
         "cargo_in_other_verifies": 0,
-        "cargo_outside_verifies": 0,
+        "cargo_outside_verifies": agent_cargo,
         "rustc_total": 0,
         "host": {"loadavg_1": 1.0, "psi_cpu_some_avg10": 0.0},
     }
@@ -850,11 +1012,453 @@ class SccacheReportTests(unittest.TestCase):
         buckets = self.report("--min-samples", "2")["buckets"]
         self.assertEqual([b["conclusive"] for b in buckets], [True, False, True])
 
+    def test_malformed_steps_fail_loudly(self):
+        self.ledger_file.write_text(json.dumps({"schema": "reify.verify-run/1", "run_id": "c", "steps": 5}) + "\n")
+        proc = run_tool("sccache-report", "--ledger-dir", str(self.ledger))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("TypeError", proc.stderr)
+
     def test_empty_ledger(self):
         empty = Path(tempfile.mkdtemp(prefix="vl-ledger-"))
         self.addCleanup(shutil.rmtree, empty, True)
         proc = run_tool("sccache-report", "--ledger-dir", str(empty))
         self.assertEqual(json.loads(proc.stdout), {"min_samples": 10, "buckets": [], "discarded": {}})
+
+
+def phase_step(phase, wall, runs=None, cargo=(0, 0), nextest=None):
+    """One record step; `runs` / `cargo` are (before, after) concurrency counts."""
+    step = {"phase": phase, "wall_secs": wall}
+    if runs is not None:
+        step["concurrency"] = {"before": conc(runs[0], cargo[0]), "after": conc(runs[1], cargo[1])}
+    if nextest is not None:
+        step["nextest"] = nextest
+    return step
+
+
+def nextest_split_of(pre_exec, exec_secs):
+    return {"exec_started_at": 0.0, "exec_secs": exec_secs, "pre_exec_secs": pre_exec, "post_exec_secs": 1.0}
+
+
+def run_record(started_at, wall, steps, role="merge", action="test", verdict="pass"):
+    return {
+        "schema": "reify.verify-run/1",
+        "run_id": f"{role}-{action}-{verdict}-{started_at}",
+        "role": role,
+        "action": action,
+        "profile": "both",
+        "scope": "all",
+        "started_at": started_at,
+        "wall_secs": wall,
+        "verdict": verdict,
+        "steps": steps,
+    }
+
+
+def iso_week(epoch):
+    year, week, _ = datetime.fromtimestamp(epoch, timezone.utc).isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def at_utc(*fields):
+    return datetime(*fields, tzinfo=timezone.utc).timestamp()
+
+
+class PhaseReportTests(unittest.TestCase):
+    WEEK1 = at_utc(2026, 11, 18, 12)
+    WEEK2 = WEEK1 + 7 * 86400
+    DEFAULT_FILTER = {"role": "merge", "action": "test", "verdict": "pass"}
+
+    def setUp(self):
+        self.ledger = Path(tempfile.mkdtemp(prefix="vl-phase-"))
+        self.addCleanup(shutil.rmtree, self.ledger, True)
+
+    def write_ledger(self, records, extra_lines=()):
+        lines = [json.dumps(record) for record in records] + list(extra_lines)
+        (self.ledger / "verify-runs.jsonl").write_text("".join(line + "\n" for line in lines))
+
+    def standard_ledger(self):
+        week1, week2 = self.WEEK1, self.WEEK2
+        self.write_ledger(
+            [
+                run_record(week2, 2500, [
+                    phase_step("release_nextest", 350, runs=(0, 0)),
+                    phase_step("debug_nextest", 1100, runs=(2, 1),
+                               nextest={"available": False, "reason": "stale-junit"}),
+                    phase_step("infra_pool", 600),
+                ]),
+                run_record(week1 + 3600, 3000, [
+                    phase_step("test_slot_acquire", 1),
+                    phase_step("debug_nextest", 1400, runs=(1, 2), nextest=nextest_split_of(500, 800)),
+                    phase_step("test_slot_acquire", 3),
+                    phase_step("infra_pool", 700),
+                ]),
+                run_record(week1, 2000, [
+                    phase_step("preflight", None),
+                    phase_step("debug_nextest", 1000, runs=(0, 0), nextest=nextest_split_of(300, 600)),
+                    phase_step("infra_pool", 500),
+                    phase_step("test_slot_acquire", 2),
+                ]),
+                run_record(week1 + 7200, 2600, [
+                    phase_step("debug_nextest", 1200, runs=(0, 0), nextest=nextest_split_of(400, 700)),
+                    phase_step("release_nextest", 300, runs=(0, 0),
+                               nextest={"available": False, "reason": "no-junit"}),
+                    phase_step("infra_pool", 900),
+                ]),
+                run_record(week1, 240, [phase_step("clippy", 200, runs=(0, 0))], action="lint"),
+                run_record(week1, 900, [phase_step("debug_nextest", 800, runs=(0, 0))], role="task"),
+                run_record(week1, 1500, [phase_step("debug_nextest", 1500, runs=(0, 0))], verdict="fail"),
+                run_record(week1, 1700, [phase_step("infra_pool", 1600)]),
+            ],
+            extra_lines=['{"schema": "reify.verify-run/1", "run_id": "trunc'],
+        )
+
+    def report(self, *extra, env=None):
+        before = {path.name: path.read_bytes() for path in self.ledger.iterdir()}
+        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger), *extra, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual({path.name: path.read_bytes() for path in self.ledger.iterdir()}, before)
+        return json.loads(proc.stdout)
+
+    def test_weekly_groups_and_strata(self):
+        self.standard_ledger()
+        report = self.report()
+        self.assertEqual(report["filter"], self.DEFAULT_FILTER)
+        self.assertEqual(report["stratify"], "verify-runs")
+        self.assertEqual(report["min_samples"], 10)
+        self.assertEqual(
+            report["groups"],
+            [
+                {"group": iso_week(self.WEEK1), "strata": [
+                    {"stratum": 0, "samples": 2, "conclusive": False,
+                     "wall_secs": {"median": 2300, "p90": 2600},
+                     "phases": {
+                         "debug_nextest": {"samples": 2, "median": 1100, "p90": 1200},
+                         "infra_pool": {"samples": 2, "median": 700, "p90": 900},
+                         "test_slot_acquire": {"samples": 1, "median": 2, "p90": 2},
+                         "release_nextest": {"samples": 1, "median": 300, "p90": 300},
+                     },
+                     "debug_nextest_split": {"samples": 2, "pre_exec_secs": 350, "exec_secs": 650}},
+                    {"stratum": 2, "samples": 1, "conclusive": False,
+                     "wall_secs": {"median": 3000, "p90": 3000},
+                     "phases": {
+                         "test_slot_acquire": {"samples": 1, "median": 4, "p90": 4},
+                         "debug_nextest": {"samples": 1, "median": 1400, "p90": 1400},
+                         "infra_pool": {"samples": 1, "median": 700, "p90": 700},
+                     },
+                     "debug_nextest_split": {"samples": 1, "pre_exec_secs": 500, "exec_secs": 800}},
+                ]},
+                {"group": iso_week(self.WEEK2), "strata": [
+                    {"stratum": 2, "samples": 1, "conclusive": False,
+                     "wall_secs": {"median": 2500, "p90": 2500},
+                     "phases": {
+                         "release_nextest": {"samples": 1, "median": 350, "p90": 350},
+                         "debug_nextest": {"samples": 1, "median": 1100, "p90": 1100},
+                         "infra_pool": {"samples": 1, "median": 600, "p90": 600},
+                     },
+                     "debug_nextest_split": {"samples": 0, "pre_exec_secs": None, "exec_secs": None}},
+                ]},
+            ],
+        )
+        self.assertNotEqual(iso_week(self.WEEK1), iso_week(self.WEEK2))
+
+    def test_discarded_out_of_population_records_are_not_counted(self):
+        self.standard_ledger()
+        self.assertEqual(self.report()["discarded"], {"no-concurrency": 1, "malformed-record": 1})
+
+    def test_p90_is_nearest_rank_over_many_records(self):
+        walls = [100 * k for k in range(1, 13)]
+        self.write_ledger([
+            run_record(self.WEEK1 + k, wall, [phase_step("debug_nextest", wall, runs=(1, 1))])
+            for k, wall in enumerate(walls)
+        ])
+        stratum = self.report()["groups"][0]["strata"][0]
+        self.assertEqual(stratum["samples"], 12)
+        self.assertTrue(stratum["conclusive"])
+        self.assertEqual(stratum["wall_secs"], {"median": 650, "p90": 1100})
+
+    def test_min_samples_sets_conclusive(self):
+        self.standard_ledger()
+        groups = self.report("--min-samples", "2")["groups"]
+        self.assertEqual(
+            [[s["conclusive"] for s in group["strata"]] for group in groups],
+            [[True, False], [False]],
+        )
+
+    def test_action_selects_the_lint_leg(self):
+        self.standard_ledger()
+        report = self.report("--action", "lint")
+        self.assertEqual(report["filter"], {**self.DEFAULT_FILTER, "action": "lint"})
+        self.assertEqual(
+            report["groups"],
+            [{"group": iso_week(self.WEEK1), "strata": [
+                {"stratum": 0, "samples": 1, "conclusive": False,
+                 "wall_secs": {"median": 240, "p90": 240},
+                 "phases": {"clippy": {"samples": 1, "median": 200, "p90": 200}},
+                 "debug_nextest_split": {"samples": 0, "pre_exec_secs": None, "exec_secs": None}},
+            ]}],
+        )
+        self.assertEqual(report["discarded"], {"malformed-record": 1})
+
+    def test_untimed_record_is_discarded(self):
+        self.write_ledger([
+            run_record(None, 2000, [phase_step("debug_nextest", 1000, runs=(0, 0))]),
+            run_record(self.WEEK1, None, [phase_step("debug_nextest", 1000, runs=(0, 0))]),
+        ])
+        report = self.report()
+        self.assertEqual(report["groups"], [])
+        self.assertEqual(report["discarded"], {"untimed": 2})
+
+    def test_empty_ledger(self):
+        report = self.report()
+        self.assertEqual(report["groups"], [])
+        self.assertEqual(report["discarded"], {})
+
+    def test_week_label_is_the_utc_iso_year_and_week(self):
+        labels = {
+            at_utc(2027, 1, 1, 0, 30): "2026-W53",
+            at_utc(2026, 11, 22, 23, 30): "2026-W47",
+            at_utc(2026, 11, 23, 0, 30): "2026-W48",
+        }
+        walls = {label: 1000 + k for k, label in enumerate(labels.values())}
+        self.write_ledger([
+            run_record(epoch, walls[label], [phase_step("debug_nextest", 900, runs=(0, 0))])
+            for epoch, label in labels.items()
+        ])
+        for tz in ("UTC0", "XST-14", "XWT+12"):
+            with self.subTest(tz=tz):
+                report = self.report(env=hermetic_env(TZ=tz))
+                self.assertEqual(
+                    {group["group"]: group["strata"][0]["wall_secs"]["median"] for group in report["groups"]},
+                    walls,
+                )
+
+    def test_malformed_steps_fail_loudly(self):
+        self.write_ledger([run_record(self.WEEK1, 2000, 5)])
+        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("TypeError", proc.stderr)
+
+    def window_ledger(self):
+        t0, t1, t2 = at_utc(2026, 11, 16), at_utc(2026, 11, 23), at_utc(2026, 11, 30)
+        self.write_ledger([
+            run_record(t0 + 3600, 1000, [phase_step("debug_nextest", 900, runs=(0, 0))]),
+            run_record(t1, 2000, [phase_step("debug_nextest", 1900, runs=(0, 0))]),
+            run_record(t1 + 3 * 86400, 2400, [phase_step("debug_nextest", 2300, runs=(0, 0))]),
+            run_record(t2, 3000, [phase_step("debug_nextest", 2900, runs=(0, 0))]),
+            run_record(t0 - 1, 4000, [phase_step("debug_nextest", 3900, runs=(0, 0))]),
+        ])
+
+    def test_windows_group_by_start_in_cli_order(self):
+        self.window_ledger()
+        report = self.report(
+            "--window", "late=2026-11-23T02:00:00+02:00/2026-11-30T00:00:00",
+            "--window", "early=2026-11-16T00:00:00/2026-11-23T00:00:00",
+            "--window", "idle=2026-12-01T00:00:00/2026-12-02T00:00:00",
+        )
+        self.assertEqual([group["group"] for group in report["groups"]], ["late", "early", "idle"])
+        late, early, idle = report["groups"]
+        self.assertEqual(
+            [(s["stratum"], s["samples"], s["wall_secs"]["median"]) for s in late["strata"]], [(0, 2, 2200)]
+        )
+        self.assertEqual(
+            [(s["stratum"], s["samples"], s["wall_secs"]["median"]) for s in early["strata"]], [(0, 1, 1000)]
+        )
+        self.assertEqual(idle["strata"], [])
+        self.assertEqual(report["discarded"], {"outside-windows": 2})
+        self.assertNotIn("comparison", report)
+
+    def assert_usage_error(self, *args, mentions=()):
+        proc = run_tool("phase-report", "--ledger-dir", str(self.ledger), *args)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertNotIn("unrecognized arguments", proc.stderr)
+        for needle in mentions:
+            self.assertIn(needle, proc.stderr)
+        return proc.stderr
+
+    def test_overlapping_windows_name_both_labels_and_ranges(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            "--window", "alpha=2026-11-01T00:00:00/2026-11-10T00:00:00",
+            "--window", "beta=2026-11-05T00:00:00/2026-11-15T00:00:00",
+            mentions=("overlap", "alpha", "beta", "2026-11-01", "2026-11-10", "2026-11-05", "2026-11-15"),
+        )
+
+    def test_malformed_window_specs_exit_2(self):
+        self.standard_ledger()
+        for spec in (
+            "2026-11-01T00:00:00/2026-11-10T00:00:00",
+            "a=2026-11-01T00:00:00",
+            "a=notadate/2026-11-10T00:00:00",
+            "a=2026-11-01T00:00:00/never",
+            "=2026-11-01T00:00:00/2026-11-10T00:00:00",
+            "a=2026-11-10T00:00:00/2026-11-01T00:00:00",
+        ):
+            with self.subTest(spec=spec):
+                self.assert_usage_error("--window", spec, mentions=(spec,))
+
+    def test_duplicate_window_label_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            "--window", "same=2026-11-01T00:00:00/2026-11-05T00:00:00",
+            "--window", "same=2026-11-10T00:00:00/2026-11-15T00:00:00",
+            mentions=("duplicate", "same"),
+        )
+
+    def test_agent_cargo_stratum_is_independent_of_verify_runs(self):
+        self.write_ledger([
+            run_record(self.WEEK1, 3000, [
+                phase_step("debug_nextest", 2000, runs=(1, 1), cargo=(0, 3)),
+                phase_step("release_nextest", 800, runs=(2, 0), cargo=(1, 1)),
+            ]),
+            run_record(self.WEEK1 + 60, 1000, [phase_step("debug_nextest", 900, runs=(0, 0), cargo=(1, 0))]),
+        ])
+
+        def strata(report):
+            return [(s["stratum"], s["wall_secs"]["median"]) for s in report["groups"][0]["strata"]]
+
+        by_runs = self.report()
+        self.assertEqual(by_runs["stratify"], "verify-runs")
+        self.assertEqual(strata(by_runs), [(0, 1000), (2, 3000)])
+        by_cargo = self.report("--stratify", "agent-cargo")
+        self.assertEqual(by_cargo["stratify"], "agent-cargo")
+        self.assertEqual(strata(by_cargo), [(1, 1000), (3, 3000)])
+
+    ARM_A, ARM_B = at_utc(2026, 11, 2), at_utc(2026, 11, 9)
+    AB_WINDOWS = (
+        "--window", "w100=2026-11-02T00:00:00/2026-11-09T00:00:00",
+        "--window", "w300=2026-11-09T00:00:00/2026-11-16T00:00:00",
+    )
+
+    @staticmethod
+    def arm(start, stratum, walls, release_in=None):
+        """Records in stratum `stratum`: debug_nextest = wall - 600; release_nextest in the first `release_in`."""
+        records = []
+        for k, wall in enumerate(walls):
+            steps = [phase_step("debug_nextest", wall - 600, runs=(stratum, stratum))]
+            if release_in is not None and k < release_in:
+                steps.append(phase_step("release_nextest", 300 + k))
+            records.append(run_record(start + 3600 * stratum + 60 * k, wall, steps))
+        return records
+
+    def compare(self, *extra):
+        return self.report(*self.AB_WINDOWS, "--compare", "w100", "w300", *extra)["comparison"]
+
+    def test_compare_constant_arms_give_an_exact_interval(self):
+        self.write_ledger(self.arm(self.ARM_A, 1, [3600] * 3) + self.arm(self.ARM_B, 1, [3000] * 3))
+        comparison = self.compare("--min-samples", "3", "--bootstrap-reps", "200", "--seed", "5")
+        exact = {"median_diff": -600, "low": -600, "high": -600}
+        self.assertEqual(
+            comparison,
+            {"a": "w100", "b": "w300", "bootstrap": {"reps": 200, "seed": 5, "level": 0.95}, "strata": [
+                {"stratum": 1, "samples": {"a": 3, "b": 3}, "conclusive": True,
+                 "wall_secs": exact, "phases": {"debug_nextest": exact}},
+            ]},
+        )
+
+    def test_compare_identical_arms_give_zero(self):
+        self.write_ledger(self.arm(self.ARM_A, 2, [3600] * 4) + self.arm(self.ARM_B, 2, [3600] * 4))
+        (stratum,) = self.compare("--min-samples", "4")["strata"]
+        self.assertEqual(stratum["wall_secs"], {"median_diff": 0, "low": 0, "high": 0})
+
+    def test_compare_defaults_and_same_seed_is_deterministic(self):
+        self.write_ledger(
+            self.arm(self.ARM_A, 1, [3000, 3300, 3600, 4000, 4200])
+            + self.arm(self.ARM_B, 1, [2800, 2900, 3500, 3700, 3900])
+        )
+        args = ("phase-report", "--ledger-dir", str(self.ledger), *self.AB_WINDOWS,
+                "--compare", "w100", "w300", "--min-samples", "5")
+        first, second = run_tool(*args), run_tool(*args)
+        self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        comparison = json.loads(first.stdout)["comparison"]
+        self.assertEqual(comparison["bootstrap"], {"reps": 2000, "seed": 0, "level": 0.95})
+        wall = comparison["strata"][0]["wall_secs"]
+        self.assertEqual(wall["median_diff"], 3500 - 3600)
+        self.assertLessEqual(wall["low"], wall["high"])
+
+    def test_compare_thin_or_one_sided_stratum_is_null(self):
+        self.write_ledger(
+            self.arm(self.ARM_A, 1, [3600] * 3) + self.arm(self.ARM_B, 1, [3000] * 3)
+            + self.arm(self.ARM_A, 2, [4000] * 3) + self.arm(self.ARM_B, 2, [3900])
+            + self.arm(self.ARM_B, 3, [5000, 5100])
+        )
+        strata = self.compare("--min-samples", "3")["strata"]
+        self.assertEqual([s["stratum"] for s in strata], [1, 2, 3])
+        self.assertTrue(strata[0]["conclusive"])
+        self.assertEqual(
+            strata[1:],
+            [
+                {"stratum": 2, "samples": {"a": 3, "b": 1}, "conclusive": False,
+                 "wall_secs": None, "phases": {"debug_nextest": None}},
+                {"stratum": 3, "samples": {"a": 0, "b": 2}, "conclusive": False,
+                 "wall_secs": None, "phases": {"debug_nextest": None}},
+            ],
+        )
+
+    def test_compare_thin_phase_is_null_while_wall_is_filled(self):
+        self.write_ledger(
+            self.arm(self.ARM_A, 1, [3600] * 3, release_in=3) + self.arm(self.ARM_B, 1, [3000] * 3, release_in=2)
+        )
+        (stratum,) = self.compare("--min-samples", "3")["strata"]
+        self.assertTrue(stratum["conclusive"])
+        self.assertEqual(stratum["wall_secs"]["median_diff"], -600)
+        self.assertEqual(stratum["phases"]["debug_nextest"]["median_diff"], -600)
+        self.assertIsNone(stratum["phases"]["release_nextest"])
+
+    SPREAD_A = (3000, 3150, 3300, 3450, 3600, 3750, 3900, 4050, 4200, 4350, 4500)
+    SPREAD_B = (2000, 2080, 2160, 2240, 2320, 2400, 2480, 2560, 2640, 2720)
+
+    def spread_wall(self, *extra, compare=("w100", "w300")):
+        self.write_ledger(self.arm(self.ARM_A, 2, self.SPREAD_A) + self.arm(self.ARM_B, 2, self.SPREAD_B))
+        report = self.report(*self.AB_WINDOWS, "--compare", *compare, "--min-samples", "5", *extra)
+        (stratum,) = report["comparison"]["strata"]
+        return stratum["wall_secs"]
+
+    def test_compare_interval_lies_strictly_inside_the_span_of_differences(self):
+        wall = self.spread_wall()
+        self.assertEqual(wall["median_diff"], statistics.median(self.SPREAD_B) - statistics.median(self.SPREAD_A))
+        self.assertLess(wall["low"], wall["high"])
+        self.assertLessEqual(min(self.SPREAD_B) - max(self.SPREAD_A), wall["low"])
+        self.assertLessEqual(wall["high"], max(self.SPREAD_B) - min(self.SPREAD_A))
+        self.assertLess(wall["high"], 0)
+
+    def test_compare_seed_moves_the_interval_but_not_the_estimate(self):
+        walls = [self.spread_wall("--seed", str(seed)) for seed in range(5)]
+        self.assertEqual({wall["median_diff"] for wall in walls}, {walls[0]["median_diff"]})
+        self.assertGreater(len({(wall["low"], wall["high"]) for wall in walls}), 1)
+
+    def test_compare_reversed_negates_the_estimate(self):
+        forward = self.spread_wall()
+        backward = self.spread_wall(compare=("w300", "w100"))
+        self.assertEqual(backward["median_diff"], -forward["median_diff"])
+        self.assertLess(0, backward["low"])
+
+    def test_compare_bootstrap_reps_below_one_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            *self.AB_WINDOWS, "--compare", "w100", "w300", "--bootstrap-reps", "0", mentions=("--bootstrap-reps",)
+        )
+
+    def test_every_conflict_is_reported_at_once(self):
+        self.standard_ledger()
+        self.assert_usage_error(
+            "--window", "same=2026-11-01T00:00:00/2026-11-05T00:00:00",
+            "--window", "same=2026-11-10T00:00:00/2026-11-15T00:00:00",
+            "--compare", "same", "other", "--bootstrap-reps", "0",
+            mentions=("duplicate window label 'same'", "'other'", "--bootstrap-reps"),
+        )
+
+    def test_compare_undefined_label_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error(*self.AB_WINDOWS, "--compare", "w100", "w999", mentions=("w999",))
+
+    def test_compare_without_windows_exits_2(self):
+        self.standard_ledger()
+        self.assert_usage_error("--compare", "w100", "w300", mentions=("--window",))
 
 
 def load_events(journal):

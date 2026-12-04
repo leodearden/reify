@@ -11,6 +11,12 @@
 // Which of these calls the compiler truly arity-checks, and which it passes
 // silently, is stated in the first gate's module doc.
 
+import std.fields
+import std.option_recovery
+import std.result
+import std.si_units
+import std.units
+
 structure def OptionAndCollectionForms {
     let coating = some(1mm)
     let bare    = unwrap_or(coating, 0mm)
@@ -39,8 +45,8 @@ structure def GeometryQueryForms {
     let prof   = rectangle(40mm, 20mm)
     let rim    = line_segment(0mm, 0mm, 0mm, 20mm, 0mm, 0mm)
     let origin = point3(0mm, 0mm, 0mm)
-    let up     = vec3(0.0, 0.0, 1.0)
-    let across = vec3(1.0, 0.0, 0.0)
+    let up     = dir(0, 0, 1)
+    let across = dir(1, 0, 0)
     let tol    = 0.001mm
     let top    = single(faces(plate))
 
@@ -63,6 +69,17 @@ structure def GeometryQueryForms {
     let feat   = feature(plate)
 }
 
+structure def DirectionForms {
+    let up     = dir(0, 0, 1)
+    let across = dir(1, 0, 0)
+    let diag   = dir(vec3(1, 1, 0))
+    let raw    = vector(up)
+    let along  = dot(up, across)
+    let perp   = cross(across, up)
+    let same   = normalize(up)
+    let len    = magnitude(raw)
+}
+
 structure def MechanismForms {
     let part_a = cylinder_centered(10mm, 40mm)
     let part_b = translate(box(20mm, 20mm, 20mm), 30mm, 0mm, 0mm)
@@ -81,8 +98,8 @@ structure def MechanismForms {
 
 structure def TopologySelectorForms {
     let b       = box(10mm, 10mm, 10mm)
-    let up      = vec3(0.0, 0.0, 1.0)
-    let across  = vec3(1.0, 0.0, 0.0)
+    let up      = dir(0, 0, 1)
+    let across  = dir(1, 0, 0)
     let tol     = 1deg
     let etol    = 0.001mm
     let plane   = "Plane"
@@ -115,6 +132,16 @@ structure def TopologySelectorForms {
     let top_cent   = extremal_by_centroid(b, ax, sense, etol)
     let made       = created_by_feature(b, feat)
     let split_off  = split_by_feature(b, feat)
+    let top_rim    = top_edges(b)
+    let top_rim_t  = top_edges(b, tol)
+    let base_rim   = bottom_edges(b)
+    let base_rim_t = bottom_edges(b, tol)
+    let uprights   = vertical_edges(b)
+    let uprights_t = vertical_edges(b, tol)
+    let inside     = concave_edges(b)
+    let inside_t   = concave_edges(b, tol)
+    let outside    = convex_edges(b)
+    let outside_t  = convex_edges(b, tol)
     let neighbours = adjacent_faces(b, top)
     let shared     = shared_edges(top, right)
     let siblings   = siblings_of_face(b, top)

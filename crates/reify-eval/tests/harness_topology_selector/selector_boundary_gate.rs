@@ -53,12 +53,10 @@ use reify_test_support::{
 // ── Fixture path helper ──────────────────────────────────────────────────────
 
 /// Absolute path to a fixture file in `tests/fixtures/selectors/`.
-fn fixture_path(name: &str) -> String {
-    format!(
-        "{}/tests/fixtures/selectors/{}",
-        env!("CARGO_MANIFEST_DIR"),
-        name
-    )
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    reify_test_support::test_package::manifest_dir()
+        .join("tests/fixtures/selectors")
+        .join(name)
 }
 
 // ── Staged box kernel ────────────────────────────────────────────────────────
@@ -152,7 +150,7 @@ fn build_with_unstaged_kernel(source: &str) -> BuildResult {
     let compiled = parse_and_compile_with_stdlib(source);
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> = Box::new(MockGeometryKernel::new());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     engine.build(&compiled, ExportFormat::Step)
 }
 
@@ -290,7 +288,7 @@ fn bt4_index_access_coercion_realizes_face() {
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     let f0_id = ValueCellId::new("BT4IndexAccess", "f0");
@@ -325,7 +323,7 @@ structure def BT4Ref {
     let ref_compiled = compile_source_with_stdlib(ref_src);
     let ref_kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut ref_engine = Engine::new(Box::new(SimpleConstraintChecker), Some(ref_kernel));
+    let mut ref_engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), Some(ref_kernel));
     let ref_result = ref_engine.build(&ref_compiled, ExportFormat::Step);
     let f1_id = ValueCellId::new("BT4Ref", "f1");
     let f1_hash = match ref_result.values.get(&f1_id) {
@@ -354,9 +352,9 @@ structure def BT4Ref {
 /// ```ri
 /// structure def BT5SingleFace {
 ///     let b   = box(10mm, 10mm, 10mm)
-///     let dir = vec3(0.0, 0.0, 1.0)
+///     let up = dir(0, 0, 1)
 ///     let tol = 1deg
-///     let top = single(faces_by_normal(b, dir, tol))
+///     let top = single(faces_by_normal(b, up, tol))
 /// }
 /// ```
 ///
@@ -415,7 +413,7 @@ fn bt5_single_face_by_normal_coercion() {
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // `top = single(faces_by_normal(b, +Z, 1°))` must coerce
@@ -453,9 +451,9 @@ fn bt5_single_face_by_normal_coercion() {
     let verify_src = r#"
 structure def BT5Verify {
     let b   = box(10mm, 10mm, 10mm)
-    let dir = vec3(0.0, 0.0, 1.0)
+    let up = dir(0, 0, 1)
     let tol = 1deg
-    let top = single(faces_by_normal(b, dir, tol))
+    let top = single(faces_by_normal(b, up, tol))
     let f0  = faces(b)[0]
     let f1  = faces(b)[1]
     let f2  = faces(b)[2]
@@ -467,7 +465,7 @@ structure def BT5Verify {
     let verify_compiled = compile_source_with_stdlib(verify_src);
     let verify_kernel: Box<dyn reify_ir::GeometryKernel> =
         Box::new(reify_kernel_occt::OcctKernelHandle::spawn());
-    let mut verify_engine = Engine::new(Box::new(SimpleConstraintChecker), Some(verify_kernel));
+    let mut verify_engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), Some(verify_kernel));
     let verify_result = verify_engine.build(&verify_compiled, ExportFormat::Step);
 
     // top's kernel_handle (session-scoped, valid within this engine instance).
@@ -836,7 +834,7 @@ fn bt2_same_kind_union_resolves_to_set_union() {
 // ── BT7: construction is kernel-free (K2 — zero query() round-trips) ─────────
 
 /// BT7 (producer / K2 invariant): building a bare, unconsumed
-/// `let sel = faces_by_normal(b, dir, tol)` must issue ZERO kernel `query()`
+/// `let sel = faces_by_normal(b, up, tol)` must issue ZERO kernel `query()`
 /// round-trips. The selector cell must hold a typed `Value::Selector(Face)`
 /// with a `ByNormal{+Z, tol>0}` Leaf whose `target.kernel_handle` is the
 /// box's realized handle.
@@ -864,7 +862,7 @@ fn bt7_construction_is_kernel_free() {
 
     let checker = SimpleConstraintChecker;
     let kernel: Box<dyn reify_ir::GeometryKernel> = Box::new(counting_kernel);
-    let mut engine = Engine::new(Box::new(checker), Some(kernel));
+    let mut engine = Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(kernel));
     let result = engine.build(&compiled, ExportFormat::Step);
 
     // (a) `sel` = Value::Selector(Face) with ByNormal{+Z, tol>0} Leaf

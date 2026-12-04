@@ -22,13 +22,14 @@ use reify_ir::{
 };
 use reify_eval::compute_targets::register_compute_fns;
 use reify_expr::{EvalContext, eval_expr};
+use reify_test_support::scalar_si;
 
 // ── shared helpers ────────────────────────────────────────────────────────────
 
 fn make_occt_engine() -> reify_eval::Engine {
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel = reify_kernel_occt::OcctKernelHandle::spawn();
-    reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)))
+    reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)))
 }
 
 fn point3_val(p: [f64; 3]) -> Value {
@@ -76,10 +77,11 @@ fn law_constant(aniso: &Value, key: &str) -> f64 {
     let Value::StructureInstance(law) = law else {
         panic!("expected law StructureInstance, got {law:?}");
     };
-    match law.fields.get(key) {
-        Some(Value::Scalar { si_value, .. }) => *si_value,
-        other => panic!("expected law.{key} to be a Scalar, got {other:?}"),
-    }
+    let value = law
+        .fields
+        .get(key)
+        .unwrap_or_else(|| panic!("AnisotropicMaterial.law has no `{key}` field"));
+    scalar_si(value, &format!("law.{key}"))
 }
 
 /// Extract stride-3 displacement data from a `Value::Field { source: Sampled }`.
@@ -108,7 +110,7 @@ fn as_printed_deflects_more_than_homogeneous() {
         return;
     }
 
-    let path = format!("{}/../../examples/fdm_bracket.ri", env!("CARGO_MANIFEST_DIR"));
+    let path = reify_test_support::examples_corpus::examples_dir().join("fdm_bracket.ri");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read examples/fdm_bracket.ri: {e}"));
 
@@ -193,8 +195,8 @@ fn as_printed_deflects_more_than_homogeneous() {
     let data_print = extract_displacement_data(&disp_print);
     let data_solid = extract_displacement_data(&disp_solid);
 
-    let defl_print = reify_eval::persistent_cache::max_deflection_magnitude(&data_print);
-    let defl_solid = reify_eval::persistent_cache::max_deflection_magnitude(&data_solid);
+    let defl_print = reify_compute_contract::max_deflection_magnitude(&data_print);
+    let defl_solid = reify_compute_contract::max_deflection_magnitude(&data_solid);
 
     assert!(
         defl_print.is_finite() && defl_print > 0.0,
@@ -254,7 +256,7 @@ fn ri_scalar_deflection_values_and_constraint() {
         return;
     }
 
-    let path = format!("{}/../../examples/fdm_bracket.ri", env!("CARGO_MANIFEST_DIR"));
+    let path = reify_test_support::examples_corpus::examples_dir().join("fdm_bracket.ri");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read examples/fdm_bracket.ri: {e}"));
 
@@ -283,22 +285,18 @@ fn ri_scalar_deflection_values_and_constraint() {
     // updates BuildResult.values, not the engine's internal snapshot.
     let get_length_scalar = |cell_name: &str| -> f64 {
         let cell = ValueCellId::new("FdmBracket", cell_name);
-        match build_result.values.get(&cell) {
-            Some(Value::Scalar { si_value, .. }) => {
-                assert!(
-                    si_value.is_finite() && *si_value > 0.0,
-                    "FdmBracket.{cell_name} must be finite and > 0, got {si_value}"
-                );
-                *si_value
-            }
-            Some(other) => panic!(
-                "FdmBracket.{cell_name} must be a Scalar, got {other:?}"
-            ),
-            None => panic!(
+        let value = build_result.values.get(&cell).unwrap_or_else(|| {
+            panic!(
                 "FdmBracket.{cell_name} not found — \
                 add `let {cell_name} = max(r_*.displacement)` to fdm_bracket.ri"
-            ),
-        }
+            )
+        });
+        let si = scalar_si(value, &format!("FdmBracket.{cell_name}"));
+        assert!(
+            si.is_finite() && si > 0.0,
+            "FdmBracket.{cell_name} must be finite and > 0, got {si}"
+        );
+        si
     };
 
     let defl_print = get_length_scalar("defl_print");
@@ -344,7 +342,7 @@ fn fdm_bracket_golden() {
         return;
     }
 
-    let path = format!("{}/../../examples/fdm_bracket.ri", env!("CARGO_MANIFEST_DIR"));
+    let path = reify_test_support::examples_corpus::examples_dir().join("fdm_bracket.ri");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read examples/fdm_bracket.ri: {e}"));
 
@@ -396,11 +394,11 @@ fn fdm_bracket_golden() {
     // populated by post_process_derived_lets (BuildResult only, not snapshot).
     let get_deflection_scalar = |cell_name: &str| -> f64 {
         let cell = ValueCellId::new("FdmBracket", cell_name);
-        match build_result.values.get(&cell) {
-            Some(Value::Scalar { si_value, .. }) => *si_value,
-            Some(other) => panic!("FdmBracket.{cell_name}: expected Scalar, got {other:?}"),
-            None => panic!("FdmBracket.{cell_name} not found in build_result.values"),
-        }
+        let value = build_result
+            .values
+            .get(&cell)
+            .unwrap_or_else(|| panic!("FdmBracket.{cell_name} not found in build_result.values"));
+        scalar_si(value, &format!("FdmBracket.{cell_name}"))
     };
     let defl_print = get_deflection_scalar("defl_print");
     let defl_solid = get_deflection_scalar("defl_solid");
@@ -415,22 +413,20 @@ fn fdm_bracket_golden() {
          defl_print > defl_solid = {defl_gt}\n"
     );
 
-    let golden_path = format!(
-        "{}/tests/golden/fdm_bracket.txt",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let golden_path = reify_test_support::test_package::manifest_dir().join("tests/golden/fdm_bracket.txt");
 
     if std::env::var("REIFY_UPDATE_GOLDEN").as_deref() == Ok("1") {
         std::fs::write(&golden_path, &actual)
-            .unwrap_or_else(|e| panic!("failed to write golden {golden_path}: {e}"));
-        eprintln!("updated golden: {golden_path}");
+            .unwrap_or_else(|e| panic!("failed to write golden {}: {e}", golden_path.display()));
+        eprintln!("updated golden: {}", golden_path.display());
         return;
     }
 
     let expected = std::fs::read_to_string(&golden_path)
         .unwrap_or_else(|e| panic!(
-            "golden file missing ({golden_path}): {e}\n\
-             Run with REIFY_UPDATE_GOLDEN=1 to create it."
+            "golden file missing ({}): {e}\n\
+             Run with REIFY_UPDATE_GOLDEN=1 to create it.",
+            golden_path.display()
         ));
 
     assert_eq!(

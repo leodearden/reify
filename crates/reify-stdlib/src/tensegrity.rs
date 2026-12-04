@@ -10,9 +10,11 @@
 //!        coordinates (not just indices) so consumers render without a second
 //!        nodes-table dereference.
 //!   DD4: T0a signal is CLI-only; no kernel line_segment emission here.
-//!   Reuse 4: silent-Undef discipline for all shape-guard failures.
+//!   Reuse 4: both accessors decode through `crate::tensegrity_topology` and
+//!            map its Err to Undef.
 
-use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId, Value};
+use crate::tensegrity_topology::{MemberGroup, TensegrityTopology};
+use reify_ir::{PersistentMap, StructureInstanceData, Value};
 
 /// Evaluate a tensegrity stdlib function by name.
 ///
@@ -25,108 +27,43 @@ pub(crate) fn eval_tensegrity(name: &str, args: &[Value]) -> Option<Value> {
     })
 }
 
-/// Extract the three `(x, y, z)` Length-typed Scalars from a `Value::Point`
-/// node. Returns `None` if the value is not a 3-component Point or if any
-/// component is not a Length-dimensioned Scalar.
-fn extract_node_xyz(node: &Value) -> Option<(Value, Value, Value)> {
-    match node {
-        Value::Point(comps) if comps.len() == 3 => {
-            // Each component must be a Scalar (point3(1m, 2m, 3m) produces
-            // Scalar{Length} components; bare Real components from point3(1.0,
-            // 2.0, 3.0) are also accepted for unit-less coordinates).
-            // We forward the component Value as-is into TensegrityWire.
-            Some((comps[0].clone(), comps[1].clone(), comps[2].clone()))
-        }
+/// The viewport's failure policy: `Some` only for exactly one argument that
+/// decodes as a `Tensegrity`; anything else becomes `Value::Undef` in the caller.
+fn decoded_argument(args: &[Value]) -> Option<TensegrityTopology> {
+    match args {
+        [t] => TensegrityTopology::from_value(t).ok(),
         _ => None,
     }
 }
 
-/// Build a `TensegrityWire` `Value::StructureInstance` using `StructureTypeId(0)`
-/// as the placeholder type_id (SIR-α convention — `engine_eval.rs:1789`).
-fn build_wire(kind: &str, from: i64, to: i64, p_from: &(Value, Value, Value), p_to: &(Value, Value, Value)) -> Value {
+/// The viewport's `TensegrityWire.kind` spelling of a member group.
+fn wire_kind(group: MemberGroup) -> &'static str {
+    match group {
+        MemberGroup::Strut => "strut",
+        MemberGroup::Cable => "cable",
+    }
+}
+
+/// Build a registry-free `TensegrityWire` `Value::StructureInstance`.
+fn build_wire(kind: &str, from: usize, to: usize, p_from: &[Value; 3], p_to: &[Value; 3]) -> Value {
     let fields: PersistentMap<String, Value> = [
         ("kind".to_string(),       Value::String(kind.to_string())),
-        ("from_index".to_string(), Value::Int(from)),
-        ("to_index".to_string(),   Value::Int(to)),
-        ("x1".to_string(),         p_from.0.clone()),
-        ("y1".to_string(),         p_from.1.clone()),
-        ("z1".to_string(),         p_from.2.clone()),
-        ("x2".to_string(),         p_to.0.clone()),
-        ("y2".to_string(),         p_to.1.clone()),
-        ("z2".to_string(),         p_to.2.clone()),
+        ("from_index".to_string(), Value::Int(from as i64)),
+        ("to_index".to_string(),   Value::Int(to as i64)),
+        ("x1".to_string(),         p_from[0].clone()),
+        ("y1".to_string(),         p_from[1].clone()),
+        ("z1".to_string(),         p_from[2].clone()),
+        ("x2".to_string(),         p_to[0].clone()),
+        ("y2".to_string(),         p_to[1].clone()),
+        ("z2".to_string(),         p_to[2].clone()),
     ]
     .into_iter()
     .collect();
 
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(0),
-        type_name: "TensegrityWire".to_string(),
-        version: 1,
+    Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+        "TensegrityWire",
         fields,
-    }))
-}
-
-/// Shared accessor prologue: validate arity==1 and arg is a `Tensegrity`
-/// `StructureInstance`. Returns a reference to the fields map on success,
-/// `None` (→ `Value::Undef`) otherwise. Used by both `tensegrity_wires` and
-/// `tensegrity_surfaces` to eliminate the duplicated arity+type-guard block.
-fn check_tensegrity_args(args: &[Value]) -> Option<&PersistentMap<String, Value>> {
-    if args.len() != 1 {
-        return None;
-    }
-    match &args[0] {
-        Value::StructureInstance(data) if data.type_name == "Tensegrity" => Some(&data.fields),
-        _ => None,
-    }
-}
-
-/// Extract and validate node XYZ tuples from a Tensegrity fields map.
-/// Returns `Some(node_xyzs)` if `fields["nodes"]` is a valid `List<Point3>`,
-/// `None` (→ `Value::Undef`) otherwise.
-fn extract_nodes(fields: &PersistentMap<String, Value>) -> Option<Vec<(Value, Value, Value)>> {
-    match fields.get(&"nodes".to_string()) {
-        Some(Value::List(ns)) => {
-            let mut v = Vec::with_capacity(ns.len());
-            for n in ns.iter() {
-                v.push(extract_node_xyz(n)?);
-            }
-            Some(v)
-        }
-        _ => None,
-    }
-}
-
-/// Extract index tuples from a `List<List<Int>>` field value.
-///
-/// Each inner list must be exactly `arity` elements, all `Value::Int`.
-/// Generalises the old `extract_index_pairs` (arity=2) and
-/// `extract_index_triples` (arity=3) into a single helper so future
-/// typed-element groups (DD2 seam) can reuse the same validation without
-/// another near-verbatim copy. Returns `None` on any shape violation
-/// (wrong outer type, wrong inner length, non-Int inner element).
-fn extract_index_tuples(v: &Value, arity: usize) -> Option<Vec<Vec<i64>>> {
-    match v {
-        Value::List(items) => {
-            let mut result = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Value::List(indices) if indices.len() == arity => {
-                        let mut tuple = Vec::with_capacity(arity);
-                        for idx in indices {
-                            match idx {
-                                Value::Int(i) => tuple.push(*i),
-                                _ => return None,
-                            }
-                        }
-                        result.push(tuple);
-                    }
-                    _ => return None,
-                }
-            }
-            Some(result)
-        }
-        _ => None,
-    }
+    )))
 }
 
 /// `tensegrity_wires(t : Tensegrity) -> List<TensegrityWire>`
@@ -137,106 +74,64 @@ fn extract_index_tuples(v: &Value, arity: usize) -> Option<Vec<Vec<i64>>> {
 ///
 /// # Shape contract
 ///
-/// - Exactly 1 argument.
-/// - args[0] must be `Value::StructureInstance` with `type_name == "Tensegrity"`.
-/// - `fields["nodes"]` must be `Value::List` of `Value::Point([x, y, z])`.
-/// - `fields["struts"]` and `fields["cables"]` must be `Value::List` of
-///   `Value::List` of exactly 2 `Value::Int` indices.
-/// - Every from/to index must be in `0 .. nodes.len()`.
-///
-/// Any violation returns `Value::Undef` (silent-Undef per PRD task #10 / DD4).
+/// Exactly 1 argument, which `TensegrityTopology::from_value` must accept
+/// (every field, `surfaces` included, is decoded). Anything else returns
+/// `Value::Undef` (silent-Undef per PRD task #10 / DD4).
 ///
 /// # Output order
 ///
 /// Struts precede cables (declaration order per DD2 / open-groups seam).
 /// Within each group, pairs are emitted in declaration order.
 fn tensegrity_wires(args: &[Value]) -> Value {
-    // Shared arity + type guard.
-    let fields = match check_tensegrity_args(args) {
-        Some(f) => f,
-        None => return Value::Undef,
+    let Some(topology) = decoded_argument(args) else {
+        return Value::Undef;
     };
-
-    // Extract and validate nodes.
-    let node_xyzs = match extract_nodes(fields) {
-        Some(v) => v,
-        None => return Value::Undef,
-    };
-    let n_nodes = node_xyzs.len();
-
-    // Extract strut and cable index pair lists (arity=2).
-    let struts = match fields.get(&"struts".to_string()) {
-        Some(v) => match extract_index_tuples(v, 2) {
-            Some(pairs) => pairs,
-            None => return Value::Undef,
-        },
-        None => return Value::Undef,
-    };
-    let cables = match fields.get(&"cables".to_string()) {
-        Some(v) => match extract_index_tuples(v, 2) {
-            Some(pairs) => pairs,
-            None => return Value::Undef,
-        },
-        None => return Value::Undef,
-    };
-
-    // Emit wires: struts first, then cables (DD2 declaration order).
-    let mut wires = Vec::with_capacity(struts.len() + cables.len());
-
-    for pair in &struts {
-        let from = pair[0];
-        let to = pair[1];
-        // Validate index range.
-        if from < 0 || from as usize >= n_nodes || to < 0 || to as usize >= n_nodes {
-            return Value::Undef;
-        }
-        wires.push(build_wire("strut", from, to, &node_xyzs[from as usize], &node_xyzs[to as usize]));
-    }
-
-    for pair in &cables {
-        let from = pair[0];
-        let to = pair[1];
-        if from < 0 || from as usize >= n_nodes || to < 0 || to as usize >= n_nodes {
-            return Value::Undef;
-        }
-        wires.push(build_wire("cable", from, to, &node_xyzs[from as usize], &node_xyzs[to as usize]));
-    }
-
+    let nodes = topology.nodes();
+    let wires = topology
+        .members()
+        .iter()
+        .map(|&(from, to, group)| {
+            build_wire(
+                wire_kind(group),
+                from,
+                to,
+                nodes[from].coordinates(),
+                nodes[to].coordinates(),
+            )
+        })
+        .collect();
     Value::List(wires)
 }
 
-/// Build a `TensegritySurface` `Value::StructureInstance` using `StructureTypeId(0)`
-/// as the placeholder type_id (SIR-α convention — mirrors `build_wire`).
+/// Build a registry-free `TensegritySurface` `Value::StructureInstance`.
 fn build_surface(
-    i0: i64, i1: i64, i2: i64,
-    p0: &(Value, Value, Value),
-    p1: &(Value, Value, Value),
-    p2: &(Value, Value, Value),
+    (i0, i1, i2): (usize, usize, usize),
+    p0: &[Value; 3],
+    p1: &[Value; 3],
+    p2: &[Value; 3],
 ) -> Value {
     let fields: PersistentMap<String, Value> = [
         ("kind".to_string(), Value::String("membrane".to_string())),
-        ("i0".to_string(),   Value::Int(i0)),
-        ("i1".to_string(),   Value::Int(i1)),
-        ("i2".to_string(),   Value::Int(i2)),
-        ("x0".to_string(),   p0.0.clone()),
-        ("y0".to_string(),   p0.1.clone()),
-        ("z0".to_string(),   p0.2.clone()),
-        ("x1".to_string(),   p1.0.clone()),
-        ("y1".to_string(),   p1.1.clone()),
-        ("z1".to_string(),   p1.2.clone()),
-        ("x2".to_string(),   p2.0.clone()),
-        ("y2".to_string(),   p2.1.clone()),
-        ("z2".to_string(),   p2.2.clone()),
+        ("i0".to_string(),   Value::Int(i0 as i64)),
+        ("i1".to_string(),   Value::Int(i1 as i64)),
+        ("i2".to_string(),   Value::Int(i2 as i64)),
+        ("x0".to_string(),   p0[0].clone()),
+        ("y0".to_string(),   p0[1].clone()),
+        ("z0".to_string(),   p0[2].clone()),
+        ("x1".to_string(),   p1[0].clone()),
+        ("y1".to_string(),   p1[1].clone()),
+        ("z1".to_string(),   p1[2].clone()),
+        ("x2".to_string(),   p2[0].clone()),
+        ("y2".to_string(),   p2[1].clone()),
+        ("z2".to_string(),   p2[2].clone()),
     ]
     .into_iter()
     .collect();
 
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(0),
-        type_name: "TensegritySurface".to_string(),
-        version: 1,
+    Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+        "TensegritySurface",
         fields,
-    }))
+    )))
 }
 
 /// `tensegrity_surfaces(t : Tensegrity) -> List<TensegritySurface>`
@@ -246,83 +141,43 @@ fn build_surface(
 ///
 /// # Shape contract
 ///
-/// - Exactly 1 argument.
-/// - args[0] must be `Value::StructureInstance` with `type_name == "Tensegrity"`.
-/// - `fields["nodes"]` must be `Value::List` of `Value::Point([x, y, z])`.
-/// - `fields["surfaces"]` — if ABSENT or EMPTY, returns `Value::List([])` (not Undef).
-///   A missing surfaces field is legitimate for non-membrane nets.
-/// - If present, `fields["surfaces"]` must be `Value::List` of
-///   `Value::List` of exactly 3 `Value::Int` indices.
-/// - Every i0/i1/i2 index must be in `0 .. nodes.len()`.
-///
-/// Any actual violation (wrong arity, wrong type, inner-list length != 3,
-/// negative index, out-of-range index, malformed nodes) returns `Value::Undef`
-/// (silent-Undef per DD4 / Reuse-4).
+/// Exactly 1 argument, which `TensegrityTopology::from_value` must accept
+/// (every field is decoded, so malformed nodes, struts or cables refuse it
+/// even when there are no surfaces). Anything else returns `Value::Undef`
+/// (silent-Undef per DD4 / Reuse-4). An absent, `Undef` or empty `surfaces`
+/// field is legitimate for non-membrane nets and returns `Value::List([])`.
 ///
 /// # Output order
 ///
 /// Facets are emitted in declaration order (matching `surfaces` list order).
 fn tensegrity_surfaces(args: &[Value]) -> Value {
-    // Shared arity + type guard.
-    let fields = match check_tensegrity_args(args) {
-        Some(f) => f,
-        None => return Value::Undef,
+    let Some(topology) = decoded_argument(args) else {
+        return Value::Undef;
     };
-
-    // SHORT-CIRCUIT: check surfaces before extracting nodes. For non-membrane
-    // nets the surfaces field is legitimately absent — extracting and validating
-    // the entire nodes table would be wasted work in that common case.
-    // Design Decision: absent or empty surfaces → [] (not Undef).
-    let surfaces_val = match fields.get(&"surfaces".to_string()) {
-        None => return Value::List(vec![]),
-        Some(v) => v,
-    };
-
-    let triples = match extract_index_tuples(surfaces_val, 3) {
-        Some(ts) => ts,
-        None => return Value::Undef,
-    };
-
-    if triples.is_empty() {
-        return Value::List(vec![]);
-    }
-
-    // Only extract and validate nodes when there are surface triples to emit.
-    let node_xyzs = match extract_nodes(fields) {
-        Some(v) => v,
-        None => return Value::Undef,
-    };
-    let n_nodes = node_xyzs.len();
-
-    // Emit facets: validate and build each TensegritySurface.
-    let mut facets = Vec::with_capacity(triples.len());
-
-    for triple in &triples {
-        let i0 = triple[0];
-        let i1 = triple[1];
-        let i2 = triple[2];
-        // Validate all three indices (negative or out-of-range → Undef).
-        if i0 < 0 || i0 as usize >= n_nodes
-            || i1 < 0 || i1 as usize >= n_nodes
-            || i2 < 0 || i2 as usize >= n_nodes
-        {
-            return Value::Undef;
-        }
-        facets.push(build_surface(
-            i0, i1, i2,
-            &node_xyzs[i0 as usize],
-            &node_xyzs[i1 as usize],
-            &node_xyzs[i2 as usize],
-        ));
-    }
-
+    let nodes = topology.nodes();
+    let facets = topology
+        .surfaces()
+        .iter()
+        .map(|&(i0, i1, i2)| {
+            build_surface(
+                (i0, i1, i2),
+                nodes[i0].coordinates(),
+                nodes[i1].coordinates(),
+                nodes[i2].coordinates(),
+            )
+        })
+        .collect();
     Value::List(facets)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tensegrity_topology::TensegrityTopology;
     use reify_core::DimensionVector;
+    use reify_ir::StructureTypeId;
+    use reify_test_support::tensegrity_fixtures::tensegrity;
+    use reify_test_support::{point3, vec3};
 
     fn length(m: f64) -> Value {
         Value::Scalar { si_value: m, dimension: DimensionVector::LENGTH }
@@ -614,9 +469,8 @@ mod tests {
         );
     }
 
-    /// surfaces=[[Real(0.0), 1, 2]] (non-Int element in inner triple) → Undef.
-    /// Exercises the `_ => return None` arm of `extract_index_tuples` for
-    /// non-Int inner elements (previously untested branch).
+    /// surfaces=[[Real(0.0), 1, 2]] (non-Int element in inner triple) → Undef:
+    /// the decoder refuses a non-integer surface index.
     #[test]
     fn surfaces_undef_on_non_int_triple_element() {
         let bad = Value::List(vec![
@@ -629,9 +483,8 @@ mod tests {
         );
     }
 
-    /// surfaces=Value::Int(5) (surfaces field is not a List) → Undef.
-    /// Exercises the outer `_ => None` arm of `extract_index_tuples` for
-    /// non-List surfaces values (previously untested branch).
+    /// surfaces=Value::Int(5) (surfaces field is not a List) → Undef: the
+    /// decoder refuses a non-List surfaces value.
     #[test]
     fn surfaces_undef_on_surfaces_not_a_list() {
         let t = tensegrity_with_surfaces(Value::Int(5));
@@ -642,12 +495,11 @@ mod tests {
     }
 
     /// Tensegrity with a malformed node (2-component Point, not 3) and a
-    /// non-empty surfaces field → Undef. Exercises the `extract_nodes` path
-    /// for non-3-component Points via `tensegrity_surfaces` (previously
-    /// only covered for `tensegrity_wires`).
+    /// non-empty surfaces field → Undef: the decoder refuses the node, so
+    /// `tensegrity_surfaces` emits no facets.
     #[test]
     fn surfaces_undef_on_malformed_node() {
-        // 2-component Point — extract_node_xyz returns None → extract_nodes → None → Undef.
+        // 2-component Point — the decoder refuses it → Undef.
         let bad_node = Value::Point(vec![length(0.0), length(0.0)]); // only 2 components
         let nodes = Value::List(vec![
             bad_node,
@@ -658,7 +510,7 @@ mod tests {
             ("nodes".to_string(), nodes),
             ("struts".to_string(), Value::List(vec![])),
             ("cables".to_string(), Value::List(vec![])),
-            ("surfaces".to_string(), one_triangle()), // non-empty so nodes are extracted
+            ("surfaces".to_string(), one_triangle()),
         ]
         .into_iter()
         .collect();
@@ -671,6 +523,193 @@ mod tests {
         assert!(
             tensegrity_surfaces(&[t]).is_undef(),
             "malformed node (2-component Point) should be Undef"
+        );
+    }
+
+    // ── agreement with the decoder ────────────────────────────────────────────
+
+    fn with_field(t: Value, key: &str, value: Value) -> Value {
+        let Value::StructureInstance(mut data) = t else {
+            panic!("fixture must be a StructureInstance, got {t:?}");
+        };
+        data.fields.insert(key.to_string(), value);
+        Value::StructureInstance(data)
+    }
+
+    fn renamed(t: Value, type_name: &str) -> Value {
+        let Value::StructureInstance(mut data) = t else {
+            panic!("fixture must be a StructureInstance, got {t:?}");
+        };
+        data.type_name = type_name.to_string();
+        Value::StructureInstance(data)
+    }
+
+    fn three_points() -> Vec<Value> {
+        vec![
+            point3(0.0, 0.0, 0.0),
+            point3(1.0, 0.0, 0.0),
+            point3(0.5, 1.0, 0.0),
+        ]
+    }
+
+    fn wire_field<'a>(wire: &'a Value, name: &str) -> &'a Value {
+        match wire {
+            Value::StructureInstance(data) => data
+                .fields
+                .get(name)
+                .unwrap_or_else(|| panic!("wire has no field {name}: {wire:?}")),
+            other => panic!("expected a TensegrityWire, got {other:?}"),
+        }
+    }
+
+    fn wires(t: Value) -> Vec<Value> {
+        match tensegrity_wires(&[t]) {
+            Value::List(wires) => wires,
+            other => panic!("expected a list of wires, got {other:?}"),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Verdict {
+        Accepted,
+        Refused,
+    }
+
+    #[test]
+    fn decoder_and_accessors_refuse_exactly_the_malformed_fixtures() {
+        use Verdict::{Accepted, Refused};
+        let string_component = Value::Point(vec![
+            length(0.0),
+            Value::String("x".to_string()),
+            length(0.0),
+        ]);
+        let fixtures = [
+            (
+                "valid line-only",
+                tensegrity(three_points(), &[[0, 1]], &[[1, 2]], None),
+                Accepted,
+            ),
+            (
+                "valid with surfaces",
+                tensegrity(three_points(), &[[0, 1]], &[[1, 2]], Some(&[[0, 1, 2]])),
+                Accepted,
+            ),
+            (
+                "vector nodes",
+                tensegrity(
+                    vec![vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0)],
+                    &[[0, 1]],
+                    &[],
+                    None,
+                ),
+                Accepted,
+            ),
+            (
+                "well-formed struts, 2-element surfaces row",
+                with_field(
+                    tensegrity(three_points(), &[[0, 1]], &[], None),
+                    "surfaces",
+                    Value::List(vec![Value::List(vec![Value::Int(0), Value::Int(1)])]),
+                ),
+                Refused,
+            ),
+            (
+                "out-of-range strut, absent surfaces",
+                tensegrity(three_points(), &[[0, 5]], &[], None),
+                Refused,
+            ),
+            (
+                "surfaces = Undef, valid nodes",
+                with_field(
+                    tensegrity(three_points(), &[[0, 1]], &[], None),
+                    "surfaces",
+                    Value::Undef,
+                ),
+                Accepted,
+            ),
+            (
+                "string node component",
+                tensegrity(
+                    vec![string_component, point3(1.0, 0.0, 0.0)],
+                    &[[0, 1]],
+                    &[],
+                    None,
+                ),
+                Refused,
+            ),
+            (
+                "out-of-range strut",
+                tensegrity(three_points(), &[[0, 5]], &[], Some(&[[0, 1, 2]])),
+                Refused,
+            ),
+            (
+                "type_name NotATensegrity",
+                renamed(
+                    tensegrity(three_points(), &[[0, 1]], &[], None),
+                    "NotATensegrity",
+                ),
+                Refused,
+            ),
+        ];
+
+        for (label, t, verdict) in fixtures {
+            let refused = verdict == Refused;
+            assert_eq!(
+                TensegrityTopology::from_value(&t).is_err(),
+                refused,
+                "{label}: the decoder should have {verdict:?} it"
+            );
+            assert_eq!(
+                tensegrity_wires(std::slice::from_ref(&t)).is_undef(),
+                refused,
+                "{label} ({verdict:?}): tensegrity_wires is Undef exactly when Refused"
+            );
+            assert_eq!(
+                tensegrity_surfaces(&[t]).is_undef(),
+                refused,
+                "{label} ({verdict:?}): tensegrity_surfaces is Undef exactly when Refused"
+            );
+        }
+    }
+
+    #[test]
+    fn wires_forward_vector_node_components_verbatim() {
+        let from = vec3(0.0, 0.0, 0.0);
+        let to = vec3(1.0, 2.0, 3.0);
+        let wires = wires(tensegrity(
+            vec![from.clone(), to.clone()],
+            &[[0, 1]],
+            &[],
+            None,
+        ));
+        assert_eq!(wires.len(), 1, "expected one wire, got {wires:?}");
+        let wire = &wires[0];
+
+        assert_eq!(
+            wire_field(wire, "kind"),
+            &Value::String("strut".to_string())
+        );
+        assert_eq!(wire_field(wire, "from_index"), &Value::Int(0));
+        assert_eq!(wire_field(wire, "to_index"), &Value::Int(1));
+        let (Value::Vector(from_components), Value::Vector(to_components)) = (&from, &to) else {
+            panic!("vec3 must build Vector nodes");
+        };
+        for (axis, name) in ["x", "y", "z"].iter().enumerate() {
+            assert_eq!(
+                wire_field(wire, &format!("{name}1")),
+                &from_components[axis]
+            );
+            assert_eq!(wire_field(wire, &format!("{name}2")), &to_components[axis]);
+        }
+    }
+
+    #[test]
+    fn wire_kind_comes_from_the_declared_group() {
+        let wires = wires(tensegrity(three_points(), &[], &[[0, 1]], None));
+        assert_eq!(wires.len(), 1, "expected one wire, got {wires:?}");
+        assert_eq!(
+            wire_field(&wires[0], "kind"),
+            &Value::String("cable".to_string())
         );
     }
 }

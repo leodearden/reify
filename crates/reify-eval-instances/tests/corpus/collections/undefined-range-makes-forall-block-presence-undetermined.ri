@@ -1,0 +1,4 @@
+structure def Asm {
+    param n : Int
+    forall i in 0..n : constraint i >= 0
+}

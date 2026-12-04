@@ -1,8 +1,8 @@
 //! Marlin-dialect parser.
 //!
 //! Line-based hand-written tokenizer — each line is `[CMD] [PARAM]*`
-//! where PARAM is `<letter><number>`. See plan design decision #2 for
-//! why a parser-generator dep is avoided.
+//! where PARAM is `<letter><number>`. No parser-generator dependency is
+//! used.
 //!
 //! Populated incrementally by the TDD steps in
 //! `docs/prds/v0_3/trajectory-input-shaping.md` §11 task μ.
@@ -23,8 +23,8 @@ use crate::error::{ParseError, ParseErrorKind};
 ///   by `tests/parse_errors.rs::line_counter_counts_blank_and_comment_lines`.)
 /// - Errors short-circuit: the first failing line aborts the whole parse
 ///   (via `?` propagation through `parse_line`). No further lines are
-///   consumed after the first failure. See plan design decision #8 for
-///   why partial-success recovery is out of scope at v0.3.
+///   consumed after the first failure. Partial-success recovery is out of
+///   scope at v0.3.
 pub fn parse_marlin(src: &str) -> Result<Vec<GcodeCommand>, ParseError> {
     let mut out = Vec::new();
     for (idx, raw) in src.split('\n').enumerate() {
@@ -45,7 +45,7 @@ pub fn parse_marlin(src: &str) -> Result<Vec<GcodeCommand>, ParseError> {
 ///
 /// Visible to `crate::klipper` so the Klipper parser reuses the
 /// comment-stripping logic verbatim (Klipper shares Marlin's `;`-to-EOL
-/// comment syntax). See plan reuse-item #2 / design decision #7.
+/// comment syntax).
 pub(crate) fn strip_comment_and_trim(line: &str) -> &str {
     let body = match line.find(';') {
         Some(idx) => &line[..idx],
@@ -62,7 +62,7 @@ pub(crate) fn strip_comment_and_trim(line: &str) -> &str {
 /// the authoritative dispatch for G0/G1/G2/G3/G92, standalone `F`, and
 /// the ignored-M-code allowlist (M82/M83/M104/M109). Do NOT duplicate
 /// these arms in `klipper.rs`; extend them here so both dialects stay
-/// in lock-step. See plan reuse-item #1 / design decision #7.
+/// in lock-step.
 pub(crate) fn parse_line(line_no: usize, line: &str) -> Result<GcodeCommand, ParseError> {
     let mut tokens = line.split_whitespace();
     // Caller guarantees `line` is non-empty and non-whitespace (see
@@ -107,7 +107,7 @@ pub(crate) fn parse_line(line_no: usize, line: &str) -> Result<GcodeCommand, Par
             // Standalone feedrate: the leading token is itself an `F<number>`
             // parameter rather than a recognised G/M command code. Reject
             // `F` with no numeric body so the InvalidParameter diagnostic
-            // path (per plan step-8) is observable.
+            // path is observable.
             if let Some(body) = other.strip_prefix('F').or_else(|| other.strip_prefix('f')) {
                 if body.is_empty() {
                     return Err(ParseError {
@@ -283,7 +283,8 @@ fn set_position(line_no: usize, params: &[&str]) -> Result<SetPosition, ParseErr
 /// Shared `<letter><number>` parameter walker.
 ///
 /// For each token, splits the leading letter from the numeric body,
-/// parses the body as `f64`, then invokes `assign(letter, value)`.
+/// parses the body via `parse_value` (a finite `f64`), then invokes
+/// `assign(letter, value)`.
 /// `assign` returns `Err(letter)` to reject a letter it does not handle
 /// for this command; the walker maps that into an `InvalidParameter`
 /// error preserving the original raw value.
@@ -330,14 +331,22 @@ fn split_param(line_no: usize, tok: &str) -> Result<(char, &str), ParseError> {
     Ok((letter.to_ascii_uppercase(), value))
 }
 
-/// Parse a parameter's numeric body as `f64`, translating failures into
-/// `InvalidParameter` with the offending letter + raw value preserved.
+/// Parse a parameter's numeric body as a finite `f64`, translating failures
+/// into `InvalidParameter` with the offending letter + raw value preserved.
+/// NaN/inf/infinity spellings and overflowing literals such as `1e999`, all
+/// of which `f64::from_str` accepts, are rejected: the grammar is
+/// `<letter><number>`, and display.rs round-trip rule 3 holds only for
+/// finite values.
 fn parse_value(line_no: usize, letter: char, value: &str) -> Result<f64, ParseError> {
-    value.parse::<f64>().map_err(|_| ParseError {
-        line: line_no,
-        kind: ParseErrorKind::InvalidParameter {
-            letter,
-            value: value.to_string(),
-        },
-    })
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| ParseError {
+            line: line_no,
+            kind: ParseErrorKind::InvalidParameter {
+                letter,
+                value: value.to_string(),
+            },
+        })
 }

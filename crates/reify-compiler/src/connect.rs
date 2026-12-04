@@ -104,9 +104,11 @@ pub(crate) fn is_forward_compatible(
 /// **connector type is forward-declared** (parent structure compiled before
 /// the connector's structure).
 ///
-/// During `compile_connection`, `ctx.scope.template_registry` only contains
-/// structures compiled so far — `phase_entities` walks declarations in source
-/// order and populates the registry incrementally. When the connector type is
+/// During `compile_connection`, `ctx.scope.template_registry` holds the
+/// prelude ctor view overlaid with only the local templates declared above (via
+/// `name_env::overlay_local_templates`): the local templates of every kind
+/// compiled so far. `phase_entities` walks declarations in source order, so a connector
+/// type declared later is not there yet. When the connector type is
 /// forward-declared, the lookup returns `None` — but this is NOT a "no such
 /// param" error: the connector structure may well have that param once
 /// compiled. Deferring via this struct lets the post-pass
@@ -142,8 +144,14 @@ pub(crate) struct ConnectAccumulator<'a> {
     pub(crate) connections: &'a mut Vec<CompiledConnection>,
     pub(crate) sub_components: &'a mut Vec<SubComponentDecl>,
     pub(crate) connector_index: &'a mut u32,
-    /// Sink for scoped `Auto` value cells emitted when a connect param is `auto`/`auto(free)`.
-    /// Unused by `compile_connection` until task ε wires the connect-param producer (step-6).
+    /// The parent structure's value cells. For each connect param bound to
+    /// `auto`/`auto(free)` whose connector type is already in the template
+    /// registry and declares that param, `compile_connection` pushes one scoped
+    /// `ValueCellKind::Auto { free }` cell with id
+    /// `ValueCellId("<entity>.__connector_N", "<param>")` (a duplicate param warns
+    /// and the first assignment wins; a param the connector type does not declare
+    /// is an error and pushes nothing). A forward-declared connector type goes to
+    /// `pending_connect_auto_params` instead.
     pub(crate) value_cells: &'a mut Vec<ValueCellDecl>,
     /// Sink for deferred connect-param `auto` registrations raised when the
     /// connector type is forward-declared. Drained by the post-pass
@@ -203,7 +211,7 @@ fn own_port_name(port_ref: &str) -> Option<&str> {
 /// * `self.p` — the same own port named the long way round; resolves identically
 ///   to bare `p` (both through `own_compiled_port`), so writing the dot buys no
 ///   escape from this check, nor from the undefined-port check in
-///   `compile_connection`.
+///   `report_undefined_endpoints`.
 /// * `sub.p` — a port on a sub-component; read from `scope.sub_port_directions`,
 ///   which the entity Sub pre-pass populated from that sub's resolved child
 ///   template.
@@ -513,57 +521,37 @@ fn own_compiled_port<'c>(ctx: &'c ConnectContext, endpoint: &str) -> Option<&'c 
     find_own_port(ctx, own_port_name(endpoint)?)
 }
 
-/// Compile a single connection (from connect statement or chain desugaring).
-pub(crate) fn compile_connection(
+/// The endpoint checks every connect gets, wherever it is compiled: each
+/// endpoint names something that exists, and the two declared directions suit
+/// the operator.
+///
+/// Returns the direction verdict, which the `connect_compat_*` constraint
+/// carries. An endpoint whose declaration this compile cannot see passes (see
+/// `endpoint_direction`).
+pub(crate) fn check_connect_endpoints(
     ctx: &ConnectContext,
-    input: &ConnectInput,
+    left_port: &str,
+    operator: reify_ast::ConnectOp,
+    right_port: &str,
+    span: SourceSpan,
     diagnostics: &mut Vec<Diagnostic>,
-    acc: &mut ConnectAccumulator,
+) -> bool {
+    report_undefined_endpoints(ctx, left_port, right_port, span, diagnostics);
+    directions_compatible(ctx, left_port, operator, right_port, span, diagnostics)
+}
+
+/// Report each endpoint that names nothing that exists: an own-entity endpoint
+/// (bare `p` or `self.p`) that is not one of THIS entity's ports, a sub-member
+/// endpoint that is not a member its sub's resolved child declares — see
+/// `names_undefined_port`.
+fn report_undefined_endpoints(
+    ctx: &ConnectContext,
+    left_port: &str,
+    right_port: &str,
+    span: SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let left_expr = input.left_expr;
-    let right_expr = input.right_expr;
-    let operator = input.operator;
-    let span = input.span;
-    let connector_type = input.connector_type;
-    let params = input.params;
-    let port_mappings = input.port_mappings;
-    let left_port = match resolve_port_name(left_expr) {
-        Some(name) => name,
-        None => {
-            diagnostics.push(
-                Diagnostic::error("invalid port reference in connect statement").with_label(
-                    DiagnosticLabel::new(left_expr.span, "unsupported expression"),
-                ),
-            );
-            return;
-        }
-    };
-    let right_port = match resolve_port_name(right_expr) {
-        Some(name) => name,
-        None => {
-            diagnostics.push(
-                Diagnostic::error("invalid port reference in connect statement").with_label(
-                    DiagnosticLabel::new(right_expr.span, "unsupported expression"),
-                ),
-            );
-            return;
-        }
-    };
-
-    // Hoist the own-entity port lookups once — they feed `auto_match_port_members`
-    // and the asymmetric-LocatedPort check, which need the whole `CompiledPort`
-    // and are deliberately own-entity-only.
-    let left_compiled = own_compiled_port(ctx, &left_port);
-    let right_compiled = own_compiled_port(ctx, &right_port);
-    // Directions are resolved separately and more widely: a sub-member endpoint
-    // has no `CompiledPort` here, but its declared direction is still knowable.
-    let left_dir = endpoint_direction(ctx, &left_port);
-    let right_dir = endpoint_direction(ctx, &right_port);
-
-    // Every endpoint must name something that exists: an own-entity endpoint
-    // (bare `p` or `self.p`) one of THIS entity's ports, a sub-member endpoint a
-    // member its sub's resolved child declares — see `names_undefined_port`.
-    if names_undefined_port(ctx, &left_port) {
+    if names_undefined_port(ctx, left_port) {
         diagnostics.push(
             Diagnostic::error(format!(
                 "undefined port '{}' in connect statement",
@@ -572,7 +560,7 @@ pub(crate) fn compile_connection(
             .with_label(DiagnosticLabel::new(span, "undefined port")),
         );
     }
-    if names_undefined_port(ctx, &right_port) {
+    if names_undefined_port(ctx, right_port) {
         diagnostics.push(
             Diagnostic::error(format!(
                 "undefined port '{}' in connect statement",
@@ -581,9 +569,25 @@ pub(crate) fn compile_connection(
             .with_label(DiagnosticLabel::new(span, "undefined port")),
         );
     }
+}
 
-    // Direction compatibility check
-    let compatible = match operator {
+/// Whether the endpoints' declared directions suit `operator`, reporting the
+/// mismatch when they do not.
+///
+/// Directions are resolved more widely than the own-entity `CompiledPort`: a
+/// sub-member endpoint has no `CompiledPort` here, but its declared direction
+/// is still knowable.
+fn directions_compatible(
+    ctx: &ConnectContext,
+    left_port: &str,
+    operator: reify_ast::ConnectOp,
+    right_port: &str,
+    span: SourceSpan,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let left_dir = endpoint_direction(ctx, left_port);
+    let right_dir = endpoint_direction(ctx, right_port);
+    match operator {
         reify_ast::ConnectOp::Forward => {
             match (left_dir, right_dir) {
                 (Some(l), Some(r)) => {
@@ -638,7 +642,54 @@ pub(crate) fn compile_connection(
             }
             _ => true,
         },
+    }
+}
+
+/// Compile a single connection (from connect statement or chain desugaring).
+pub(crate) fn compile_connection(
+    ctx: &ConnectContext,
+    input: &ConnectInput,
+    diagnostics: &mut Vec<Diagnostic>,
+    acc: &mut ConnectAccumulator,
+) {
+    let left_expr = input.left_expr;
+    let right_expr = input.right_expr;
+    let operator = input.operator;
+    let span = input.span;
+    let connector_type = input.connector_type;
+    let params = input.params;
+    let port_mappings = input.port_mappings;
+    let left_port = match resolve_port_name(left_expr) {
+        Some(name) => name,
+        None => {
+            diagnostics.push(
+                Diagnostic::error("invalid port reference in connect statement").with_label(
+                    DiagnosticLabel::new(left_expr.span, "unsupported expression"),
+                ),
+            );
+            return;
+        }
     };
+    let right_port = match resolve_port_name(right_expr) {
+        Some(name) => name,
+        None => {
+            diagnostics.push(
+                Diagnostic::error("invalid port reference in connect statement").with_label(
+                    DiagnosticLabel::new(right_expr.span, "unsupported expression"),
+                ),
+            );
+            return;
+        }
+    };
+
+    // Hoist the own-entity port lookups once — they feed `auto_match_port_members`
+    // and the asymmetric-LocatedPort check, which need the whole `CompiledPort`
+    // and are deliberately own-entity-only.
+    let left_compiled = own_compiled_port(ctx, &left_port);
+    let right_compiled = own_compiled_port(ctx, &right_port);
+
+    let compatible =
+        check_connect_endpoints(ctx, &left_port, operator, &right_port, span, diagnostics);
 
     // Asymmetric LocatedPort check: warn when exactly one side of a connection
     // satisfies LocatedPort (directly or via refinement chain). Sub-component
@@ -725,19 +776,23 @@ pub(crate) fn compile_connection(
         // look up the param's declared type from the connector template's value_cells
         // and push a scoped ValueCellDecl into the parent's value_cells under
         // `ValueCellId("<entity>.__connector_N", "<param>")`.
-        // The 3806/γ generic eval precedence guards (graph.rs ~429, unfold.rs ~308)
+        // The 3806/γ generic eval precedence guards (reify-eval's
+        // `InsertPolicy::KeepExisting` in `graph/cell_contributions.rs`, and the
+        // `DeterminacyState::Auto` skip in `unfold::elaborate_child_params_only`)
         // fire for ANY parent-owned scoped Auto cell, so no eval changes are needed.
         //
-        // Duplicate-id guard (amend, task 3810): mirrors the sub paren-form Case-3
-        // guard at entity.rs (~2145) and the body-form spec_param_overrides guard
-        // (entity.rs ~2249): if the same param appears twice in the connect block
+        // Duplicate-id guard (amend, task 3810): mirrors the duplicate-auto guards
+        // of the sub paren-form auto-args loop and the body-form
+        // `spec_param_overrides` loop in `entity::compile_entity`: if the same
+        // param appears twice in the connect block
         // (e.g. `gain = auto\n gain = auto`), emit a warning and first-wins.
         for (param_name, param_expr) in params {
             let Some(free) = extract_auto_free(param_expr) else {
                 continue;
             };
-            // Three-case lookup (task 4903), mirroring the sub paren-form auto
-            // args lookup in entity.rs (~2726-2790):
+            // Three-case lookup (task 4903), mirroring the sub paren-form
+            // auto-args lookup in `entity::compile_entity`, which defers its
+            // Case 1 through `PendingSubOverrideAuto`:
             //
             // Case 1 — connector type not yet in the (incremental)
             //   template_registry: forward-declared. Defer to the post-pass

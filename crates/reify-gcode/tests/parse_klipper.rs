@@ -2,9 +2,9 @@
 //!
 //! Cases here pin the `parse_klipper` entry point's behavior on
 //! Klipper-specific directives (`SET_VELOCITY_LIMIT`, `INPUT_SHAPER`).
-//! Per design decision #2 the `INPUT_SHAPER` AST identity is the only
-//! signal this task ships — `W_GcodeDialectShaperConflict` emission is
-//! deferred to consumer task ο (`gcode_import`).
+//! The `INPUT_SHAPER` AST identity is the only signal this task ships —
+//! `W_GcodeDialectShaperConflict` emission is deferred to consumer task
+//! ο (`gcode_import`).
 
 use reify_gcode::ast::{
     ArcDirection, ArcMove, GcodeCommand, IgnoredMCode, InputShaper, LinearMove, SetPosition,
@@ -127,19 +127,18 @@ fn mixed_marlin_klipper_passthrough_preserves_order() {
 }
 
 // SET_VELOCITY_LIMIT VELOCITY (no =) — malformed KV token surfaces as
-// InvalidParameter with the raw offending token preserved.
+// MalformedKeyValue with the raw offending token preserved.
 // Line-number accuracy: error is on line 2, not line 1 (the prior G1
 // line counts but is not the failure site).
 #[test]
-fn malformed_kv_no_equals_is_invalid_parameter() {
+fn malformed_kv_no_equals_is_malformed_key_value() {
     let err = parse_klipper("G1 X10\nSET_VELOCITY_LIMIT VELOCITY").unwrap_err();
     assert_eq!(
         err,
         ParseError {
             line: 2,
-            kind: ParseErrorKind::InvalidParameter {
-                letter: '=',
-                value: "VELOCITY".to_string(),
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "VELOCITY".to_string(),
             },
         }
     );
@@ -164,15 +163,30 @@ fn unknown_directive_routes_through_marlin_unknown_command() {
 // carries nothing the consumer can dispatch on, so the parser surfaces
 // the malformed input.
 #[test]
-fn empty_key_is_invalid_parameter() {
+fn empty_key_is_malformed_key_value() {
     let err = parse_klipper("SET_VELOCITY_LIMIT =200").unwrap_err();
     assert_eq!(
         err,
         ParseError {
             line: 1,
-            kind: ParseErrorKind::InvalidParameter {
-                letter: '=',
-                value: "=200".to_string(),
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "=200".to_string(),
+            },
+        }
+    );
+}
+
+// A valid pair before the malformed token: `token` is the offending
+// token itself, not the first token or the joined parameter list.
+#[test]
+fn malformed_kv_after_valid_pair_reports_offending_token() {
+    let err = parse_klipper("SET_VELOCITY_LIMIT VELOCITY=200 ACCEL").unwrap_err();
+    assert_eq!(
+        err,
+        ParseError {
+            line: 1,
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "ACCEL".to_string(),
             },
         }
     );
@@ -218,30 +232,48 @@ fn embedded_equals_splits_at_first_only_and_round_trips() {
 
 // Symmetric malformed-KV path for INPUT_SHAPER: both directives share
 // the `parse_kv_params` helper, so an INPUT_SHAPER token without `=`
-// must surface the same `InvalidParameter { letter: '=', .. }` shape
-// as the SET_VELOCITY_LIMIT case above. Pins the cross-directive
-// symmetry rather than just trusting the shared-helper structure.
+// must surface the same `MalformedKeyValue` shape as the
+// SET_VELOCITY_LIMIT case above. Pins the cross-directive symmetry
+// rather than just trusting the shared-helper structure.
 #[test]
-fn input_shaper_malformed_kv_no_equals_is_invalid_parameter() {
+fn input_shaper_malformed_kv_no_equals_is_malformed_key_value() {
     let err = parse_klipper("INPUT_SHAPER SHAPER_TYPE").unwrap_err();
     assert_eq!(
         err,
         ParseError {
             line: 1,
-            kind: ParseErrorKind::InvalidParameter {
-                letter: '=',
-                value: "SHAPER_TYPE".to_string(),
+            kind: ParseErrorKind::MalformedKeyValue {
+                token: "SHAPER_TYPE".to_string(),
             },
         }
     );
 }
 
-// Klipper directives are matched **uppercase-only** here — see design
-// decision #6 in plan analysis and the module-level doc in
-// `src/klipper.rs`. Lowercase / mixed-case variants fall through to
-// `marlin::parse_line`, which surfaces `UnknownCommand` on the raw
-// token. Pinning this lets any future relaxation be a deliberate
-// contract change rather than an accidental drift.
+// Contrast with the malformed-KV cases above: an axis-letter parameter
+// that fails to parse, routed through the Klipper dialect's marlin
+// fallthrough, stays `InvalidParameter`. The two malformation classes
+// remain distinct kinds within one dialect.
+#[test]
+fn axis_letter_error_through_klipper_stays_invalid_parameter() {
+    let err = parse_klipper("G1 Xabc").unwrap_err();
+    assert_eq!(
+        err,
+        ParseError {
+            line: 1,
+            kind: ParseErrorKind::InvalidParameter {
+                letter: 'X',
+                value: "abc".to_string(),
+            },
+        }
+    );
+}
+
+// Klipper directives are matched **uppercase-only** here — see the
+// module-level doc in `src/klipper.rs`. Lowercase / mixed-case
+// variants fall through to `marlin::parse_line`, which surfaces
+// `UnknownCommand` on the raw token. Pinning this lets any future
+// relaxation be a deliberate contract change rather than an
+// accidental drift.
 #[test]
 fn lowercase_directive_routes_through_marlin_unknown_command() {
     let err = parse_klipper("set_velocity_limit FOO=1").unwrap_err();

@@ -2,14 +2,14 @@
 //! `crates/reify-audit/ptodo-baseline.txt` (task δ §6.6).
 //!
 //! It runs `ptodo::check` over the real working tree and maps every
-//! source-marker finding through `ptodo::fingerprint` — the exact derivation
+//! source-marker finding through `Finding::fingerprint` — the exact derivation
 //! the ε ratchet check uses — then sorts and deduplicates. Using ONE Rust
 //! derivation for both baseline generation and the live ratchet comparison is
 //! what makes the drift PRD §6.6 warns about structurally impossible. (The
 //! previous doc-only `sed` recipe re-implemented the derivation by hand —
 //! stripping `line N:` unconditionally, not folding internal whitespace, and
 //! sorting under the default locale — and could silently disagree with
-//! `fingerprint()`. This binary replaces it.)
+//! `Finding::fingerprint()`. This binary replaces it.)
 //!
 //! Usage:
 //! ```text
@@ -59,15 +59,27 @@
 //!
 //! The human-readable `N fingerprint(s) emitted` line is kept alongside it as
 //! the operator-facing diagnostic; nothing keys on that one.
+//!
+//! ## Exit codes
+//!
+//! `0` when a baseline was rendered, even an empty one. `2` on `-h`/`--help`
+//! or a bad argument: neither renders a baseline, and the documented redirect
+//! has already truncated its target, so neither may report success. `3` when
+//! `git ls-files` cannot enumerate the tree (not a git work-tree, a git
+//! failure, or nothing tracked): nothing reaches stdout and no
+//! `@@PTODO_SCAN@@` line is emitted, because no scan ran.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 // `NoopJCodemunchOps` is the library's: `ptodo::check` never touches the
 // jcodemunch seam, but `AuditContext` requires the field.
-use reify_audit::{AuditContext, NoopJCodemunchOps, RealGitOps};
+use reify_audit::kind::Kind;
+use reify_audit::ratchet_ledger::regenerator::enumerate_or_refuse;
+use reify_audit::{AuditContext, Finding, NoopJCodemunchOps, RealGitOps, Subject};
 
-fn main() {
+fn main() -> ExitCode {
     // Minimal arg parse: `--project-root <path>` (default "."). A bare first
     // positional argument is also accepted as the project root for convenience.
     let mut project_root = ".".to_string();
@@ -86,7 +98,9 @@ fn main() {
                      For the committed baseline, run DB-absent: REIFY_PTODO_TASKS_DB=/dev/null/tasks.db.\n\
                      Emits sorted, deduplicated `path :: kind :: text` fingerprints to stdout."
                 );
-                return;
+                // Exit 2, NOT 0: help renders no baseline, and the documented
+                // redirect has already truncated its target.
+                std::process::exit(2);
             }
             other if !other.starts_with('-') => project_root = other.to_string(),
             other => {
@@ -98,45 +112,48 @@ fn main() {
 
     let root = PathBuf::from(&project_root);
     let git = RealGitOps::new(root.clone());
+    let tracked = match enumerate_or_refuse(
+        "ptodo-baseline-gen",
+        &git,
+        &root,
+        "crates/reify-audit/ptodo-baseline.txt",
+    ) {
+        Ok(tracked) => tracked,
+        Err(refused) => return refused,
+    };
     // `ptodo::check` opens its own tasks DB via `tasks_db_path(project_root)`
     // (honoring REIFY_PTODO_TASKS_DB); `conn`/`task_metadata` here are inert
     // placeholders the PTODO lanes never read.
     let conn = rusqlite::Connection::open_in_memory()
         .expect("in-memory sqlite connection for AuditContext placeholder");
     let jc = NoopJCodemunchOps;
-    let ctx = AuditContext {
-        project_root: root,
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: std::collections::HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
+    let ctx = AuditContext::new(root, &conn, &git, &jc);
 
-    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx);
+    let (findings, stats) = reify_audit::ptodo::check_with_stats(&ctx, &tracked);
 
     // Keep only source-marker findings: swept source path (same boundary as
     // `baseline_is_well_formed`) AND not a G-allow advisory finding.
     //
-    // ζ inverse findings are keyed by TASK ID (not a swept path) and are
-    // excluded by the `is_swept_ext` filter.
+    // ζ inverse findings are about a TASK, not a path, so the subject filter
+    // excludes them.
     //
     // G-allow advisory findings (g-allow-orphaned / g-allow-unknown-id) are
-    // path-keyed (swept .rs files) so they pass the `is_swept_ext` filter, but
-    // their kind strings ("g-allow-*") are outside `ptodo::STRUCTURAL_KINDS`,
-    // which `baseline_is_well_formed` enforces — including them would make a
+    // about swept .rs files, so they pass the subject filter, but their kind
+    // tokens ("g-allow-*") are outside `ptodo::STRUCTURAL_KINDS`, which
+    // `baseline_is_well_formed` enforces — including them would make a
     // future regen fail the kind check. Exclude them explicitly here, mirroring
     // the ζ exclusion. (A DB-absent run emits none anyway.)
     let fingerprints: BTreeSet<String> = findings
         .iter()
         .filter(|f| {
-            reify_audit::ptodo::is_swept_ext(&f.task_id)
-                && !reify_audit::ptodo::is_g_allow_finding(f)
+            let on_swept_path = matches!(
+                f.subject(),
+                Subject::Path(path) if reify_audit::ptodo::is_swept_ext(path)
+            );
+            let g_allow = matches!(f.kind(), Kind::PTodo(kind) if kind.is_g_allow());
+            on_swept_path && !g_allow
         })
-        .map(reify_audit::ptodo::fingerprint)
+        .map(Finding::fingerprint)
         .collect();
 
     let mut out = String::new();
@@ -156,4 +173,5 @@ fn main() {
         stats.tasks_db.as_token()
     );
     eprintln!("ptodo-baseline-gen: {} fingerprint(s) emitted", fingerprints.len());
+    ExitCode::SUCCESS
 }

@@ -7,8 +7,8 @@
 // dimension on stderr, and `reify eval` must exit non-zero.
 //
 // The `linear` half is a valid `Length` here on purpose: it isolates the
-// angular classifier, and the linear convention is owned by #6126, not this
-// task.
+// angular classifier; the linear convention belongs to #6126's scope, not
+// this task.
 //
 // Lives in tests/fixtures/ (NOT examples/) to keep examples_smoke.rs green,
 // since this file intentionally triggers a runtime Error diagnostic.

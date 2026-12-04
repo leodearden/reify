@@ -24,6 +24,8 @@ export interface ChatPanelProps {
     };
     sendMessage: (text: string, context: MessageContext) => void;
     claudeAbort: () => void;
+    clearSession: () => void;
+    canClearSession: () => boolean;
     decidePermission: (requestId: string, decision: PermissionDecision) => void;
   };
   selectedEntity?: string;
@@ -134,7 +136,20 @@ export const ChatPanel: Component<ChatPanelProps> = (props) => {
 
   return (
     <div data-testid="chat-panel" class={styles.panel}>
-      <div class="panel-title" data-testid="panel-title-assistant">Assistant</div>
+      <div class="panel-title" data-testid="panel-title-assistant">
+        Assistant
+        <button
+          type="button"
+          data-testid="new-conversation-button"
+          class={styles.newConversationButton}
+          aria-label="New conversation"
+          title="New conversation"
+          disabled={!props.store.canClearSession()}
+          onClick={() => props.store.clearSession()}
+        >
+          New
+        </button>
+      </div>
       <div ref={messageListRef} class={styles.messageList}>
         <Show when={props.store.state.messages.length === 0}>
           <div class={styles.emptyState}>Start a conversation</div>

@@ -53,6 +53,12 @@
 //     `List<FixedSupport>` value for its `List<Support>` param without a
 //     call-site type check, same as `LoadCase.supports`.)
 
+import std.fea.multi_case
+import std.materials.fea
+import std.modal.analysis
+import std.si_units
+import std.solver.elastic
+
 structure CantileverBeamModes {
     // Geometry: 200 mm slender beam, 10 mm × 2 mm rectangular cross-section.
     param length : Length = 200mm
@@ -69,12 +75,12 @@ structure CantileverBeamModes {
 
     // Cantilever: clamp the root (x_min) face. A single FixedSupport signals
     // the clamped-free configuration to the trampoline (step-16).
-    let root = FixedSupport(target: "x_min")
+    let root = FixedSupport(target: face(beam, "x_min"))
 
     // Modal options: extract the first 3 modes, undamped, bending in z, at
     // element_order = ElementOrder.P2 — the P2-tet path that resolves bending
     // curvature and removes the P1 bending lock (task 4066). reference_direction
-    // = vec3(0,0,1) is the dimensionless unit excitation direction along which
+    // = dir(0,0,1) is the unit excitation direction (a `Direction`) along which
     // participation mass is projected (the slender bending direction).
     //
     // Ctor args bind BY NAME (task 4522), so a MISSPELLED label is the hazard
@@ -93,7 +99,7 @@ structure CantileverBeamModes {
         shift_frequency: 0Hz,
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
 
@@ -103,4 +109,5 @@ structure CantileverBeamModes {
 
     // Fundamental (first-mode) natural frequency in Hz — the headline signal.
     let f1 = first_frequency(result)
+    let beam = box(length, width, height)
 }

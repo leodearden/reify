@@ -34,27 +34,11 @@ use reify_ir::{OpaqueState, PersistentMap, Value};
 use reify_test_support::tensegrity_fixtures::{
     TRIPLEX_CAPS, tall_triplex_tensegrity, triplex_group_ids, triplex_seeds,
 };
-use reify_test_support::{collect_errors, compile_source_with_stdlib, make_simple_engine};
+use reify_test_support::{
+    collect_errors, compile_source_with_stdlib, make_simple_engine, read_real_or_scalar,
+};
 
 // ── helper types ──────────────────────────────────────────────────────────────
-
-/// Extract an f64 from a Length Scalar (or bare Real) coordinate component.
-fn coord_f64(v: &Value) -> f64 {
-    match v {
-        Value::Scalar { si_value, .. } => *si_value,
-        Value::Real(r) => *r,
-        other => panic!("expected a Scalar/Real coordinate, got {other:?}"),
-    }
-}
-
-/// Extract an f64 from a Force Scalar (or bare Real) force value.
-fn force_val(v: &Value) -> f64 {
-    match v {
-        Value::Scalar { si_value, .. } => *si_value,
-        Value::Real(r) => *r,
-        other => panic!("expected a Scalar/Real force, got {other:?}"),
-    }
-}
 
 /// Surface stresses: one uniform σ per membrane cap in `TRIPLEX_CAPS`.
 fn cap_stresses(sigma: f64) -> Value {
@@ -81,7 +65,11 @@ fn call_form_find_free(value_inputs: &[Value]) -> ComputeOutcome {
 /// Panics if the field is absent or not a `Value::List` — it must NEVER be Undef.
 fn surface_stress_echoes(fields: &PersistentMap<String, Value>) -> Vec<f64> {
     match fields.get(&"surface_stresses".to_string()) {
-        Some(Value::List(items)) => items.iter().map(coord_f64).collect(),
+        Some(Value::List(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| read_real_or_scalar(v, &format!("surface_stresses[{i}]")))
+            .collect(),
         other => panic!(
             "FormFindResult.surface_stresses must be a Value::List \
              (never Undef / absent), got {other:?}"
@@ -144,14 +132,14 @@ fn trampoline_combined_prism_membrane_has_nonempty_surface_stresses() {
     };
     assert_eq!(forces.len(), 12, "expected 12 member forces (3 struts + 9 cables)");
     for (i, v) in forces.iter().enumerate().take(3) {
-        let f = force_val(v);
+        let f = read_real_or_scalar(v, &format!("member_forces[{i}]"));
         assert!(
             f < 0.0,
             "strut member_forces[{i}] must be compressive (< 0), got {f}"
         );
     }
     for (i, v) in forces.iter().enumerate().skip(3) {
-        let f = force_val(v);
+        let f = read_real_or_scalar(v, &format!("member_forces[{i}]"));
         assert!(
             f > 0.0,
             "cable member_forces[{i}] must be tensile (> 0), got {f}"
@@ -380,6 +368,40 @@ structure def LineOnlyPrism {
         stresses.is_empty(),
         "4-arg source-level call must return empty surface_stresses echo, got {stresses:?}"
     );
+}
+
+// ── (e) membrane-dominated: the failure names the geometry stall ──────────────
+
+/// (e) A combined solve whose surface stress dominates the line prestress
+/// fails naming the geometry-relaxation stall and its surface-to-line ratio,
+/// here σ = 1000 over the reference horizontals' unit density, rather than a
+/// generic non-convergence. It is the solver's σ = 1000 cell from the exact
+/// triplex in `reify-solver-elastic`'s `tensegrity_delta_combined_form_find.rs`.
+#[test]
+fn trampoline_membrane_dominated_prism_fails_naming_the_geometry_stall() {
+    const NEEDLES: [&str; 3] = [
+        "E_FormFindInfeasible",
+        "geometry relaxation stalled",
+        "1000.000",
+    ];
+    let value_inputs = vec![
+        tall_triplex_tensegrity(Some(&TRIPLEX_CAPS)),
+        triplex_group_ids(),
+        triplex_seeds(),
+        Value::Int(1), // reference_group = horizontals
+        cap_stresses(1000.0),
+    ];
+
+    match call_form_find_free(&value_inputs) {
+        ComputeOutcome::Failed { diagnostics, .. }
+            if diagnostics
+                .iter()
+                .any(|d| NEEDLES.iter().all(|needle| d.message.contains(needle))) => {}
+        other => panic!(
+            "expected ComputeOutcome::Failed with a diagnostic naming each of {NEEDLES:?}, \
+             got {other:?}"
+        ),
+    }
 }
 
 // ── (c) backward-compat: 4-arg form_find_free still works ────────────────────

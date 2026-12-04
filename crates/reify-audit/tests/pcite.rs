@@ -1,9 +1,9 @@
 //! Integration tests for the PCITE capability-manifest cite detector
 //! (`pcite::check`).
 //!
-//! - **Hermetic fixture trees** — a tempdir as `project_root` and a
-//!   `MockGitOps::set_ls_files` naming what is tracked; `check()` reads real
-//!   content from disk. Every verdict is pinned here, never against the real
+//! - **Hermetic fixture trees** — a tempdir as `project_root` and the
+//!   [`TrackedFiles`] handed to `check()` naming what is tracked; `check()`
+//!   reads real content from disk. Every verdict is pinned here, never against the real
 //!   tree.
 //! - **CLI** — the real binary over a staged fixture repo, proving the lane is
 //!   reachable by `--pattern PCITE` and exit-neutral (report-only).
@@ -13,11 +13,11 @@
 
 use reify_audit::pcite::{MANIFEST_ROOT, MANIFEST_SUFFIX, cited_symbols};
 use reify_audit::{
-    AuditContext, EvidenceRef, Finding, GitOps, MockGitOps, MockJCodemunchOps, Pattern, RealGitOps,
-    Severity,
+    AuditContext, EvidenceRef, Finding, GitMethod, GitOps, MockGitOps, MockJCodemunchOps, Pattern,
+    RealGitOps, Severity, TrackedFiles,
 };
 use rusqlite::Connection;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,8 +30,7 @@ fn write_file(root: &Path, path: &str, content: &str) {
 }
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
+    reify_test_support::workspace_root::workspace_root()
         .canonicalize()
         .expect("canonicalize repo root")
 }
@@ -40,31 +39,25 @@ struct Harness {
     conn: Connection,
     git: MockGitOps,
     jc: MockJCodemunchOps,
+    tracked: TrackedFiles,
 }
 
 impl Harness {
     fn new(tracked: &[&str]) -> Self {
-        let mut git = MockGitOps::new();
-        git.set_ls_files(tracked.iter().map(|p| p.to_string()).collect());
         Self {
             conn: Connection::open_in_memory().expect("in-memory sqlite"),
-            git,
+            git: MockGitOps::new(),
             jc: MockJCodemunchOps::new(),
+            tracked: TrackedFiles::new(tracked.iter().map(|p| p.to_string()).collect())
+                .expect("a fixture tracks at least one file"),
         }
     }
 
     fn check(&self, root: &Path) -> Vec<Finding> {
-        reify_audit::pcite::check(&AuditContext {
-            project_root: root.to_path_buf(),
-            conn: &self.conn,
-            git: &self.git,
-            jcodemunch: &self.jc,
-            task_metadata: HashMap::new(),
-            target_task_id: None,
-            window: None,
-            now: None,
-            producer_branch: None,
-        })
+        reify_audit::pcite::check(
+            &AuditContext::new(root.to_path_buf(), &self.conn, &self.git, &self.jc),
+            &self.tracked,
+        )
     }
 }
 
@@ -86,13 +79,13 @@ fn manifest(rows: &str) -> String {
     format!("# Capability manifest\n\n{rows}")
 }
 
-fn category(f: &Finding) -> &str {
-    f.summary.split_once(':').map(|(c, _)| c).unwrap_or("")
+fn category(f: &Finding) -> &'static str {
+    f.kind().token()
 }
 
 fn name(f: &Finding) -> &str {
-    let rest = f.summary.split_once(": ").map(|(_, r)| r).unwrap_or("");
-    rest.split_whitespace().next().unwrap_or(rest)
+    let detail = f.detail();
+    detail.split_whitespace().next().unwrap_or(detail)
 }
 
 fn names_in(findings: &[Finding], wanted: &str) -> Vec<String> {
@@ -114,20 +107,20 @@ fn a_cite_no_tracked_source_contains_is_one_medium_fabricated_cite() {
     );
     assert_eq!(findings.len(), 1, "exactly one finding; got {findings:#?}");
     let f = &findings[0];
-    assert_eq!(f.pattern, Pattern::PManifestCite);
-    assert_eq!(f.severity, Severity::Medium, "PCITE is report-only");
+    assert_eq!(f.pattern(), Pattern::PManifestCite);
+    assert_eq!(f.severity(), Severity::Medium, "PCITE is report-only");
     assert!(
-        f.summary.starts_with("fabricated-cite: ghost_symbol — "),
+        f.summary().starts_with("fabricated-cite: ghost_symbol — "),
         "summary carries the category prefix and the cited name: {}",
-        f.summary
+        f.summary()
     );
     assert!(
-        f.summary.contains(&format!("{MANIFEST}:3")),
+        f.summary().contains(&format!("{MANIFEST}:3")),
         "summary cites the manifest line: {}",
-        f.summary
+        f.summary()
     );
     assert_eq!(
-        f.evidence,
+        f.evidence(),
         vec![EvidenceRef::FileLine {
             path: MANIFEST.to_string(),
             line: 3,
@@ -135,7 +128,32 @@ fn a_cite_no_tracked_source_contains_is_one_medium_fabricated_cite() {
         }],
         "the cited symbol and its line are structured evidence, not summary prose"
     );
-    assert_eq!(f.task_id, MANIFEST);
+    assert_eq!(f.subject_key(), MANIFEST);
+}
+
+/// The detector reads the listing it is handed and never enumerates the tree
+/// itself: with the context's `git ls-files` failing, the handed listing's
+/// fabricated cite is still reported.
+#[test]
+fn pcite_reads_the_enumeration_it_is_handed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(dir.path(), MANIFEST, &manifest(GHOST_CITE));
+    write_file(dir.path(), SOURCE, "pub fn other() {}\n");
+    let mut harness = Harness::new(&[MANIFEST, SOURCE]);
+    harness.git.fail(GitMethod::LsFiles);
+
+    let findings = harness.check(dir.path());
+
+    assert_eq!(
+        names_in(&findings, "fabricated-cite"),
+        vec!["ghost_symbol"],
+        "{findings:#?}"
+    );
+    assert_eq!(
+        harness.git.ls_files_calls(),
+        0,
+        "the detector must not enumerate the tree itself"
+    );
 }
 
 #[test]
@@ -234,15 +252,15 @@ fn one_finding_per_manifest_and_name_at_its_first_line() {
         &[MANIFEST, OTHER_MANIFEST, SOURCE],
     );
     assert_eq!(findings.len(), 2, "one per manifest; got {findings:#?}");
-    let in_manifest: Vec<&Finding> = findings.iter().filter(|f| f.task_id == MANIFEST).collect();
+    let in_manifest: Vec<&Finding> = findings.iter().filter(|f| f.subject_key() == MANIFEST).collect();
     assert_eq!(in_manifest.len(), 1, "two cites, one manifest, one finding");
     assert!(
-        in_manifest[0].summary.contains(&format!("{MANIFEST}:3"))
-            && !in_manifest[0].summary.contains(&format!("{MANIFEST}:5")),
+        in_manifest[0].summary().contains(&format!("{MANIFEST}:3"))
+            && !in_manifest[0].summary().contains(&format!("{MANIFEST}:5")),
         "the finding cites the FIRST occurrence: {}",
-        in_manifest[0].summary
+        in_manifest[0].summary()
     );
-    assert!(findings.iter().any(|f| f.task_id == OTHER_MANIFEST));
+    assert!(findings.iter().any(|f| f.subject_key() == OTHER_MANIFEST));
 }
 
 #[test]
@@ -284,7 +302,7 @@ fn a_reasoned_allow_marker_suppresses_and_a_reasonless_one_is_itself_reported() 
         .find(|f| category(f) == "allow-missing-reason")
         .expect("the marker finding");
     assert_eq!(
-        marker.evidence,
+        marker.evidence(),
         vec![EvidenceRef::FileLine {
             path: MANIFEST.to_string(),
             line: 3,
@@ -300,7 +318,7 @@ fn a_reasoned_allow_marker_suppresses_and_a_reasonless_one_is_itself_reported() 
     assert!(
         reasonless
             .iter()
-            .all(|f| f.severity == Severity::Medium && f.pattern == Pattern::PManifestCite),
+            .all(|f| f.severity() == Severity::Medium && f.pattern() == Pattern::PManifestCite),
         "every PCITE finding is Medium: {reasonless:#?}"
     );
 }
@@ -327,7 +345,7 @@ fn findings_are_sorted_by_category_name_path_and_deterministic() {
             (
                 category(f).to_string(),
                 name(f).to_string(),
-                f.task_id.clone(),
+                f.subject_key().to_string(),
             )
         })
         .collect();
@@ -349,7 +367,7 @@ fn findings_are_sorted_by_category_name_path_and_deterministic() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn git_in(root: &Path, args: &[&str]) {
-    let out = reify_audit::git_env::command(root)
+    let out = reify_git_env::command(root)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("git {args:?} failed to spawn: {e}"));
@@ -381,14 +399,14 @@ fn pattern_pcite_reports_a_fabricated_cite_and_exits_zero() {
         .execute_batch("CREATE TABLE events (task_id TEXT, event_type TEXT);")
         .expect("create events table");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_reify-audit"));
+    let mut cmd = Command::new(reify_test_support::test_package::bin_exe("reify-audit"));
     cmd.args(["--pattern", "PCITE", "--no-jcodemunch", "--project-root"])
         .arg(repo.path())
         .arg("--tasks-file")
         .arg(&tasks_file)
         .arg("--runs-db")
         .arg(&runs_db);
-    reify_audit::git_env::sanitize(&mut cmd);
+    reify_git_env::sanitize(&mut cmd);
     let out = cmd.output().expect("invoke reify-audit --pattern PCITE");
     let stderr = String::from_utf8_lossy(&out.stderr);
 
@@ -430,12 +448,10 @@ fn real_manifests(root: &Path, tracked: &[String]) -> Vec<(String, String)> {
 #[test]
 fn real_manifest_cite_floor_guard() {
     let root = repo_root();
-    let tracked = RealGitOps::new(root.clone()).ls_files();
-    assert!(
-        !tracked.is_empty(),
-        "ls_files() is empty — not a git work-tree; fail rather than pass vacuously"
-    );
-    let manifests = real_manifests(&root, &tracked);
+    let tracked = RealGitOps::new(root.clone())
+        .ls_files()
+        .unwrap_or_else(|e| panic!("{e} — not a git work-tree; fail rather than pass vacuously"));
+    let manifests = real_manifests(&root, tracked.paths());
 
     let mut segments = 0;
     let mut citing = 0;
@@ -479,21 +495,14 @@ fn real_repo_pcite_smoke() {
     let git = RealGitOps::new(root.clone());
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
-    let ctx = AuditContext {
-        project_root: root,
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
-    let findings = reify_audit::pcite::check(&ctx);
+    let tracked = git
+        .ls_files()
+        .unwrap_or_else(|e| panic!("{e} — not a git work-tree; fail rather than pass vacuously"));
+    let ctx = AuditContext::new(root, &conn, &git, &jc);
+    let findings = reify_audit::pcite::check(&ctx, &tracked);
     let keys: Vec<(&str, &str, &str)> = findings
         .iter()
-        .map(|f| (category(f), name(f), f.task_id.as_str()))
+        .map(|f| (category(f), name(f), f.subject_key()))
         .collect();
     assert!(
         keys.windows(2).all(|pair| pair[0] < pair[1]),
@@ -502,10 +511,10 @@ fn real_repo_pcite_smoke() {
 
     let known: BTreeSet<&str> = ["fabricated-cite", "allow-missing-reason"].into();
     for f in &findings {
-        assert_eq!(f.pattern, Pattern::PManifestCite, "{f:#?}");
-        assert_eq!(f.severity, Severity::Medium, "{f:#?}");
+        assert_eq!(f.pattern(), Pattern::PManifestCite, "{f:#?}");
+        assert_eq!(f.severity(), Severity::Medium, "{f:#?}");
         assert!(known.contains(category(f)), "unknown category: {f:#?}");
-        let [EvidenceRef::FileLine { path, line, symbol }] = f.evidence.as_slice() else {
+        let [EvidenceRef::FileLine { path, line, symbol }] = f.evidence() else {
             panic!("exactly one FileLine evidence expected: {f:#?}");
         };
         assert!(

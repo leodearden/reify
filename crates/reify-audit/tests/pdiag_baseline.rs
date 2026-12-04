@@ -28,7 +28,8 @@
 //!
 //! (c) **binary tests** — the real `pdiag-baseline-gen` spawned over a staged
 //!   git fixture, covering the residue the seam cannot reach: argument
-//!   rejection, stdout purity, and the `swept == 0` refusal. That refusal is an
+//!   rejection, stdout purity, and the two refusals (a tree git cannot
+//!   enumerate, and `swept == 0`). Each refusal is an
 //!   ORDERING property (it must precede the render, because the shell truncates
 //!   the redirect target before the process starts), and ordering is invisible
 //!   to every library-level test here.
@@ -95,26 +96,20 @@ use reify_audit::pdiag::test_support::{Fixture, coded_src, codeless_src};
 use reify_audit::pdiag::{
     BASELINE_HEADER, is_swept_path, live_counts, parse_baseline, render_baseline,
 };
-use reify_audit::{AuditContext, MockJCodemunchOps, RealGitOps, Severity};
+use reify_audit::{AuditContext, GitOps, MockJCodemunchOps, RealGitOps, Severity, TrackedFiles};
+use reify_test_support::test_package;
 use rusqlite::Connection;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `crates/reify-audit/pdiag-baseline.txt`, resolved from the manifest dir so
-/// the test is worktree-independent.
+/// `crates/reify-audit/pdiag-baseline.txt`.
 fn baseline_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("pdiag-baseline.txt")
+    test_package::manifest_dir().join("pdiag-baseline.txt")
 }
 
-/// Repo root: `crates/reify-audit` → two `.parent()` hops.
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/reify-audit has a parent (crates/)")
-        .parent()
-        .expect("crates/ has a parent (repo root)")
-        .to_path_buf()
+    reify_test_support::workspace_root::workspace_root().to_path_buf()
 }
 
 /// The canonical regeneration command, quoted in every failure message so
@@ -125,7 +120,7 @@ const REGEN: &str = "cargo run -p reify-audit --bin pdiag-baseline-gen -- \
 /// `git` on PATH. `false` means "skipped", with the reason already on stderr.
 ///
 /// A bare `--version` probe opens no repository, so it is the one invocation
-/// `reify_audit::git_env`'s rule exempts from the `git -C <root>` constructor.
+/// `reify_git_env`'s rule exempts from the `git -C <root>` constructor.
 fn git_available(check: &str) -> bool {
     if Command::new("git").arg("--version").output().is_err() {
         eprintln!("pdiag_baseline: skipping {check} — git not available");
@@ -162,25 +157,19 @@ fn live_checkout(check: &str) -> Option<PathBuf> {
 /// A closure rather than a returned value: the context borrows the git seam,
 /// the sqlite handle and the jcodemunch stub, and all three have to outlive it.
 ///
-/// `conn`, `jc` and `task_metadata` are inert placeholders — PDIAG is a purely
-/// structural lane (`ls_files` plus working-tree reads) and touches neither the
-/// task DB nor jcodemunch.
-fn with_live_ctx<R>(root: &Path, f: impl FnOnce(&AuditContext) -> R) -> R {
+/// `conn` and `jc` are inert placeholders — PDIAG is a purely structural lane
+/// (the tree's listing plus working-tree reads) and touches neither the task
+/// DB nor jcodemunch. The listing is the checkout's own `git ls-files`, and a
+/// checkout git cannot enumerate fails loud rather than censusing nothing.
+fn with_live_ctx<R>(root: &Path, f: impl FnOnce(&AuditContext, &TrackedFiles) -> R) -> R {
     let git = RealGitOps::new(root.to_path_buf());
+    let tracked = git
+        .ls_files()
+        .unwrap_or_else(|e| panic!("cannot enumerate the checkout at {root:?}: {e}"));
     let conn = Connection::open_in_memory().expect("in-memory sqlite");
     let jc = MockJCodemunchOps::new();
-    let ctx = AuditContext {
-        project_root: root.to_path_buf(),
-        conn: &conn,
-        git: &git,
-        jcodemunch: &jc,
-        task_metadata: HashMap::new(),
-        target_task_id: None,
-        window: None,
-        now: None,
-        producer_branch: None,
-    };
-    f(&ctx)
+    let ctx = AuditContext::new(root.to_path_buf(), &conn, &git, &jc);
+    f(&ctx, &tracked)
 }
 
 // The fixture, `codeless_src` and `coded_src` are `pdiag::test_support`'s —
@@ -301,9 +290,11 @@ fn live_counts_is_blind_to_the_committed_baseline() {
 }
 
 #[test]
-fn an_empty_tree_yields_an_empty_census() {
+fn a_tree_with_no_swept_file_yields_an_empty_census() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    assert_eq!(Fixture::new(tmp.path()).counts(), BTreeMap::new());
+    let mut fx = Fixture::new(tmp.path());
+    fx.write("README.md", "# not a swept file\n");
+    assert_eq!(fx.counts(), BTreeMap::new());
 }
 
 #[test]
@@ -324,20 +315,23 @@ fn census_summary_reports_swept_files_alongside_the_counts() {
 }
 
 #[test]
-fn census_summary_reports_zero_swept_when_the_enumeration_comes_back_empty() {
-    // `RealGitOps::ls_files` degrades to `vec![]` on ANY git failure, and the
-    // generator's recipe redirects stdout over the committed manifest — so this
-    // is the exact state in which emitting a header-only file would WIPE the
+fn census_summary_reports_zero_swept_when_only_a_non_swept_file_is_tracked() {
+    // The minimal tree that lists something yet censuses nothing — the shape
+    // every "no swept file" fixture here and in `pdiag.rs` builds on. The
+    // generator's recipe redirects stdout over the committed manifest, so this
+    // is the state in which emitting a header-only file would WIPE the
     // ratchet's own baseline. `swept == 0` is the signal it refuses on.
     let tmp = tempfile::tempdir().expect("tempdir");
-    assert_eq!(Fixture::new(tmp.path()).summary().0, 0);
+    let mut fx = Fixture::new(tmp.path());
+    fx.write("README.md", "# not a swept file\n");
+    assert_eq!(fx.summary().0, 0);
 }
 
 #[test]
 fn tracked_files_all_out_of_scope_report_zero_swept() {
     // "Swept" is post-scope, not raw `ls_files` output: a tree that tracks only
-    // out-of-scope paths censused nothing, and the generator must treat it the
-    // same as an enumeration failure rather than render an empty manifest.
+    // out-of-scope paths censused nothing, and the generator must refuse it
+    // rather than render an empty manifest.
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut fx = Fixture::new(tmp.path());
     fx.write("crates/reify-eval/tests/harness.rs", &codeless_src(3));
@@ -431,7 +425,8 @@ fn render_baseline_emits_the_preamble_then_ascending_rows() {
 //
 // (a)/(b) drive the library seam, which is deliberately everything the binary
 // does NOT own. What is left over is small and entirely the binary's: argument
-// parsing, stdout purity, and the `swept == 0` refusal. That refusal is a
+// parsing, stdout purity, and its two refusals: a tree git cannot enumerate,
+// and a census reaching no swept file. Each is a
 // pure ORDERING property — it has to run before anything reaches stdout,
 // because the documented recipe redirects stdout OVER the committed manifest
 // and the shell truncates that file before this process starts. Move the check
@@ -440,12 +435,12 @@ fn render_baseline_emits_the_preamble_then_ascending_rows() {
 
 /// Run `git` in `root`, panicking on failure.
 ///
-/// Built through `reify_audit::git_env` rather than a bare `Command::new`:
+/// Built through `reify_git_env` rather than a bare `Command::new`:
 /// an ambient `GIT_INDEX_FILE` — which `hooks/pre-commit` exports down through
 /// the whole test run — otherwise overrides `-C <tempdir>` and stages into the
 /// PARENT repository's index.
 fn git_in(root: &Path, args: &[&str]) {
-    let out = reify_audit::git_env::command(root)
+    let out = reify_git_env::command(root)
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("git {args:?} failed to spawn: {e}"));
@@ -479,11 +474,11 @@ fn staged_fixture(files: &[(&str, String)]) -> tempfile::TempDir {
 ///
 /// Sanitized DIRECTLY rather than through the `git -C <root>` constructor: the
 /// program here is a reify binary that runs git internally, not git itself,
-/// which is the other-shape case `git_env::sanitize` sanctions.
+/// which is the other-shape case `reify_git_env::sanitize` sanctions.
 fn run_generator(root: &Path, extra: &[&str]) -> std::process::Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdiag-baseline-gen"));
+    let mut cmd = Command::new(test_package::bin_exe("pdiag-baseline-gen"));
     cmd.arg("--project-root").arg(root).args(extra);
-    reify_audit::git_env::sanitize(&mut cmd);
+    reify_git_env::sanitize(&mut cmd);
     cmd.output().expect("pdiag-baseline-gen spawns")
 }
 
@@ -495,12 +490,9 @@ fn the_generator_refuses_a_degenerate_census() {
     if !git_available("the_generator_refuses_a_degenerate_census") {
         return;
     }
-    // An initialised repo with an EMPTY index: `ls_files` succeeds and reports
-    // nothing, which is byte-for-byte what a git FAILURE degrades to
-    // (`RealGitOps::ls_files` swallows spawn errors, non-zero exits and
-    // non-UTF-8 output alike). The refusal cannot tell them apart and must not
-    // need to.
-    let dir = staged_fixture(&[]);
+    // An initialised repo whose index lists only an out-of-scope file: the
+    // enumeration succeeds, yet the census reaches no swept file.
+    let dir = staged_fixture(&[("README.md", "# not a swept file\n".to_string())]);
 
     let out = run_generator(dir.path(), &[]);
 
@@ -521,6 +513,42 @@ fn the_generator_refuses_a_degenerate_census() {
     assert!(
         stderr.contains("crates/reify-audit/pdiag-baseline.txt"),
         "the refusal must name the manifest it declined to overwrite, got:\n{stderr}"
+    );
+}
+
+/// A root git cannot enumerate exits 3 with NOTHING on stdout, and says so —
+/// the failure is the enumeration, not an empty census.
+#[test]
+fn the_generator_refuses_a_root_git_cannot_enumerate() {
+    if !git_available("the_generator_refuses_a_root_git_cannot_enumerate") {
+        return;
+    }
+    let not_a_repo = tempfile::tempdir().expect("tempdir");
+    let full = not_a_repo.path().join("crates/reify-eval/src/geometry_ops.rs");
+    std::fs::create_dir_all(full.parent().expect("fixture path has a parent"))
+        .expect("create_dir_all");
+    std::fs::write(&full, codeless_src(1)).expect("write fixture file");
+
+    let out = run_generator(not_a_repo.path(), &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a failed enumeration must exit 3, not render a manifest; stderr:\n{stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "nothing may reach the manifest stream; got stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("cannot enumerate the tree") && stderr.contains("ls-files"),
+        "stderr must name the enumeration failure; got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("returned no swept files"),
+        "a tree git could not list is not an empty census; got:\n{stderr}"
     );
 }
 
@@ -817,8 +845,8 @@ fn live_counts_are_within_the_committed_baseline() {
 
     let high: Vec<String> = with_live_ctx(&root, reify_audit::pdiag::check)
         .into_iter()
-        .filter(|f| f.severity == Severity::High)
-        .map(|f| f.summary)
+        .filter(|f| f.severity() == Severity::High)
+        .map(|f| f.summary())
         .collect();
 
     assert!(

@@ -18,14 +18,15 @@
 //!
 //! `value_inputs = [body, FDMProcess, AsPrintedOptions]` (the stdlib fn arg
 //! order). The trampoline:
-//!   1. derives the body AABB from `realization_inputs[0]`'s mesh vertices,
-//!   2. reads the FDMProcess (walls / top_bottom_layers / layer_height /
+//!   1. decodes the FDMProcess (walls / top_bottom_layers / layer_height /
 //!      build_direction / infill_density / infill_pattern / base material) and
-//!      AsPrintedOptions (line_width / coupon / orthotropic),
+//!      AsPrintedOptions (line_width / coupon / orthotropic) through
+//!      [`super::stdlib_inputs`],
+//!   2. derives the body AABB from `realization_inputs[0]`'s mesh vertices,
 //!   3. runs the β effective-property correlation once per zone — dense
 //!      (Wall & Skin, ρ = 1) and infill (ρ = infill_density),
 //!   4. builds three `AnisotropicMaterial` values (a transverse-isotropic — or,
-//!      opt-in, orthotropic — law plus one shared [`MaterialFrame`] whose
+//!      opt-in, orthotropic — law plus one shared `Frame` datum whose
 //!      axial / z-axis is the build direction, so build-Z is the weakest axis),
 //!      and
 //!   5. packs them as a `Value::Field { source: AsPrintedZones, .. }` whose
@@ -41,29 +42,25 @@ use std::sync::Arc;
 
 use reify_core::{DimensionVector, Type};
 use reify_fdm::{
-    AxisAlignedBox, BaseElastic, CouponOverride, DEFAULT_TOP_BOTTOM_NORMAL_THRESHOLD, InfillPattern,
-    OrthotropicConstants, TransverseIsoConstants, Zone, effective_orthotropic,
+    AxisAlignedBox, DEFAULT_TOP_BOTTOM_NORMAL_THRESHOLD, OrthotropicConstants,
+    TransverseIsoConstants, Zone, ZoneProcessParams, effective_orthotropic,
     effective_transverse_isotropic, zone_solid_fraction,
 };
-use reify_ir::{
-    FieldSourceKind, OpaqueState, PersistentMap, StructureInstanceData, StructureTypeId, Value,
+use reify_ir::{FieldSourceKind, OpaqueState, UnitVec3, Value};
+
+use super::stdlib_inputs::{
+    AsPrintedOptions, DecodeStdlibInput, FdmProcess, InputDecodeError, positional,
 };
-
+use super::structure;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
-
-/// Registry-free placeholder type id for the Rust-constructed StructureInstances
-/// this trampoline mints (mirrors `dynamics_ops::REGISTRY_FREE_TYPE_ID`). These
-/// values are produced and sampled entirely Rust-side, never re-resolved against
-/// the stdlib [`StructureRegistry`], so the opaque id is unused.
-const REGISTRY_FREE_TYPE_ID: StructureTypeId = StructureTypeId(u32::MAX);
 
 /// `@optimized("fdm::as_printed_material_r_fast")` ComputeNode trampoline.
 ///
-/// Always returns [`ComputeOutcome::Completed`] with a
-/// `Value::Field { source: AsPrintedZones }`. When the inputs are malformed or
-/// the body realization is unavailable, it degrades honestly to a field whose
-/// lambda is [`Value::Undef`] (every sample returns `Undef`) rather than
-/// panicking — matching the Undef-for-Field convention of the stdlib surface.
+/// Returns [`ComputeOutcome::Completed`] with a
+/// `Value::Field { source: AsPrintedZones }`, or the [`degraded_field`] while
+/// the body has no realized mesh content. A faulty `FDMProcess` or
+/// `AsPrintedOptions` is a coded [`ComputeOutcome::Failed`], and an unresolved
+/// one a quiet `Failed`, through [`InputDecodeError::into_failed`].
 pub fn as_printed_material_r_fast_trampoline(
     value_inputs: &[Value],
     realization_inputs: &[RealizationReadHandle],
@@ -71,73 +68,65 @@ pub fn as_printed_material_r_fast_trampoline(
     _prior_warm_state: Option<&OpaqueState>,
     _cancellation: &CancellationHandle,
 ) -> ComputeOutcome {
-    let field =
-        build_as_printed_field(value_inputs, realization_inputs).unwrap_or_else(degraded_field);
-    ComputeOutcome::Completed {
-        result: field,
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: Vec::new(),
-        structured_detail: vec![],
+    match build_as_printed_field(value_inputs, realization_inputs) {
+        Ok(field) => ComputeOutcome::Completed {
+            result: field,
+            new_warm_state: None,
+            cost_per_byte: None,
+            diagnostics: Vec::new(),
+            structured_detail: vec![],
+        },
+        Err(err) => err.into_failed(AS_PRINTED_MATERIAL),
     }
 }
 
-/// Build the `AsPrintedZones` material field, or `None` if any required input is
-/// missing/malformed (caller degrades to [`degraded_field`]).
+/// The builtin both as-printed rungs (R-fast and R0) implement, named in their
+/// rejection diagnostics.
+pub(crate) const AS_PRINTED_MATERIAL: &str = "as_printed_material";
+
+/// Build the `AsPrintedZones` material field from the decoded inputs, or the
+/// [`degraded_field`] while the body has no realized mesh content.
 fn build_as_printed_field(
     value_inputs: &[Value],
     realization_inputs: &[RealizationReadHandle],
-) -> Option<Value> {
-    let process = struct_data(value_inputs.get(1)?)?;
-    let options = struct_data(value_inputs.get(2)?)?;
-    let aabb = body_aabb(realization_inputs)?;
-
-    // ── FDMProcess → ZoneProcessParams + BaseElastic ───────────────────────────
-    let walls = field_int(process, "walls")?.max(0) as u32;
-    let top_bottom_layers = field_int(process, "top_bottom_layers")?.max(0) as u32;
-    let layer_height = field_scalar(process, "layer_height")?;
-    let build_direction = field_vec3(process, "build_direction")?;
-    let infill_density = field_real(process, "infill_density")?;
-    let pattern = read_pattern(process);
-    let base = read_base_elastic(process)?;
-
-    // ── AsPrintedOptions ───────────────────────────────────────────────────────
-    let line_width = field_scalar(options, "line_width")?;
-    let coupon = read_coupon(options);
-    let orthotropic = matches!(options.fields.get("orthotropic"), Some(Value::Bool(true)));
+) -> Result<Value, InputDecodeError> {
+    // Both decodes run before the realization lookup, so a fault never
+    // depends on whether the body has mesh content yet.
+    let process = FdmProcess::decode(positional(value_inputs, 1, "process")?)?;
+    let options = AsPrintedOptions::decode(positional(value_inputs, 2, "options")?)?;
+    let Some(aabb) = body_aabb(realization_inputs) else {
+        return Ok(degraded_field());
+    };
 
     // The build axis is the (weak) axial direction; align the material frame's
-    // z-axis with it so build-Z is the weakest axis (PRD C4 invariant). A
-    // degenerate build_direction falls back to +Z.
-    let build_unit = unit3(build_direction).unwrap_or([0.0, 0.0, 1.0]);
+    // z-axis with it so build-Z is the weakest axis (PRD C4 invariant).
     let cos_threshold = DEFAULT_TOP_BOTTOM_NORMAL_THRESHOLD;
-    let frame = material_frame(build_unit);
+    let frame = material_frame(process.build_direction);
+    let (base, pattern, coupon) = (process.material, process.infill_pattern, &options.coupon);
 
     // ── Per-zone β correlation: dense (Wall & Skin) vs infill ──────────────────
-    let dense_rho = zone_solid_fraction(Zone::Wall, infill_density); // 1.0
-    // Guard the β domain (ρ ∈ (0, 1]) so a malformed infill_density cannot trip
-    // the correlation's debug_assert in test/debug builds.
-    let infill_rho = zone_solid_fraction(Zone::Infill, infill_density).clamp(f64::MIN_POSITIVE, 1.0);
+    let dense_rho = zone_solid_fraction(Zone::Wall, process.infill_density); // 1.0
+    let infill_rho = zone_solid_fraction(Zone::Infill, process.infill_density);
 
-    let (mat_dense, mat_infill) = if orthotropic {
+    let (mat_dense, mat_infill) = if options.orthotropic {
         (
             orthotropic_material(
-                effective_orthotropic(base, dense_rho, pattern, &coupon),
+                effective_orthotropic(base, dense_rho, pattern, coupon),
                 &frame,
             ),
             orthotropic_material(
-                effective_orthotropic(base, infill_rho, pattern, &coupon),
+                effective_orthotropic(base, infill_rho, pattern, coupon),
                 &frame,
             ),
         )
     } else {
         (
             transverse_iso_material(
-                effective_transverse_isotropic(base, dense_rho, pattern, &coupon),
+                effective_transverse_isotropic(base, dense_rho, pattern, coupon),
                 &frame,
             ),
             transverse_iso_material(
-                effective_transverse_isotropic(base, infill_rho, pattern, &coupon),
+                effective_transverse_isotropic(base, infill_rho, pattern, coupon),
                 &frame,
             ),
         )
@@ -148,16 +137,13 @@ fn build_as_printed_field(
 
     // ── Pack the AsPrintedZones lambda payload (storage contract on
     //    reify_ir::FieldSourceKind::AsPrintedZones) ──────────────────────────────
-    // params = [walls, top_bottom_layers, layer_height, line_width, bx, by, bz].
-    let params_list = Value::List(vec![
-        Value::Real(walls as f64),
-        Value::Real(top_bottom_layers as f64),
-        Value::Real(layer_height),
-        Value::Real(line_width),
-        Value::Real(build_unit[0]),
-        Value::Real(build_unit[1]),
-        Value::Real(build_unit[2]),
-    ]);
+    let params_list = zone_params_value(&ZoneProcessParams {
+        walls: process.walls,
+        top_bottom_layers: process.top_bottom_layers,
+        layer_height: process.layer_height,
+        line_width: options.line_width,
+        build_direction: process.build_direction.components(),
+    });
     let lambda = Value::List(vec![
         super::point3_length(aabb.min),
         super::point3_length(aabb.max),
@@ -167,7 +153,26 @@ fn build_as_printed_field(
         mat_skin,
         mat_infill,
     ]);
-    Some(as_printed_field_value(lambda))
+    Ok(as_printed_field_value(lambda))
+}
+
+/// The positional `params` slot of the `AsPrintedZones` lambda,
+/// `[walls, top_bottom_layers, layer_height, line_width, bx, by, bz]`: the two
+/// band widths are typed `Length` (SI metres); the counts and the unit build
+/// direction are dimensionless `Value::Real`. Both rungs pass decoded, hence
+/// finite, params; debug builds assert it.
+pub(crate) fn zone_params_value(params: &ZoneProcessParams) -> Value {
+    debug_assert!(params.is_finite(), "non-finite zone params {params:?}");
+    let [bx, by, bz] = params.build_direction;
+    Value::List(vec![
+        Value::Real(f64::from(params.walls)),
+        Value::Real(f64::from(params.top_bottom_layers)),
+        super::length(params.layer_height),
+        super::length(params.line_width),
+        Value::Real(bx),
+        Value::Real(by),
+        Value::Real(bz),
+    ])
 }
 
 /// Wrap a lambda payload as the `Field<Point3<Length>, AnisotropicMaterial>`
@@ -181,8 +186,11 @@ pub(crate) fn as_printed_field_value(lambda: Value) -> Value {
     }
 }
 
-/// Honest-degradation field: a well-typed `AsPrintedZones` field whose lambda is
-/// `Undef`, so every `sample_field_at` falls through to `Undef`.
+/// The field for a body with no realized mesh content, which is every case
+/// [`body_aabb`] reads as `None`: no realization handle, no surface or volume
+/// mesh, or an empty vertex buffer. It is a well-typed `AsPrintedZones` field
+/// whose lambda is `Undef`, so every `sample_field_at` falls through to
+/// `Undef`, and it carries no diagnostic.
 fn degraded_field() -> Value {
     as_printed_field_value(Value::Undef)
 }
@@ -222,103 +230,6 @@ fn aabb_from_vertices(vertices: &[f32]) -> Option<AxisAlignedBox> {
         }
     }
     any.then_some(AxisAlignedBox { min, max })
-}
-
-// ── FDMProcess / AsPrintedOptions field marshalling ─────────────────────────
-
-pub(crate) fn struct_data(v: &Value) -> Option<&StructureInstanceData> {
-    match v {
-        Value::StructureInstance(d) => Some(d),
-        _ => None,
-    }
-}
-
-/// Read a dimensioned `Scalar` (SI value) field; also accepts a bare `Real`.
-pub(crate) fn field_scalar(data: &StructureInstanceData, key: &str) -> Option<f64> {
-    match data.fields.get(key) {
-        Some(Value::Scalar { si_value, .. }) => Some(*si_value),
-        Some(Value::Real(r)) => Some(*r),
-        _ => None,
-    }
-}
-
-/// Read a dimensionless `Real` field; also accepts a `Scalar` (its SI value).
-pub(crate) fn field_real(data: &StructureInstanceData, key: &str) -> Option<f64> {
-    match data.fields.get(key) {
-        Some(Value::Real(r)) => Some(*r),
-        Some(Value::Scalar { si_value, .. }) => Some(*si_value),
-        _ => None,
-    }
-}
-
-/// Read an `Int` field; also accepts a `Real` (truncated).
-pub(crate) fn field_int(data: &StructureInstanceData, key: &str) -> Option<i64> {
-    match data.fields.get(key) {
-        Some(Value::Int(i)) => Some(*i),
-        Some(Value::Real(r)) => Some(*r as i64),
-        _ => None,
-    }
-}
-
-/// Read a 3-component `Vector` / `Point` / `Direction` field.
-pub(crate) fn field_vec3(data: &StructureInstanceData, key: &str) -> Option<[f64; 3]> {
-    match data.fields.get(key) {
-        Some(Value::Vector(c) | Value::Point(c)) if c.len() == 3 => {
-            Some([c[0].as_f64()?, c[1].as_f64()?, c[2].as_f64()?])
-        }
-        Some(Value::Direction { x, y, z }) => Some([*x, *y, *z]),
-        _ => None,
-    }
-}
-
-/// Map the FDMProcess `infill_pattern` enum to the β [`InfillPattern`].
-/// Unknown / absent → `Gyroid` (the near-isotropic structural default).
-fn read_pattern(process: &StructureInstanceData) -> InfillPattern {
-    match process.fields.get("infill_pattern") {
-        Some(Value::Enum { variant, .. }) => match variant.as_str() {
-            "Cubic" => InfillPattern::Cubic,
-            "Grid" => InfillPattern::Grid,
-            "Triangular" => InfillPattern::Triangular,
-            "Honeycomb" => InfillPattern::Honeycomb,
-            _ => InfillPattern::Gyroid,
-        },
-        _ => InfillPattern::Gyroid,
-    }
-}
-
-/// Read the base filament `ElasticMaterial` into a β [`BaseElastic`].
-pub(crate) fn read_base_elastic(process: &StructureInstanceData) -> Option<BaseElastic> {
-    let material = struct_data(process.fields.get("material")?)?;
-    Some(BaseElastic {
-        youngs_modulus: field_scalar(material, "youngs_modulus")?,
-        poisson_ratio: field_real(material, "poisson_ratio")?,
-        density: field_scalar(material, "density")?,
-    })
-}
-
-/// Read the optional `FDMCouponOverride` into a β [`CouponOverride`]. Absent /
-/// malformed coupon → the all-`None` (no-override) default.
-fn read_coupon(options: &StructureInstanceData) -> CouponOverride {
-    let coupon = match options.fields.get("coupon") {
-        Some(Value::StructureInstance(d)) => d,
-        _ => return CouponOverride::default(),
-    };
-    CouponOverride {
-        ex: opt_f64(coupon, "ex"),
-        ey: opt_f64(coupon, "ey"),
-        ez: opt_f64(coupon, "ez"),
-        gxy: opt_f64(coupon, "gxy"),
-        infill_c: opt_f64(coupon, "infill_gibson_ashby_c"),
-        infill_n: opt_f64(coupon, "infill_gibson_ashby_n"),
-    }
-}
-
-/// Read an `Option<Scalar/Real>` field's inner SI value, or `None`.
-fn opt_f64(data: &StructureInstanceData, key: &str) -> Option<f64> {
-    match data.fields.get(key) {
-        Some(Value::Option(Some(inner))) => inner.as_f64(),
-        _ => None,
-    }
 }
 
 // ── AnisotropicMaterial value construction ──────────────────────────────────
@@ -384,21 +295,36 @@ fn anisotropic_material(law: Value, frame: &Value) -> Value {
     )
 }
 
-/// One shared [`MaterialFrame`] whose z-axis is the (weak) build axis; the
+/// One shared material frame whose z-axis is the (weak) build axis; the
 /// in-plane x/y axes are an arbitrary orthonormal complement (the
 /// transverse-isotropic isotropy plane makes their in-plane orientation
 /// observationally irrelevant).
-fn material_frame(build_z: [f64; 3]) -> Value {
-    let (x_axis, y_axis) = orthonormal_complement(build_z);
-    structure(
-        "MaterialFrame",
-        vec![
-            ("origin", super::point3_length([0.0, 0.0, 0.0])),
-            ("x_axis", vec3_dimensionless(x_axis)),
-            ("y_axis", vec3_dimensionless(y_axis)),
-            ("z_axis", vec3_dimensionless(build_z)),
-        ],
-    )
+fn material_frame(build_z: UnitVec3) -> Value {
+    let z = build_z.components();
+    let (x_axis, y_axis) = orthonormal_complement(z);
+    material_frame_value([x_axis, y_axis, z])
+}
+
+/// The `Frame` datum at the origin whose x, y and z axes are `axes`, as
+/// `AnisotropicMaterial.frame` declares it. `Value::Undef`, with a logged
+/// warning naming the failed check, if `axes` is not a right-handed orthonormal
+/// basis. Both as-printed constructions start from a unit z and orthogonalise
+/// to rounding for every input, so reaching that arm is a minter bug.
+pub(crate) fn material_frame_value(axes: [[f64; 3]; 3]) -> Value {
+    match reify_ir::basis_quaternion(axes) {
+        Ok([w, x, y, z]) => Value::Frame {
+            origin: Box::new(super::point3_length([0.0, 0.0, 0.0])),
+            basis: Box::new(Value::Orientation { w, x, y, z }),
+        },
+        Err(not_a_rotation) => {
+            tracing::warn!(
+                ?axes,
+                %not_a_rotation,
+                "as-printed material frame is not a rotation; the zone material degrades to Undef"
+            );
+            Value::Undef
+        }
+    }
 }
 
 /// An empty-citation `MaterialPropertyProvenance` (structurally present, content
@@ -417,17 +343,6 @@ fn empty_provenance() -> Value {
 
 // ── small value/geometry helpers ────────────────────────────────────────────
 
-pub(crate) fn structure(type_name: &str, fields: Vec<(&str, Value)>) -> Value {
-    let fields: PersistentMap<String, Value> =
-        fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: REGISTRY_FREE_TYPE_ID,
-        type_name: type_name.to_string(),
-        version: 1,
-        fields,
-    }))
-}
-
 fn pressure(si: f64) -> Value {
     Value::Scalar {
         si_value: si,
@@ -440,24 +355,6 @@ fn mass_density(si: f64) -> Value {
         si_value: si,
         dimension: DimensionVector::MASS_DENSITY,
     }
-}
-
-/// A `Vector3<Dimensionless>` — the representation `MaterialFrame`'s three
-/// axes declare (task 5848) and what the stdlib `vec3(0, 0, 1)` axis literals
-/// evaluate to. Components are `Value::Real`, the house spelling for a
-/// dimensionless quantity (Invariant V), matching `default_frame3()`'s axes.
-pub(crate) fn vec3_dimensionless(v: [f64; 3]) -> Value {
-    Value::Vector(vec![
-        Value::Real(v[0]),
-        Value::Real(v[1]),
-        Value::Real(v[2]),
-    ])
-}
-
-/// Normalize a 3-vector to unit length; `None` if degenerate/non-finite.
-fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
-    let mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    (mag.is_finite() && mag > 1e-12).then(|| [v[0] / mag, v[1] / mag, v[2] / mag])
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -476,7 +373,7 @@ fn orthonormal_complement(z: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     } else {
         [0.0, 1.0, 0.0]
     };
-    let x = unit3(cross(reference, z)).unwrap_or([1.0, 0.0, 0.0]);
+    let x = UnitVec3::from_vector(cross(reference, z)).map_or([1.0, 0.0, 0.0], |x| x.components());
     let y = cross(z, x);
     (x, y)
 }
@@ -531,7 +428,7 @@ mod iota_tests {
     #[test]
     fn rung_keys_are_registered_in_compute_dispatch() {
         use reify_test_support::mocks::MockConstraintChecker;
-        let mut engine = crate::Engine::new(Box::new(MockConstraintChecker::new()), None);
+        let mut engine = crate::Engine::new(crate::SolverPosture::SolverFree, Box::new(MockConstraintChecker::new()), None);
         crate::compute_targets::register_compute_fns(&mut engine);
         for rung in [Rung::RFast, Rung::R0] {
             let key = rung_compute_key(rung);
@@ -547,35 +444,209 @@ mod iota_tests {
 mod tests {
     use super::*;
 
-    /// Task 5848 retypes `FDMProcess.build_direction` from `Vec3<Length>` to a
-    /// dimensionless 3-vector, moving its default from `vec3(0mm, 0mm, 1mm)` to
-    /// `vec3(0, 0, 1)`. That is behaviour-preserving for the knockdown path
-    /// because [`field_vec3`] reads components through `as_f64()` — blind to
-    /// the dimension AND to the `Value` variant — and [`unit3`] normalises
-    /// immediately, so `[0, 0, 0.001]` and `[0, 0, 1]` both reduce to the same
-    /// `build_unit`.
-    #[test]
-    fn build_unit_is_identical_for_the_length_and_dimensionless_spellings() {
-        let process = |build_direction: Value| StructureInstanceData {
-            type_id: StructureTypeId(u32::MAX),
-            type_name: "FDMProcess".to_string(),
-            version: 1,
-            fields: [("build_direction".to_string(), build_direction)]
-                .into_iter()
-                .collect(),
-        };
-        let millimetres = Value::Vector(vec![
-            Value::Scalar { si_value: 0.0, dimension: DimensionVector::LENGTH },
-            Value::Scalar { si_value: 0.0, dimension: DimensionVector::LENGTH },
-            Value::Scalar { si_value: 1e-3, dimension: DimensionVector::LENGTH },
-        ]);
-        let dimensionless = vec3_dimensionless([0.0, 0.0, 1.0]);
+    // ── S15 α T1/T2 (task 8674) and υ (task 9293): a faulty FDM input fails
+    //    through `into_failed` on both rungs
 
-        let build_unit = |v: Value| {
-            unit3(field_vec3(&process(v), "build_direction").expect("build_direction must read"))
-                .expect("a non-degenerate build direction must normalise")
-        };
-        assert_eq!(build_unit(millimetres), build_unit(dimensionless));
-        assert_eq!(build_unit(vec3_dimensionless([0.0, 0.0, 1.0])), [0.0, 0.0, 1.0]);
+    use reify_core::DiagnosticCode;
+    use reify_core::direction::DIRECTION_MIGRATION_HINT;
+
+    use super::super::as_printed_material_r0::as_printed_material_r0_trampoline;
+    use super::super::stdlib_inputs::test_support::{
+        as_printed_options, assert_one_coded_error, assert_quiet_failure, fdm_process,
+        hand_built_material, material_missing_poisson_ratio, material_with_length_youngs_modulus,
+        steel_density, with_field, without_field,
+    };
+
+    type Trampoline = fn(
+        &[Value],
+        &[RealizationReadHandle],
+        &Value,
+        Option<&OpaqueState>,
+        &CancellationHandle,
+    ) -> ComputeOutcome;
+
+    /// Both rungs, each fed `[gcode, FDMProcess, AsPrintedOptions]` and no
+    /// realization: R-fast ignores the G-code, R0 reads no realization.
+    const RUNGS: [(&str, Trampoline); 2] = [
+        ("R-fast", as_printed_material_r_fast_trampoline),
+        ("R0", as_printed_material_r0_trampoline),
+    ];
+
+    /// One external-perimeter bead, which R0 parses to a non-empty toolpath.
+    const ONE_BEAD_GCODE: &str = "\
+M83
+;LAYER_CHANGE
+;Z:0.2
+;HEIGHT:0.2
+G1 Z0.2 F7200
+;TYPE:External perimeter
+;WIDTH:0.45
+G1 X0 Y0 F9000
+G1 X40 Y0 E2.0
+";
+
+    fn run(rung: Trampoline, process: Value) -> ComputeOutcome {
+        rung(
+            &[
+                Value::String(ONE_BEAD_GCODE.to_string()),
+                process,
+                as_printed_options(),
+            ],
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    fn process_with(key: &str, field: Value) -> Value {
+        with_field(fdm_process(), key, field)
+    }
+
+    fn process_with_material(material: Value) -> Value {
+        process_with("material", material)
+    }
+
+    #[test]
+    fn a_hand_built_base_material_missing_a_field_fails_naming_the_trait_path() {
+        for (_, trampoline) in RUNGS {
+            let outcome = run(
+                trampoline,
+                process_with_material(material_missing_poisson_ratio()),
+            );
+            assert_one_coded_error(
+                &outcome,
+                DiagnosticCode::ComputeInputMalformed,
+                "ElasticMaterial.poisson_ratio",
+            );
+        }
+    }
+
+    #[test]
+    fn a_length_base_youngs_modulus_is_rejected_naming_the_trait_path() {
+        for (_, trampoline) in RUNGS {
+            let outcome = run(
+                trampoline,
+                process_with_material(material_with_length_youngs_modulus()),
+            );
+            assert_one_coded_error(
+                &outcome,
+                DiagnosticCode::DimensionedArgRejected,
+                "ElasticMaterial.youngs_modulus",
+            );
+        }
+    }
+
+    #[test]
+    fn a_none_or_missing_layer_height_fails_naming_its_path() {
+        for (_, trampoline) in RUNGS {
+            for process in [
+                process_with("layer_height", Value::Option(None)),
+                without_field(fdm_process(), "layer_height"),
+            ] {
+                assert_one_coded_error(
+                    &run(trampoline, process),
+                    DiagnosticCode::ComputeInputMalformed,
+                    "FDMProcess.layer_height",
+                );
+            }
+        }
+    }
+
+    /// A vector build direction, the old `vec3(0, 0, 1)` +Z spelling
+    /// included, is the Direction decoder's refusal on both rungs, never +Z.
+    #[test]
+    fn a_vector_build_direction_fails_naming_its_path_on_both_rungs() {
+        for (rung, trampoline) in RUNGS {
+            for vector in [
+                reify_test_support::vec3_dimensionless(0.0, 0.0, 1.0),
+                reify_test_support::vec3_dimensionless(0.0, 0.0, 0.0),
+            ] {
+                let outcome = run(trampoline, process_with("build_direction", vector));
+                let diagnostic = assert_one_coded_error(
+                    &outcome,
+                    DiagnosticCode::ComputeInputMalformed,
+                    "FDMProcess.build_direction",
+                );
+                assert!(
+                    diagnostic.message.ends_with(DIRECTION_MIGRATION_HINT),
+                    "{rung}: {:?}",
+                    diagnostic.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_without_a_material_fails_naming_its_path() {
+        for (_, trampoline) in RUNGS {
+            assert_one_coded_error(
+                &run(trampoline, without_field(fdm_process(), "material")),
+                DiagnosticCode::ComputeInputMalformed,
+                "FDMProcess.material",
+            );
+        }
+    }
+
+    /// Undef in, a quiet `Failed` out: an unresolved modulus, material or
+    /// process is no Error, and no degraded field either.
+    #[test]
+    fn an_unresolved_modulus_material_or_process_fails_quietly() {
+        let undef_modulus = hand_built_material(vec![
+            ("youngs_modulus", Value::Undef),
+            ("poisson_ratio", Value::Real(0.35)),
+            ("density", steel_density()),
+        ]);
+        for (_, trampoline) in RUNGS {
+            for process in [
+                process_with_material(undef_modulus.clone()),
+                process_with_material(Value::Undef),
+                process_with("build_direction", Value::Undef),
+                Value::Undef,
+            ] {
+                assert_quiet_failure(&run(trampoline, process));
+            }
+        }
+    }
+
+    /// R-fast's one degraded path: complete inputs whose body has no
+    /// realized mesh content (here, no realization handle at all).
+    #[test]
+    fn complete_inputs_on_an_unrealized_body_degrade_on_r_fast() {
+        match run(as_printed_material_r_fast_trampoline, fdm_process()) {
+            ComputeOutcome::Completed {
+                result: Value::Field { lambda, .. },
+                diagnostics,
+                ..
+            } => {
+                assert!(matches!(*lambda, Value::Undef), "{lambda:?}");
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            }
+            other => panic!("expected the degraded Completed field, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn material_frame_is_a_frame_datum_carrying_the_build_direction_and_its_complement() {
+        let n = 14.0_f64.sqrt();
+        for build_z in [[0.0, 0.0, 1.0], [1.0 / n, 2.0 / n, 3.0 / n]] {
+            let frame =
+                material_frame(UnitVec3::from_vector(build_z).expect("a unit build direction"));
+            assert!(
+                matches!(frame, Value::Frame { .. }),
+                "the as-printed frame must be the Frame datum, not a MaterialFrame \
+                 StructureInstance: {frame:?}"
+            );
+            let rows = reify_ir::frame_basis(&frame).expect("a Frame has a basis");
+            let (x_axis, y_axis) = orthonormal_complement(build_z);
+            for (axis, want) in [x_axis, y_axis, build_z].into_iter().enumerate() {
+                for c in 0..3 {
+                    assert!(
+                        (rows[axis][c] - want[c]).abs() <= 1e-12,
+                        "{build_z:?} axis {axis}: got {rows:?}, want {want:?}"
+                    );
+                }
+            }
+        }
     }
 }

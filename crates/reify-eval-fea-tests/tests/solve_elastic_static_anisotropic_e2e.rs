@@ -113,12 +113,24 @@ fn make_length_scalar(metres: f64) -> Value {
     }
 }
 
-/// Build a `Value::List` containing one `PointLoad` with the given force (N).
-/// The trampoline's `extract_tip_force` reads the `force: Value::Real` field.
+/// Build a `Value::List` containing one `PointLoad` with the given force (N)
+/// along −Z, carrying both of the fields the load decoder reads.
 fn make_point_load_list(force_n: f64) -> Value {
-    let fields: PersistentMap<String, Value> = [("force".to_string(), Value::Real(force_n))]
-        .into_iter()
-        .collect();
+    let fields: PersistentMap<String, Value> = [
+        (
+            "force".to_string(),
+            Value::Scalar {
+                si_value: force_n,
+                dimension: DimensionVector::FORCE,
+            },
+        ),
+        (
+            "direction".to_string(),
+            reify_test_support::values::direction_val(0.0, 0.0, -1.0),
+        ),
+    ]
+    .into_iter()
+    .collect();
     let point_load = Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "PointLoad".to_string(),
@@ -128,10 +140,15 @@ fn make_point_load_list(force_n: f64) -> Value {
     Value::List(vec![point_load])
 }
 
-/// Build a `Value::List` with one `FixedSupport` instance (fields are not
-/// inspected by the trampoline; presence is sufficient for BC application).
+/// Build a `Value::List` with one `FixedSupport(target: face(body, "root"))`,
+/// the clamped cantilever root.
 fn make_support_list() -> Value {
-    let fields: PersistentMap<String, Value> = [].into_iter().collect();
+    let target = reify_test_support::selector_fixtures::named_leaf_selector(
+        reify_core::ty::SelectorKind::Face,
+        "root",
+    );
+    let fields: PersistentMap<String, Value> =
+        [("target".to_string(), target)].into_iter().collect();
     let support = Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "FixedSupport".to_string(),
@@ -141,16 +158,9 @@ fn make_support_list() -> Value {
     Value::List(vec![support])
 }
 
-/// Build a minimal `ElasticOptions` instance (fields are not inspected;
-/// defaults are applied inside the trampoline).
+/// The ctor-built `ElasticOptions()`: every option at its declared default.
 fn make_elastic_options() -> Value {
-    let fields: PersistentMap<String, Value> = [].into_iter().collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "ElasticOptions".to_string(),
-        version: 1,
-        fields,
-    }))
+    reify_test_support::stdlib_defaults::stdlib_default_instance("ElasticOptions")
 }
 
 // ── step-5 RED test ───────────────────────────────────────────────────────────

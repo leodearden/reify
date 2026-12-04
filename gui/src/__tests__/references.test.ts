@@ -21,7 +21,7 @@ vi.mock('@codemirror/state', () => ({
   // Minimal mock
 }));
 
-import { findUsesCommand } from '../editor/references';
+import { findUsesCommand, referenceSourceLocation, type ReferenceResult } from '../editor/references';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -182,6 +182,56 @@ describe('findUsesCommand', () => {
       );
       expect(emittedNonEmpty).toBe(false);
     });
+  });
+});
+
+describe('findUsesCommand previews', () => {
+  const at = (uri: string, line: number): Location => ({
+    uri,
+    range: { start: { line, character: 4 }, end: { line, character: 9 } },
+  });
+
+  const shownResults = async (activeUri: string, locations: Location[]) => {
+    const references = vi.fn().mockResolvedValue(locations);
+    const onResults = vi.fn();
+    findUsesCommand(() => activeUri, { references }, onResults)(makeMockView());
+    await flushMacrotasks();
+    expect(onResults).toHaveBeenCalledTimes(1);
+    return onResults.mock.calls[0][0] as ReferenceResult[];
+  };
+
+  it('previews a reference in the active document and leaves a reference in another file without one', async () => {
+    const active = 'file:///proj/main.ri';
+    const other = 'file:///proj/parts.ri';
+
+    const [sameFile, otherFile] = await shownResults(active, [at(active, 2), at(other, 5)]);
+
+    expect(sameFile.preview).toBe('text-for-line-3');
+    // Line 5 is in range of the active document, so only the Location's uri
+    // keeps the active document's text out of this row.
+    expect(otherFile.preview).toBeUndefined();
+  });
+
+  it('still emits a reference in another file, its position intact', async () => {
+    const [row] = await shownResults('file:///proj/main.ri', [at('file:///proj/parts.ri', 5)]);
+
+    expect(row).toMatchObject({
+      uri: 'file:///proj/parts.ri',
+      line: 5,
+      character: 4,
+      endLine: 5,
+      endCharacter: 9,
+    });
+  });
+
+  it('reads the preview for a reference whose uri spells the active document percent-encoded', async () => {
+    // Editor hands the command the decoded pathToUri spelling; the backend's
+    // Locations carry the percent-encoded one.
+    const [row] = await shownResults('file:///proj/hello world.ri', [
+      at('file:///proj/hello%20world.ri', 2),
+    ]);
+
+    expect(row.preview).toBe('text-for-line-3');
   });
 });
 
@@ -435,5 +485,31 @@ describe('findUsesCommand version-skew guard', () => {
 
     expect(references).toHaveBeenCalledTimes(1);
     expect(onResults).not.toHaveBeenCalled();
+  });
+});
+
+describe('referenceSourceLocation', () => {
+  it('shifts all four coordinates to 1-based, keys the file by path, and drops the preview', () => {
+    expect(
+      referenceSourceLocation({
+        uri: 'file:///proj/parts.ri',
+        line: 2,
+        character: 4,
+        endLine: 2,
+        endCharacter: 9,
+        preview: 'x',
+      }),
+    ).toEqual({ file_path: '/proj/parts.ri', line: 3, column: 5, end_line: 3, end_column: 10 });
+  });
+
+  it('decodes a percent-encoded URI into the path spelling', () => {
+    const loc = referenceSourceLocation({
+      uri: 'file:///proj/hello%20world/parts.ri',
+      line: 0,
+      character: 0,
+      endLine: 0,
+      endCharacter: 1,
+    });
+    expect(loc.file_path).toBe('/proj/hello world/parts.ri');
   });
 });

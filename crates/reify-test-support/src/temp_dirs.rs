@@ -268,11 +268,10 @@ pub fn check_temp_dir_hygiene(source: &str, display_path: &str) -> Result<(), St
 /// hygiene violation, panicking with every violation and the remediation if it
 /// does.
 ///
-/// The repo root is resolved at compile time from `env!("CARGO_MANIFEST_DIR")`
-/// evaluated inside **this** crate, which always sits at
-/// `<repo>/crates/reify-test-support/`; two `.parent()` walks reach the root.
-/// This is the same resolution [`crate::orphan_audit::run_orphan_audit`] uses,
-/// so a guard here can scan a file owned by any other crate.
+/// The repo root is resolved at run time by
+/// [`crate::workspace_root::workspace_root`], the same resolver
+/// [`crate::orphan_audit::run_orphan_audit`] uses, so a guard here can scan a
+/// file owned by any other crate.
 ///
 /// Passing an ABSOLUTE path is also supported — [`Path::join`] discards the base
 /// when its argument is absolute — which is how this function's own tests point
@@ -285,12 +284,7 @@ pub fn check_temp_dir_hygiene(source: &str, display_path: &str) -> Result<(), St
 /// a moved or renamed file must fail loudly rather than turn this guard into a
 /// vacuous pass. Panics with the collected violations if any are found.
 pub fn assert_no_unguarded_temp_dir_sites(repo_relative_path: &str) {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/reify-test-support has a parent (crates/)")
-        .parent()
-        .expect("crates/ has a parent (the repo root)");
-    let absolute = repo_root.join(repo_relative_path);
+    let absolute = crate::workspace_root::workspace_root().join(repo_relative_path);
 
     let source = std::fs::read_to_string(&absolute).unwrap_or_else(|e| {
         panic!(
@@ -467,45 +461,14 @@ pub fn partition_enforced_and_stale(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::panic::AssertUnwindSafe;
+    use crate::panic_capture::panic_message_of;
     use std::path::PathBuf;
-    use std::rc::Rc;
-
-    /// Run `f` with the default panic hook suppressed, restoring it afterwards.
-    ///
-    /// Several tests below panic ON PURPOSE inside `catch_unwind`. Without this,
-    /// every GREEN run of this crate prints a full panic message (and a
-    /// backtrace under `RUST_BACKTRACE`) that reads exactly like a real failure.
-    ///
-    /// The hook is process-GLOBAL and libtest runs tests concurrently, so a
-    /// sibling test that panics for real inside this window loses its panic
-    /// message and is reported as a bare failure. The window is kept as narrow
-    /// as the deliberate panic allows; when triaging an unrelated failure in
-    /// this crate, re-run with `--test-threads=1` so no suppression overlaps it.
-    fn with_silent_panic_hook<R>(f: impl FnOnce() -> R) -> R {
-        let prev_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let result = f();
-        std::panic::set_hook(prev_hook);
-        result
-    }
-
-    /// Recover a panic payload as a `String`, whichever of the two standard
-    /// payload types it was raised with.
-    fn panic_message(err: Box<dyn std::any::Any + Send>) -> String {
-        err.downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| err.downcast_ref::<&str>().copied())
-            .unwrap_or("<non-string panic payload>")
-            .to_string()
-    }
 
     /// THE property this module exists to provide: the directory is removed
     /// when the scope holding the guard unwinds, not merely when it returns.
     ///
-    /// The path is captured in an outer cell so it outlives the closure the
-    /// guard is dropped inside of.
+    /// The path is recorded in an outer variable so it outlives the closure
+    /// the guard is dropped inside of.
     ///
     /// Constructs with retention explicitly OFF rather than through
     /// [`prefixed_tempdir`], so that running the suite under
@@ -514,29 +477,25 @@ mod tests {
     /// `keep_requested_reads_set_and_non_empty`.
     #[test]
     fn prefixed_tempdir_is_removed_on_panic_unwind() {
-        let seen: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
-        let seen_inner = Rc::clone(&seen);
+        let mut seen: Option<PathBuf> = None;
 
-        let result = with_silent_panic_hook(|| {
-            std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let guard = prefixed_tempdir_with_retention("reify-test-support-unwind-", false);
-                *seen_inner.borrow_mut() = Some(guard.path().to_path_buf());
-                assert!(
-                    guard.path().exists(),
-                    "the guard's directory must exist before we force the panic"
-                );
-                panic!("forced unwind");
-            }))
+        let message = panic_message_of(|| {
+            let guard = prefixed_tempdir_with_retention("reify-test-support-unwind-", false);
+            seen = Some(guard.path().to_path_buf());
+            assert!(
+                guard.path().exists(),
+                "the guard's directory must exist before we force the panic"
+            );
+            panic!("forced unwind")
         });
 
-        assert!(
-            result.is_err(),
-            "the closure must have unwound — otherwise this test proves nothing"
+        assert_eq!(
+            message, "forced unwind",
+            "the closure must unwind on the forced panic — any other panic means \
+             it unwound earlier (e.g. on the guard-exists assert), so the removal \
+             check below would prove nothing"
         );
-        let path = seen
-            .borrow()
-            .clone()
-            .expect("the closure recorded the path before panicking");
+        let path = seen.expect("the closure recorded the path before panicking");
         assert!(
             !path.exists(),
             "unwinding out of the guard's scope must remove {path:?}; \
@@ -880,11 +839,7 @@ mod tests {
     #[test]
     fn anuts_unreadable_file_panics_naming_the_absolute_path() {
         let rel = "crates/reify-test-support/definitely-not-a-real-file.rs";
-        let err = with_silent_panic_hook(|| {
-            std::panic::catch_unwind(|| assert_no_unguarded_temp_dir_sites(rel))
-                .expect_err("scanning a nonexistent file must panic, not pass vacuously")
-        });
-        let msg = panic_message(err);
+        let msg = panic_message_of(|| assert_no_unguarded_temp_dir_sites(rel));
         assert!(
             msg.contains(&format!("/{rel}")),
             "the panic must name the ABSOLUTE path it attempted (repo root + \
@@ -902,14 +857,11 @@ mod tests {
         std::fs::write(&file, format!("fn t() {{\n    let d = std::{call};\n}}\n"))
             .expect("write the synthetic fixture");
 
-        // An absolute path survives `repo_root.join(..)` unchanged, which is how
-        // this test reaches a fixture that is not a tracked workspace file.
+        // An absolute path survives the workspace-root `join(..)` unchanged,
+        // which is how this test reaches a fixture that is not a tracked
+        // workspace file.
         let path = file.display().to_string();
-        let err = with_silent_panic_hook(|| {
-            std::panic::catch_unwind(|| assert_no_unguarded_temp_dir_sites(&path))
-                .expect_err("a violating file must panic, not pass")
-        });
-        let msg = panic_message(err);
+        let msg = panic_message_of(|| assert_no_unguarded_temp_dir_sites(&path));
 
         assert!(
             msg.contains("line 2"),
@@ -935,6 +887,40 @@ mod tests {
             .expect("write the synthetic fixture");
 
         assert_no_unguarded_temp_dir_sites(&file.display().to_string());
+    }
+
+    /// The relative path exists ONLY in the fixture tree, so returning without
+    /// a panic proves the fixture, not the compile-time tree, was read.
+    #[test]
+    fn anuts_reads_the_runtime_workspace_tree_child() {
+        crate::workspace_root::reexec::in_child(|_root| {
+            assert_no_unguarded_temp_dir_sites("crates/consumer/src/only_in_fixture.rs");
+        });
+    }
+
+    /// Re-execs with the runtime `CARGO_MANIFEST_DIR` inside a fixture tree:
+    /// in a normal build the compile-time and runtime trees coincide, so only
+    /// a different runtime tree can tell them apart.
+    #[test]
+    fn anuts_reads_the_runtime_workspace_tree() {
+        use crate::workspace_root::reexec::{
+            FIXTURE_CONSUMER, Launch, fixture_workspace, run_child,
+        };
+
+        let fixture = fixture_workspace("temp-dirs-runtime-root-");
+        let src = fixture.path().join(FIXTURE_CONSUMER).join("src");
+        std::fs::create_dir_all(&src).expect("create the fixture consumer's src/");
+        std::fs::write(
+            src.join("only_in_fixture.rs"),
+            "fn t() {\n    let d = 1;\n}\n",
+        )
+        .expect("write the clean fixture source");
+
+        run_child(
+            "temp_dirs::tests::anuts_reads_the_runtime_workspace_tree_child",
+            fixture.path(),
+            Launch::ManifestDirEnv,
+        );
     }
 
     // ── collect_workspace_unguarded_temp_dirs ────────────────────────────────
@@ -1057,8 +1043,8 @@ mod tests {
     //
     // Tests exercise the pure classification over synthetic (violations,
     // exceptions) inputs — no live repo state — so the stale-entry branch
-    // (whose trigger condition, #5639 landing, does not exist in the repo
-    // today) is directly testable. The function itself lives in the outer
+    // (which live repo state cannot trigger while `SWEEP_EXCEPTIONS` is
+    // empty) is directly testable. The function itself lives in the outer
     // module, directly beneath `collect_workspace_unguarded_temp_dirs` — see
     // its doc comment there for the full contract.
 
@@ -1081,9 +1067,9 @@ mod tests {
     }
 
     /// (2) A violation for A only, but the exception table ALSO lists B →
-    /// B is STALE. This is the exact case that fires when #5639 lands and
-    /// migrates `reify-build-utils`: its entry must be deleted, and this
-    /// assertion is what forces that deletion.
+    /// B is STALE. This is the exact case that fired when #5639 landed and
+    /// migrated `reify-build-utils`: its entry had to be deleted, and this
+    /// assertion is what forced that deletion.
     #[test]
     fn pes_exception_with_no_matching_violation_is_stale() {
         let violations =
@@ -1260,14 +1246,7 @@ mod tests {
     /// asserted too.
     #[test]
     fn workspace_has_no_unguarded_temp_dirs() {
-        // Same resolution as `assert_no_unguarded_temp_dir_sites`: this crate's
-        // CARGO_MANIFEST_DIR is always `<repo>/crates/reify-test-support`, so
-        // two `.parent()` walks reach the repo root.
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crates/reify-test-support has a parent (crates/)")
-            .parent()
-            .expect("crates/ has a parent (the repo root)");
+        let repo_root = crate::workspace_root::workspace_root();
 
         // Walker-health guard FIRST, mirroring the two-part check in
         // `tests/ignore_reason_hygiene.rs`: a walk that silently breaks (a

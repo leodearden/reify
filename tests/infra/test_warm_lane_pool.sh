@@ -608,6 +608,7 @@ _b6_clone_and_refresh() {
     # The sibling's target was cloned BEFORE this → its CoW blocks are independent.
     local _lane_head
     _lane_head="$(git -C "$lane_ws" rev-parse HEAD)"
+    stamp_built_tree "$lane_ws" "$lane_ws/target"
     RUSTFLAGS="" \
         bash "$REFRESH_SCRIPT" "$lane_ws/target" "$base_ws/target" \
             --landed-commit "$_lane_head" >/dev/null
@@ -633,7 +634,7 @@ _b7_init_git_lane() {
     if [ -d "$lane/.git" ]; then
         return 0
     fi
-    git -C "$lane" init -q
+    git -C "$lane" init -q -b main
     # Add all sources EXCLUDING target/ (too large + not source)
     git -C "$lane" add -- . ':!target'
     git -C "$lane" \
@@ -688,7 +689,7 @@ _b11_concurrent_clone_during_flip() {
 
     # Step 2: git-init the lane with the source tree committed (target/ excluded)
     # so the provenance guard (git status --porcelain --untracked-files=no) passes.
-    git -C "$_b11_lane" init -q
+    git -C "$_b11_lane" init -q -b main
     git -C "$_b11_lane" add -- . ':!target'
     git -C "$_b11_lane" \
         -c user.email="warm-lane-test@localhost" \
@@ -696,6 +697,9 @@ _b11_concurrent_clone_during_flip() {
         commit -q -m "initial: B11 advancing lane"
     local _b11_head
     _b11_head="$(git -C "$_b11_lane" rev-parse HEAD)"
+    # The target was built at HEAD; this stamp serves both refreshes below,
+    # which promote the same target at the same HEAD.
+    stamp_built_tree "$_b11_lane" "$_b11_lane/target"
 
     # Step 3: first refresh — creates base.gen.1 on the substrate, symlink → gen.1
     RUSTFLAGS="" \
@@ -885,6 +889,7 @@ _b13_reseed_vs_resetinplace() {
     _b7_init_git_lane "$_b13_base_ws"
     local _b13_base_head
     _b13_base_head="$(git -C "$_b13_base_ws" rev-parse HEAD)"
+    stamp_built_tree "$_b13_base_ws" "$_b13_base_ws/target"
 
     # First refresh → ws_root/base (symlink) → ws_root/base.gen.1
     RUSTFLAGS="" \
@@ -1317,9 +1322,20 @@ build_walltime() {
 # exercised in default CI without a reflink FS.
 # ─────────────────────────────────────────────────────────────────────────────
 
+# stamp_built_tree <lane_dir> <advancing_dir> [<rev>]
+# Writes <advancing_dir>/reify-verify-attempt.json naming <rev>^{tree} (default
+# HEAD) as the tree the target was built from, as a merge-role verify does.
+# Body shape: sidecar_body() in tests/infra/refresh_warm_base_harness.py.
+stamp_built_tree() {
+    local lane_dir="$1" advancing_dir="$2" rev="${3:-HEAD}"
+    printf '{"tree_oid":"%s","profiles":"debug release","timestamp":"2026-11-01T06:20:01Z"}\n' \
+        "$(git -C "$lane_dir" rev-parse "${rev}^{tree}")" > "$advancing_dir/reify-verify-attempt.json"
+}
+
 # _mk_clean_advancing_lane(parent_dir)
 # git-init a lane dir (parent_dir/lane) with a committed source tree + a real
-# target/ subdir. git status --porcelain --untracked-files=no is empty (clean).
+# target/ subdir, stamped as built from HEAD's tree (stamp_built_tree).
+# git status --porcelain --untracked-files=no is empty (clean).
 # Prints the lane dir path to stdout.
 _mk_clean_advancing_lane() {
     local parent_dir="$1"
@@ -1334,12 +1350,13 @@ TOML_EOF
     printf 'pub fn hello() -> u64 { 42 }\n' > "$lane_dir/src/lib.rs"
     # target/ stays untracked; the committed tree is Cargo.toml + src/
     printf 'artifact-placeholder\n' > "$lane_dir/target/debug/placeholder"
-    git -C "$lane_dir" init -q
+    git -C "$lane_dir" init -q -b main
     git -C "$lane_dir" add -- . ':!target'
     git -C "$lane_dir" \
         -c user.email="warm-lane-test@localhost" \
         -c user.name="Warm Lane Test" \
         commit -q -m "initial: clean advancing lane"
+    stamp_built_tree "$lane_dir" "$lane_dir/target"
     echo "$lane_dir"
 }
 

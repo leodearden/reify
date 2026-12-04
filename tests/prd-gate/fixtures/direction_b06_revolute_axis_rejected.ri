@@ -1,0 +1,11 @@
+// direction-typing §6 B6 (task 9651): a Vector3, String or Int at Revolute's
+// `axis : Direction` is a ctor ArgTypeMismatch.
+module direction_b06_revolute_axis_rejected
+
+import std.kinematic
+
+structure def B06 {
+    let from_vector = Revolute(axis: vec3(0, 1, 0))
+    let from_string = Revolute(axis: "up")
+    let from_int = Revolute(axis: 5)
+}

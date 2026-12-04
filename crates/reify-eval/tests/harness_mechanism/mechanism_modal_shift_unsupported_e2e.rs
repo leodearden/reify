@@ -35,7 +35,7 @@ structure def MechanismShiftProbe {{
     let z_carriage_mass = 0.5kg
 
     let z_flexure = prb_parallelogram_flexure(
-        20mm, 5mm, 0.5mm, 10mm, steel, vec3(0, 0, 1), point3(0mm, 0mm, 0mm))
+        20mm, 5mm, 0.5mm, 10mm, steel, dir(0, 0, 1), point3(0mm, 0mm, 0mm))
 
     let m0 = mechanism()
     let carriage = body(m0, point_mass(z_carriage_mass), z_flexure)
@@ -47,7 +47,7 @@ structure def MechanismShiftProbe {{
         shift_frequency: {shift},
         tol: 0.000000001,
         max_iters: 200,
-        reference_direction: vec3(0.0, 0.0, 1.0),
+        reference_direction: dir(0.0, 0.0, 1.0),
         element_order: ElementOrder.P2
     )
 

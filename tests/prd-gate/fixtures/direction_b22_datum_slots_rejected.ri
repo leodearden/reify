@@ -1,0 +1,21 @@
+// direction-typing §6 B22 (task 9651): a wrong kind at a Frame, Axis or Plane
+// slot is a ctor ArgTypeMismatch naming the datum type.
+module direction_b22_datum_slots_rejected
+
+structure def FrameHolder {
+    param f : Frame
+}
+
+structure def AxisHolder {
+    param a : Axis
+}
+
+structure def PlaneHolder {
+    param p : Plane
+}
+
+structure def B22 {
+    let framed = FrameHolder(f: "hello")
+    let axed = AxisHolder(a: 5)
+    let planed = PlaneHolder(p: vec3(0, 0, 1))
+}

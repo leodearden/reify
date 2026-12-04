@@ -58,20 +58,44 @@ fn make_scalar_length(si_value: f64) -> Value {
     }
 }
 
-fn make_buckling_options(n_modes: i64, tol: f64, max_iters: i64) -> Value {
-    let fields: PersistentMap<String, Value> = [
-        ("n_modes".to_string(), Value::Int(n_modes)),
-        ("tol".to_string(), Value::Real(tol)),
-        ("max_iters".to_string(), Value::Int(max_iters)),
+/// One `PointLoad` of 1 N along −Z: the reference load λ scales, so λ reads
+/// as the critical load in newtons.
+fn unit_point_load_list() -> Value {
+    let fields: reify_ir::PersistentMap<String, Value> = [
+        (
+            "force".to_string(),
+            Value::Scalar {
+                si_value: 1.0,
+                dimension: DimensionVector::FORCE,
+            },
+        ),
+        (
+            "direction".to_string(),
+            reify_test_support::values::direction_val(0.0, 0.0, -1.0),
+        ),
     ]
     .into_iter()
     .collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "BucklingOptions".to_string(),
-        version: 1,
-        fields,
-    }))
+    Value::List(vec![Value::StructureInstance(Box::new(
+        reify_ir::StructureInstanceData {
+            type_id: reify_ir::StructureTypeId(u32::MAX),
+            type_name: "PointLoad".to_string(),
+            version: 1,
+            fields,
+        },
+    ))])
+}
+
+/// `BucklingOptions()` evaluated from the `.ri`, with the given solve knobs.
+fn make_buckling_options(n_modes: i64, tol: f64, max_iters: i64) -> Value {
+    reify_test_support::stdlib_defaults::with_fields(
+        reify_test_support::stdlib_defaults::stdlib_default_instance("BucklingOptions"),
+        &[
+            ("n_modes", Value::Int(n_modes)),
+            ("tol", Value::Real(tol)),
+            ("max_iters", Value::Int(max_iters)),
+        ],
+    )
 }
 
 fn extract_field(result: &Value, field: &str) -> Option<Value> {
@@ -84,7 +108,7 @@ fn extract_field(result: &Value, field: &str) -> Option<Value> {
 
 /// Run the trampoline on a tiny mesh (lz=1mm, lx=ly=10mm → nz=1, n_nodes=162).
 ///
-/// The empty loads list triggers the 1.0 N sentinel default in the trampoline.
+/// The loads list is one 1 N PointLoad.
 fn run_tiny_trampoline(n_modes: i64) -> ComputeOutcome {
     let no_realization: &[RealizationReadHandle] = &[];
     let no_warm_state: Option<&OpaqueState> = None;
@@ -94,7 +118,7 @@ fn run_tiny_trampoline(n_modes: i64) -> ComputeOutcome {
         make_scalar_length(0.001), // length (lz) = 1 mm  (compression axis)
         make_scalar_length(0.01),  // width  (lx) = 10 mm
         make_scalar_length(0.01),  // height (ly) = 10 mm
-        Value::List(vec![]),       // loads  — empty → default 1.0 N sentinel
+        unit_point_load_list(),    // loads  — one 1 N PointLoad
         Value::List(vec![]),       // supports — unused in task-ε/ι slice
         make_buckling_options(n_modes, 1e-4, 500),
     ];

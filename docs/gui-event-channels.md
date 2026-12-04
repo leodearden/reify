@@ -27,8 +27,8 @@ For the naming/payload convention governing new entries see §3 of the source PR
 | `kernel-status` | `KernelStatus {available, message}` | `main.rs` Tauri `setup()` | `onKernelStatus` | One-shot at startup |
 | `diagnostics` | `{uri, diagnostics}` (LSP-shaped) | `main.rs::TauriNotificationSink` | *(none)* | LSP-routed; emitted only — no frontend subscriber since task 6227 |
 | `lsp-log` | `{type, message}` (LSP `LogMessageParams`-shaped) | `main.rs::TauriNotificationSink` | *(none)* | LSP-routed; emitted only — no frontend subscriber; new in task 6329 |
-| `file-changed` | `FileData {path, content}` | `main.rs::create_watcher` | `onFileChanged` | File-watcher-driven |
-| `file-removed` | `{path: String}` | `main.rs::create_watcher` | `bridge.ts::onFileRemoved` | File-watcher-driven; signals file deleted on disk |
+| `file-changed` | `FileData {path, content}` | `main.rs::file_event_handler` | `onFileChanged` | File-watcher-driven |
+| `file-removed` | `{path: String}` | `main.rs::file_event_handler` | `bridge.ts::onFileRemoved` | File-watcher-driven; signals file deleted on disk |
 | `focus-entity` | `String` (entity_path) | `focus_entity` command + MCP `focus_entity` tool | `onFocusEntity` | Bidirectional (UI ↔ MCP) |
 | `navigate-to-source` | `{file, line, column, end_line, end_column}` | MCP `navigate_to_source` tool | `onNavigateToSource` | MCP-driven |
 | `serialization-error` | `SerializationError` | `diff.rs::push_serialized_event` | `onSerializationError` | Replaces a payload that failed to serialize |
@@ -66,9 +66,7 @@ These are Tauri **commands**, not fire-and-forget events. Listed here because th
 
 ## §3 — Debug-MCP RPCs (not fire-and-forget events; snake_case names; outside §1/§2 kebab-case grep contract)
 
-| RPC | Request shape | Response shape | Producer | Consumer | Upstream prereq |
-|---|---|---|---|---|---|
-| `morph_stats` | `()` or `{body_id: String}` | `MorphStats {morph_count: u32, remesh_count: u32, last_rejection_reason: Option<String>, …}` | `reify-mesh-morph` runtime stats accessor | `mcp__reify-debug__morph_stats` (new tool registered in `gui/src-tauri/src/debug.rs` registry) | task 2949 (depends on 2948 depends on 2947) |
+No debug-MCP RPC is inventoried here: debug tools, including the mesh-morph telemetry RPC `mesh_morph_stats`, are catalogued in [`docs/debug-mcp-contract.md`](debug-mcp-contract.md).
 
 ## §4 — Out-of-scope: payload extensions to existing channels
 

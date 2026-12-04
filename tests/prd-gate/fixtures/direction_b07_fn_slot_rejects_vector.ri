@@ -1,0 +1,9 @@
+// direction-typing §6 B7 (task 9651): a Vector3 at a user `fn f(d: Direction)`
+// slot is NoMatchingOverload.
+module direction_b07_fn_slot_rejects_vector
+
+fn f(d: Direction) -> Direction { d }
+
+structure def B07R {
+    let v = f(vec3(0.0, 1.0, 0.0))
+}

@@ -13,7 +13,7 @@
 //! this file can be read in isolation. The file stem MUST match the source's `module`
 //! declaration: on a mismatch the CLI reports `E_MODULE_PATH_MISMATCH` and the test
 //! measures that instead of the units gate (the trap documented at
-//! `harness_cli/cli_check.rs:796-797`).
+//! `harness_cli_check/cli_check.rs::check_exits_nonzero_on_cross_file_private_structure_reference`).
 //!
 //! ROWS §6 NAMES THAT THIS FILE DELIBERATELY DOES NOT RE-ASSERT. Each already has a
 //! shipped, non-vacuous, gate-resident test; a second copy here would be duplication, not
@@ -28,8 +28,7 @@
 //! - Row 1's `DiagnosticCode` clause —
 //!   `harness_geometry/primitive_profile_length_units_e2e.rs::bare_box_dimensions_drop_the_op_with_a_coded_error`,
 //!   because the code is not observable here: `reify eval` has no structured-diagnostics
-//!   flag (`Usage: reify eval [--explain-undef] [--verbose] [--cache-dir <path>] <file>`)
-//!   and its renderer prints no code prefix for these errors.
+//!   flag (see `reify eval --help`) and its renderer prints no code prefix for these errors.
 
 use crate::common;
 use reify_core::units::LENGTH_MIGRATION_HINT;
@@ -143,7 +142,7 @@ fn length_rejection_line(builtin: &str, arg: &str, got: &str) -> String {
 /// §6 row 1 — a bare-`Int` primitive dimension is rejected at the process boundary,
 /// naming EVERY offending argument rather than only the first.
 ///
-/// All three of `width`, `height` and `depth` are asserted: a gate that fired on one
+/// All three of `size_x`, `size_y` and `size_z` are asserted: a gate that fired on one
 /// position and silently passed the other two would still exit 1, so the exit code alone
 /// cannot distinguish a whole gate from a third of one.
 #[test]
@@ -155,7 +154,7 @@ fn bare_box_dimensions_exit_1_naming_every_rejected_argument() {
         "`reify eval` on bare box dimensions must exit nonzero — this IS the §1 \
          headline signal;\nstdout: {stdout}\nstderr: {stderr}"
     );
-    for arg in ["width", "height", "depth"] {
+    for arg in ["size_x", "size_y", "size_z"] {
         expect_length_rejection(&stderr, "box", arg, "Int");
     }
 }
@@ -224,7 +223,7 @@ structure def S {
         !status.success(),
         "D1: a bare zero must be rejected, not exempted;\nstdout: {stdout}\nstderr: {stderr}"
     );
-    for arg in ["width", "height", "depth"] {
+    for arg in ["size_x", "size_y", "size_z"] {
         expect_length_rejection(&stderr, "box", arg, "Int");
     }
 }
@@ -257,10 +256,10 @@ fn a_bare_fillet_radius_replaces_the_span_less_occt_failure() {
 /// then fails attributably on the resulting `undef` rather than silently building a
 /// mirror plane 10 METRES out.
 ///
-/// Split from the scalar form below because the two travel different routes: this one
-/// rejects inside `plane_yz` and propagates `undef` into `mirror`, while the scalar form
-/// rejects at `mirror`'s own origin slots. One test asserting a loose `contains("mirror")`
-/// would pass on either and so pin neither.
+/// Split from the point form below because the two travel different routes: this one
+/// rejects inside `plane_yz` and propagates `undef` into `mirror`, while the point form
+/// rejects at `mirror`'s own origin components. One test asserting a loose
+/// `contains("mirror")` would pass on either and so pin neither.
 #[test]
 fn a_bare_plane_offset_is_rejected_and_mirror_fails_attributably() {
     let (status, stdout, stderr) = RiSource {
@@ -288,32 +287,67 @@ structure def S {
     );
 }
 
-/// §6 row 5b — the SCALAR form keeps its pre-existing per-component wording. The
-/// no-regression half of row 5.
+/// §6 row 5b — the point form keeps per-component wording. Since direction-typing ι-a
+/// (task 9646) `mirror`'s origin is one `Point3`, which has no compile-time slot — no
+/// `ExpectedArg` kind describes a point — so it is gated at build by
+/// `accept_length_point3`. Both `reify check` and `reify eval` must reach that gate
+/// and name every bare component, or the narrowing is a silent hole.
 ///
-/// `ox` is asserted by name: a loose `contains("mirror")` would also be satisfied by the
-/// plane-value route's `expected a Plane value` message, so it could not tell a surviving
-/// per-component gate from a collapsed one.
+/// Each `origin.*` is asserted by name: a loose `contains("mirror")` would also be
+/// satisfied by the plane-value route's `expected a Plane value` message, so it could not
+/// tell a surviving per-component gate from a collapsed one.
 #[test]
-fn the_scalar_mirror_origin_keeps_its_per_component_wording() {
-    let (status, stdout, stderr) = RiSource {
-        stem: "bare_mirror_scalar_origin",
-        source: r#"module bare_mirror_scalar_origin
+fn the_point3_mirror_origin_is_rejected_at_build_by_check_and_eval() {
+    let fixture = RiSource {
+        stem: "bare_mirror_point3_origin",
+        source: r#"module bare_mirror_point3_origin
 
 structure def S {
     let b = box(20mm, 20mm, 10mm)
-    let m = mirror(b, 10, 0, 0, 1, 0, 0)
+    let m = mirror(b, point3(10, 0, 0), dir(1, 0, 0))
     param geometry : Solid = m
 }
 "#,
+    };
+    for (subcommand, (status, stdout, stderr)) in
+        [("check", fixture.check()), ("eval", fixture.eval())]
+    {
+        assert!(
+            !status.success(),
+            "`reify {subcommand}` must exit nonzero on a bare point3 mirror origin;\n\
+             stdout: {stdout}\nstderr: {stderr}"
+        );
+        for arg in ["origin.x", "origin.y", "origin.z"] {
+            expect_length_rejection(&stderr, "mirror", arg, "Int");
+        }
     }
-    .eval();
+}
 
-    assert!(
-        !status.success(),
-        "the scalar mirror origin must still exit nonzero;\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    expect_length_rejection(&stderr, "mirror", "ox", "Int");
+/// The `rotate_around` sibling of the row above: its `Point3` pivot is gated at build
+/// the same way, naming `pivot.x`.
+#[test]
+fn the_point3_rotate_around_pivot_is_rejected_at_build_by_check_and_eval() {
+    let fixture = RiSource {
+        stem: "bare_rotate_around_point3_pivot",
+        source: r#"module bare_rotate_around_point3_pivot
+
+structure def S {
+    let b = box(20mm, 20mm, 10mm)
+    let r = rotate_around(b, point3(5, 0, 0), dir(0, 0, 1), 90deg)
+    param geometry : Solid = r
+}
+"#,
+    };
+    for (subcommand, (status, stdout, stderr)) in
+        [("check", fixture.check()), ("eval", fixture.eval())]
+    {
+        assert!(
+            !status.success(),
+            "`reify {subcommand}` must exit nonzero on a bare point3 rotate_around pivot;\n\
+             stdout: {stdout}\nstderr: {stderr}"
+        );
+        expect_length_rejection(&stderr, "rotate_around", "pivot.x", "Int");
+    }
 }
 
 /// §6 row 6 (control) — the dimensioned plane offset still exits 0 and still mirrors
@@ -464,25 +498,24 @@ fn check_and_eval_agree_on_a_bare_primitive_dimension() {
             "`reify {subcommand}` must exit nonzero on a bare primitive dimension;\n\
              stdout: {stdout}\nstderr: {stderr}"
         );
-        expect_length_rejection(&stderr, "box", "width", "Int");
+        expect_length_rejection(&stderr, "box", "size_x", "Int");
     }
 }
 
-/// §6 row 9b — the arity-6 `linear_pattern_2d` site is resolved as an ARITY error, and
-/// was deliberately NOT given an arity-6 LENGTH slot.
+/// §6 row 9b — the arity-6 `linear_pattern_2d` site is resolved as an ARITY error that
+/// names the 7-arg Direction form (direction-typing ι-c).
 ///
 /// §6 left this row open ("resolved either way"); the decompose-time correction settled
-/// it as the malformed-fixture branch, so the row's postcondition is a PAIR: the arity
-/// diagnostic is present AND no spacing slot was minted at that arity. Asserting only the
-/// arity message would stay green if someone later added the slot, which is the outcome
-/// the row exists to rule out — an arity-6 call has `count2` at index 5, so a slot there
-/// would emit a FALSE units rejection on valid code (the reason
-/// `builtin_signatures.rs` guards the slots with `arg_count == 11`).
+/// it as the malformed-fixture branch: the call exits nonzero and teaches the form it
+/// should have been. That no slot ever lands on a COUNT — `count2` sits at index 5 of
+/// the 7-arg form, an Int a LENGTH slot would falsely reject — is pinned at every arity
+/// by `builtin_signatures.rs`'s
+/// `linear_pattern_2d_slots_directions_and_spacings_but_never_its_counts`.
 ///
 /// Compile-layer twin:
 /// `harness_compilation_surface/compile_api_tests.rs::compile_linear_pattern_2d_wrong_arity_produces_diagnostic`.
 #[test]
-fn the_arity_6_linear_pattern_2d_site_is_an_arity_error_not_a_length_slot() {
+fn the_arity_6_linear_pattern_2d_site_is_an_arity_error_naming_the_7_arg_form() {
     let (status, stdout, stderr) = RiSource {
         stem: "arity_6_linear_pattern_2d",
         source: r#"module arity_6_linear_pattern_2d
@@ -500,43 +533,36 @@ structure def S {
         !status.success(),
         "an arity-6 linear_pattern_2d call must exit nonzero;\nstdout: {stdout}\nstderr: {stderr}"
     );
+    let expected = "linear_pattern_2d() expects 7 arguments: \
+                    linear_pattern_2d(geo, dir(x, y, z), count1, spacing1, \
+                    dir(x, y, z), count2, spacing2), got 6";
     assert!(
-        stderr.contains("linear_pattern_2d() expects 11 arguments, got 6"),
-        "the site must resolve as an ARITY error; got: {stderr}"
+        stderr.contains(expected),
+        "the site must resolve as an ARITY error naming the 7-arg form {expected:?}; \
+         got: {stderr}"
     );
-    for slot in ["spacing1", "spacing2"] {
-        assert!(
-            !stderr.contains(slot),
-            "no `{slot}` LENGTH slot exists at arity 6 — index 5 is `count2` there, so a \
-             slot would emit a FALSE units rejection on valid code; got: {stderr}"
-        );
-    }
 }
 
-/// One row of the §6-18 table: a pattern source whose spacing is left `Undef`, the label
-/// its diagnostic MUST carry, and the internal nickname it must no longer carry.
+/// One row of the §6-18 table: a pattern source whose LENGTH argument is left `Undef`, the
+/// label its diagnostic MUST carry, and the internal nickname it must no longer carry.
 struct PatternLabelCase {
     fixture: RiSource,
     unresolved_arg: &'static str,
     builtin: &'static str,
-    pre_lambda_nickname: &'static str,
+    retired_nickname: &'static str,
 }
 
-/// §6 row 18 — D7: an unresolved pattern spacing names the builtin the `.ri` author
+/// §6 row 18 — D7: an unresolved pattern LENGTH argument names the builtin the `.ri` author
 /// actually TYPED, not the compiler's internal `PatternKind` nickname.
 ///
-/// The route is the REACHABLE one. A bare literal in the spacing position is caught
+/// The route is the REACHABLE one. A bare literal in a LENGTH-argument position is caught
 /// earlier by the compile slot and never reaches the `Undef` chokepoint that renders this
-/// label, so the source leaves the spacing genuinely unresolved — a `param s : Length`
-/// with no default. Each case asserts the typed name positively AND the nickname
-/// negatively: `contains("linear_pattern")` alone is satisfied by the nickname spelling
-/// too, so only the pair distinguishes the fix from the bug.
-///
-/// `PatternKind::Circular` and `Arbitrary` still render `circular` and `arbitrary` and are
-/// deliberately outside this row: finishing D7 for them is task #6874, which must land the
-/// call-site migration in the same diff.
+/// label, so the source leaves the argument genuinely unresolved — a `param : Length` with
+/// no default. Each case asserts the typed name positively AND the nickname negatively:
+/// `contains("linear_pattern")` alone is satisfied by the nickname spelling too, so only
+/// the pair distinguishes the fix from the bug.
 #[test]
-fn pattern_spacing_undef_names_the_builtin_the_author_typed() {
+fn pattern_undef_length_arg_names_the_builtin_the_author_typed() {
     let cases = [
         PatternLabelCase {
             fixture: RiSource {
@@ -546,14 +572,14 @@ fn pattern_spacing_undef_names_the_builtin_the_author_typed() {
 structure def S {
     param s : Length
     let b = box(10mm, 10mm, 10mm)
-    let p = linear_pattern(b, 1, 0, 0, 3, s)
+    let p = linear_pattern(b, dir(1, 0, 0), 3, s)
     param geometry : Solid = p
 }
 "#,
             },
             unresolved_arg: "spacing",
             builtin: "linear_pattern",
-            pre_lambda_nickname: "for linear ",
+            retired_nickname: "for linear ",
         },
         PatternLabelCase {
             fixture: RiSource {
@@ -563,14 +589,51 @@ structure def S {
 structure def S {
     param s : Length
     let b = box(10mm, 10mm, 10mm)
-    let p = linear_pattern_2d(b, 1, 0, 0, 3, s, 0, 1, 0, 3, 20mm)
+    let p = linear_pattern_2d(b, dir(1, 0, 0), 3, s, dir(0, 1, 0), 3, 20mm)
     param geometry : Solid = p
 }
 "#,
             },
             unresolved_arg: "spacing1",
             builtin: "linear_pattern_2d",
-            pre_lambda_nickname: "linear_2d",
+            retired_nickname: "linear_2d",
+        },
+        PatternLabelCase {
+            fixture: RiSource {
+                stem: "undef_origin_circular_pattern",
+                source: r#"module undef_origin_circular_pattern
+
+structure def S {
+    param o : Length
+    let b = box(10mm, 10mm, 10mm)
+    let p = circular_pattern(b, axis_z(point3(o, 0mm, 0mm)), 6, 60deg)
+    param geometry : Solid = p
+}
+"#,
+            },
+            // The unresolved origin leaves `point3(..)` Undef, so the whole
+            // Axis arrives unresolved and is named as `axis` (measured; the
+            // retired 9-arg form named `ox`).
+            unresolved_arg: "axis",
+            builtin: "circular_pattern",
+            retired_nickname: "for circular ",
+        },
+        PatternLabelCase {
+            fixture: RiSource {
+                stem: "undef_offset_arbitrary_pattern",
+                source: r#"module undef_offset_arbitrary_pattern
+
+structure def S {
+    param d : Length
+    let b = box(10mm, 10mm, 10mm)
+    let p = arbitrary_pattern(b, d, 0mm, 0mm)
+    param geometry : Solid = p
+}
+"#,
+            },
+            unresolved_arg: "t0_dx",
+            builtin: "arbitrary_pattern",
+            retired_nickname: "for arbitrary ",
         },
     ];
 
@@ -584,7 +647,7 @@ structure def S {
 
         assert!(
             !status.success(),
-            "an unresolved {builtin} spacing must exit nonzero;\nstdout: {stdout}\nstderr: {stderr}",
+            "an unresolved {builtin} LENGTH argument must exit nonzero;\nstdout: {stdout}\nstderr: {stderr}",
             builtin = case.builtin,
         );
         assert!(
@@ -592,10 +655,10 @@ structure def S {
             "stderr should carry `{expected}`; got: {stderr}"
         );
         assert!(
-            !stderr.contains(case.pre_lambda_nickname),
+            !stderr.contains(case.retired_nickname),
             "the diagnostic must not fall back to the internal nickname \
              `{nickname}`; got: {stderr}",
-            nickname = case.pre_lambda_nickname,
+            nickname = case.retired_nickname,
         );
     }
 }
@@ -715,7 +778,7 @@ fn every_units_rejection_uses_the_one_wording_template() {
         ChokepointRoute {
             fixture: &BARE_BOX,
             builtin: "box",
-            arg: "width",
+            arg: "size_x",
             leaf: "β (primitive, raw-Value route)",
         },
         ChokepointRoute {

@@ -25,10 +25,13 @@ pub(crate) fn eval_numeric(name: &str, args: &[Value]) -> Option<Value> {
             Value::Scalar {
                 si_value,
                 dimension,
-            } => sanitize_value(Value::Scalar {
-                si_value: si_value.sqrt(),
-                dimension: dimension.root(2),
-            }),
+            } => match dimension.checked_root(2) {
+                Some(dimension) => sanitize_value(Value::Scalar {
+                    si_value: si_value.sqrt(),
+                    dimension,
+                }),
+                None => Value::Undef,
+            },
             _ => match v.as_f64() {
                 Some(x) => sanitize_value(Value::Real(x.sqrt())),
                 None => Value::Undef,

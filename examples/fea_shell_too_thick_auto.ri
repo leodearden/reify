@@ -25,6 +25,11 @@
 // Opt-out of the warning: use `ElasticOptions(shell_force: ShellForce.Off)`
 // (@solid) — the `@solid` route is silent regardless of body thickness.
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 structure FeaShellTooThickAuto {
     // Geometry: 50 mm × 20 mm × 20 mm chunky block.
     // height/min(length,width) = 20/20 = 1.0 ≥ shell_threshold 0.2 → too thick.
@@ -36,10 +41,10 @@ structure FeaShellTooThickAuto {
     let material = Steel_AISI_1045()
 
     // Loads: 10 N point load applied at the block tip.
-    let tip_load = PointLoad(point: "tip", force: 10.0)
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 10.0N)
 
     // Supports: fully clamped (fixed) at the block root.
-    let mount = FixedSupport(target: "root")
+    let mount = FixedSupport(target: face(body, "root"))
 
     // FEA solve: bare `ElasticOptions()` — `shell_force` defaults to `Auto`.
     // Direct list literals type-check against List<Load> / List<Support> (task 4093).

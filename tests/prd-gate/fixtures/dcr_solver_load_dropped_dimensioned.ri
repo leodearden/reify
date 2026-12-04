@@ -1,5 +1,10 @@
 module dcr_solver_load_dropped_dimensioned
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+
 // D3 decompose-phase RED for PRD `docs/prds/v0_6/dimension-checked-readers.md`
 // leaf γ1 (boundary row B1) — the headline solver inversion, measured end to end.
 //
@@ -23,7 +28,7 @@ module dcr_solver_load_dropped_dimensioned
 // asserts the force is APPLIED, not merely that a diagnostic appeared (PRD §8
 // B1 negative-assertion mandate), and needs NO change to
 // ElasticResult/BucklingResult, both of which are deliberately frozen and store
-// no applied load (crates/reify-compiler/stdlib/solver_buckling_fns.ri:66-79).
+// no applied load (crates/reify-compiler/stdlib/solver_buckling.ri :: critical_load).
 // Since δ (#5306) that holds only ONCE THIS FILE COMPILES AGAIN: after γ1 alone
 // it still fails at compile time (see POST-δ below).
 //
@@ -40,6 +45,22 @@ module dcr_solver_load_dropped_dimensioned
 //   The call site is ALREADY units-correct: the field's `Real` declaration is
 //   what fails. How γ1 (#6922) reads its signal instead:
 //   docs/notes/ctor-conformance-flip-leaf-signals.md.
+//
+// POST-γ2 RE-MEASUREMENT (2026-10-21, task #6941; PointLoad.force declared
+// `Force`):
+//   `reify check` EXIT 0 / `reify eval` EXIT 0, no Error diagnostic. The
+//   units-correct spelling now compiles AND applies its force. The decompose
+//   literal above has drifted with unrelated solver changes (esc-6922-1), so
+//   the machine pin solves against an in-process control rather than a
+//   literal:
+//   `gamma2_dimensioned_b1_fixture_solves_identically_to_its_bare_respelling`
+//   (crates/reify-eval-fea-tests/tests/solve_elastic_static_e2e.rs).
+//
+// POST-γ3 (2026-12-03): the FEA load reader no longer accepts a bare
+// magnitude, so the bare respelling is refused (DimensionedArgRejected
+// naming PointLoad.force) rather than solving identically. The pin is now
+// `gamma2_dimensioned_b1_fixture_solves_and_its_bare_respelling_is_refused`
+// (same file).
 
 structure DcrSolverLoadDroppedDimensioned {
     param length : Length = 1000mm
@@ -47,10 +68,11 @@ structure DcrSolverLoadDroppedDimensioned {
     param height : Length = 100mm
 
     let material = Steel_AISI_1045()
-    let tip_load = PointLoad(point: "tip", force: 1000N)
-    let mount    = FixedSupport(target: "root")
+    let tip_load = PointLoad(point: vertex(body, "tip"), force: 1000N)
+    let mount    = FixedSupport(target: face(body, "root"))
 
     let result = solve_elastic_static(
         material, length, width, height, [tip_load], [mount], ElasticOptions()
     )
+    let body = box(length, width, height)
 }

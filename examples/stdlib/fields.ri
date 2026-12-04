@@ -1,18 +1,15 @@
-// examples/stdlib/fields.ri — std.fields module worked example.
+// examples/stdlib/fields.ri — worked example of the field builtins std.fields documents.
 //
-// Demonstrates importing std.fields and using the built-in sample() operator
-// with a Point3-domain analytical field. All differential operators
-// (gradient, divergence, curl, laplacian, sample) are intercepting builtins
-// that resolve via the prelude; the import provides a stable, named packaging
-// path per PRD §Slice C.
+// Demonstrates the built-in sample() operator with a Point3-domain analytical
+// field. All differential operators (gradient, divergence, curl, laplacian,
+// sample) are intercepting builtins, so the file needs no `import std.fields`
+// (`reify fix --imports` derives none).
 //
 // Note: `Length` is the explicit codomain spelling for Length-dimensioned
 // fields (Scalar[m]) in the current compiler. Temperature-codomain fields
 // are expressed as `Real -> Real` with dimensionless bodies; this example
 // uses a Point3-domain constant field returning a Length value to demonstrate
 // the 3-D spatial sampling path.
-
-import std.fields
 
 // ── Analytical spatial field ──────────────────────────────────────────────────
 

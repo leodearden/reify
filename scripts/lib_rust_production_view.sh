@@ -36,7 +36,8 @@
 # (`pending_mod`) on a brace-less `mod tests` line whose `{` comes later, legal
 # Rust that no rustfmt gate rules out here. A bare `#[cfg(test)] fn` or
 # `#[cfg(any(test, …))] use …;` therefore does NOT arm it, and a
-# self-terminating `mod tests;` leaves nothing armed. A line wholly inside a
+# self-terminating `mod tests;` (no local body) disarms the pending gate, so
+# the next `mod X {` is read as production. A line wholly inside a
 # block comment or a carried-over string is skipped before any bookkeeping, so
 # a lexer desync would fail silently toward green; the END block therefore
 # WARNs on any file whose lexer state is unbalanced at EOF.
@@ -44,9 +45,11 @@
 # BEST-EFFORT, deliberately not exhaustive: no macro expansion, no `cfg`
 # evaluation, and a `*/` inside a string inside a block comment is not modelled.
 #
-# POSIX awk only (substr / index / length / match, extra parameters as locals,
-# no gensub), so no consumer is silently gawk-only. Pinned by the mawk-agreement
-# cases in tests/infra/test_rust_production_view_lib.py.
+# POSIX awk syntax only (substr / index / length / match, extra parameters as
+# locals, no gensub), so the program runs under mawk too. That is a statement
+# about syntax: see the LOCALE CONTRACT for the one input mawk lexes wrongly.
+# Pinned by the mawk-agreement cases (ASCII input) in
+# tests/infra/test_rust_production_view_lib.py.
 #
 # CONSUMER CONTRACT. Two exports, each a complete awk program text to which a
 # consumer appends its own rules:
@@ -70,6 +73,19 @@
 #   scripts/check-nan-safe-ordering.sh               RUST_PRODUCTION_VIEW_AWK
 #   scripts/check-compute-trampoline-registration.sh RUST_PRODUCTION_VIEW_AWK
 #   scripts/audit-orphan-producers.sh                RUST_LEXER_AWK
+#   scripts/assert-module-scc.py                     RUST_LEXER_AWK (via bash -c from
+#                                                    Python; module-SCC ratchet, INV-ARCH-1)
+#
+# LOCALE CONTRACT. The lexer must run under a multibyte-aware awk (gawk) in a
+# UTF-8 locale, so a consumer never pins it to LC_ALL=C. In byte mode awk
+# splits a non-ASCII char literal and its quotes read as lifetimes:
+# `['é','{']` lexes to `['','']` under gawk in C.UTF-8 but to `['é''{']` under
+# gawk with LC_ALL=C, leaking the `{` into the production view that brace
+# counting runs over. mawk is always in byte mode, whatever the locale, so it
+# leaks the same way and no locale setting repairs it: a consumer whose `awk`
+# may be mawk gets a wrong view of a non-ASCII char literal. A consumer that
+# cannot trust the ambient locale pins LC_ALL=C.UTF-8 (assert-module-scc.py
+# does), never LC_ALL=C.
 
 # Both texts are assembled through quoted heredocs rather than single-quoted
 # assignments so the lexer can contain apostrophes (it must reason about `'` to
@@ -227,6 +243,12 @@ function _is_test_only_cfg(code, raw,   squeezed_code, squeezed_raw) {
     return squeezed_raw ~ /#\[cfg\(any\(test(,feature="test[^"]*")*,?\)\)\]/
 }
 
+# _has_mod_head(s) -> 1 when s carries a `mod IDENT` declaration head: the word
+# `mod` (not the tail of a longer identifier), whitespace, then an identifier.
+function _has_mod_head(s) {
+    return s ~ /(^|[^A-Za-z0-9_])mod[ \t]+[A-Za-z_]/
+}
+
 {
     code = _strip_line($0)
 
@@ -262,18 +284,23 @@ function _is_test_only_cfg(code, raw,   squeezed_code, squeezed_raw) {
         # rustfmt gate forcing brace-on-same-line (CLAUDE.md) — sets
         # `pending_mod` so that later brace-opening line can still arm the
         # skipper below, even though *that* line's own text says nothing
-        # about `mod`. Guarded to n_open==0 and no same-line `;` so a
-        # self-terminating `mod tests;` (external file, no local body) does
-        # NOT leave `pending_mod` armed for some unrelated later brace.
+        # about `mod`.
         t = code; sub(/^[ \t]+/, "", t)
-        if (t ~ /(^|[^A-Za-z0-9_])mod[ \t]+[A-Za-z_]/ && n_open == 0 && t !~ /;/) pending_mod = 1
+        if (_has_mod_head(t) && n_open == 0) pending_mod = 1
         if (!(t == "" || t ~ /^#\[/ || t ~ /(^|[^A-Za-z0-9_])mod[ \t]/ || (pending_mod && n_open > 0))) {
             pending_test = 0
             pending_mod = 0
         }
     }
+    # A self-terminating `mod tests;` (cfg on this line or an earlier one) has
+    # no local body, so it must leave nothing armed: neither the NEXT `mod X {`
+    # (production code) nor an unrelated later brace may read as its body.
+    if (pending_test && n_open == 0 && code ~ /;/ && _has_mod_head(code)) {
+        pending_test = 0
+        pending_mod = 0
+    }
     if (pending_test && n_open > 0) {
-        if (pending_mod || code ~ /(^|[^A-Za-z0-9_])mod[ \t]+[A-Za-z_]/) {
+        if (pending_mod || _has_mod_head(code)) {
             in_test = 1
             test_base = depth        # depth BEFORE this block opened
             depth += n_open - n_close

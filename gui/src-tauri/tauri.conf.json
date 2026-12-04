@@ -1,6 +1,5 @@
 {
   "productName": "Reify",
-  "version": "0.1.0",
   "identifier": "dev.reify.app",
   "build": {
     "beforeDevCommand": "npm run dev -- --port 1420",
@@ -47,7 +46,7 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "nodejs", "python3"]
       }
     },
     "macOS": {

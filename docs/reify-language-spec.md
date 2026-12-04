@@ -169,15 +169,24 @@ none                // Option<T>: absent value
 
 `undef`, `auto`, `some`, `none` are keywords, not identifiers (§2.10). `undef` can appear anywhere a value expression is expected. `some(value)` and `none` are the constructors for `Option<T>`.
 
-`auto` and `auto(free)` are valid only at a **binding site** — a position where a named declaration slot directly receives its value:
+`auto` and `auto(free)` are valid only where an `auto` is the whole value of something the source declares:
 
 - a `param` default (`param wall_thickness : Length = auto`),
-- a sub-instance parameter override (`sub b : Bearing { bore = auto }`),
-- a `let` binding (`let m : Length = auto`),
-- a structure-construction named argument (`Bolt(length: auto)`),
-- a connect-parameter assignment (`connect a -> b { gain = auto }`).
+- an argument of a sub, in its braces (`sub b : Bearing { bore = auto }`) or in its call form,
+- a typed `let` (`let m : Length = auto`); the annotation is required (§4.7),
+- a placement (`at auto`),
+- an argument of a keyed entry, and an argument written for a collection's elements,
+- a connect-parameter assignment (`connect a -> b { gain = auto }`),
+- a constructor argument (`Bolt(length: auto)`), but only where the call is evaluated exactly once: not inside a lambda, a function body or a quantifier's body, and not in an arm of an `if` or a `match`. `let d = Plate(t: auto)` means `let u : Length = auto` followed by `let d = Plate(t: u)`.
 
-`auto` is **not** a general expression operand. It may not appear as a function-call argument, inside an arithmetic or logical expression, in a `constraint`/`minimize`/`maximize` body, in a field `source`, or in a collection literal — these are parse errors. To bound a solver-delegated value, attach a constraint to the binding rather than embedding `auto` in an expression: write `length = auto, length > 2mm`, not `length = auto + 2mm`. (Reconciled 2026-05-26 with the grammar, which admits `auto` only at binding sites; see `docs/prds/auto-binding-site-positions.md`. The prior "anywhere a value expression is expected" wording over-promised relative to the parser.)
+Each such `auto` is one unknown per instance of the declaration, and it belongs to the instance of the definition whose text contains it. An `auto` cannot sit where evaluation may skip it or repeat it an undeclared number of times, so an `auto` in an arm of an `if` or a `match`, in a lambda, in a function body or in a quantifier's body is a compile error. The fix is to put the member under `where`, to use a collection, or to write a typed `let` outside and pass it in.
+
+Two more placements are compile errors:
+
+- An `auto` at any binding site in a purpose's body, because a purpose decides nothing (§4.4).
+- In a sub's braces, `let x : T = auto`, and an `auto` as a constructor argument inside a member written there. The `auto` would be in the parent's text while the member is the sub's, so it would have no single owner. Write the `let` in the parent and pass it in. An assignment `bore = auto` in the braces stays valid: it is an argument written by the parent (§8.7).
+
+`auto` is **not** a general expression operand. It may not appear as a function-call argument, inside an arithmetic or logical expression, in a `constraint`/`minimize`/`maximize` body, in a field `source`, or in a collection literal. These are parse errors, except a named function-call argument (`clamp(x: auto)`), which parses and is a compile error (`E_AUTO_NOT_AT_BINDING_SITE`). To bound a solver-delegated value, attach a constraint to the binding rather than embedding `auto` in an expression: write `length = auto, length > 2mm`, not `length = auto + 2mm`. (Reconciled 2026-05-26 with the grammar, which admits `auto` only at binding sites; see `docs/prds/auto-binding-site-positions.md`. The prior "anywhere a value expression is expected" wording over-promised relative to the parser.)
 
 **`auto` modes:**
 
@@ -357,6 +366,27 @@ Matrix<M: Nat, N: Nat, Q: Dimension>
 
 Separate type for general M x N rectangular arrays. `Tensor<2, N, Q>` implicitly converts to `Matrix<N, N, Q>` but NOT the reverse (an arbitrary square matrix is not necessarily a physics tensor with correct transformation properties).
 
+**Direction:**
+
+`Direction` is a finite, dimensionless, unit, signed 3-vector: a joint axis, a face normal, the way a load points. It is a type of its own, distinct from every `Vector3<Q>`, from `Orientation` and from the `Axis`, `Plane` and `Frame` datums. Unit length is an invariant of the value, enforced where a Direction is made, and it is a different property from being dimensionless.
+
+Construction:
+- `dir(x, y, z)` from three dimensionless components (`Int`, `Real` or a dimensionless `Scalar`), normalised;
+- `dir(v)` from a `Vector3<Dimensionless>`, normalised;
+- the projections `axis.dir`, `plane.normal` and `frame.x` / `.y` / `.z`.
+
+A zero or non-finite input to `dir` is an `E_DegenerateDirection` error, and a dimensioned component (`dir(1mm, 0, 0)`) is a `DimensionedArgRejected` error. `vector(d)` is the named conversion from a Direction to a `Vector3<Dimensionless>`. No acceptance site coerces in either direction: a `vec3(..)` where a Direction is expected is an error hinting `write dir(x, y, z)`.
+
+Operators:
+- `-d` is a `Direction`;
+- `s * d` is a `Vector3<Q>` for a `Scalar<Q>` `s` (`Vector3<Dimensionless>` for a bare number);
+- `dot(d1, d2)` is a `Real`, `cross(d1, d2)` a `Vector3<Dimensionless>` (not normalised), and `angle(d1, d2)` an `Angle`;
+- `d.x`, `d.y` and `d.z` are `Real`, and `normalize(d)` is the identity.
+
+Every other operation on a Direction, such as `d + x`, `d * d`, `magnitude(d)`, or `dot` with a vector operand, is an error whose message ends `write vector(d)`. `d == d` is an error too: a Direction is not an equatable kind.
+
+`Vector3<Dimensionless>` stays the type of a dimensionless vector that is not a direction, such as a mode shape or a Jacobian column. The contract is `docs/prds/v0_6/direction-typing.md` §5.
+
 **Orientation:**
 
 Opaque type representing rotation in N-dimensional space. Language does NOT commit to a representation. Construction from any common representation:
@@ -420,6 +450,34 @@ Geometric property traits: `Closed`, `Manifold`, `Orientable`, `Convex`, `Connec
 
 The `Geometry` supertrait is the parent of all geometric entity types. `Transformable` trait marks types that can be spatially transformed.
 
+#### 3.3.3 Values Read from Realized Geometry
+
+Some members are read from the solid an operation builds rather than computed from parameters: a feature's datums, and the geometry a selector selects. Written inline, such a member has the value it has let-bound, provided its geometry receiver is a cell: a let-bound geometry, or a selector over one. So these two build the same solid:
+
+```
+let ring = circular_pattern(peg, hub.axis, 6, 360deg)
+
+let a : Axis = hub.axis
+let ring = circular_pattern(peg, a, 6, 360deg)
+```
+
+What the guarantee covers today:
+
+- **Kinds.** The feature datums `.axis`, `.plane`, `.point` and `.dir` of a geometry or of a selector. A selector's geometry where it is consumed as geometry: bound to a `List<Geometry>` fn parameter (§4.9), `single(selector)`, `selector[i]`, and the selector argument of `fillet`, `chamfer` and `chamfer_asymmetric` (`edges`), `draft` (`faces`) and `shell_open` (`open_faces`).
+- **Positions.** Operation arguments at any depth, nested calls, user-function bodies and lambda bodies included; and `let`s, lets derived from such lets included.
+
+Where no realization ran, a feature datum (`.axis`, `.plane`, `.point`, `.dir`) is `undef` with cause `AwaitingRealization` (§9.2.9). A selector consumed as geometry there records no such cause: bound to a `List<Geometry>` fn parameter it holds the selector itself (§4.9), `single(selector)` is `undef` with cause `OpContractFailed`, and `selector[i]` is `undef` and records no cause. So a datum read through `single(selector)`, such as `single(sel).plane`, is `undef` through propagation (§9.2.1) and carries `single`'s `OpContractFailed`. A datum with several candidates is an error: a box's `.plane` could be any of its six faces.
+
+Not yet covered:
+
+- geometry queries: `volume`, `area`, `centroid`, `bounding_box`, `max_deviation`; and a `param` default that reads realized geometry (#10156);
+- topology helpers that need the kernel (`adjacent_faces`, `shared_edges`, `closest_point`, …), `feature(g)`, and ad-hoc selectors such as `g @ face("top")` (#10157);
+- conformance predicates, kinematic queries and mass properties (#10158);
+- the positions: a constraint, a compute argument, and the members of `where`-guarded groups and match-declaration arms (#10160). An inline datum in a constraint is indeterminate today, so let-bind it first;
+- an overridden sub-instance: an inline member there is an error naming the instance, and a let-bound one holds the default instance's value (#10136).
+
+A member over an inline receiver, such as `revolve(..).axis`, is outside the guarantee.
+
 ### 3.4 Collection Types
 
 | Type          | Purpose |
@@ -441,7 +499,9 @@ The `Geometry` supertrait is the parent of all geometric entity types. `Transfor
 - **`Map<K,V>`:** `[key]` lookup, `keys`, `values`, `count`, `contains_key`. Iteration via `forall`/`exists` over entries.
 - **`Range<T>`:** `contains`, `lower`, `upper`, `span` (upper - lower).
 
-**Out-of-bounds / missing key:** Evaluation-graph-level failure (see Section 9), not a language-level exception.
+**Out of bounds:** An index out of range reads something that is not there and gives `undef` (§6.3), so `i < xs.count and xs[i].area > 0mm^2` does not depend on which operand is written first.
+
+**Missing key:** Evaluation-graph-level failure (see Section 9), not a language-level exception.
 
 **Empty collections:**
 
@@ -452,7 +512,7 @@ The `Geometry` supertrait is the parent of all geometric entity types. `Transfor
 - `exists x in []: P(x)` evaluates to `false` (vacuous falsity -- standard mathematical convention).
 - Empty set literal `set{}` and empty map literal `map{}` require type context (e.g., `let s : Set<Material> = set{}`).
 
-**Counted sub-structures use `List<T>` uniformly.** The `[n]` syntax for counted sub-structure arrays is removed. Declaration: `sub vents : List<Vent>` plus `constraint vents.count == vent_count`. The runtime recognizes `count == N` constraints on `List<Structure>` sub-declarations as structure-controlling, triggering schema re-elaboration. v0.1 uses positional indexing (`vents[0]`, `vents[1]`, ...).
+**Counted sub-structures use `List<T>` uniformly.** The `[n]` syntax for counted sub-structure arrays is removed. Declaration: `sub vents : List<Vent>` plus `constraint vents.count == vent_count`. A `count == N` constraint on a `List<Structure>` sub is the source of its count and gives no verdict. The count is read in dependency order like any other value, with no phases, so a count a solve decides is read after that solve. A count that reads its own elements is a compile error. v0.1 uses positional indexing (`vents[0]`, `vents[1]`, ...).
 
 **Collection literals:**
 
@@ -659,7 +719,7 @@ End-to-end runnable examples:
 - `examples/generics/unbound_param.ri` -- `constant_field(42.5)`: `C`=Real, `D` nested-unbound (tolerated, no `E_FN_TYPE_ARG_UNRESOLVED`)
 - `examples/generics/dim_param.ri` -- `scale_q` at two dimensions (`Q`=LENGTH and `Q`=PRESSURE)
 
-See also the `fn distance<Q: Dimension>(…)` example in §4.3 (function declarations) for the canonical dimension-generic function form.
+See also the `fn gap<Q: Dimension>(…)` example in §4.3 (function declarations) for the canonical dimension-generic function form.
 
 #### 3.9.2 Generic enums
 
@@ -674,6 +734,8 @@ A type annotation pins every type argument positionally and overrides payload-dr
 ```
 param r : Result<Length, String> = Ok { value: 5mm }
 ```
+
+An annotation must supply every type argument: a bare generic enum name such as `param r : Result` is the arity error "enum `Result` expects 2 type arguments, found 0", the same diagnostic a wrong-length argument list gets. The one exception is an enum whose every declared type parameter has a default (`enum Wrapper<T = Length>`): there the bare name means the defaults, so `param w : Wrapper` is `Wrapper<Length>`. A default may name an earlier type parameter: for `enum Pair<A = Length, B = A>`, bare `Pair` is `Pair<Length, Length>`. A partially defaulted enum written bare is still an arity error. Defaults fill annotations only; construction inference never consults them. **Known limitation (#9358).** Enum variant payload fields and `let` annotations do not yet apply this rule: a bare generic enum there is accepted with its type arguments erased. **Known limitation (#5994).** A default written with type arguments, such as `B = Option<A>`, currently loses them, so it does not yet fill as `Option<Length>`.
 
 Once type arguments are known (pinned or inferred), each supplied field's value is checked against its declared field type with the type parameters substituted; a mismatch is an error (`E_VARIANT_PAYLOAD_TYPE`, the same payload-type check §4.5 describes for non-generic enums), e.g. constructing `Ok { value: "x" }` against `Result<Length, String>` expects `Length`, not `String`.
 
@@ -723,12 +785,12 @@ structure def Bracket<M: Material> : Rigid {
 
     port mount_face : MechanicalPort {
         direction = in
-        frame = Frame3 { origin = point3(0mm, 0mm, 0mm) }
+        frame = frame_at(point3(0mm, 0mm, 0mm), dir(1, 0, 0), dir(0, 0, 1))
     }
 
     port load_face : MechanicalPort {
         direction = out
-        frame = Frame3 { origin = point3(0mm, width, 0mm) }
+        frame = frame_at(point3(0mm, width, 0mm), dir(1, 0, 0), dir(0, 0, 1))
     }
 
     sub rib : Rib { height = thickness * 0.8 }
@@ -888,11 +950,11 @@ trait Cylindrical {
 
 ```
 // Valid: same name, different parameter types
-fn area(surface: Surface) -> Scalar<Area> { ... }
-fn area(solid: Solid) -> Scalar<Area> { ... }
+fn footprint(surface: Surface) -> Scalar<Area> { ... }
+fn footprint(solid: Solid) -> Scalar<Area> { ... }
 
 // Valid: same name, different arity
-fn align<G: Transformable>(geometry: G, axis: Vector3<Dimensionless>, angle: Angle) -> G { ... }
+fn align<G: Transformable>(geometry: G, axis: Direction, angle: Angle) -> G { ... }
 fn align<G: Transformable>(geometry: G, orientation: Orientation<3>) -> G { ... }
 ```
 
@@ -901,24 +963,26 @@ fn align<G: Transformable>(geometry: G, orientation: Orientation<3>) -> G { ... 
 Functions are non-entity declarations: no identity, no determinacy state, no evaluation graph presence. They are pure computations.
 
 ```
-fn von_mises(t : Tensor<2, 3, Pressure>) -> Scalar<Pressure> {
-    let dx = t.xx - t.yy
-    let dy = t.yy - t.zz
-    let dz = t.zz - t.xx
-    sqrt(0.5 * (dx^2 + dy^2 + dz^2))
+fn hoop_stress(p : Scalar<Pressure>, r : Length, t : Length) -> Scalar<Pressure> {
+    let ratio = r / t;
+    p * ratio
 }
 
-fn clamp(x : Real, lo : Real, hi : Real) -> Real {
-    if x < lo then lo else if x > hi then hi else x
+fn friction_factor(re : Real) -> Real {
+    if re < 2300 then 64 / re else 0.316 / re^0.25
 }
+
+fn as_percent(fraction : Real) -> Real = fraction * 100
 ```
 
 Semantics:
 - **Pure** -- no side effects, no state.
-- **Block body** -- `{ }` block containing `let` bindings and a final expression (the return value). No `return` keyword.
+- **Block body** -- `{ }` block containing `let` bindings, each terminated by `;`, and a final expression (the return value). No `return` keyword. A body with no bindings may instead be written `= expr` (as `as_percent` shows).
 - **Type annotations mandatory** on parameters and return type.
+- **Parameter defaults** -- a parameter may declare a default, `name : Type = expr`. A call may leave off trailing arguments when every parameter left off has a default, and each takes its default (subject to **Declaration order** below). A default sees module-level names (other functions, and structures as **Declaration order** below allows) but no parameter of the same `fn`, so `fn f(a : Real, b : Real = a)` is an unresolved-name error. The default's type must equal the parameter's declared type exactly: `x : Real = 1` is `FnParamDefaultTypeMismatch` (`E_FN_PARAM_DEFAULT_TYPE_MISMATCH`).
+- **Declaration order** -- a free `fn`'s body and its parameter defaults compile in source order, interleaved with the module's `structure def`s, so they may construct a same-module structure only if its `structure def` is declared above the `fn`. A body likewise may not read a member of any value (a parameter, a `let` binding or a call result) typed as a structure declared below. Either use is `StructureDeclaredAfterFunction`, and the fix is to move the `structure def` above the `fn`. A default that uses a same-module structure, directly or by leaving off another `fn`'s such default, exists only from its `fn`'s place in that order, so only a free function or a structure declared below the `fn` may leave that argument off; a structure declared above the `fn` must pass it explicitly (`FnDefaultNotYetAvailable`). A default that uses a same-module structure in neither way is not affected and may be left off from any site. **Known limitation (#9942).** A `field def`, a trait-static `fn` and an ambient `default` declaration must pass such an argument too, wherever they sit.
 - **Can be `pub`** for cross-module reuse.
-- **Supports type parameters:** `fn distance<Q: Dimension>(a : Point3<Q>, b : Point3<Q>) -> Scalar<Q> { ... }`
+- **Supports type parameters:** `fn gap<Q: Dimension>(a : Point3<Q>, b : Point3<Q>) -> Scalar<Q> { ... }`
 - **`@optimized` hook available** for built-in fast paths.
 - **Recursion permitted.** Self-recursion and mutual recursion are both permitted. Infinite recursion is a runtime error (stack overflow), not a compile-time error. The compiler does not attempt termination checking.
 
@@ -926,7 +990,7 @@ Semantics:
 
 ### 4.4 Purpose Declarations
 
-Purposes are named, parameterized declaration kinds with AST identity. A purpose body may contain `constraint` declarations, objectives (`minimize`/`maximize`), `let` bindings, and guarded (`where`) blocks, as well as `Output` occurrence instantiations. They have activation/deactivation mechanics via implementation-defined UX.
+Purposes are named, parameterized declaration kinds with AST identity. A purpose body may contain `constraint` declarations, applied constraint definitions (`constraint Name(args)`), `let` bindings, and guarded (`where`) blocks, as well as `Output` occurrence instantiations. An objective (`minimize`/`maximize`) in a purpose's body is a compile error whose message says to write it in the definition; an `auto` there is an error too (§2.9).
 
 ```
 purpose_decl ::= 'pub'? 'purpose' IDENT type_params? '(' purpose_params ')' '{' purpose_member* '}'
@@ -942,15 +1006,34 @@ purpose fits_within(part : Structure, envelope : Structure) {
     where exists p in part.material_params: constrained(p) {
         constraint forall p in part.material_params: determined(p)
     }
-    minimize part.mass
 }
 ```
 
-When activated, a purpose's constraints and outputs are present in the evaluation graph; when deactivated, they are absent. The checking/solving/proposing mode is determined by input determinacy state, not explicit mode selection.
+A purpose is declared, then **applied in source** by the member line `purpose Name(args)` in a definition's body. Arguments are written as in a constructor call, with an optional `where` guard.
 
-**Purpose parameters are entity references, not values.** Purpose parameters bind to entities in the evaluation graph, not to values on the determinacy spectrum. The type annotation is an entity-kind selector: `Structure`, `Occurrence`, `Constraint`, or `Field`. These are built-in keywords in purpose parameter position, not value types -- `param x : Structure` inside a structure body is not valid.
+- It may be applied any number of times, one line per application. Removing the line is the same as never writing it.
+- An applied purpose is a member of the definition it is written in. Its constraints are verdicts counted in the applying instance's summary.
+- A purpose only checks: its constraints never bear on an `auto` and never enter a solve. A requirement that should shape the design is a `constraint`, which a purpose can also check by applying the same `constraint def`.
+- A purpose line in a purpose's body, in a trait or in a sub's braces is a compile error. In the braces the message says to write the line in the parent with the sub as subject, because there `self` is the parent (§8.6).
 
-Entity references provide **compiler-generated reflective access** over the bound entity's schema:
+```
+purpose robust(subject : Structure) { constraint subject.t >= 3mm }
+
+structure def Rig {
+    sub bracket : Bracket
+    purpose robust(self.bracket)
+}
+```
+
+**A purpose's parameters are subjects or values.** A parameter whose declared type is a structure definition, a trait or `Structure` is a **subject**: it binds to an instance in the evaluation graph, not to a value on the determinacy spectrum. `Structure` is a built-in keyword in purpose parameter position, not a value type -- `param x : Structure` inside a structure body is not valid.
+
+- The argument of a subject names an instance: `self`, or a sub or element below it at any depth (`self.frame.bracket`, `self.vents[2]`), with an element's index or key written as a literal.
+- A value held in a cell is refused as a subject, and so is a whole collection; both are compile errors. A purpose over every element takes the container and uses `forall`.
+- Every other parameter is a value, written as an expression.
+- A parameter of kind `Constraint` or `Field` is refused at the declaration.
+- A purpose with no parameter is applied as `purpose name()`.
+
+A subject provides **compiler-generated reflective access** over the bound instance's schema:
 
 | Reflective member | Returns | Meaning |
 |-------------------|---------|---------|
@@ -963,7 +1046,9 @@ Entity references provide **compiler-generated reflective access** over the boun
 
 These are schema queries resolved at elaboration time. Named members on the bound entity (e.g., `subject.cost`) resolve to the entity's ValueCells through the entity binding, and participate in the evaluation graph normally.
 
-Purposes are graph-level constructs. They express requirements and objectives over the *shape and state* of a design, not computations over values. This is what makes them universally applicable -- `manufacturing_ready` works on any structure without per-structure opt-in.
+A purpose's body reads only what is visible from outside its subject: parameters, subs, ports and `pub let`s (§7.4). Where the subject's type is a definition, a read of a private `let` is a compile error at the purpose's declaration. Where the type is `Structure` or a trait, the error is at the application line. A subject under a guard compiles. Where the subject is absent, the purpose's verdicts are undetermined (§6.3).
+
+Purposes are graph-level constructs. They express requirements over the *shape and state* of a design, not computations over values. This is what makes them universally applicable -- `manufacturing_ready` works on any structure without per-structure opt-in.
 
 ### 4.5 Enum Declarations
 
@@ -990,6 +1075,8 @@ param outline : Shape = Rect { width: 20mm, height: 10mm }
 ```
 
 All declared fields must be supplied. Field names must be unique within a variant. Declaration order is canonical for pattern matching.
+
+Field values are arbitrary expressions of the declared field type: param references, arithmetic, function calls and negated literals, e.g. `Rect { width: w, height: w * 2.0 }`. A construction whose field values are all literals is a constant; any other construction is evaluated with the design, so its payload tracks the values it reads. An undef field value leaves the tag determined: `match` selects that variant's arm and the binder for that field is undef.
 
 ### 4.6 Unit Declarations
 
@@ -1087,7 +1174,7 @@ let mass : Mass = volume * material.density                // Type annotated
 pub let torque_constant : Torque/Current = back_emf / rated_speed
 ```
 
-Named, typed, computed value with mandatory initialiser expression. Cannot be set from outside -- not a configurable parameter. Private by default; `pub let` to expose. Type annotation optional (type always inferrable from expression via dimensional analysis).
+Named, typed, computed value with mandatory initialiser expression. Cannot be set from outside -- not a configurable parameter. Private by default; `pub let` to expose. Type annotation optional (type always inferrable from expression via dimensional analysis). The one exception is `let x : T = auto`, where the annotation is required, because an `auto` has no expression to infer a type from (§2.9).
 
 `aux let` marks construction geometry (intermediate solids, reference sketches) that is realized and shipped to the GUI but excluded from product surfacing, export, and analysis; see §8.3 (boolean-composition idiom) and §15 (grammar).
 
@@ -1179,10 +1266,13 @@ structure def Fixture {
 | `Real` (dimensionless scalar) | `Int` | legal |
 | dimensioned scalar, e.g. `Length` | a quantity of the same dimension (`5mm`) | legal |
 | dimensioned scalar | a bare `Int`/`Real`, or a quantity of another dimension | illegal; the message adds a hint such as "pass a dimensioned Length literal such as `1m`" |
-| `VectorN<Q>` | a vector of arity `N`, or a rank-1 tensor | legal. A dimensionless vector is accepted at any `Q` (`vec3(1, 2, 3)` at `Vector3<Length>`); a dimensioned vector must match `Q` (`vec3(1kg, 2kg, 3kg)` at `Vector3<Length>` is illegal) |
+| `VectorN<Q>` | a vector of arity `N`, or a rank-1 tensor | legal when its quantity matches `Q`: `vec3(1kg, 2kg, 3kg)` at `Vector3<Length>` is illegal. A dimensionless vector (`vec3(0, 1, 0)`, `vec3(0.0, 1.0, 0.0)`) is legal only at `Q = Dimensionless` / `Real`; at `Vector3<Length>` it is illegal: write dimensioned components (`vec3(0mm, 1mm, 0mm)`) for a position or displacement, or declare a `Direction` field and pass `dir(x, y, z)` |
 | `VectorN<Q>` | another arity, or a non-vector | illegal |
 | `PointN<Q>` | a point | same arity and quantity rule as `VectorN<Q>`: a `point2(...)` at `Point3<Length>` is illegal |
-| `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, a scalar, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked |
+| `PointN<Q>` | another arity, a scalar (a bare number, a quantity of any dimension, or a dimension-generic `Scalar<Q>`, including a scalar-returning call), or any other non-point | illegal: `5`, `3mm` and `5kg` at `Point3<Length>` are illegal |
+| `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked. A matrix, tensor or vector argument's quantity must match `Q` as for `VectorN<Q>`: `matrix([[1.0, 0.0], [0.0, 1.0]])` at `Matrix<2, 2, Length>` is illegal |
+| `Matrix<M, N, Q>`, or `Tensor<R, N, Q>` with `R ≥ 1` | a scalar: a bare number, a quantity of any dimension, or a dimension-generic `Scalar<Q>` | illegal: a scalar is a rank-0 value. `5kg` at `Matrix<3, 3, MomentOfInertia>` and `5Pa` at `Tensor<2, 3, Pressure>` are illegal |
+| `Tensor<0, N, Q>` | a scalar | legal when its quantity matches `Q`, since a rank-0 tensor is a single scalar value (§3.3.1 "Tensor conversion"): `5m` at `Tensor<0, 3, Length>` is legal and `5kg` is illegal; a bare number is legal only at a dimensionless `Q`; a dimension-generic `Scalar<Q>` is legal, since its dimension is decided only at instantiation |
 | `Field<D, C>` | a field value or a lambda | legal; anything else is illegal |
 | enum `E` | a value of `E` (generic arguments are not compared) | legal |
 | enum `E` | a value of another enum, or a non-enum | illegal |
@@ -1195,12 +1285,13 @@ structure def Fixture {
 | `List<T>` / `Set<T>` / `Map<K, V>` | a collection of the same kind | checked element by element |
 | `List<T>` / `Set<T>` / `Map<K, V>` | an empty `[]` | legal: its element type is unresolved and skipped. Typed enforcement belongs to [the expected-type pushdown stub](prds/expected-type-pushdown-return-field.md) |
 | `List<T>` / `Set<T>` / `Map<K, V>` | a non-collection value | illegal (wrapper shape) |
-| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument (see Known limitations) |
+| `List<Geometry>` | a single selector such as `face(body, "y_max")` | **illegal at construction sites** today, though legal as a `fn` argument, where the callee receives the geometry it selects once it is realized and the selector itself where no realization ran (§3.3.3; see Known limitations) |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a structure conforming to `Tr`, directly or through refinement | legal |
 | `List<Tr>` / `Set<Tr>` / `Option<Tr>`, `Tr` a trait | a non-conforming structure | illegal |
 | bare trait `Tr` | anything | **not checked** in expression-position constructors (`let`, `fn` body, ...), a deliberate escape hatch; **checked** in both `sub` forms |
 | structure `S` | another structure, or a primitive | illegal |
 | `String` / `Int` / `Bool` | any type not compatible with it | illegal |
+| `Direction` / `Axis` / `Plane` / `Frame` | any other type, a `Vector3` and another datum type included | illegal: only the same datum type is accepted; a `Vector3` at a `Direction` field is written `dir(x, y, z)` |
 | any field | an argument whose type is unknown at compile time: the result of an earlier error, an unresolved generic `T`, a geometry value, or a trait-typed value | **skipped**, never rejected. The collection-shape check still applies: such a value at a `List`/`Set`/`Map` field is illegal |
 
 The bare-trait row in practice:
@@ -1222,7 +1313,7 @@ structure def Assembly {
 
 | LSP code | Mnemonic | Raised when | Message shape |
 |---|---|---|---|
-| `ArgTypeMismatch` | `E_ARG_TYPE_MISMATCH` | a concrete type mismatch | `argument 'f' has type 'A' but param 'f' requires type 'B'`. A selector field reads `requires selector type 'B'`; a pose adds `; a coordinate pose is not a region target; select a face/edge/vertex instead`; a dimensioned scalar adds the literal hint; a vector whose quantity alone disagrees reads `argument 'f' has quantity 'A' but param 'f' requires quantity 'B' (...)` |
+| `ArgTypeMismatch` | `E_ARG_TYPE_MISMATCH` | a concrete type mismatch | `argument 'f' has type 'A' but param 'f' requires type 'B'`. A selector field reads `requires selector type 'B'`; a pose adds `; a coordinate pose is not a region target; select a face/edge/vertex instead`; a dimensioned scalar adds the literal hint; a `Vector3` at a `Direction` field adds `; write dir(x, y, z)`; a vector whose quantity alone disagrees, or a scalar at a `Tensor<0, N, Q>` field whose quantity disagrees, reads `argument 'f' has quantity 'A' but param 'f' requires quantity 'B' (...)`; at a `Tensor<0, N, Q>` field with a dimensioned `Q` it adds the literal hint |
 | `SelectorKindMismatch` | `E_SELECTOR_KIND_MISMATCH` | a wrong-kind selector | `argument 'f' has selector kind 'EdgeSelector' but param 'f' requires selector kind 'FaceSelector'` |
 | `TypeNotConformingToTrait` | — | trait non-conformance, or a collection-shape mismatch | `type 'X' does not conform to trait 'Tr' required by param 'f'`, or `type 'X' does not match wrapper shape required by param 'f' (expected 'List<T>')` |
 | `TypeNotConformingToStructureRef` | — | a structure-typed field given another type | `argument 'f' has type 'A' but param 'f' requires structure type 'S'` |
@@ -1234,10 +1325,9 @@ structure def Assembly {
 
 **Known limitations.** Each of these is a gap, not a rule:
 
-- **Known limitation (#7956).** A single selector given to a `List<Geometry>` field is rejected at construction sites, though the same argument to a `fn` parameter is accepted.
-- **Known limitation (#7958).** These field types are not yet checked and accept any argument: `Frame`, `Transform3`, `Direction`, `Axis`, `Plane`, `Orientation`, `Complex`, `Range`, `BoundingBox`, function types, and generic structure types.
+- **Known limitation (#7956).** A single selector given to a `List<Geometry>` field is rejected at construction sites, though the same argument to a `fn` parameter is accepted. At a `fn` parameter the selector resolves to the geometry it selects wherever the call is evaluated against realized geometry (§3.3.3); with no realization the parameter holds the selector itself.
+- **Known limitation (#7958).** These field types are not yet checked and accept any argument: `Transform3`, `Orientation`, `Complex`, `Range`, `BoundingBox`, function types, and generic structure types.
 - **Known limitation (#8101).** A `Geometry`-typed field accepts any argument, though a `Geometry` parameter default is checked.
-- **Known limitation (#8121).** A scalar argument at a `Point` field (a bare number, a quantity of any dimension, or a scalar-returning call) is not rejected.
 - **Known limitation (#8100).** Constructors inside associated-function bodies (structure-body and trait default `fn`s) are not checked.
 - **Known limitation (#7874).** Omitting a field that has no default is not diagnosed; the field is simply absent.
 - **Known limitation (#6946).** In the `sub x = T(...)` form, neither an unknown named field nor a named argument supplied twice is diagnosed. The block form `sub x : T { ... }` reports the unknown field and warns on the repeated assignment.
@@ -1323,7 +1413,9 @@ a == b      a != b
 a < b       a > b       a <= b      a >= b
 ```
 
-Equality is structural for value types, identity for structure references.
+Equality is structural for value types, and structure values are equal by content. Their content is their type, the value of every parameter that is present, and every value decided inside them, and nothing about how a value was reached: `Plate(t: 3mm)` equals a `Plate()` whose `t` was solved to 3 mm. This is the equality sets use, where two equal values are one member.
+
+`==` and `!=` on `Scalar<Q>` and `Real` operands are toleranced, not bit-exact: two values are equal when they differ by no more than the larger of a relative tolerance of the larger magnitude and an absolute floor chosen per dimension. The DimensionalSolver accepts equality constraints by the same rule, so a solved model never reports its own equalities violated. `Int`-to-`Int`, `Bool`, `String` and enum equality stay exact. An `Int` compared with a `Real` or dimensionless `Scalar` is promoted and compared by the toleranced rule, so `1000000001 == 1.0e9` holds while `1000000001 == 1000000000` does not. Toleranced equality is not transitive: `a == b` and `b == c` do not imply `a == c`. Ordering comparisons are never toleranced. The tolerance constants live in `crates/reify-core/src/scalar_tolerance.rs`.
 
 **Chained comparisons:** `a < b < c` desugars to `a < b and b < c`. Any comparison operators may chain.
 
@@ -1385,7 +1477,7 @@ v0.1 statement scope: `connect` and `constraint` only.
 
 **`undef` propagation:** Quantifiers follow Kleene semantics (iterated `and` / `or`). See Section 9.2.6 for the full truth table.
 
-**Guarded collections:** A quantifier over a `where`-guarded collection is subject to reference safety (Section 8.10) -- the quantifier must be under the same or stronger guard. When the guard is active, the quantifier operates on the collection's current contents. When the guard is inactive, the quantifier is absent from the evaluation graph entirely (not vacuously true -- simply not present).
+**Guarded collections:** A quantifier over a `where`-guarded collection compiles wherever it is written (§6.3). Where the guard holds, it operates on the collection's current contents. Where the collection is absent, it reads `undef`, not vacuously true. A quantifier that is itself under the collection's guard is absent with it.
 
 ### 5.5 Conditional Expressions
 
@@ -1393,7 +1485,7 @@ v0.1 statement scope: `connect` and `constraint` only.
 if condition then expr_a else expr_b
 ```
 
-Expression-level conditional (always has both branches, always produces a value). Not a statement-level `if`. When the condition is determined, only the selected branch contributes; the unselected branch's determinacy is irrelevant. When the condition is `undef`, the result is `undef`. See Section 9.2.4.
+Expression-level conditional (always has both branches, always produces a value). Not a statement-level `if`. When the condition is determined, only the selected branch contributes, and only that branch is evaluated; the unselected branch's determinacy is irrelevant. When the condition is `undef`, the result is `undef`. See Section 9.2.4.
 
 ### 5.6 Lambda Expressions
 
@@ -1478,7 +1570,7 @@ let area = match outline {
 
 A bare variant name (`Point`) or wildcard `_` that ignores the payload remains legal in any arm position.
 
-Exhaustiveness enforced. Wildcard `_` catches remaining cases. Multiple variants with `|`: `Socket | Button => recessed_drive`. No fall-through. When the discriminant is `undef`, the result is `undef` (see Section 9.2.5).
+Exhaustiveness enforced. Wildcard `_` catches remaining cases. Multiple variants with `|`: `Socket | Button => recessed_drive`. No fall-through, and only the selected arm is evaluated. When the discriminant is `undef`, the result is `undef` (see Section 9.2.5).
 
 ### 5.11 Indexing
 
@@ -1498,7 +1590,7 @@ param width : Length = auto          // Delegated to solver
 let area = thickness * width         // area is undef if either input is undef
 ```
 
-`undef` and `auto` are valid in any expression position where a value is expected. Detailed propagation rules for `undef` through all operator and expression types are specified in Section 9.2.
+`undef` is valid in any expression position where a value is expected; `auto` is valid only at the binding sites listed in §2.9, never as an expression operand. Detailed propagation rules for `undef` through all operator and expression types are specified in Section 9.2.
 
 ---
 
@@ -1530,7 +1622,7 @@ connect motor.shaft -> coupling.driver : SplineConnection { tooth_count = 24 }
 // or explicitly: let shaft_spline = connect motor.shaft -> coupling.driver : SplineConnection { ... }
 ```
 
-**Connector ownership:** The connector structure instance is owned by the nearest common ancestor of the connected ports by default. A designer override is available to place it elsewhere.
+**Connector ownership:** The connector structure instance is owned by the nearest common ancestor of the connected ports by default. An end of a `connect` is a port of the declaring instance, or of one of its subs or elements. For ends on different subs, or on the declaring instance's own ports, this ancestor is the declaring instance. An end that is a value held in a cell (a `let` bound to a structure value) is a compile error, whose message says to write a sub. A designer override is available to place it elsewhere.
 
 **Cyclic connection topology:** Cyclic connection graphs are supported (e.g., four-bar linkages, closed kinematic chains).
 
@@ -1605,14 +1697,14 @@ Standard library selectors:
 | `@edge(name_or_expr)` | A named or computed edge |
 | `@body(name_or_expr)` | A named or computed volume region |
 
-**Preferred selector form.** Use function-call predicate/role selectors (`faces_by_normal(body, +Z)`, `face(body, …)`, `created_by_feature(…)`) or the already-spec'd `@region(surface, predicate)` ad-hoc form (see the `@region` example in the code block above and the table row). A `let`-bound selector content-hashes its query tree (excluding ephemeral kernel handles) and is therefore re-eval-stable — this is the language's naming mechanism; no new string namespace is introduced. *(The `faces_by_normal(body, +Z)` two-arg form is the **P0 target surface** using direction-literal sugar; it is not yet shipping. The compiling form today is the three-arg `faces_by_normal(solid, vec3(0,0,1), 1deg)` — see the v0.1 compatibility note below.)*
+**Preferred selector form.** Use function-call predicate/role selectors (`faces_by_normal(body, +Z)`, `face(body, …)`, `created_by_feature(…)`) or the already-spec'd `@region(surface, predicate)` ad-hoc form (see the `@region` example in the code block above and the table row). A `let`-bound selector content-hashes its query tree (excluding ephemeral kernel handles) and is therefore re-eval-stable — this is the language's naming mechanism; no new string namespace is introduced. *(The `faces_by_normal(body, +Z)` two-arg form is the **P0 target surface** using direction-literal sugar; it is not yet shipping. The compiling form today is the three-arg `faces_by_normal(solid, dir(0, 0, 1), 1deg)` — see the v0.1 compatibility note below.)*
 
 > **`@face("string")` deprecated (D5).** The string-key form `@face("top")` (and analogously `@edge("name")`, `@body("name")`) is **deprecated** — it contradicts spec §1.3 #1 (Regularity) / #4 (keywords over symbols) and the first-class-identifier convention, and is currently non-functional on every kernel (the role dict resolves via `LeafQuery::Named`, whose resolver arm returns empty + `TopologyTagStale`). Replace with function-call selectors or `@region(surface, predicate)`.
 
-**Geometry selector stability.** Predicate selectors (`faces_by_normal(body, +Z)` *(P0 target; shipping form: `faces_by_normal(solid, vec3(0,0,1), tol)`)*, `face(body, …)`) resolve on any kernel that can answer the geometric predicate. Provenance/role selectors (`created_by_feature(…)`) resolve only where a construction-history attribute table exists; they are fail-closed on raw mesh, SDF, and voxel representations with no history.
+**Geometry selector stability.** Predicate selectors (`faces_by_normal(body, +Z)` *(P0 target; shipping form: `faces_by_normal(solid, dir(0, 0, 1), tol)`)*, `face(body, …)`) resolve on any kernel that can answer the geometric predicate. Provenance/role selectors (`created_by_feature(…)`) resolve only where a construction-history attribute table exists; they are fail-closed on raw mesh, SDF, and voxel representations with no history.
 
 v0.1 compatibility:
-- **Computed features:** Selectors using geometric queries (e.g., `faces_by_normal(solid, vec3(0, 0, 1), 1deg)`) are the stable, preferred form.
+- **Computed features:** Selectors using geometric queries (e.g., `faces_by_normal(solid, dir(0, 0, 1), 1deg)`) are the stable, preferred form.
 - **Failure behavior:** When a selector cannot resolve, the ad-hoc port's frame becomes `Value::Undef`, and any constraints referencing it propagate `undef` or become `indeterminate`. A diagnostic is emitted identifying the broken selector and the parameter change that caused the failure.
 
 Strengthened persistent naming and advanced topological queries are deferred to v0.2 (see Section 18 and `docs/prds/naming-convergence/P0-region-reference-layer-model.md`).
@@ -1737,18 +1829,27 @@ where needs_cooling {
 }
 ```
 
-**Reference safety rule:** Referencing a guarded entity from an unguarded context is a compile error. A reference is valid only if the referencing declaration's guard implies the referenced entity's guard.
+**Reading what may be absent.**
+
+- A member under a false guard is absent: no value, no verdict, and `self.children` and the like skip it. A guard that fails blocks the member it guards.
+- An undefined guard is not false. The member's presence is then undetermined, and it is counted with the undetermined verdicts.
+- A read of a member that may be absent compiles wherever it is written: in the member's own definition, under any guard or none, from another instance, in a guard's condition, and as a purpose's subject. Where the member is absent, or its presence is undetermined, the read gives `undef` (§9.2).
+- This composes with three-valued logic (§9.2.3): `constraint not needs_fan or self.fan.flow > 5` is satisfied where there is no fan.
+- A guard's condition is under the guards that enclose it, not under the guard it states. A nested guard is read only where the outer one holds.
+- A guard that reads the member it guards (`sub fan : Fan where self.fan.flow > 5`) is a compile error.
+- A name that no configuration declares is a compile error, like any unknown name.
+- To test presence alone, use `present(x)` (§9.4).
 
 ```
-where needs_cooling {
-    sub fan_mount : FanMount { size = 40mm }
+structure def Case {
+    param needs_fan : Bool = false
+    sub fan : Fan where needs_fan
+
+    // In a Case with no fan:
+    let f = self.fan.flow                              // undefined
+    constraint not needs_fan or self.fan.flow > 5      // satisfied
+    constraint self.fan.flow > 5 where needs_fan       // absent
 }
-
-// Compile error: fan_mount guarded by needs_cooling, case_width is not
-let case_width = fan_mount.width + 2 * wall_t
-
-// Valid: same guard covers the reference
-let case_width = fan_mount.width + 2 * wall_t where needs_cooling
 ```
 
 ### 6.4 `match` Blocks (Declaration-Level)
@@ -1770,7 +1871,9 @@ sub head : SocketHead where head_type == HeadType.Socket { ... }
 // ...
 ```
 
-**Same-name guarded declarations:** The desugaring produces multiple declarations with the same name (`head`) but different types. This is permitted when the guards are mutually exclusive (which exhaustive `match` guarantees). The declarations are treated as a single logical entity -- external references use the shared name (`self.head`), and the type at any reference site is the union of the possible types, narrowed by the active guard. This exception to the normal "one name per scope" rule applies only to declarations with provably mutually exclusive guards.
+**Same-name guarded declarations:** The desugaring produces multiple declarations with the same name (`head`) but different types. The declarations are treated as a single logical entity -- external references use the shared name (`self.head`), and the type at any reference site is the union of the possible types, narrowed by the active guard. This exception to the normal "one name per scope" rule does not depend on the guards being provably exclusive (an exhaustive `match` guarantees it, but nothing requires it): one name may be declared under guards the compiler cannot prove exclusive, and it compiles. At run time the name is present, as the declaration whose guard is true, when every other guard is false. Two present at once is a failure that names both. If all are false it is absent. An undefined guard leaves its presence undetermined.
+
+Two declarations of one name that give different kinds of member (a collection and a single sub) are a compile error. A read of a member that only some arms' definitions have compiles, and gives `undef` where the chosen arm lacks it (§6.3).
 
 Multiple variants with `|`: `Socket | Button => sub head : RecessedHead { ... }`.
 
@@ -1857,6 +1960,11 @@ Member-level visibility rules:
 - `pub let` exposes a computed value without promoting it to a parameter.
 - No `priv` modifier in v0.1.
 
+What the rules mean for a reader:
+- A read of a `let` that is not `pub`, from another definition's text, is a compile error.
+- The braces of a sub and the body of a purpose are another definition's text. They read only what is visible from outside the instance they concern: its parameters, subs, ports and `pub let`s.
+- A path is not source: a host or tool that reads a cell by path may read a private `let`, and a structure value carries it.
+
 ### 7.5 Re-exports
 
 ```
@@ -1879,7 +1987,7 @@ Every module implicitly imports `std.prelude`. The user never writes this import
 - **Linear algebra:** `dot`, `cross`, `normalize`, `magnitude`
 - **Geometry constructors:** `point2`, `point3`, `vec2`, `vec3`, `orient_axis_angle`, `orient_quaternion`, `orient_euler`, `orient_basis`, `orient_look_at`, `orient_identity`, `frame3`, `frame3_identity`, `transform3`, `transform3_identity`, `project`
 - **Ports:** `Port`, `Directionality`
-- **Determinacy predicates:** `determined()`, `constrained()`, `undetermined()`, `partially_determined()`
+- **Determinacy predicates:** `determined()`, `constrained()`, `undetermined()`, `partially_determined()`, `present()`
 
 **Suppression:** The pragma `#no_prelude` suppresses the implicit prelude import.
 
@@ -1897,7 +2005,7 @@ All name resolution is lexical. A name reference resolves to the lexically enclo
 
 ### 8.2 Order-Independence
 
-All declarations within a body are mutually visible regardless of textual order. A constraint may reference a parameter declared below it. The language is declarative. Import statements are conventionally placed at the top but need not precede the declarations that use them.
+All declarations within a body are mutually visible regardless of textual order. A constraint may reference a parameter declared below it. The language is declarative. Import statements are conventionally placed at the top but need not precede the declarations that use them. Two source-order rules apply to a free `fn`, and §4.3 **Declaration order** states both: its body and parameter defaults may not construct, or read a member of, a same-module `structure def` declared below the `fn` (`StructureDeclaredAfterFunction`), and a structure declared above the `fn` must pass any of the `fn`'s defaults that use a same-module structure (`FnDefaultNotYetAvailable`).
 
 ### 8.3 Downward Visibility
 
@@ -1925,23 +2033,24 @@ pub structure Assembly {
 
 **Cross-sub geometry composition (boolean idiom).** Geometry-typed members on
 a non-collection sub — whether declared as `param body : Solid = box(...)` or
-as `let body = box(...)` on the child — are accessible from the parent via
-`self.<sub>.<member>` dot notation. The access lowers to a stable reference to
+as `pub let body = box(...)` on the child — are accessible from the parent via
+`self.<sub>.<member>` dot notation. A `let` that is not `pub` is private and
+cannot be read from the parent (§7.4). The access lowers to a stable reference to
 the child's realization handle, so transforms and boolean ops in the parent
 compose directly over the child's body.  Use this idiom when a child body must
 be cut into or unioned with a parent solid:
 
 ```reify
 pub structure Inner {
-    let body = box(10mm, 20mm, 30mm)
+    pub let body = box(10mm, 20mm, 30mm)
 }
 pub structure Outer {
     sub inner = Inner()
     let placed = translate(self.inner.body, 10mm, 0mm, 0mm)
 }
 
-pub structure A { let body = box(10mm, 10mm, 10mm) }
-pub structure B { let body = cylinder(5mm, 10mm) }
+pub structure A { pub let body = box(10mm, 10mm, 10mm) }
+pub structure B { pub let body = cylinder(5mm, 10mm) }
 pub structure C {
     sub a = A()
     sub b = B()
@@ -1971,23 +2080,6 @@ Implemented in task 3441 (cross-sub access); `at` placement and `aux` suppressio
    supported and continues to emit an actionable diagnostic. Per-element
    realization handles require per-instance realization, which is out of
    scope for v0.1.
-2. **Nested cross-sub access is deferred.** Chains deeper than one level —
-   e.g. `self.outer.inner.body` — are not yet supported.
-3. **Parameter overrides do not propagate into the child's body.** A sub's
-   body is realised once per build using the child structure's own parameter
-   defaults; parent-side parameter overrides on the sub do not flow into the
-   realised geometry. For per-instance variation, parameterise the child's
-   primitives and pass scalar arguments downward:
-
-```reify
-pub structure Inner {
-    param offset_x : Length = 0mm
-    let body = translate(box(10mm, 20mm, 30mm), offset_x, 0mm, 0mm)
-}
-pub structure Outer {
-    sub inner = Inner(offset_x: 10mm)
-}
-```
 
 ### 8.4 Upward Visibility
 
@@ -2001,14 +2093,38 @@ Warn, not forbid. When a declaration in a child scope uses the same name as a de
 
 ### 8.6 `self`
 
-The `self` keyword refers to the enclosing entity definition or specialization. `self.param_name` is equivalent to `param_name` for locally declared names. Required when the entity itself (rather than one of its members) is the referent. This equivalence extends to all locally-scoped names: a bare reference to a single-instance sub (`bolt`) resolves identically to `self.bolt` — a `StructureRef` value — and a bare reference to a collection sub (`bolts`) resolves identically to `self.bolts` — a `List<T>` value.
+`self` is the instance of the enclosing definition. `self.x` equals a bare `x` for locally declared names. Required when the instance itself (rather than one of its members) is the referent. The equivalence extends to all locally-scoped names:
+
+- A bare single-instance sub (`bolt`) resolves to `self.bolt`. Read as a value, it is that sub's structure value (§5.2), taken after its solves, and not a `StructureRef`.
+- A bare collection sub (`bolts`) resolves to `self.bolts`, a `List<T>` of its present elements as values.
+- `self.children`, `self.members` and `self.descendants` list the values of present members only, and are `undef` while a member's presence is undetermined.
+
+In a sub's braces (§8.7), `self` is the parent, meaning the instance whose definition declares the sub. A bare name in the braces resolves, in this order, to:
+
+1. a `let` written in the same braces;
+2. a member the sub's definition declares, present or not;
+3. a name of the declaring definition.
+
+```
+structure def Plate { param t : Length = 3mm }
+
+structure def Asm {
+    param t : Length = 10mm
+    sub p : Plate {
+        t = self.t / 2          // the parent's t: p.t is 5mm
+        constraint t >= 4mm     // the plate's own t
+    }
+}
+```
+
+`t = t / 2` in the braces would read the plate's own `t`, which is a cycle, reported when the design is evaluated. A bare name that resolves to a non-`pub` `let` of the sub's definition is a compile error (§7.4), and it does not fall through to the declaring definition's member of that name.
 
 `self` never refers to the module. The module is not an entity.
 
 ### 8.7 Specialization Scopes
 
-When a sub-entity is instantiated within a parent body, its body is a specialization scope:
-- Sees the parent scope (and transitively, all ancestor scopes)
+When a sub-entity is instantiated within a parent body, its braces are a specialization scope:
+- Sees the instance's own members first, then the parent scope (§8.6) and transitively all ancestor scopes
 - Can set parameters and add constraints on the instance
 - Does not modify the underlying definition
 
@@ -2016,13 +2132,20 @@ When a sub-entity is instantiated within a parent body, its body is a specializa
 
 | Member kind | Meaning |
 |-------------|---------|
-| Parameter assignments | `thickness = 3mm` -- set a value for an existing parameter |
-| `constraint` | Add constraints on the instance's parameters |
-| `let` bindings | Local computed values (scoped to the specialization) |
+| Parameter assignments | `thickness = 3mm`, optionally guarded: `t = 6mm where thick`. An argument written by the parent; under a false guard the parameter takes its default. `bore = auto` gives the parent an unknown (§2.9) |
+| `constraint` | An applied constraint definition and a `forall` block of constraints included. A member of the sub's instance; it bears on that instance's own `auto`, as a constraint of its definition does |
+| `let` without `auto` | A member of the sub's instance, read only by members in the same braces. A name that repeats a member of the sub's definition is a compile error |
 | `connect` | Connect the instance's ports |
-| `where` guards | Conditionally include any of the above |
+| `where` guards | A guard on the members inside the block |
+| `minimize` / `maximize` | Recorded as objectives of the instance. What they do is the solve design's (§10.5–10.8) |
 
-**Not permitted:** New `param`, `port`, or `sub` declarations. A specialization configures an existing definition; it does not extend its schema. To add members, define a new structure that inherits via trait or composition.
+**Not permitted** (each is a compile error):
+- `let x : T = auto`: write the `let` in the parent and pass it in.
+- An `auto` as a constructor argument inside a member written in the braces.
+- A purpose line: write it in the parent, with the sub as subject.
+- `param`, `port`, `sub`, `sketch`, `fn`, `meta`, and a `match` with declarations.
+
+A specialization configures an existing definition; it does not extend its schema. To add members, define a new structure that inherits via trait or composition.
 
 ```
 structure def Assembly {
@@ -2036,6 +2159,10 @@ structure def Assembly {
     }
 }
 ```
+
+In the call form, `sub p = Plate(t: t / 2)`, an argument is the caller's expression, as in every constructor call, so it reads the declaring definition's `t`. In the braces, `sub p : Plate { t = t / 2 }`, the bare name reads the plate's own `t` (§8.6).
+
+When a list sub gains braces (task 5482), a constraint written there is a member of every element.
 
 ### 8.8 Trait Member Merging
 
@@ -2051,7 +2178,7 @@ Conflict resolution:
 
 ### 8.9 Recursive Structures
 
-Recursive structure definitions are permitted. Structural unfolding is eager -- once the parameters controlling recursion depth are determined, the full instance tree is materialized.
+Recursive structure definitions are permitted. Recursion is a guarded sub whose guard is read per level (§6.3), with no phases. Each level's guard reads that level's own arguments, and an undefined guard leaves that level's presence undetermined.
 
 ```
 structure def TreeBracket {
@@ -2068,11 +2195,9 @@ structure def TreeBracket {
 
 **Termination requirement:** A recursive structure definition must have a termination condition (`where` guard, `Option` type, or variant type base case). A recursive definition with no reachable termination condition is a static error.
 
-**Recursive generic enums:** A recursive enum such as `enum Tree<T> { Leaf { value: T }, Node { left: Tree<T>, right: Tree<T> } }` (§3.9.2) needs no separate termination check. A `Value::Enum` is a finite value built bottom-up — leaves constructed first, then each `Node` built from already-constructed children — so no single construction expression can build an unbounded value. The non-recursive variant (`Leaf`) is exactly the "variant type base case" named in the termination requirement above. This is consistent with §4.3's note that the compiler does not attempt termination checking: infinite recursion in a value-building function is a runtime stack overflow, as today, not a compile error. Contrast recursive *structures* (this section), whose eager unfolding is depth-controlled by a `where`-guarded `sub` — a recursive enum value has no analogous unfolding step to guard.
+**Recursive generic enums:** A recursive enum such as `enum Tree<T> { Leaf { value: T }, Node { left: Tree<T>, right: Tree<T> } }` (§3.9.2) needs no separate termination check. A `Value::Enum` is a finite value built bottom-up — leaves constructed first, then each `Node` built from already-constructed children — so no single construction expression can build an unbounded value. The non-recursive variant (`Leaf`) is exactly the "variant type base case" named in the termination requirement above. This is consistent with §4.3's note that the compiler does not attempt termination checking: infinite recursion in a value-building function is a runtime stack overflow, as today, not a compile error. Contrast recursive *structures* (this section), whose recursion is stopped by a `where`-guarded `sub` read per level (§6.3) — a recursive enum value has no analogous guarded member.
 
 **`undef` is NOT a valid termination mechanism.** `undef` means "not yet decided," not "structurally absent."
-
-**Unfolding preconditions:** Recursion-controlling parameters must be determined before structural unfolding proceeds.
 
 **Resolution order:** Resolution does not cross recursive instance boundaries. Each instance resolves its own `auto` parameters independently. The evaluation graph resolves in dependency order (typically leaves first).
 
@@ -2084,7 +2209,7 @@ structure def TreeBracket {
 
 ### 8.10 Guarded Declaration Reference Safety
 
-Referencing a guarded entity from an unguarded context is a compile error. A reference is valid only if the referencing declaration's guard implies the referenced entity's guard. Static implication check on boolean guard expressions.
+The rule that a reference to a guarded declaration must sit under a guard implying that declaration's guard was removed (ruling of 2026-11-26). Presence, and what a read of a member that may be absent gives, are defined in §6.3; one name under several guards is in §6.4.
 
 ### 8.11 Imports and Scoping
 
@@ -2204,6 +2329,18 @@ if condition then expr_a else expr_b
 <!-- sc-anchor: sc-29c0df -->
 When the condition is determined, only the selected branch's determinacy matters. `if true then 5mm else undef` evaluates to `5mm`. The compiler does not attempt to prove branch equivalence when the condition is `undef` -- even `if undef then 5mm else 5mm` evaluates to `undef`.
 
+<!-- sc-anchor: sc-aea083 -->
+**Effects:** Only the selected branch is evaluated. The unselected branch raises no evaluation-time diagnostic and makes no kernel query, and a condition that is `undef` evaluates neither branch. This is language semantics, not an optimisation.
+
+<!-- sc-anchor: sc-ce53a8 -->
+Scheduling is not lazy. Every value either branch reads, a geometry cell included, is still realized and ordered before the conditional, whichever branch is selected. What the unselected branch skips is the evaluation of its own expression, not the computation of the values it reads.
+
+<!-- sc-anchor: sc-8f38e3 -->
+So a conditional can guard a branch that would fail when evaluated, with an evaluation error or an operation-contract failure, where the tested predicate fails. With `n = 0`, `if n > 0 then len / n else 0mm` is `0mm` and has no `undef` cause, where a bare `len / n` is `undef` with cause `OpContractFailed` (§9.2.9). With `slab` a box, whose `.plane` is ambiguous among its six faces, `if use_side then slab.plane else plane_yz(0mm)` raises no ambiguity error when `use_side` is `false`.
+
+<!-- sc-anchor: sc-b12fec -->
+The logical operators are not guards. For `and` and `or` the result does not depend on operand order (§9.2.3), and the language makes no promise about which operand of `and`, `or` or `implies` is evaluated. With `use_side` false, `use_side and slab.plane.normal.z == 1` and `slab.plane.normal.z == 1 and use_side` are both `false`, but either may still report the ambiguous `.plane`. Write a guard as a conditional: `if use_side then slab.plane.normal.z == 1 else false`.
+
 <!-- sc-anchor: sc-2d7b07 -->
 #### 9.2.5 `match` Expressions
 
@@ -2215,6 +2352,9 @@ When the condition is determined, only the selected branch's determinacy matters
 
 <!-- sc-anchor: sc-81a5d5 -->
 **D2/INV-4 note:** A discriminant whose variant tag is determined always selects that arm, even when a payload field is `undef`. The `undef` payload is bound to the field binder and propagates through the arm body per the normal `undef`-propagation rules (§9.2.7). This is distinct from a wholly-`undef` discriminant (second row above, D3), where no arm can be selected. See `examples/m6_data_carrying_enum_undef.ri` for an observable example (`Circle { radius: undef }` selects the `Circle` arm; `area` evaluates to `undef`).
+
+<!-- sc-anchor: sc-1c448a -->
+**Effects:** Arms follow the rule of §9.2.4. Only the selected arm is evaluated: an arm that is not selected raises no evaluation-time diagnostic and makes no kernel query, and an `undef` discriminant evaluates no arm. Scheduling is not lazy here either: every value any arm reads is still realized and ordered before the `match`, whichever arm is selected.
 
 <!-- sc-anchor: sc-e56c05 -->
 #### 9.2.6 Collection Operations
@@ -2228,6 +2368,7 @@ When the condition is determined, only the selected branch's determinacy matters
 | `list.count` | List itself `undef` | `undef` |
 | `list.sum` | Structure determined | `undef` if any element is `undef` |
 | `list[i]` | Structure determined, valid index | Element value (may be `undef`) |
+| `list[i]` | Structure determined, index out of range | `undef` (§3.4) |
 | `list[i]` | List itself `undef` | `undef` |
 | `map[key]` | Structure determined, key present | Value (may be `undef`) |
 | `map[key]` | Structure determined, key absent | Evaluation failure (not `undef`) |
@@ -2253,7 +2394,7 @@ When the collection itself is `undef`, quantifiers produce `undef`.
 <!-- sc-anchor: sc-677679 -->
 #### 9.2.7 Function Application
 
-`undef` propagates strictly through function calls. If any argument is `undef`, the result is `undef`. Functions are pure and cannot inspect the determinacy state of their arguments.
+A user function is entered whatever its arguments. Its parameters are bound to the arguments, undefined ones included, and each operation inside propagates `undef` by the rules above. So `fn five(x : Length) -> Length { 5mm }` gives `5mm` for an undefined `x`, and `fn mk(t : Length) -> Plate { Plate(t: t) }` called with an undefined argument `u` makes the same plate as `Plate(t: u)` written inline. A built-in function called with an undefined argument is not run, and its result is `undef`. Functions are pure and cannot inspect the determinacy state of their arguments.
 
 <!-- sc-anchor: sc-46bce6 -->
 **Exception:** Determinacy predicates (`determined()`, `constrained()`, `undetermined()`, `partially_determined()`) operate on the determinacy state itself, not the value. `determined(undef_param)` returns `false`, not `undef`.
@@ -2284,10 +2425,17 @@ match outer {
 <!-- sc-anchor: sc-b6ef4d -->
 #### 9.2.9 Tracing
 
-A read-only undef-cause tracer reconstructs the complete, deduplicated set of root causes for an `undef` cell: `Unbound` (a required param with no value), `AwaitingSolve` (an `auto` param not yet resolved by the constraint solver), `SolveFailed` (the solve was infeasible or made no progress), `OpContractFailed` (an operation rejected an undef argument), or `UserUndef` (an explicit `undef` literal). The tracer walks forward dependencies through undef cells only, so a value made `undef` by propagation (§9.2.1) reports its upstream roots, not itself.
+An undefined value carries no cause. A cell's or a constraint's result that is undefined or undetermined names, by ref, the undefined things it read. The reason for an undefined value is found by following those reads back to what was not there. The tracer below is that walk.
+
+A read-only undef-cause tracer reconstructs the complete, deduplicated set of root causes for an `undef` cell: `Unbound` (a required param with no value), `AwaitingSolve` (an `auto` param not yet resolved by the constraint solver), `SolveFailed` (the solve was infeasible or made no progress), `OpContractFailed` (an operation returned `undef` although every input was determined -- a type or contract violation), `UserUndef` (an explicit `undef` literal), or `AwaitingRealization` (a feature datum read where no realization ran). The tracer walks forward dependencies through undef cells only, so a value made `undef` by propagation (§9.2.1) reports its upstream roots, not itself.
+
+These causes classify as **expected** or **unexpected** (INV-SF-4, `docs/legibility/design-invariants.md`). `Unbound` and `UserUndef` are expected: the design is declaredly unfinished at that point. The rest are unexpected, because a mechanism failed to deliver a value: `SolveFailed`, `OpContractFailed`, and `AwaitingSolve` on a driver that resolves `auto` (§9.3, §10.2). What gates today: `reify check --strict` fails on every indeterminate constraint, whatever its cause. Plain `reify check` exits 0 for an indeterminate constraint and fails on errors, such as an infeasible solve or a strict `auto` missing a bound. Plain `check` does not yet fail on every unexpected cause: a constraint that reads a sub-instance member as `x.length` instead of `self.x.length` is reported INDETERMINATE (`operator undefined for these operand kinds: StructureInstance`), and `check` still exits 0.
+
+<!-- sc-anchor: sc-6f3e1d -->
+`AwaitingRealization` is the cause of a feature datum, such as `hub.axis` or `side.plane`, evaluated where no realization ran (§3.3.3). A selector consumed as geometry there does not record it; §3.3.3 states what each such coercion yields. It classifies as `AwaitingSolve` does: it is unexpected on a surface that realizes geometry, where the member is read from the built solid. `reify eval` renders it `awaiting realization`.
 
 <!-- sc-anchor: sc-66993d -->
-Three tooling surfaces expose the tracer: the CLI (`reify eval`, widened to every undef cell with `--explain-undef`), the GUI parameter panel and hover (via the `reify-debug` MCP server), and the LSP hover. All three report the same underlying cause set for a given cell but apply surface-appropriate framing -- e.g. the CLI qualifies each cause by entity (`Tube.outer_diameter unbound`) where the GUI/LSP hover already has the entity in view (`outer_diameter unbound`).
+Three tooling surfaces expose the tracer: the CLI's `reify eval` (a `note: <cell> is undef (because: <causes>)` line per printed undef cell, widened to every undef cell with `--explain-undef`), the GUI parameter panel and hover (via the `reify-debug` MCP server), and the LSP hover. All three report the same underlying cause set for a given cell but apply surface-appropriate framing -- e.g. the CLI qualifies each cause by entity (`Tube.outer_diameter unbound`) where the GUI/LSP hover already has the entity in view (`outer_diameter unbound`). `reify check` and `reify build` do not run the tracer: they print each indeterminate constraint's direct reason, such as `undefined inputs: Plate.b`, where `reify eval` traces that cell to its root (`Plate.b is undef (because: Plate.a unbound)`).
 
 <!-- sc-anchor: sc-1a4c93 -->
 This is a tooling/implementation concern, not a language semantics concern: the tracer is purely additive and read-only, with no effect on `undef` value identity, content-hash, or the propagation rules above. See §9.4 for the complementary determinacy predicates, which answer *whether* a param is determined -- the tracer answers *why* it is not.
@@ -2297,6 +2445,8 @@ This is a tooling/implementation concern, not a language semantics concern: the 
 - A decision, not an absence.
 - **Strict `auto` (default):** Resolved value must be uniquely determined or uniquely optimal. If not, resolution failure with diagnostic.
 - **Free `auto`:** Returns a feasible solution, warns about non-uniqueness.
+
+**Which commands resolve `auto`:** every CLI subcommand that evaluates a model (`reify check` with or without `--strict`, `test`, `build`, `eval` / `run`, `report` and `explain`) and the GUI viewport; the other drivers are covered in §10.2. A driver that does not resolve shows the value as `undef` (`AwaitingSolve`, §9.2.9). A strict `auto` that its constraints bound on one side only is a compile-time error naming the missing bound (e.g. ``no constraint bounds `Flange.radius` above``): the solve could only return the edge of the solver's internal default domain.
 
 **`auto` for type parameters:** Valid -- means "pick a type that satisfies the bounds." See §3.9 and `docs/auto-type-param-resolution.md` for the resolution algorithm (per-parameter BFS, cap of 10, lexicographic tiebreak by FQN).
 
@@ -2309,15 +2459,20 @@ This is a tooling/implementation concern, not a language semantics concern: the 
 Boolean predicate functions (compiler intrinsics, in prelude):
 
 - `determined(param)` -- the parameter has a specific value
-- `constrained(param)` -- the parameter has at least one constraint applied
+- `constrained(param)` -- true when some constraint that is present, written in the text of the definition of the instance that holds the parameter or of a definition below it, can read the parameter according to the source:
+  - "Can read" means directly, through a `let`, or through an argument into a sub or a constructor call whose own constraints can read that parameter, a call reached through a function's body included.
+  - A constraint the definition writes in the braces of its own sub counts. One written in the braces where this instance is declared does not, and neither does a purpose's.
+  - It is `undef` when the guard on the only such constraint is undefined.
+  - It does not depend on how the parameter got its value: `param x : Length = auto` with no constraint is not constrained, and `param y : Length = 5mm` with `constraint y > 3mm` is.
 - `undetermined(param)` -- the parameter is `undef` with no constraints
 - `partially_determined(param)` -- constrained and not determined
+- `present(x)` -- `true` when `x` is present, `false` when it is absent (§6.3), and `undef` when its presence is undetermined. Its argument is an instance or a member (`present(self.c.fan)`), not a value. It tests presence alone, so a fan that is there with an undefined `flow` is present, where `determined(self.c.fan.flow)` is false. Like the determinacy predicates, it is an exception to §9.2.7's built-in rule.
 
 These compose with `forall`, `exists`, `and`, `or`, participate in `where` guards.
 
 ### 9.5 Purposes
 
-A purpose is a named determinacy predicate -- requirements specifying which parameters must be determined for a particular downstream use to be viable. Purposes are activatable -- when active, their constraints and outputs are present; when deactivated, absent. A purpose body may contain constraints, objectives (`minimize`/`maximize`), `let` bindings, and guarded (`where`) blocks.
+A purpose is a named determinacy predicate -- requirements specifying which parameters must be determined for a particular downstream use to be viable. A purpose is applied by the member line `purpose Name(args)` (§4.4) and only checks. A purpose body may contain constraints, applied constraint definitions, `let` bindings, and guarded (`where`) blocks, with no objective and no `auto`.
 
 ```
 purpose fits_within(part : Structure, envelope : Structure) {
@@ -2327,7 +2482,6 @@ purpose fits_within(part : Structure, envelope : Structure) {
     where exists p in part.material_params: constrained(p) {
         constraint forall p in part.material_params: determined(p)
     }
-    minimize part.mass
 }
 ```
 
@@ -2378,7 +2532,9 @@ constraint def Coincident(a : Point3<Length>, b : Point3<Length>) {
 2. **Solving:** Given a partially determined design with `auto` parameters, find values satisfying all constraints.
 3. **Proposing:** Given a highly underdetermined design, provide useful feedback about what is constrainable, what is in conflict, and what would need to be determined to make progress.
 
-Three modes form a hierarchy with graceful degradation.
+These are three capabilities of one resolution, not three modes a tool chooses between: resolving a model solves its `auto` parameters (§9.3), checks every constraint against the result, and reports what is still undetermined, unbounded or in conflict.
+
+A **driver** is a tool that evaluates a model: a CLI subcommand, the language server, or the GUI. Drivers are not the sub-solvers of §10.3, which the engine dispatches to inside a single resolution. Two drivers may differ only in iteration budget and in staleness (whether they may serve a previously computed result); no driver may skip the solve (`docs/prds/v0_6/solver-driver-parity.md`, invariant I5). Every CLI subcommand that evaluates a model already resolves, and so does the GUI viewport. Whether the language server and the GUI definition preview do yet is recorded in one place, the `solving` chunk of the language reference (`crates/reify-mcp/src/tools/chunks/solving.md`).
 
 ### 10.3 Constraint Domains
 
@@ -2437,7 +2593,7 @@ Bottom-up is an approximation when scopes are coupled. Implementation should det
 
 ### 10.7 Default Objectives
 
-If no explicit purpose or objective is specified, a default purpose applies (provided by standard library). Expected default: robustness-oriented -- among feasible values, prefer those maximizing distance from constraint boundaries (centrality in the feasible region).
+If no objective is specified, the default objective applies (provided by the standard library); a purpose never supplies one, since it only checks (§4.4). Expected default: robustness-oriented -- among feasible values, prefer those maximizing distance from constraint boundaries (centrality in the feasible region).
 
 **Legibility:** Designer can always query what objective governs a given `auto` resolution.
 **Override:** Any scope can override with a local `minimize`/`maximize`.
@@ -2833,7 +2989,7 @@ trait_decl      ::= 'pub'? 'trait' TYPE_IDENT type_params?
                      '{' trait_member* '}'
 
 trait_member    ::= param_decl | sub_decl | let_decl | constraint_line
-                   | assoc_type_decl
+                   | assoc_type_decl | purpose_application
                    (* port_decl: deferred -- see section 4.2 and
                       prds/v0_6/generic-assemblies-interface-traits.md *)
 
@@ -2841,12 +2997,13 @@ assoc_type_decl ::= 'type' TYPE_IDENT (':' trait_bound)?         (* associated t
 
 (* --- Function declarations --- *)
 fn_decl         ::= 'pub'? 'fn' IDENT type_params? '(' fn_params? ')' '->' type_expr
-                     '{' fn_body '}'
+                     fn_body
 
 fn_params       ::= fn_param (',' fn_param)*
-fn_param        ::= IDENT ':' type_expr
+fn_param        ::= IDENT ':' type_expr ('=' expr)?
 
-fn_body         ::= (let_decl)* expr
+fn_body         ::= '{' fn_let_decl* expr '}' | '=' expr
+fn_let_decl     ::= 'let' IDENT (':' type_expr)? '=' expr ';'
 
 (* --- Type alias declarations --- *)
 type_alias_decl ::= 'pub'? 'type' TYPE_IDENT type_params? '=' type_expr
@@ -2858,13 +3015,15 @@ purpose_decl    ::= 'pub'? 'purpose' IDENT type_params?
 purpose_params  ::= purpose_param (',' purpose_param)*
 purpose_param   ::= IDENT ':' type_expr
 
-purpose_member  ::= constraint_line | sub_decl | let_decl | minimize_decl | maximize_decl
-                  | guarded_block
+purpose_member  ::= constraint_line | sub_decl | let_decl
+                  | guarded_block | purpose_application
 
-(* Objectives take no guard, in either form (§6.3): minimize_decl/maximize_decl
-   carry no where_guard? suffix and are excluded from guarded bodies. *)
+(* A purpose takes no objective, guarded or not (§4.4): minimize_decl and
+   maximize_decl are members of definitions, not of purposes, and they carry no
+   where_guard? suffix (§6.3). *)
 guarded_purpose_member
                 ::= constraint_line | sub_decl | let_decl | guarded_block
+                  | purpose_application
 
 guarded_block   ::= 'where' expr '{' guarded_purpose_member* '}'
                     ('else' '{' guarded_purpose_member* '}')?
@@ -2883,13 +3042,14 @@ unit_decl       ::= 'unit' IDENT ':' type_expr ('=' expr)? ('offset' expr)? ('sc
 (* === Type expressions === *)
 type_params     ::= '<' type_param (',' type_param)* '>'
 type_param      ::= TYPE_IDENT (':' trait_bound)? ('=' type_expr)?
-                   | IDENT ':' kind ('=' expr)?
+                   (* A kind bound (§3.9) is an ordinary bound, written `N: Nat`
+                      or `Q: Dimension`; there is no separate kind production. The
+                      compiler gives `Dimension` its kind meaning on function type
+                      parameters (§3.9.1). *)
 
 trait_bound     ::= trait_ref ('+' trait_ref)*
 trait_list      ::= ':' trait_ref ('+' trait_ref)*
 trait_ref       ::= type_expr
-
-kind            ::= 'Nat' | 'Dimension'
 
 type_expr       ::= TYPE_IDENT type_args?
                    | type_expr '*' type_expr
@@ -2909,7 +3069,7 @@ member          ::= param_decl | port_decl | sub_decl | let_decl | type_alias_de
                    | constraint_line | connect_stmt | chain_stmt
                    | entity_decl | field_body | fn_decl
                    | where_block | match_block | meta_block
-                   | minimize_decl | maximize_decl
+                   | minimize_decl | maximize_decl | purpose_application
 
 (* Objectives take no guard, in either form (§6.3): excluded from guarded bodies.
    sub_decl/forall statements ARE admitted here -- the compiler's "not yet
@@ -2917,7 +3077,7 @@ member          ::= param_decl | port_decl | sub_decl | let_decl | type_alias_de
 guarded_member  ::= param_decl | port_decl | sub_decl | let_decl | type_alias_decl
                    | constraint_line | connect_stmt | chain_stmt
                    | entity_decl | field_body | fn_decl
-                   | where_block | match_block | meta_block
+                   | where_block | match_block | meta_block | purpose_application
 
 where_guard     ::= 'where' expr                         (* per-declaration guard *)
 
@@ -2941,6 +3101,10 @@ disposition     ::= 'keep' disposition_path ('using' expr)?   (* 'using' RESERVE
 disposition_path ::= IDENT ('.' IDENT)*
 let_decl        ::= 'pub'? 'aux'? 'let' IDENT (':' type_expr)? '=' expr where_guard?
 constraint_line ::= 'constraint' (constraint_ref | expr) where_guard?
+(* §4.4: a compile error in a purpose's body, a trait or a sub's braces. It
+   parses there (purpose_member, guarded_purpose_member, trait_member) so the
+   compiler can reject it with a message. *)
+purpose_application ::= 'purpose' IDENT '(' args? ')' where_guard?
 
 constraint_ref  ::= TYPE_IDENT type_args? '(' args? ')'
 
@@ -3139,15 +3303,15 @@ where
 | # | Item | Target | Notes |
 |---|------|--------|-------|
 | 1 | Default robustness objective | v0.1.1 | Mechanism depends on constraint solver internals |
-| 2 | Rich structural query/traversal | v0.2 | `children`/`members` pseudo-collection filterable by trait |
+| 2 | Rich structural query/traversal | Realized (instances on the core) | `self.children`, `self.members` and `self.descendants` exist as lists of the values of present members (§8.6). Filtering one by trait is written with `filter`, as in `filter(self.descendants, Costed)`. See docs/prds/v0_6/structural-query-traversal.md. |
 | 3 | Geometry selector strengthening | v0.2 | Persistent naming, advanced topological queries |
 | 4 | `Result<T>` or `fallback` expressions | Realized (v0.6) | Layer A — `Option` recovery combinators (`unwrap_or`/`or_else`/`or_default`/`map_or`/`is_some`/`is_none`/`get_or`, plus the `fallback` alias of `unwrap_or`) shipped in v0.6, orthogonal to graph-`Failed` (§9.6 D1). Layer B — `Result<T,E>` error-handling shipped in v0.6 as a generic data-carrying prelude enum (`enum Result<T, E> { Ok { value: T }, Err { error: E } }`) with `Ok`/`Err` construction, match-on-`Result` payload binding, and the Result-specialized recovery combinators `unwrap_or`/`or_else`/`fallback`/`is_ok`/`is_err`/`map_err`/`ok_or` (the `Option`→`Result` bridge), built on the generic-data-carrying-enums substrate. `try`/`catch` and the postfix `?`-propagation operator (fork F-Question) remain deferred. See docs/prds/v0_6/result-and-fallback.md, docs/prds/v0_6/data-carrying-enums.md, and docs/prds/v0_6/generic-data-carrying-enums.md; runnable example `examples/m6_result_recovery.ri`. |
 | 5 | Associated `fn` in traits | v0.2+ | Procedural code in traits |
 | 6 | Data-carrying enums | Realized (v0.6) | Algebraic data types with named-field payload variants (named-field only; no positional/tuple) shipped in v0.6. See docs/prds/v0_6/data-carrying-enums.md. |
 | 7 | Tolerance stack-up analysis | Realized (v0.6) | `stackup_worst_case` / `stackup_rss` / `monte_carlo_stackup` eval builtins; v1 is explicit-chain only (assembly-graph auto-derivation deferred). See docs/prds/v0_6/tolerance-stackup-analysis.md. |
-| 8 | Keyed collection identity | v0.2 | Named/keyed members in collections instead of positional |
+| 8 | Keyed collection identity | Realized (instances on the core) | Keyed collections exist. An element is addressed by its key (`vents["intake"]`, the index expression `expr '[' expr ']'` of §15), and its key is its identity: elements keep their identity across an insertion, where a list's elements are identified by position (§3.4). |
 | 9 | Field-valued material properties | v0.2 | `Field<Temperature, Pressure>` for temperature-dependent properties |
-| 10 | Expression-body sugar for `fn` | Deferred | `fn f(x: T) -> T = expr` shorthand |
+| 10 | Expression-body sugar for `fn` | Realized (v0.6) | `fn f(x: T) -> T = expr` shorthand; §4.3/§15 `fn_body`; see docs/prds/v0_6/expression-operator-completion.md |
 | 11 | No `Date` type | v0.1 | ISO 8601 strings used for timestamps |
 | 12 | No `priv` modifier | Deferred | Hidden parameters on public definitions not yet justified |
 | 13 | Conditional compilation | Deferred | Conditional imports, platform-specific module variants |

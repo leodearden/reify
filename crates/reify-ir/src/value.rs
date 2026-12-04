@@ -5,14 +5,14 @@ use std::sync::OnceLock;
 
 use reify_core::diagnostics::{DiagnosticCode, SourceSpan};
 use reify_core::dimension::DimensionVector;
+use crate::direction::UnitVec3;
 use crate::expr::CompiledExpr;
 use reify_core::hash::ContentHash;
 use reify_core::identity::ValueCellId;
 use crate::persistent::PersistentMap;
-use crate::structure_registry::StructureTypeId;
+use crate::structure_type_id::StructureTypeId;
 use reify_core::ty::SelectorKind;
-use crate::geometry::Role;
-use crate::geometry::FeatureId; // task 4808 / P1 γ: Value::Feature wraps FeatureId
+use crate::geometry_id::{FeatureId, Role};
 
 // ── Float ordering strategy ───────────────────────────────────────────────────
 //
@@ -422,7 +422,7 @@ pub struct GeometryHandleRef {
     pub upstream_values_hash: [u8; 32],
     /// `None` = symbolic/unrealized (eval-path mint, task #4652).
     /// `Some(id)` = live session-scoped kernel handle (build/realize path).
-    pub kernel_handle: Option<crate::geometry::GeometryHandleId>,
+    pub kernel_handle: Option<crate::geometry_id::GeometryHandleId>,
 }
 
 impl PartialEq for GeometryHandleRef {
@@ -458,7 +458,8 @@ impl GeometryHandleRef {
 ///
 /// `Named` / `All` accept any [`SelectorKind`].
 /// `ByNormal` / `ByArea` require [`SelectorKind::Face`].
-/// `ByLength` / `ByHeight` / `ByParallel` require [`SelectorKind::Edge`].
+/// `ByLength` / `ByHeight` / `ByParallel` / `BoundaryOfFacesByNormal` /
+/// `ByConvexity` require [`SelectorKind::Edge`].
 /// `ByRole` requires the kind implied by its [`Role`] (MidSurfaceFace → Face,
 /// MidSurfaceEdge → Edge; any other role accepts any kind).
 #[derive(Clone, Debug, PartialEq)]
@@ -477,6 +478,15 @@ pub enum LeafQuery {
     ByHeight { z_m: f64, tol_m: f64 },
     /// Select edges parallel to `axis` within `tol_rad`.
     ByParallel { axis: [f64; 3], tol_rad: f64 },
+    /// Select the edges bounding the region of faces whose outward normal is
+    /// within `tol_rad` of `dir` (task 5202: `top_edges` / `bottom_edges`):
+    /// every edge with an ancestor face in that region, unless it has two or
+    /// more ancestors and all lie in the region (it is then interior to it).
+    BoundaryOfFacesByNormal { dir: [f64; 3], tol_rad: f64 },
+    /// Select the edges of a solid whose dihedral class is `convexity`
+    /// (task 5202: `convex_edges` / `concave_edges`). Edges whose two faces
+    /// meet within `tol_rad` of tangent belong to neither class.
+    ByConvexity { convexity: EdgeConvexity, tol_rad: f64 },
     /// Select elements carrying a derived-geometry [`Role`] attribute in the
     /// realized body's `TopologyAttributeTable` (task 4536). The motivating
     /// case is `mid_surface(body)` → `ByRole(Role::MidSurfaceFace)`, which
@@ -493,10 +503,10 @@ pub enum LeafQuery {
     ByPerpendicular { axis: [f64; 3], tol_rad: f64 },
     /// Select faces whose underlying surface is of the given kind (Plane,
     /// Cylinder, …).  Requires [`SelectorKind::Face`].
-    BySurfaceKind(crate::geometry::FaceSurfaceKind),
+    BySurfaceKind(crate::geometry_id::FaceSurfaceKind),
     /// Select edges whose underlying curve is of the given kind (Line,
     /// Circle, …).  Requires [`SelectorKind::Edge`].
-    ByCurveKind(crate::geometry::EdgeCurveKind),
+    ByCurveKind(crate::geometry_id::EdgeCurveKind),
     /// Select the element(s) extreme along an axis by AABB bound.  Kind-agnostic
     /// (`required_kind() == None`) so a future `edges_extremal_by_*` reuses the
     /// variant: resolution extracts sub-shapes of the selector's kind, then
@@ -525,11 +535,32 @@ pub enum LeafQuery {
     CreatedByFeature(FeatureId),
     /// Select the **faces split by** the feature identified by `FeatureId`
     /// — i.e. `TopologyAttributeTable` entries whose `mod_history` contains a
-    /// [`crate::geometry::ModEntry`] with `splitting_feature_id` equal to the
+    /// [`crate::geometry_id::ModEntry`] with `splitting_feature_id` equal to the
     /// given id (`split_by_feature(solid, f)`, PRD §β/D2). Requires
     /// [`SelectorKind::Face`] — same D2 Face-only discipline and deferred
     /// kind-parametric extension as [`Self::CreatedByFeature`].
     SplitByFeature(FeatureId),
+}
+
+/// Dihedral class of an edge between two faces of a solid (task 5202):
+/// convex where the solid's interior angle at the edge is below π, concave
+/// where it is above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeConvexity {
+    Convex,
+    Concave,
+}
+
+impl EdgeConvexity {
+    /// Frozen content-hash byte — an explicit per-variant discriminant, never
+    /// derived from `Debug` or declaration order, so a rename cannot change a
+    /// cached selector's hash (same contract as `Role::content_hash_bytes`).
+    fn content_hash_byte(self) -> u8 {
+        match self {
+            EdgeConvexity::Convex => 0,
+            EdgeConvexity::Concave => 1,
+        }
+    }
 }
 
 impl LeafQuery {
@@ -543,6 +574,8 @@ impl LeafQuery {
             LeafQuery::ByLength { .. }
             | LeafQuery::ByHeight { .. }
             | LeafQuery::ByParallel { .. }
+            | LeafQuery::BoundaryOfFacesByNormal { .. }
+            | LeafQuery::ByConvexity { .. }
             | LeafQuery::ByCurveKind(_) => Some(SelectorKind::Edge),
             // Attribute-role leaf (task 4536): the role implies the kind so
             // K1 kind-closure rejects e.g. an Edge selector carrying a
@@ -780,8 +813,8 @@ impl SelectorValue {
         // on task 4536), the byte is an explicit frozen mapping — NOT the derived
         // `Debug`/`as`-cast discriminant — so reordering or renaming an enum
         // variant cannot silently change a cached selector's content hash.
-        fn surface_kind_byte(k: crate::geometry::FaceSurfaceKind) -> u8 {
-            use crate::geometry::FaceSurfaceKind as K;
+        fn surface_kind_byte(k: crate::geometry_id::FaceSurfaceKind) -> u8 {
+            use crate::geometry_id::FaceSurfaceKind as K;
             match k {
                 K::Plane => 0,
                 K::Cylinder => 1,
@@ -794,8 +827,8 @@ impl SelectorValue {
                 K::Other => 8,
             }
         }
-        fn curve_kind_byte(k: crate::geometry::EdgeCurveKind) -> u8 {
-            use crate::geometry::EdgeCurveKind as K;
+        fn curve_kind_byte(k: crate::geometry_id::EdgeCurveKind) -> u8 {
+            use crate::geometry_id::EdgeCurveKind as K;
             match k {
                 K::Line => 0,
                 K::Circle => 1,
@@ -905,6 +938,25 @@ impl SelectorValue {
                 }
                 LeafQuery::SplitByFeature(fid) => {
                     ContentHash::of(&[14u8]).combine(ContentHash::of(&fid.content_hash_bytes()))
+                }
+                // Task 5202: fresh tag byte 15 (0–14 taken above). FROZEN —
+                // never renumber. Same payload layout as ByParallel.
+                LeafQuery::BoundaryOfFacesByNormal { dir, tol_rad } => {
+                    let mut buf = [0u8; 33]; // 1 + 4×8
+                    buf[0] = 15;
+                    buf[1..9].copy_from_slice(&nan_bits(dir[0]).to_le_bytes());
+                    buf[9..17].copy_from_slice(&nan_bits(dir[1]).to_le_bytes());
+                    buf[17..25].copy_from_slice(&nan_bits(dir[2]).to_le_bytes());
+                    buf[25..33].copy_from_slice(&nan_bits(*tol_rad).to_le_bytes());
+                    ContentHash::of(&buf)
+                }
+                // Task 5202: fresh tag byte 16. FROZEN — never renumber.
+                LeafQuery::ByConvexity { convexity, tol_rad } => {
+                    let mut buf = [0u8; 10]; // 1 + 1 + 8
+                    buf[0] = 16;
+                    buf[1] = convexity.content_hash_byte();
+                    buf[2..10].copy_from_slice(&nan_bits(*tol_rad).to_le_bytes());
+                    ContentHash::of(&buf)
                 }
             }
         }
@@ -1143,7 +1195,7 @@ pub enum Value {
         body: Box<CompiledExpr>,
         captures: ValueMap,
     },
-    /// Rank-r tensor: recursive nesting of Vec<Value> (innermost elements are scalars).
+    /// Rank-r tensor: recursive nesting of `Vec<Value>` (innermost elements are scalars).
     Tensor(Vec<Value>),
     /// Geometric point with n components (all sharing the same dimension).
     Point(Vec<Value>),
@@ -1184,12 +1236,11 @@ pub enum Value {
         origin: Box<Value>,
         direction: Box<Value>,
     },
-    /// Dimensionless 3D unit vector; distinct from Vector3<Length> and Orientation.
-    ///
-    /// Stores three inline dimensionless components (assumed unit-normalized),
-    /// mirroring [`Value::Orientation`]'s inline-float layout. Produced by datum
-    /// projections (`axis.dir`, `plane.normal`, `frame.x/.y/.z`).
-    Direction { x: f64, y: f64, z: f64 },
+    /// Finite, dimensionless, unit, signed 3-vector. Unit length is enforced by
+    /// `UnitVec3`'s only constructor (direction-typing C2). Distinct from
+    /// `Vector3<Length>` and Orientation. Produced by datum projections
+    /// (`axis.dir`, `plane.normal`, `frame.x/.y/.z`).
+    Direction(UnitVec3),
     /// 3D axis-aligned bounding box: min and max corner Point3 values.
     BoundingBox {
         min: Box<Value>,
@@ -1217,9 +1268,11 @@ pub enum Value {
     SampledField(SampledField),
     /// Instance of a `structure def` (e.g. `Steel_AISI_1045()`).
     ///
-    /// `type_id` is an opaque per-Engine handle into the
-    /// [`StructureRegistry`](crate::StructureRegistry) side-table (declared
-    /// trait bounds, source span, field layout). `type_name` and `version`
+    /// `type_id` is a placeholder that carries no identity: side-table reads
+    /// (declared trait bounds, source span, field layout) resolve by
+    /// `type_name` through
+    /// [`StructureRegistry::meta_for`](crate::StructureRegistry::meta_for).
+    /// `type_name` and `version`
     /// are carried inline so that [`content_hash`](Value::content_hash) — a
     /// pure function with no registry access — can compose a cache key that
     /// is stable across Engine restarts (PRD §5: key on *name*, never the
@@ -1240,7 +1293,7 @@ pub enum Value {
     GeometryHandle {
         realization_ref: reify_core::identity::RealizationNodeId,
         upstream_values_hash: [u8; 32],
-        kernel_handle: Option<crate::geometry::GeometryHandleId>,
+        kernel_handle: Option<crate::geometry_id::GeometryHandleId>,
     },
     /// General 3D affine map x ↦ linear·x + translation.
     ///
@@ -1318,6 +1371,22 @@ impl<'a> MaterializedAnnotation<'a> {
 }
 
 impl StructureInstanceData {
+    /// An instance minted without registry access, at version 1 and carrying
+    /// [`StructureTypeId::REGISTRY_FREE`]. Its id carries no identity: resolve
+    /// the structure by `type_name` through
+    /// [`StructureRegistry::meta_for`](crate::StructureRegistry::meta_for).
+    pub fn registry_free(
+        type_name: impl Into<String>,
+        fields: PersistentMap<String, Value>,
+    ) -> Self {
+        Self {
+            type_id: StructureTypeId::REGISTRY_FREE,
+            type_name: type_name.into(),
+            version: 1,
+            fields,
+        }
+    }
+
     /// Look up the materialized overlay for annotation `name`.
     ///
     /// Returns `None` when no overlay exists for that annotation
@@ -1502,6 +1571,20 @@ fn user_fields(data: &StructureInstanceData) -> impl Iterator<Item = (&String, &
     })
 }
 
+/// ` { name: value, … }` for an enum payload in stored order, or "" for a unit variant.
+/// Stored order is the variant's declaration order, kept on purpose: structure
+/// instances display their fields sorted by name instead.
+fn enum_payload_suffix(payload: &[(String, Value)], render: impl Fn(&Value) -> String) -> String {
+    if payload.is_empty() {
+        return String::new();
+    }
+    let fields: Vec<String> = payload
+        .iter()
+        .map(|(name, value)| format!("{name}: {}", render(value)))
+        .collect();
+    format!(" {{ {} }}", fields.join(", "))
+}
+
 /// Normalize range inclusivity flags: force `inclusive=false` when the
 /// corresponding bound is `None` (unbounded endpoint cannot be inclusive).
 fn normalize_range_flags<T>(
@@ -1666,7 +1749,7 @@ impl Value {
                 .unwrap_or(DimensionVector::DIMENSIONLESS),
             Value::Frame { .. } => DimensionVector::DIMENSIONLESS,
             // Direction is a dimensionless unit vector.
-            Value::Direction { .. } => DimensionVector::DIMENSIONLESS,
+            Value::Direction(_) => DimensionVector::DIMENSIONLESS,
             _ => DimensionVector::DIMENSIONLESS,
         }
     }
@@ -1926,22 +2009,14 @@ impl Value {
                     .combine(origin.content_hash())
                     .combine(direction.content_hash())
             }
-            Value::Direction { x, y, z } => {
-                // tag=30; NaN canonicalization for all 3 components (mirrors
-                // Orientation) → collapses NaN payload differences (see method doc
-                // invariant exception).
-                let canon = |v: &f64| -> u64 {
-                    if v.is_nan() {
-                        f64::NAN.to_bits()
-                    } else {
-                        v.to_bits()
-                    }
-                };
+            Value::Direction(u) => {
+                // tag=30; UnitVec3 holds no NaN, so plain bits suffice.
+                let [x, y, z] = u.components();
                 let mut buf = [0u8; 25];
                 buf[0] = 30;
-                buf[1..9].copy_from_slice(&canon(x).to_le_bytes());
-                buf[9..17].copy_from_slice(&canon(y).to_le_bytes());
-                buf[17..25].copy_from_slice(&canon(z).to_le_bytes());
+                buf[1..9].copy_from_slice(&x.to_bits().to_le_bytes());
+                buf[9..17].copy_from_slice(&y.to_bits().to_le_bytes());
+                buf[17..25].copy_from_slice(&z.to_bits().to_le_bytes());
                 ContentHash::of(&buf)
             }
             Value::BoundingBox { min, max } => {
@@ -2290,7 +2365,7 @@ impl Value {
             Value::Transform { .. } => None,
             Value::Plane { .. } => Some(Type::Plane),
             Value::Axis { .. } => Some(Type::Axis),
-            Value::Direction { .. } => Some(Type::Direction),
+            Value::Direction(_) => Some(Type::Direction),
             Value::BoundingBox { .. } => Some(Type::BoundingBox),
             Value::Range { lower, upper, .. } => {
                 let bound = lower.as_ref().or(upper.as_ref())?;
@@ -2374,7 +2449,7 @@ impl Value {
             Value::Transform { .. } => "Transform",
             Value::Plane { .. } => "Plane",
             Value::Axis { .. } => "Axis",
-            Value::Direction { .. } => "Direction",
+            Value::Direction(_) => "Direction",
             Value::BoundingBox { .. } => "BoundingBox",
             Value::Range { .. } => "Range",
             Value::Matrix(_) => "Matrix",
@@ -2427,7 +2502,14 @@ impl Value {
                     format!("{si_value} {unit}")
                 }
             }
-            Value::Enum { type_name, variant, .. } => format!("{type_name}::{variant}"),
+            Value::Enum {
+                type_name,
+                variant,
+                payload,
+            } => format!(
+                "{type_name}::{variant}{}",
+                enum_payload_suffix(payload, Value::format_hover)
+            ),
             Value::List(items) => {
                 let inner: Vec<String> = items.iter().map(Value::format_hover).collect();
                 format!("[{}]", inner.join(", "))
@@ -2525,7 +2607,8 @@ impl Value {
                     direction.format_hover()
                 )
             }
-            Value::Direction { x, y, z } => {
+            Value::Direction(u) => {
+                let [x, y, z] = u.components();
                 format!("Direction(x={x}, y={y}, z={z})")
             }
             Value::BoundingBox { min, max } => {
@@ -2605,7 +2688,12 @@ impl Value {
             Value::Real(r) => format_display_number(*r),
             Value::Bool(b) => b.to_string(),
             Value::String(s) => s.clone(),
-            Value::Enum { variant, .. } => variant.clone(),
+            Value::Enum {
+                variant, payload, ..
+            } => format!(
+                "{variant}{}",
+                enum_payload_suffix(payload, Value::format_display)
+            ),
             Value::List(items) => {
                 let strs: Vec<String> = items.iter().map(|v| v.format_display()).collect();
                 format!("[{}]", strs.join(", "))
@@ -2680,8 +2768,9 @@ impl Value {
                     direction.format_display()
                 )
             }
-            Value::Direction { x, y, z } => {
-                format!("direction({}, {}, {})", x, y, z)
+            Value::Direction(u) => {
+                let [x, y, z] = u.components();
+                format!("dir({}, {}, {})", x, y, z)
             }
             Value::BoundingBox { min, max } => {
                 format!("bbox({}, {})", min.format_display(), max.format_display())
@@ -3608,25 +3697,11 @@ impl PartialEq for Value {
             (Value::Selector(a), Value::Selector(b)) => {
                 a.content_hash() == b.content_hash() // task 4116 / α
             }
-            (
-                Value::Direction {
-                    x: ax,
-                    y: ay,
-                    z: az,
-                },
-                Value::Direction {
-                    x: bx,
-                    y: by,
-                    z: bz,
-                },
-            ) => {
-                // Bit-identity equality (mirrors Orientation): +0.0 != -0.0,
-                // NaN == NaN for identical bit patterns. Agrees with the cmp arm's
-                // total_cmp ordering. MANDATORY: without this arm equal Directions
-                // fall to `_ => false` below and compare UNEQUAL.
-                ax.to_bits() == bx.to_bits()
-                    && ay.to_bits() == by.to_bits()
-                    && az.to_bits() == bz.to_bits()
+            (Value::Direction(a), Value::Direction(b)) => {
+                // Bit-identity equality (mirrors Orientation). Agrees with the cmp
+                // arm's total_cmp ordering. MANDATORY: without this arm equal
+                // Directions fall to `_ => false` below and compare UNEQUAL.
+                a.components().map(f64::to_bits) == b.components().map(f64::to_bits)
             }
             (Value::Undef, Value::Undef) => true,
             // Feature: structural equality (FeatureId derives Eq; no float/NaN concern).
@@ -3693,7 +3768,7 @@ impl Ord for Value {
                 Value::GeometryHandle { .. } => 27,
                 Value::AffineMap { .. } => 28,
                 Value::Selector(_) => 29, // task 4116 / α
-                Value::Direction { .. } => 30, // β / task 4382
+                Value::Direction(_) => 30, // β / task 4382
                 Value::Feature(_) => 31, // task 4808 / P1 γ
             }
         }
@@ -3968,24 +4043,14 @@ impl Ord for Value {
             (Value::Selector(a), Value::Selector(b)) => {
                 a.content_hash().0.cmp(&b.content_hash().0) // task 4116 / α
             }
-            (
-                Value::Direction {
-                    x: ax,
-                    y: ay,
-                    z: az,
-                },
-                Value::Direction {
-                    x: bx,
-                    y: by,
-                    z: bz,
-                },
-            ) => {
+            (Value::Direction(a), Value::Direction(b)) => {
                 // Lexicographic: x → y → z (IEEE 754 total_cmp per component).
                 // Agrees with bit-identity PartialEq. MANDATORY: without this arm
                 // two distinct Directions fall to `_ => unreachable!` below and PANIC.
-                ax.total_cmp(bx)
-                    .then_with(|| ay.total_cmp(by))
-                    .then_with(|| az.total_cmp(bz))
+                let ([ax, ay, az], [bx, by, bz]) = (a.components(), b.components());
+                ax.total_cmp(&bx)
+                    .then_with(|| ay.total_cmp(&by))
+                    .then_with(|| az.total_cmp(&bz))
             }
             // Feature ordering: compare by content_hash_bytes (injective encoding keeps Eq/Ord consistent).
             // FeatureId has no Ord derive; ordering by bytes is the only sound option here.
@@ -4031,7 +4096,15 @@ impl std::fmt::Display for Value {
                     write!(f, "{} {}", si_value, unit)
                 }
             }
-            Value::Enum { type_name, variant, .. } => write!(f, "{}::{}", type_name, variant),
+            Value::Enum {
+                type_name,
+                variant,
+                payload,
+            } => write!(
+                f,
+                "{type_name}::{variant}{}",
+                enum_payload_suffix(payload, |v| v.to_string())
+            ),
             Value::List(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -4170,16 +4243,12 @@ impl std::fmt::Display for Value {
             Value::Axis { origin, direction } => {
                 write!(f, "axis({}, {})", origin, direction)
             }
-            Value::Direction { x, y, z } => {
-                // Same whole-number convention as Real/Orientation (no trailing ".0").
-                let fmt_f64 = |v: f64| -> String {
-                    if v == v.trunc() && v.is_finite() {
-                        format!("{:.0}", v)
-                    } else {
-                        format!("{}", v)
-                    }
-                };
-                write!(f, "direction({}, {}, {})", fmt_f64(*x), fmt_f64(*y), fmt_f64(*z))
+            Value::Direction(u) => {
+                let [x, y, z] = u.components();
+                // The round-trip spelling (direction-typing C2): raw f64 `{}` is the
+                // shortest repr that parses back to the same bits, and already
+                // prints whole numbers without a trailing ".0".
+                write!(f, "dir({}, {}, {})", x, y, z)
             }
             Value::BoundingBox { min, max } => {
                 write!(f, "bbox({}, {})", min, max)
@@ -4330,7 +4399,7 @@ pub enum UndefCause {
     /// The cell is an unbound required param with no default expression and no
     /// caller-supplied override.  The cell is absent from `EvalResult.values`
     /// but present in `snapshot.values` as `(Undef, Undetermined)` via the
-    /// pre-seed in `Snapshot::from_compiled_module`.
+    /// pre-seed in `Snapshot::from_env`.
     Unbound {
         /// The `ValueCellId` of the unbound param.
         param: ValueCellId,
@@ -4379,6 +4448,10 @@ pub enum UndefCause {
         /// Source span of the `undef` literal in the default expression.
         span: SourceSpan,
     },
+    /// A realization-dependent member (a feature's datum, a selector's
+    /// geometry) was evaluated with no realized world attached, so it has no
+    /// value yet.
+    AwaitingRealization,
 }
 
 /// The satisfaction state of a constraint.
@@ -4815,7 +4888,7 @@ mod tests {
     // ── Value::StructureInstance variant (task 3540 / SIR-α) ─────────────────
     mod structure_instance {
         use super::*;
-        use crate::structure_registry::StructureTypeId;
+        use crate::structure_type_id::StructureTypeId;
 
         /// Build a `Value::StructureInstance` with a fixed `type_id`/`version`
         /// and the given `(name, value)` field pairs.
@@ -4971,7 +5044,7 @@ mod tests {
     mod geometry_handle {
         use super::*;
         use reify_core::identity::RealizationNodeId;
-        use crate::geometry::GeometryHandleId;
+        use crate::geometry_id::GeometryHandleId;
 
         /// Build a `Value::GeometryHandle` with the given realization_ref,
         /// upstream_values_hash, and kernel_handle (realized, Some-wrapped).
@@ -9672,7 +9745,7 @@ mod tests {
         let ghandle = Value::GeometryHandle {
             realization_ref: reify_core::identity::RealizationNodeId::new("T", 0),
             upstream_values_hash: [0u8; 32],
-            kernel_handle: Some(crate::geometry::GeometryHandleId(0)),
+            kernel_handle: Some(crate::geometry_id::GeometryHandleId(0)),
         };
         assert!(affine > ghandle);
     }
@@ -9933,32 +10006,30 @@ mod tests {
         assert_eq!(axis.dimension(), DimensionVector::DIMENSIONLESS);
     }
 
-    // ── Value::Direction tests (step-3) ───────────────────────────────────────
+    // ── Value::Direction tests ─────────────────────────────────────────────────
     //
-    // Value::Direction { x, y, z } is a dimensionless 3D unit vector (inline
-    // floats, mirroring Value::Orientation's layout). These tests pin the
-    // construction/round-trip, type inference, dimensionlessness, Display, and —
-    // critically — the same-type `eq` and `cmp` arms. The `eq` impl ends in
+    // Value::Direction(UnitVec3) is a dimensionless unit vector whose unit
+    // length is enforced by UnitVec3's only constructor (direction-typing C2).
+    // These tests pin Value's own arms for it: construction, type inference,
+    // dimensionlessness, the `dir(x, y, z)` round-trip Display, and the
+    // same-type `eq` / `cmp` / `content_hash` arms. The `eq` impl ends in
     // `_ => false` and the same-type `cmp` match ends in
     // `_ => unreachable!("same type tag but different variants")`, so a missing
-    // Direction arm would silently break equality / PANIC on ordering. (e)/(f)
-    // therefore fail at runtime until step-4 adds those explicit arms (and the
-    // whole block fails to compile until the variant exists).
+    // Direction arm would silently break equality / PANIC on ordering.
 
     fn make_direction(x: f64, y: f64, z: f64) -> Value {
-        Value::Direction { x, y, z }
+        Value::Direction(
+            crate::direction::UnitVec3::from_vector([x, y, z])
+                .expect("test direction is non-degenerate"),
+        )
     }
 
     #[test]
     fn value_direction_construction() {
-        // (a) construction + field round-trip
-        let d = make_direction(1.0, 0.0, 0.0);
-        match d {
-            Value::Direction { x, y, z } => {
-                assert_eq!(x, 1.0);
-                assert_eq!(y, 0.0);
-                assert_eq!(z, 0.0);
-            }
+        // (a) construction + component round-trip
+        let u = crate::direction::UnitVec3::from_vector([1.0, 0.0, 0.0]).unwrap();
+        match Value::Direction(u) {
+            Value::Direction(held) => assert_eq!(held.components(), u.components()),
             other => panic!("expected Value::Direction, got {:?}", other),
         }
     }
@@ -9979,19 +10050,57 @@ mod tests {
 
     #[test]
     fn value_direction_display() {
-        // (d) Display is stable and contains the components
+        // (d) Display is the round-trip spelling `dir(x, y, z)` (direction-typing
+        // C2), through BOTH renderers.
         let d = make_direction(1.0, 0.0, 0.0);
-        let s = format!("{}", d);
-        assert!(
-            s.starts_with("direction("),
-            "display should start with 'direction(', got: {}",
-            s
+        assert_eq!(format!("{d}"), "dir(1, 0, 0)");
+        assert_eq!(d.format_display(), "dir(1, 0, 0)");
+    }
+
+    #[test]
+    fn value_direction_display_round_trips_bits() {
+        // C2: the printed text parses back to the identical Direction — the
+        // contract the `dir(..)` literal serialiser relies on.
+        for v in [
+            [1.0, 1.0, 0.0],
+            [0.6, 0.8, 0.0],
+            [1.0, 2.0, 3.0],
+            [-0.3, 0.4, -0.866],
+        ] {
+            let d = make_direction(v[0], v[1], v[2]);
+            let text = format!("{d}");
+            let inner = text
+                .strip_prefix("dir(")
+                .and_then(|t| t.strip_suffix(')'))
+                .unwrap_or_else(|| panic!("not a dir(..) rendering: {text}"));
+            let parts: Vec<f64> = inner
+                .split(", ")
+                .map(|p| p.parse::<f64>().unwrap_or_else(|e| panic!("{p:?} in {text}: {e}")))
+                .collect();
+            let parsed: [f64; 3] = parts
+                .try_into()
+                .unwrap_or_else(|p| panic!("expected 3 components in {text}, got {p:?}"));
+            let back = Value::Direction(
+                crate::direction::UnitVec3::from_vector(parsed).expect("parsed direction"),
+            );
+            assert_eq!(back, d, "{text}");
+            assert_eq!(back.content_hash(), d.content_hash(), "{text}");
+        }
+    }
+
+    #[test]
+    fn value_direction_negation_matches_literal() {
+        // Negating +z yields exactly the `dir(0, 0, -1)` literal: no `-0` slot in
+        // the rendering, `==`, and an equal content hash.
+        let negated = Value::Direction(
+            crate::direction::UnitVec3::from_vector([0.0, 0.0, 1.0])
+                .unwrap()
+                .negated(),
         );
-        assert!(
-            s.contains('1'),
-            "display should contain the x component, got: {}",
-            s
-        );
+        assert_eq!(format!("{negated}"), "dir(0, 0, -1)");
+        let literal = make_direction(0.0, 0.0, -1.0);
+        assert_eq!(negated, literal);
+        assert_eq!(negated.content_hash(), literal.content_hash());
     }
 
     #[test]
@@ -10021,8 +10130,8 @@ mod tests {
         // panic. PINS the same-type `cmp` arm: the same-type match ends in
         // `_ => unreachable!("same type tag but different variants")`, so a missing
         // Direction arm would PANIC on any two distinct Directions. Lexicographic
-        // x→y→z: (0,0,0) < (1,0,0) because x differs first.
-        let a = make_direction(0.0, 0.0, 0.0);
+        // x→y→z: (-1,0,0) < (1,0,0) because x differs first.
+        let a = make_direction(-1.0, 0.0, 0.0);
         let b = make_direction(1.0, 0.0, 0.0);
         assert!(a < b);
         // Sorting must not panic and must be deterministic.
@@ -10043,6 +10152,18 @@ mod tests {
         assert!(dir > plane);
         assert!(dir > axis);
         assert!(dir > orientation);
+    }
+
+    #[test]
+    fn value_direction_content_hash_separates_distinct_directions() {
+        assert_eq!(
+            make_direction(1.0, 0.0, 0.0).content_hash(),
+            make_direction(1.0, 0.0, 0.0).content_hash()
+        );
+        assert_ne!(
+            make_direction(1.0, 0.0, 0.0).content_hash(),
+            make_direction(0.0, 1.0, 0.0).content_hash()
+        );
     }
 
     // ── Value::BoundingBox tests (pre-4) ──────────────────────────────────────
@@ -10486,7 +10607,7 @@ mod tests {
                 Value::GeometryHandle {
                     realization_ref: reify_core::identity::RealizationNodeId::new("T", 0),
                     upstream_values_hash: [0u8; 32],
-                    kernel_handle: Some(crate::geometry::GeometryHandleId(0)),
+                    kernel_handle: Some(crate::geometry_id::GeometryHandleId(0)),
                 },
             ),
             // task 3958 / α: AffineMap tag=29
@@ -10548,7 +10669,7 @@ mod tests {
             Value::Transform { .. } => "Transform",
             Value::Plane { .. } => "Plane",
             Value::Axis { .. } => "Axis",
-            Value::Direction { .. } => "Direction",
+            Value::Direction(_) => "Direction",
             Value::BoundingBox { .. } => "BoundingBox",
             Value::Range { .. } => "Range",
             Value::Matrix(_) => "Matrix",
@@ -10637,11 +10758,7 @@ mod tests {
                 origin: Box::new(Value::Point(vec![])),
                 direction: Box::new(Value::Vector(vec![])),
             },
-            Value::Direction {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-            },
+            make_direction(0.0, 0.0, 1.0),
             Value::BoundingBox {
                 min: Box::new(Value::Point(vec![])),
                 max: Box::new(Value::Point(vec![])),
@@ -10658,7 +10775,7 @@ mod tests {
             Value::GeometryHandle {
                 realization_ref: reify_core::identity::RealizationNodeId::new("T", 0),
                 upstream_values_hash: [0u8; 32],
-                kernel_handle: Some(crate::geometry::GeometryHandleId(0)),
+                kernel_handle: Some(crate::geometry_id::GeometryHandleId(0)),
             },
             make_affine_identity(),
             Value::Selector(
@@ -12999,7 +13116,7 @@ mod tests {
         use super::*;
         use reify_core::ty::{SelectorKind, Type};
         use reify_core::identity::RealizationNodeId;
-        use crate::geometry::GeometryHandleId;
+        use crate::geometry_id::GeometryHandleId;
         use crate::value::{GeometryHandleRef, RegionRef, SelectorValue, LeafQuery};
 
         /// Build a GeometryHandleRef with the given fields (realized, Some-wrapped).
@@ -13357,13 +13474,100 @@ mod tests {
             assert!(SelectorValue::leaf(SelectorKind::Edge, t3, LeafQuery::Named("rim".into())).is_ok());
         }
 
+        // ── Task 5202: BoundaryOfFacesByNormal (top_edges / bottom_edges) ─────
+
+        // K1 leaf↔query: BoundaryOfFacesByNormal requires Edge.
+        #[test]
+        fn k1_leaf_boundary_of_faces_by_normal_requires_edge() {
+            let q = LeafQuery::BoundaryOfFacesByNormal { dir: [0., 0., 1.], tol_rad: 0.01 };
+            assert_eq!(q.required_kind(), Some(SelectorKind::Edge));
+            assert_eq!(
+                SelectorValue::leaf(SelectorKind::Face, ghr("B", 0, [0u8; 32], 1), q.clone()),
+                Err(SelectorError::KindMismatch {
+                    expected: SelectorKind::Edge,
+                    found: SelectorKind::Face,
+                })
+            );
+            assert!(SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).is_ok());
+        }
+
+        // content_hash: the payload (dir, tol) and the variant tag both count —
+        // ByParallel shares the payload layout, so equal payloads must still
+        // hash apart through the tag byte alone.
+        #[test]
+        fn boundary_of_faces_by_normal_content_hash_distinguishes_payload_and_variant() {
+            let edge_leaf = |q: LeafQuery| {
+                SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).unwrap()
+            };
+            let up = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.01,
+            });
+            let down = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., -1.],
+                tol_rad: 0.01,
+            });
+            let up_wider = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.02,
+            });
+            let parallel = edge_leaf(LeafQuery::ByParallel { axis: [0., 0., 1.], tol_rad: 0.01 });
+            assert_ne!(up.content_hash(), down.content_hash(), "+Z and -Z must hash apart");
+            assert_ne!(up.content_hash(), up_wider.content_hash(), "tol must enter the hash");
+            assert_ne!(
+                up.content_hash(),
+                parallel.content_hash(),
+                "BoundaryOfFacesByNormal must not hash equal to ByParallel on the same payload"
+            );
+        }
+
+        // ── Task 5202: ByConvexity (concave_edges / convex_edges) ─────────────
+
+        // K1 leaf↔query: ByConvexity requires Edge.
+        #[test]
+        fn k1_leaf_by_convexity_requires_edge() {
+            use crate::value::EdgeConvexity;
+            let q = LeafQuery::ByConvexity { convexity: EdgeConvexity::Concave, tol_rad: 0.01 };
+            assert_eq!(q.required_kind(), Some(SelectorKind::Edge));
+            assert_eq!(
+                SelectorValue::leaf(SelectorKind::Face, ghr("B", 0, [0u8; 32], 1), q.clone()),
+                Err(SelectorError::KindMismatch {
+                    expected: SelectorKind::Edge,
+                    found: SelectorKind::Face,
+                })
+            );
+            assert!(SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).is_ok());
+        }
+
+        #[test]
+        fn by_convexity_content_hash_distinguishes_class_tol_and_variant() {
+            use crate::value::EdgeConvexity;
+            let edge_leaf = |q: LeafQuery| {
+                SelectorValue::leaf(SelectorKind::Edge, ghr("B", 0, [0u8; 32], 1), q).unwrap()
+            };
+            let convex =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Convex, tol_rad: 0.01 });
+            let concave =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Concave, tol_rad: 0.01 });
+            let convex_wider =
+                edge_leaf(LeafQuery::ByConvexity { convexity: EdgeConvexity::Convex, tol_rad: 0.02 });
+            let boundary = edge_leaf(LeafQuery::BoundaryOfFacesByNormal {
+                dir: [0., 0., 1.],
+                tol_rad: 0.01,
+            });
+            assert_ne!(convex.content_hash(), concave.content_hash(), "the class must enter the hash");
+            assert_ne!(convex.content_hash(), convex_wider.content_hash(), "tol must enter the hash");
+            assert_ne!(convex.content_hash(), boundary.content_hash());
+            assert_ne!(concave.content_hash(), boundary.content_hash());
+        }
+
         // ── Task 4536: ByRole(Role) attribute-role leaf query (step-5 RED) ─────
         // RED (compile-failure) until step-6 adds the LeafQuery::ByRole variant.
 
         // required_kind: ByRole(MidSurfaceFace) -> Face, ByRole(MidSurfaceEdge) -> Edge.
         #[test]
         fn byrole_required_kind_maps_role_to_kind() {
-            use crate::geometry::Role;
+            use crate::geometry_id::Role;
             assert_eq!(
                 LeafQuery::ByRole(Role::MidSurfaceFace).required_kind(),
                 Some(SelectorKind::Face),
@@ -13379,7 +13583,7 @@ mod tests {
         // K1 leaf↔query: ByRole(MidSurfaceFace) accepts Face, rejects Edge.
         #[test]
         fn k1_leaf_byrole_mid_surface_face_kind_closure() {
-            use crate::geometry::Role;
+            use crate::geometry_id::Role;
             let t_ok = ghr("B", 0, [0u8; 32], 1);
             assert!(
                 SelectorValue::leaf(
@@ -13410,7 +13614,7 @@ mod tests {
         // (vs an All leaf of the same kind) and across role (Face vs Edge leaf).
         #[test]
         fn byrole_content_hash_is_stable_and_distinct() {
-            use crate::geometry::Role;
+            use crate::geometry_id::Role;
             let face_role_a = SelectorValue::leaf(
                 SelectorKind::Face,
                 ghr("B", 0, [0u8; 32], 1),
@@ -13536,7 +13740,7 @@ mod tests {
         // content_hash: determinism + distinctness — never a hardcoded tag byte.
         #[test]
         fn provenance_leaf_content_hash_is_stable_and_distinct() {
-            use crate::geometry::Role;
+            use crate::geometry_id::Role;
 
             let fid_a = FeatureId::realization("Foo", 0);
             let fid_b = FeatureId::realization("Bar", 0);
@@ -13822,7 +14026,7 @@ mod tests {
         // sub-shapes of the selector's kind).
         #[test]
         fn v2_leaf_required_kind_maps_variant_to_kind() {
-            use crate::geometry::{EdgeCurveKind, FaceSurfaceKind};
+            use crate::geometry_id::{EdgeCurveKind, FaceSurfaceKind};
             assert_eq!(
                 LeafQuery::ByPerpendicular { axis: [0., 0., 1.], tol_rad: 0.01 }.required_kind(),
                 None,
@@ -13856,7 +14060,7 @@ mod tests {
         // kind. ByPerpendicular accepts BOTH Face and Edge (kind-agnostic).
         #[test]
         fn v2_leaf_legal_kind_pairings_construct_ok() {
-            use crate::geometry::{EdgeCurveKind, FaceSurfaceKind};
+            use crate::geometry_id::{EdgeCurveKind, FaceSurfaceKind};
             // BySurfaceKind over Face.
             assert!(
                 SelectorValue::leaf(
@@ -13920,7 +14124,7 @@ mod tests {
         // K1 kind-closure: BySurfaceKind on an Edge selector must be rejected.
         #[test]
         fn v2_leaf_by_surface_kind_rejects_edge() {
-            use crate::geometry::FaceSurfaceKind;
+            use crate::geometry_id::FaceSurfaceKind;
             let result = SelectorValue::leaf(
                 SelectorKind::Edge,
                 ghr("B", 0, [0u8; 32], 1),
@@ -13941,7 +14145,7 @@ mod tests {
         // hash unequal.
         #[test]
         fn v2_leaf_content_hash_deterministic_and_field_sensitive() {
-            use crate::geometry::FaceSurfaceKind;
+            use crate::geometry_id::FaceSurfaceKind;
             // Identical extremal leaves hash equal.
             let ext_a = SelectorValue::leaf(
                 SelectorKind::Face,
@@ -14095,6 +14299,25 @@ mod undef_cause_tests {
         // Debug must produce a non-empty string without panicking.
         let debug_str = format!("{:?}", cloned);
         assert!(!debug_str.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod registry_free_constructor_tests {
+    use super::{PersistentMap, StructureInstanceData, StructureTypeId, Value};
+
+    #[test]
+    fn registry_free_mints_the_registry_free_sentinel_at_version_one() {
+        let fields: PersistentMap<String, Value> = [("area".to_string(), Value::Real(2.5))]
+            .into_iter()
+            .collect();
+        let data = StructureInstanceData::registry_free("MidSurfaceMesh", fields.clone());
+
+        assert_eq!(StructureTypeId::REGISTRY_FREE, StructureTypeId(u32::MAX));
+        assert_eq!(data.type_id, StructureTypeId::REGISTRY_FREE);
+        assert_eq!(data.type_name, "MidSurfaceMesh");
+        assert_eq!(data.version, 1);
+        assert_eq!(data.fields, fields);
     }
 }
 
@@ -14280,7 +14503,7 @@ mod feature {
     use super::*;
     use std::cmp::Ordering;
     use reify_core::ty::Type;
-    use crate::geometry::FeatureId;
+    use crate::geometry_id::FeatureId;
 
     #[test]
     fn value_feature_golden_eq_ord_content_hash() {
@@ -14375,3 +14598,6 @@ mod feature {
         }
     }
 }
+
+#[cfg(test)]
+mod enum_display_tests;

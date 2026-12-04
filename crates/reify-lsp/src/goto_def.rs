@@ -1,4 +1,4 @@
-use reify_ast::ImportKind;
+use reify_ast::{ImportBinding, ImportKind};
 use reify_core::{ModulePath, SourceSpan};
 use tower_lsp::lsp_types::{Location, Position, Range, Url};
 
@@ -22,7 +22,7 @@ pub fn compute_goto_definition(source: &str, uri: &Url, position: Position) -> O
     compute_goto_definition_with_parsed(&parsed, source, uri, position)
 }
 
-/// Compute go-to-definition using a pre-built [`ParsedModule`].
+/// Compute go-to-definition using a pre-built [`reify_ast::ParsedModule`].
 ///
 /// This is the injectable core shared by the per-request wrapper
 /// [`compute_goto_definition`] (which parses internally) and the server's
@@ -244,7 +244,7 @@ pub fn compute_goto_definition_cross_file(
     compute_goto_definition_cross_file_with_parsed(&parsed, source, uri, position, resolve_import)
 }
 
-/// Compute cross-file go-to-definition using a pre-built [`ParsedModule`].
+/// Compute cross-file go-to-definition using a pre-built [`reify_ast::ParsedModule`].
 ///
 /// Like [`compute_goto_definition_cross_file`] but takes the primary
 /// document's parse instead of parsing internally — the server supplies the
@@ -272,7 +272,9 @@ pub fn compute_goto_definition_cross_file_with_parsed(
             && offset_u32 < import.span.end
             && let Some((target_uri, target_source)) = resolve_import(&import.path)
         {
-            // Determine what entity to look for in the target
+            // Chosen by the written form, not by `ImportKind::binding`: a
+            // single-entity import names its entity wherever the cursor sits on
+            // it, a destructured one only through the name under the cursor.
             let entity_name = match &import.kind {
                 ImportKind::Entity(name) => Some(name.as_str()),
                 ImportKind::EntityAliased { entity, .. } => Some(entity.as_str()),
@@ -310,16 +312,12 @@ pub fn compute_goto_definition_cross_file_with_parsed(
     // Check if the word matches an imported name.
     for decl in &parsed.declarations {
         if let reify_ast::Declaration::Import(import) = decl {
-            let target_name = match &import.kind {
-                ImportKind::Entity(name) if name == word => Some(name.as_str()),
-                ImportKind::EntityAliased { entity, alias } if alias == word => {
-                    Some(entity.as_str())
-                }
-                ImportKind::Destructured(names) => names
-                    .iter()
-                    .find(|n| n.as_str() == word)
-                    .map(|n| n.as_str()),
-                _ => None,
+            let target_name = match import.kind.binding() {
+                ImportBinding::Entities(entities) => entities
+                    .into_iter()
+                    .find(|b| b.local_name() == word)
+                    .map(|b| b.entity),
+                ImportBinding::Namespace { .. } => None,
             };
 
             if let Some(target_entity) = target_name
@@ -363,7 +361,7 @@ fn find_declaration_in_source(source: &str, name: &str, uri: &Url) -> Option<Loc
 /// task 2525) and delegates.
 ///
 /// TEST-ONLY, and deliberately so. Every production caller — cross-file
-/// goto-def, and the three points in `references.rs` this once fed (the
+/// goto-def, and the three points in `references/` this once fed (the
 /// `collect_decl_name_spans` home token, `resolve_cross_file_home` step 2, the
 /// cross-file rename producer) — already holds the document's `ParsedModule`,
 /// so each of those calls was a SECOND full parse of a string the caller had
@@ -395,7 +393,7 @@ pub(crate) fn find_declaration_name_span(source: &str, name: &str) -> Option<Sou
 ///
 /// # This scan feeds REFERENCES, not just cross-file goto-def
 ///
-/// It serves CROSS-FILE go-to-definition *and* three points in `references.rs`:
+/// It serves CROSS-FILE go-to-definition *and* three points in `references/`:
 /// the `collect_decl_name_spans` home token, `resolve_cross_file_home` step 2,
 /// and — through the first — the cross-file rename producer. So **adding a kind
 /// here changes what the REFERENCE SET reports**, and a kind whose use sites are
@@ -419,8 +417,8 @@ pub(crate) fn find_declaration_name_span(source: &str, name: &str) -> Option<Sou
 /// asks what a declaration is NAMED, this one asks whether renaming it is SAFE.
 ///
 /// The full argument, the measurement behind it, and the separate allowlist
-/// that gates rename itself (`references::classify_decl_name_in`) live on the
-/// guard test `references::tests::
+/// that gates rename itself (`references::cross_file::classify_decl_name_in`) live on the
+/// guard test `references::cross_file::tests::
 /// cross_file_declaration_kind_admission_tracks_use_site_coverage`.
 ///
 /// It also DESCENDS one level into purpose bodies, via
@@ -443,7 +441,7 @@ pub(crate) fn find_declaration_name_span(source: &str, name: &str) -> Option<Sou
 /// Admitting `Unit` would hand the rename producer a reference set holding the
 /// declaration token ALONE and silently leave every suffixed literal stale.
 /// Measured and pinned by
-/// `references::tests::cross_file_declaration_kind_admission_tracks_use_site_coverage`
+/// `references::cross_file::tests::cross_file_declaration_kind_admission_tracks_use_site_coverage`
 /// and by `goto_def_unit_suffixed_literal_does_not_resolve_to_its_unit_declaration`.
 /// Tasks #6341, #6539.
 ///
@@ -453,7 +451,7 @@ pub(crate) fn find_declaration_name_span(source: &str, name: &str) -> Option<Sou
 /// A matched declaration whose span does not actually contain its own name
 /// token is REFUSED — `None`, and without resuming the scan. The previous
 /// locator instead fell back to a `name.len()`-wide span anchored at the
-/// declaration start; that bogus WIDE span flowed into the `references.rs`
+/// declaration start; that bogus WIDE span flowed into the `references/`
 /// rename write path and emitted a destructive edit over the declaration's
 /// leading keyword. Resuming the scan would be the mirror-image hazard, letting
 /// a later same-named declaration donate its token — exactly what bounding the
@@ -462,11 +460,11 @@ pub(crate) fn find_declaration_name_span(source: &str, name: &str) -> Option<Sou
 /// What a refusal costs is enumerated per consumer rather than summarised,
 /// because they do not all behave alike:
 /// - [`find_declaration_in_source`] (goto-def) is read-only: no jump. Inert.
-/// - `references.rs::resolve_cross_file_home` step 2 tests only `.is_some()`,
+/// - `references/cross_file.rs::resolve_cross_file_home` step 2 tests only `.is_some()`,
 ///   so a declaration in the primary document stops being recognised as the
 ///   home and the query falls through to the import arm — which, in the home
 ///   document itself, resolves to nothing. A wholesale `None`. Inert.
-/// - `references.rs::compute_references_cross_file` REFUSES THE WHOLE QUERY
+/// - `references/cross_file.rs::compute_references_cross_file` REFUSES THE WHOLE QUERY
 ///   (`None`) when this function declines a name the home document does
 ///   declare — the condition it checks via `classify_decl_name_in`. It used to
 ///   use the value only to drop the declaration token under
@@ -477,8 +475,8 @@ pub(crate) fn find_declaration_name_span(source: &str, name: &str) -> Option<Sou
 ///   came back as B's import token ALONE — one "reference" that is not the
 ///   declaration, with the declaration itself missing even under
 ///   `include_declaration = true`. Pinned by
-///   `references::tests::cross_file_references_refuse_a_home_whose_kind_this_oracle_declines`.
-/// - `references.rs::collect_decl_name_spans` pushes this token into the
+///   `references::cross_file::tests::cross_file_references_refuse_a_home_whose_kind_this_oracle_declines`.
+/// - `references/decl_uses.rs::collect_decl_name_spans` pushes this token into the
 ///   span set that `compute_rename_cross_file` turns into edits, so a refusal
 ///   would silently OMIT it and leave a rename driven from an importing
 ///   document rewriting every use while the declaration stayed behind. The
@@ -1175,18 +1173,15 @@ mod tests {
         // as unanswered. The compiler already answers it:
         //
         // - `pre_pass.rs`'s `Declaration::Purpose` arm registers every
-        //   `p.structures` entry through
-        //   `ctx.record_or_report_duplicate(&s.name, s.span, "structure")`, so
-        //   the name occupies the MODULE-LEVEL structure namespace and collides
+        //   `p.structures` entry through `ctx.record_or_report_duplicate(&s.name,
+        //   s.span, EntityNameKind::Template(EntityKind::Structure))`, so the
+        //   name occupies the MODULE-LEVEL structure namespace and collides
         //   with a same-named top-level `structure`.
         // - `entities_phase.rs`'s matching arm compiles it into the same
         //   `ctx.templates` as a top-level structure. The only thing scoped to
         //   the purpose is AMBIENT-DEFAULT resolution, via `Some(p.name)`
-        //   (DD6 innermost-wins).
-        // - The one documented limitation (pre_pass.rs, same arm) is that
-        //   `structure_refs` omits them, so `phase_functions` builds no
-        //   signature skeleton. That is a SKELETON gap, not a name-visibility
-        //   rule.
+        //   (DD6 innermost-wins). A fn uses it exactly like a top-level
+        //   structure, under the same declared-above rule.
         //
         // A module-level name is file-wide navigable, so goto-def resolves it
         // from anywhere in the file — and navigation is read-only, where a
@@ -1801,6 +1796,57 @@ mod tests {
         assert_eq!(loc.range.start.character, 0);
     }
 
+    /// `parts.ri` with `Bolt` declared off the file start, so a jump to
+    /// `Bolt` and a jump to the file start are distinguishable.
+    const WASHER_THEN_BOLT: &str = "structure Washer {\n    param t: Length = 1mm\n}\nstructure Bolt {\n    param length: Length = 20mm\n}";
+
+    fn washer_then_bolt_resolver() -> impl Fn(&str) -> Option<(Url, String)> {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "parts".to_string(),
+            (parts_uri(), WASHER_THEN_BOLT.to_string()),
+        );
+        mock_resolver(map)
+    }
+
+    #[test]
+    fn cross_file_cursor_on_aliased_entity_import_path_navigates_to_the_entity() {
+        let source = "import parts.Bolt as StdBolt\nstructure Assembly {\n    sub b = StdBolt()\n}";
+        // Cursor on 'parts' in 'import parts.Bolt as StdBolt' (line 0, col 8)
+        let loc = compute_goto_definition_cross_file(
+            source,
+            &test_uri(),
+            Position::new(0, 8),
+            &washer_then_bolt_resolver(),
+        )
+        .expect("cursor on an entity import's path should navigate to its entity");
+        assert_eq!(loc.uri, parts_uri());
+        assert_eq!(
+            loc.range.start,
+            Position::new(3, 10),
+            "should point to the `Bolt` token of `structure Bolt`"
+        );
+    }
+
+    #[test]
+    fn cross_file_cursor_on_destructured_import_path_navigates_to_file_start() {
+        let source = "import parts.{Bolt}\nstructure Assembly {\n    sub b = Bolt()\n}";
+        // Cursor on 'parts' in 'import parts.{Bolt}' (line 0, col 8)
+        let loc = compute_goto_definition_cross_file(
+            source,
+            &test_uri(),
+            Position::new(0, 8),
+            &washer_then_bolt_resolver(),
+        )
+        .expect("cursor on a destructured import's path should navigate to the target");
+        assert_eq!(loc.uri, parts_uri());
+        assert_eq!(
+            loc.range,
+            Range::default(),
+            "no destructured name is under the cursor, so navigate to file start"
+        );
+    }
+
     // --- verification / regression tests ---
 
     #[test]
@@ -2258,7 +2304,7 @@ mod tests {
     ///
     /// Tree-sitter error recovery can produce a declaration node whose span is
     /// truncated short of the name. Any span this function returns reaches the
-    /// `references.rs` rename write path, so the only answer that cannot
+    /// `references/` rename write path, so the only answer that cannot
     /// corrupt a buffer is a refusal.
     ///
     /// The fixture carries TWO same-named declarations on purpose: with a
@@ -2318,7 +2364,7 @@ mod tests {
     /// `trait`, `occurrence def`), and the grammar admits one-character
     /// identifiers, so a locator that is not whole-word matches the `s` of
     /// `structure` before the `s` of `structure s`. The resulting span reaches
-    /// the `references.rs` rename write path, where it rewrites byte 0 of the
+    /// the `references/` rename write path, where it rewrites byte 0 of the
     /// user's file.
     #[test]
     fn find_declaration_name_span_short_name_is_name_token_not_keyword_prefix() {

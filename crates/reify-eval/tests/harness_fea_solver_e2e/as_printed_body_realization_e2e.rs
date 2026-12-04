@@ -39,7 +39,7 @@ use reify_core::ContentHash;
 fn make_occt_engine() -> reify_eval::Engine {
     let checker = reify_constraints::SimpleConstraintChecker;
     let kernel = reify_kernel_occt::OcctKernelHandle::spawn();
-    reify_eval::Engine::new(Box::new(checker), Some(Box::new(kernel)))
+    reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), Some(Box::new(kernel)))
 }
 
 /// Inline FDM box structure: a Solid body + `as_printed_material` bound to it.
@@ -250,10 +250,7 @@ fn fdm_bracket_example_produces_non_degraded_heterogeneous_material_field() {
 
     // Use read_to_string (not include_str!) so the test panics at runtime when
     // the file is missing (step-6 creates it), rather than failing at compile time.
-    let path = format!(
-        "{}/../../examples/fdm_bracket.ri",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = reify_test_support::examples_corpus::examples_dir().join("fdm_bracket.ri");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read examples/fdm_bracket.ri: {e}"));
 

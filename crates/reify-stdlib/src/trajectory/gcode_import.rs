@@ -1,20 +1,19 @@
-//! G-code → motion-profile lowering for the `gcode_import` stdlib builtin
+//! G-code → motion-segment lowering for the `gcode_import` stdlib builtin
 //! (PRD `docs/prds/v0_3/trajectory-input-shaping.md` §7.2, §11 task ο).
 //!
 //! Two layers live here:
 //!
 //! 1. A pure, registry-free `lower_gcode(source, dialect) -> GcodeImportResult`
 //!    that bridges the `reify-gcode` AST (Marlin/Klipper) to a list of motion
-//!    profiles — one per contiguous motion segment — plus typed diagnostics.
+//!    segments — one per contiguous motion run — plus typed diagnostics.
 //!    Everything testable about lowering, segmentation, and diagnostics is
 //!    asserted at this layer (no `Value` construction required).
 //!
 //! 2. A thin marshalling arm wired into
 //!    [`crate::trajectory::eval_trajectory`] that maps `Value` arguments to the
 //!    pure function and the `GcodeImportResult` back to a `Value::List` of
-//!    `Value::Map` profile records (mirroring the `mechanism` builtin's
-//!    `Value::Map` structured-result precedent, since the `eval_builtin` path
-//!    has no `StructureRegistry` to mint a `Value::StructureInstance`).
+//!    registry-free `GcodeMotionSegment` / `GcodeWaypoint` instances (declared
+//!    in `trajectory.ri`).
 //!    [`waypoint_to_value`] is the UNIT-REGIME BOUNDARY of that arm: layer 1
 //!    stays in native g-code units (millimetres, mm/min) for lossless parse
 //!    fidelity, and the DSL-visible projection built here is SI and
@@ -23,27 +22,21 @@
 //! Diagnostics: `E_GcodeParseError` reuses `reify_gcode::ParseError` verbatim;
 //! the two `W_` warnings (`DialectUnsupported`, `ShaperConflict`) are a local
 //! enum (the shared `reify-core` `DiagnosticCode` set is out of this task's
-//! scope). Eval-path diagnostic surfacing is deferred per the `mechanism.rs`
-//! precedent and asserted only at the pure-function level.
-//!
-//! # Dead-code suppression
-//!
-//! The pure lowering layer (`lower_gcode` + its result types) is built and
-//! tested here ahead of the `eval_trajectory` marshalling arm that consumes it
-//! (task ο step-12). The collected `warnings` are asserted only at the
-//! pure-function level — the `eval_builtin` path has no diagnostic sink to
-//! surface them through (deferred per the `mechanism.rs` precedent) — so in a
-//! non-test build several fields/variants are written-but-never-read. Suppress
-//! the lint module-wide rather than scattering per-item allows, mirroring the
-//! sibling `spline` submodule.
-#![allow(dead_code)]
-
-use std::collections::BTreeMap;
+//! scope). Eval-path diagnostic surfacing is owned by #9281; until it lands
+//! they are asserted only at the pure-function level.
 
 use reify_core::DimensionVector;
 use reify_ir::Value;
 
 use reify_gcode::{GcodeCommand, ParseError};
+
+use crate::helpers::mint_registry_free_instance;
+
+/// Nominal type names of the values [`eval_gcode_import`] mints. They must
+/// match the `structure def`s in `crates/reify-compiler/stdlib/trajectory.ri`,
+/// which are what give the DSL its field types.
+const SEGMENT_TYPE_NAME: &str = "GcodeMotionSegment";
+const WAYPOINT_TYPE_NAME: &str = "GcodeWaypoint";
 
 /// Millimetres → SI metres. Same name and value as the other mm→SI
 /// boundaries in the FDM stack (`reify-fdm/src/r0.rs`,
@@ -115,8 +108,10 @@ pub(crate) enum GcodeImportWarning {
 }
 
 /// A single resolved motion waypoint: absolute machine coordinates after
-/// applying the running position and any `G92` rebases. `feedrate` is the feed
-/// in effect for the move that produced this waypoint, if one is known.
+/// applying the running position and any `G92` rebases. `e` is the absolute
+/// extruder position whichever mode the source used: relative (`M83`) `E`
+/// words are already accumulated. `feedrate` is the feed in effect for the move
+/// that produced this waypoint, if one is known.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Waypoint {
     pub x: f64,
@@ -135,46 +130,68 @@ pub(crate) struct Waypoint {
 /// prior segment (or the origin for the first segment) and is intentionally not
 /// re-recorded here. A consumer reconstructing an absolute path must therefore
 /// chain segments against that external running position rather than treating a
-/// single profile as self-contained.
+/// single segment as self-contained.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct MotionProfile {
+pub(crate) struct MotionSegment {
     pub waypoints: Vec<Waypoint>,
 }
 
-/// The outcome of lowering a g-code source: zero or more motion profiles, an
-/// optional parse error (which short-circuits to zero profiles), and any
+/// The outcome of lowering a g-code source: zero or more motion segments, an
+/// optional parse error (which short-circuits to zero segments), and any
 /// non-fatal warnings collected during lowering.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GcodeImportResult {
-    pub profiles: Vec<MotionProfile>,
+    pub segments: Vec<MotionSegment>,
     pub parse_error: Option<ParseError>,
     pub warnings: Vec<GcodeImportWarning>,
 }
 
 impl GcodeImportResult {
-    /// An empty result: no profiles, no parse error, no warnings.
-    fn empty() -> Self {
-        GcodeImportResult {
-            profiles: Vec::new(),
-            parse_error: None,
-            warnings: Vec::new(),
-        }
-    }
-
-    /// A short-circuited result carrying a parse error and no profiles. The
+    /// A short-circuited result carrying a parse error and no segments. The
     /// `reify_gcode::ParseError` is reused verbatim as the `E_GcodeParseError`
     /// carrier (1-indexed line + dialect-specific reason).
     fn from_parse_error(error: ParseError) -> Self {
         GcodeImportResult {
-            profiles: Vec::new(),
+            segments: Vec::new(),
             parse_error: Some(error),
             warnings: Vec::new(),
         }
     }
 }
 
+/// How an `E` word reads: `M82` selects [`Absolute`](Self::Absolute) (the word
+/// is the extruder position), `M83` [`Relative`](Self::Relative) (the word is a
+/// per-move delta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtrusionMode {
+    Absolute,
+    Relative,
+}
+
+impl ExtrusionMode {
+    /// The mode an M-code selects, or `None` for any other code.
+    fn selected_by(code: u16) -> Option<Self> {
+        match code {
+            82 => Some(ExtrusionMode::Absolute),
+            83 => Some(ExtrusionMode::Relative),
+            _ => None,
+        }
+    }
+
+    /// The absolute extruder position after a move carrying `word`, given the
+    /// `running` position before it. A move without an `E` word leaves it be.
+    fn resolve(self, running: f64, word: Option<f64>) -> f64 {
+        match (self, word) {
+            (_, None) => running,
+            (ExtrusionMode::Absolute, Some(e)) => e,
+            (ExtrusionMode::Relative, Some(delta)) => running + delta,
+        }
+    }
+}
+
 /// Running kinematic state threaded through the command walk: the absolute
-/// position on each axis plus the current feedrate.
+/// position on each axis, the current feedrate, and the extrusion mode that
+/// resolves `E` words.
 #[derive(Debug, Clone, Copy)]
 struct PosState {
     x: f64,
@@ -182,10 +199,12 @@ struct PosState {
     z: f64,
     e: f64,
     feedrate: Option<f64>,
+    extrusion: ExtrusionMode,
 }
 
 impl PosState {
-    /// The machine origin with no feedrate yet established.
+    /// The machine origin with no feedrate yet established and absolute
+    /// extrusion, the Marlin/Klipper power-on default.
     fn origin() -> Self {
         PosState {
             x: 0.0,
@@ -193,6 +212,7 @@ impl PosState {
             z: 0.0,
             e: 0.0,
             feedrate: None,
+            extrusion: ExtrusionMode::Absolute,
         }
     }
 
@@ -224,7 +244,7 @@ impl PosState {
         self.x = x.unwrap_or(self.x);
         self.y = y.unwrap_or(self.y);
         self.z = z.unwrap_or(self.z);
-        self.e = e.unwrap_or(self.e);
+        self.e = self.extrusion.resolve(self.e, e);
         if let Some(f) = feedrate {
             self.feedrate = Some(f);
         }
@@ -232,12 +252,12 @@ impl PosState {
     }
 }
 
-/// Lower a g-code source to motion profiles using the chosen dialect parser.
+/// Lower a g-code source to motion segments using the chosen dialect parser.
 ///
 /// Marlin/Klipper drive the corresponding `reify_gcode` parser; a parse failure
-/// short-circuits to [`GcodeImportResult::from_parse_error`] (no profiles). An
+/// short-circuits to [`GcodeImportResult::from_parse_error`] (no segments). An
 /// `Unsupported` selector skips parsing and emits a `DialectUnsupported`
-/// warning with no profiles.
+/// warning with no segments.
 pub(crate) fn lower_gcode(source: &str, dialect: GcodeImportDialect) -> GcodeImportResult {
     match dialect {
         GcodeImportDialect::Marlin => match reify_gcode::parse_marlin(source) {
@@ -251,7 +271,7 @@ pub(crate) fn lower_gcode(source: &str, dialect: GcodeImportDialect) -> GcodeImp
         // An unrecognised dialect skips parsing entirely and surfaces a single
         // DialectUnsupported warning naming the offending selector.
         GcodeImportDialect::Unsupported(name) => GcodeImportResult {
-            profiles: Vec::new(),
+            segments: Vec::new(),
             parse_error: None,
             warnings: vec![GcodeImportWarning::DialectUnsupported(name)],
         },
@@ -266,25 +286,28 @@ pub(crate) fn lower_gcode(source: &str, dialect: GcodeImportDialect) -> GcodeImp
 ///   waypoint, exactly like a linear move, and the `i`/`j`/`k` center offsets
 ///   and rotation direction are discarded. Each flattened arc raises a
 ///   [`GcodeImportWarning::ArcFlattened`] so the approximation is not silent.
-/// - `SetPosition` (G92) rebases the running position; `Feedrate` (standalone
-///   F) updates the running feedrate. Both are in-segment state — no split.
+/// - `SetPosition` (G92) rebases the running position (`G92 E` rebases the
+///   absolute extruder position in either extrusion mode); `Feedrate`
+///   (standalone F) updates the running feedrate. Both are in-segment state —
+///   no split.
 /// - `IgnoredMCode`/`SetVelocityLimit`/`InputShaper` close the open segment
-///   (emitting a profile only when it holds ≥1 waypoint). The running position
-///   persists across the split.
+///   (emitting a segment only when it holds ≥1 waypoint). The running position
+///   persists across the split. `M82`/`M83` additionally select the
+///   [`ExtrusionMode`] that resolves later `E` words.
 ///
 /// Waypoints are move targets (a segment does not re-record its starting
-/// position — see [`MotionProfile`]). The trailing open segment is flushed at
+/// position — see [`MotionSegment`]). The trailing open segment is flushed at
 /// end-of-input.
 fn lower_commands(commands: &[GcodeCommand]) -> GcodeImportResult {
-    let mut profiles: Vec<MotionProfile> = Vec::new();
-    let mut segment: Vec<Waypoint> = Vec::new();
+    let mut segments: Vec<MotionSegment> = Vec::new();
+    let mut open_segment: Vec<Waypoint> = Vec::new();
     let mut warnings: Vec<GcodeImportWarning> = Vec::new();
     let mut cur = PosState::origin();
 
     for cmd in commands {
         match cmd {
             GcodeCommand::LinearMove(m) => {
-                segment.push(cur.apply_move(m.x, m.y, m.z, m.e, m.feedrate));
+                open_segment.push(cur.apply_move(m.x, m.y, m.z, m.e, m.feedrate));
             }
             // Chord-flattening: a G2/G3 arc is lowered to its endpoint waypoint
             // exactly like a linear move — the i/j/k center offsets and the
@@ -294,7 +317,7 @@ fn lower_commands(commands: &[GcodeCommand]) -> GcodeImportResult {
             // consumer can tell the path was approximated.
             GcodeCommand::ArcMove(a) => {
                 warnings.push(GcodeImportWarning::ArcFlattened);
-                segment.push(cur.apply_move(a.x, a.y, a.z, a.e, a.feedrate));
+                open_segment.push(cur.apply_move(a.x, a.y, a.z, a.e, a.feedrate));
             }
             // G92 set-position rebases the running position in place: each
             // supplied axis is set to its new logical value; omitted axes are
@@ -319,44 +342,52 @@ fn lower_commands(commands: &[GcodeCommand]) -> GcodeImportResult {
             GcodeCommand::Feedrate(f) => {
                 cur.feedrate = Some(f.value);
             }
-            // Non-motion commands close the current motion segment (PRD §7.2):
-            // emit a profile only when the open segment holds at least one
-            // motion waypoint, so back-to-back splitters never produce empty
-            // profiles. The running position persists across the split.
-            //
+            // Non-motion commands close the current motion segment (PRD §7.2);
+            // see `close_segment`. An M-code first selects the extrusion mode
+            // when it is `M82`/`M83`.
+            GcodeCommand::IgnoredMCode(m) => {
+                if let Some(mode) = ExtrusionMode::selected_by(m.code) {
+                    cur.extrusion = mode;
+                }
+                close_segment(&mut segments, &mut open_segment);
+            }
+            GcodeCommand::SetVelocityLimit(_) => {
+                close_segment(&mut segments, &mut open_segment);
+            }
             // An `INPUT_SHAPER` directive additionally raises a ShaperConflict
             // warning: its presence signals a file-declared shaper that the
             // in-PRD shaper-design supersedes (PRD §10.1; the directive's
             // variant identity is the cross-task signal — see ast.rs).
-            GcodeCommand::IgnoredMCode(_)
-            | GcodeCommand::SetVelocityLimit(_)
-            | GcodeCommand::InputShaper(_) => {
-                if matches!(cmd, GcodeCommand::InputShaper(_)) {
-                    warnings.push(GcodeImportWarning::ShaperConflict);
-                }
-                if !segment.is_empty() {
-                    profiles.push(MotionProfile {
-                        waypoints: std::mem::take(&mut segment),
-                    });
-                }
+            GcodeCommand::InputShaper(_) => {
+                warnings.push(GcodeImportWarning::ShaperConflict);
+                close_segment(&mut segments, &mut open_segment);
             }
         }
     }
 
     // Flush the trailing open segment at end-of-input.
-    if !segment.is_empty() {
-        profiles.push(MotionProfile { waypoints: segment });
-    }
+    close_segment(&mut segments, &mut open_segment);
 
     GcodeImportResult {
-        profiles,
+        segments,
         parse_error: None,
         warnings,
     }
 }
 
+/// Emit the open run as a segment, only when it holds at least one waypoint, so
+/// back-to-back splitters never produce empty segments. The running position
+/// persists across the split.
+fn close_segment(segments: &mut Vec<MotionSegment>, open_segment: &mut Vec<Waypoint>) {
+    if !open_segment.is_empty() {
+        segments.push(MotionSegment {
+            waypoints: std::mem::take(open_segment),
+        });
+    }
+}
+
 /// Marshal the `gcode_import(source, dialect)` builtin: `Value` arguments in,
-/// a `Value::List` of profile records out. This is the thin eval-path arm wired
+/// a `Value::List` of `GcodeMotionSegment` instances out. This is the thin eval-path arm wired
 /// into [`crate::trajectory::eval_trajectory`]; all lowering logic lives in the
 /// pure [`lower_gcode`] below it.
 ///
@@ -366,15 +397,14 @@ fn lower_commands(commands: &[GcodeCommand]) -> GcodeImportResult {
 /// - `args[0]` is a [`Value::String`] (the g-code source text);
 /// - `args[1]` is a [`Value::StructureInstance`] (the dialect selector). Its
 ///   `type_name` routes the parser — `"MarlinDialect"` / `"KlipperDialect"`;
-///   any other name falls to [`GcodeImportDialect::Unsupported`] (zero profiles,
+///   any other name falls to [`GcodeImportDialect::Unsupported`] (zero segments,
 ///   an empty list).
 ///
 /// A parse error short-circuits to [`Value::Undef`]: the `eval_builtin` path has
-/// no diagnostic sink to carry an `E_GcodeParseError` (deferred per the
-/// `mechanism.rs` precedent), so a hard parse failure can only surface as the
-/// bad-value sentinel. On a clean parse each lowered profile becomes a
-/// `Value::Map` record (see [`profile_to_value`]) and the set is returned as a
-/// `Value::List`. Collected warnings are likewise undeliverable here and are
+/// no diagnostic sink to carry an `E_GcodeParseError` (owned by #9281), so a
+/// hard parse failure can only surface as the bad-value sentinel. On a clean
+/// parse each lowered segment becomes a registry-free `GcodeMotionSegment` instance (see [`segment_to_value`]) and
+/// the set is returned as a `Value::List`. Collected warnings are likewise undeliverable here and are
 /// dropped (they are asserted at the pure-function level instead).
 pub(crate) fn eval_gcode_import(args: &[Value]) -> Value {
     // Arity guard: exactly (source, dialect).
@@ -405,30 +435,20 @@ pub(crate) fn eval_gcode_import(args: &[Value]) -> Value {
         return Value::Undef;
     }
 
-    Value::List(result.profiles.iter().map(profile_to_value).collect())
+    Value::List(result.segments.iter().map(segment_to_value).collect())
 }
 
-/// Encode one lowered [`MotionProfile`] as a `Value::Map` record, mirroring the
-/// `mechanism` builtin's `{ kind, ... }` structured-result precedent (the
-/// `eval_builtin` path has no `StructureRegistry` to mint a real
-/// `Value::StructureInstance`). Shape:
-/// `{ kind: "motion_profile", waypoints: List(<waypoint record>...) }`.
-fn profile_to_value(profile: &MotionProfile) -> Value {
-    let waypoints = profile.waypoints.iter().map(waypoint_to_value).collect();
-    let mut m = BTreeMap::new();
-    m.insert(
-        Value::String("kind".to_string()),
-        Value::String("motion_profile".to_string()),
-    );
-    m.insert(
-        Value::String("waypoints".to_string()),
-        Value::List(waypoints),
-    );
-    Value::Map(m)
+/// Encode one lowered [`MotionSegment`] as a `GcodeMotionSegment` instance.
+fn segment_to_value(segment: &MotionSegment) -> Value {
+    let waypoints = segment.waypoints.iter().map(waypoint_to_value).collect();
+    mint_registry_free_instance(
+        SEGMENT_TYPE_NAME,
+        vec![("waypoints".to_string(), Value::List(waypoints))],
+    )
 }
 
-/// Encode one [`Waypoint`] as a `Value::Map` of its absolute coordinates:
-/// `{ x, y, z, e }` plus an optional `feedrate`.
+/// Encode one [`Waypoint`] as a `GcodeWaypoint` instance of its absolute
+/// coordinates `x`, `y`, `z`, `e` and its `feedrate`.
 ///
 /// # This function is the unit-regime boundary
 ///
@@ -441,10 +461,9 @@ fn profile_to_value(profile: &MotionProfile) -> Value {
 /// - The DSL-VISIBLE PROJECTION built here is SI and dimensioned, field for
 ///   field:
 ///   - `x`, `y`, `z`, `e` → `Length` scalars in SI metres (via [`MM_TO_M`]);
-///   - `feedrate` → a `Velocity` scalar in m/s (via
-///     [`MM_PER_MIN_PER_M_PER_S`]), and the key is present ONLY when a feed is
-///     in effect for the move — an unknown feed is an absent key, never a `0.0`
-///     sentinel.
+///   - `feedrate` → an `Option` of a `Velocity` scalar in m/s (via
+///     [`MM_PER_MIN_PER_M_PER_S`]), `None` when no feed is in effect for the
+///     move — never a `0.0` sentinel.
 ///
 /// The conversion is TOTAL over the dimensional fields: every field names its
 /// own unit, so there is no carve-out left for a reader to have to remember.
@@ -467,21 +486,22 @@ fn profile_to_value(profile: &MotionProfile) -> Value {
 /// conversion at one nameable boundary instead of spreading it through
 /// downstream consumers.
 fn waypoint_to_value(wp: &Waypoint) -> Value {
-    let mut m = BTreeMap::new();
-    m.insert(Value::String("x".to_string()), Value::length(wp.x * MM_TO_M));
-    m.insert(Value::String("y".to_string()), Value::length(wp.y * MM_TO_M));
-    m.insert(Value::String("z".to_string()), Value::length(wp.z * MM_TO_M));
-    m.insert(Value::String("e".to_string()), Value::length(wp.e * MM_TO_M));
-    if let Some(f) = wp.feedrate {
-        m.insert(
-            Value::String("feedrate".to_string()),
-            Value::Scalar {
-                si_value: f / MM_PER_MIN_PER_M_PER_S,
-                dimension: DimensionVector::VELOCITY,
-            },
-        );
-    }
-    Value::Map(m)
+    let feedrate = wp.feedrate.map(|f| {
+        Box::new(Value::Scalar {
+            si_value: f / MM_PER_MIN_PER_M_PER_S,
+            dimension: DimensionVector::VELOCITY,
+        })
+    });
+    mint_registry_free_instance(
+        WAYPOINT_TYPE_NAME,
+        vec![
+            ("x".to_string(), Value::length(wp.x * MM_TO_M)),
+            ("y".to_string(), Value::length(wp.y * MM_TO_M)),
+            ("z".to_string(), Value::length(wp.z * MM_TO_M)),
+            ("e".to_string(), Value::length(wp.e * MM_TO_M)),
+            ("feedrate".to_string(), Value::Option(feedrate)),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -490,11 +510,11 @@ mod tests {
     use reify_ir::{PersistentMap, StructureInstanceData, StructureTypeId};
 
     /// A three-move Marlin run with no non-motion commands lowers to exactly
-    /// ONE motion profile whose ordered waypoints are the absolute move
+    /// ONE motion segment whose ordered waypoints are the absolute move
     /// targets (0,0) → (10,0) → (10,10). Establishes the `GcodeImportDialect`
-    /// enum, the `GcodeImportResult` type, and the per-profile waypoint shape.
+    /// enum, the `GcodeImportResult` type, and the per-segment waypoint shape.
     #[test]
-    fn marlin_three_linear_moves_lower_to_one_profile() {
+    fn marlin_three_linear_moves_lower_to_one_segment() {
         let src = "G1 X0 Y0\nG1 X10 Y0\nG1 X10 Y10";
         let result = lower_gcode(src, GcodeImportDialect::Marlin);
 
@@ -504,12 +524,12 @@ mod tests {
             result.parse_error
         );
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             1,
-            "a contiguous motion run must lower to exactly one profile"
+            "a contiguous motion run must lower to exactly one segment"
         );
 
-        let wps = &result.profiles[0].waypoints;
+        let wps = &result.segments[0].waypoints;
         assert_eq!(wps.len(), 3, "expected three ordered waypoints");
         assert_eq!((wps[0].x, wps[0].y), (0.0, 0.0), "waypoint 0 = G1 X0 Y0");
         assert_eq!((wps[1].x, wps[1].y), (10.0, 0.0), "waypoint 1 = G1 X10 Y0");
@@ -521,35 +541,35 @@ mod tests {
     }
 
     /// An ignored M-code interleaved between two moves splits the contiguous
-    /// run into TWO profiles. The running machine position persists across the
-    /// split (the second profile's waypoint is the absolute `G1 X20` target).
+    /// run into TWO segments. The running machine position persists across the
+    /// split (the second segment's waypoint is the absolute `G1 X20` target).
     #[test]
-    fn marlin_ignored_mcode_splits_into_two_profiles() {
+    fn marlin_ignored_mcode_splits_into_two_segments() {
         let src = "G1 X10\nM104 S200\nG1 X20";
         let result = lower_gcode(src, GcodeImportDialect::Marlin);
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             2,
-            "the ignored M104 must split the run into two profiles"
+            "the ignored M104 must split the run into two segments"
         );
         assert_eq!(
-            result.profiles[0].waypoints.len(),
+            result.segments[0].waypoints.len(),
             1,
-            "first profile holds the pre-M104 move"
+            "first segment holds the pre-M104 move"
         );
-        assert_eq!(result.profiles[0].waypoints[0].x, 10.0, "G1 X10");
+        assert_eq!(result.segments[0].waypoints[0].x, 10.0, "G1 X10");
         assert_eq!(
-            result.profiles[1].waypoints.len(),
+            result.segments[1].waypoints.len(),
             1,
-            "second profile holds the post-M104 move"
+            "second segment holds the post-M104 move"
         );
-        assert_eq!(result.profiles[1].waypoints[0].x, 20.0, "G1 X20");
+        assert_eq!(result.segments[1].waypoints[0].x, 20.0, "G1 X20");
     }
 
     /// A `G92` set-position and a standalone `F` feedrate line interleaved
-    /// between two moves do NOT split the run (single profile). The `G92`
+    /// between two moves do NOT split the run (single segment). The `G92`
     /// rebases the running position so a subsequent move that omits the rebased
     /// axis inherits the rebased value, and the standalone `F` updates the
     /// running feedrate consumed by that move.
@@ -560,12 +580,12 @@ mod tests {
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             1,
             "G92 and standalone F must not split the segment"
         );
 
-        let wps = &result.profiles[0].waypoints;
+        let wps = &result.segments[0].waypoints;
         assert_eq!(wps.len(), 2, "two motion waypoints in the single segment");
         assert_eq!((wps[0].x, wps[0].y), (10.0, 0.0), "first move target");
         // `G92 X0` rebased x→0; the `G1 Y10` move omits X, so it inherits the
@@ -584,9 +604,9 @@ mod tests {
 
     /// A parse failure short-circuits: the `reify_gcode::ParseError` is carried
     /// verbatim in `parse_error` (1-indexed line + `UnknownCommand` reason) and
-    /// no profiles are emitted (even the valid line-1 move is discarded).
+    /// no segments are emitted (even the valid line-1 move is discarded).
     #[test]
-    fn marlin_parse_error_is_carried_with_no_profiles() {
+    fn marlin_parse_error_is_carried_with_no_segments() {
         let src = "G1 X10\nG99 BOGUS";
         let result = lower_gcode(src, GcodeImportDialect::Marlin);
 
@@ -600,8 +620,8 @@ mod tests {
             err.kind
         );
         assert!(
-            result.profiles.is_empty(),
-            "a parse error short-circuits to zero profiles"
+            result.segments.is_empty(),
+            "a parse error short-circuits to zero segments"
         );
     }
 
@@ -616,9 +636,9 @@ mod tests {
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             2,
-            "INPUT_SHAPER splits the run into two profiles"
+            "INPUT_SHAPER splits the run into two segments"
         );
         let shaper_warnings = result
             .warnings
@@ -641,9 +661,9 @@ mod tests {
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             2,
-            "SET_VELOCITY_LIMIT splits the run into two profiles"
+            "SET_VELOCITY_LIMIT splits the run into two segments"
         );
         let shaper_warnings = result
             .warnings
@@ -656,11 +676,11 @@ mod tests {
         );
     }
 
-    /// An unsupported dialect selector skips parsing entirely: zero profiles
+    /// An unsupported dialect selector skips parsing entirely: zero segments
     /// and exactly one `DialectUnsupported` warning naming the offending
     /// dialect.
     #[test]
-    fn unsupported_dialect_yields_no_profiles_and_one_warning() {
+    fn unsupported_dialect_yields_no_segments_and_one_warning() {
         let result = lower_gcode(
             "G1 X10\nG1 X20",
             GcodeImportDialect::Unsupported("FooDialect".to_string()),
@@ -668,7 +688,7 @@ mod tests {
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert!(
-            result.profiles.is_empty(),
+            result.segments.is_empty(),
             "an unsupported dialect parses nothing"
         );
         assert_eq!(result.warnings.len(), 1, "exactly one warning");
@@ -686,7 +706,7 @@ mod tests {
     /// waypoint (the `I`/`J` center offsets are discarded, so no intermediate
     /// arc points appear), the move's in-line feedrate propagates, and exactly
     /// one `ArcFlattened` warning is raised. The arc is motion (not a splitter),
-    /// so the preceding `G1` and the arc share one profile.
+    /// so the preceding `G1` and the arc share one segment.
     #[test]
     fn arc_move_is_chord_flattened_to_endpoint_with_warning() {
         let src = "G1 X0 Y0 F600\nG2 X10 Y0 I5 J0 F1200";
@@ -694,12 +714,12 @@ mod tests {
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             1,
-            "the arc is motion, not a splitter: G1 + G2 form one profile"
+            "the arc is motion, not a splitter: G1 + G2 form one segment"
         );
 
-        let wps = &result.profiles[0].waypoints;
+        let wps = &result.segments[0].waypoints;
         assert_eq!(
             wps.len(),
             2,
@@ -731,46 +751,102 @@ mod tests {
     }
 
     /// Two consecutive non-motion commands between moves never emit an empty
-    /// middle profile: the `if !segment.is_empty()` guard means the second
+    /// middle segment: the `if !open_segment.is_empty()` guard means the second
     /// splitter (whose segment was already flushed) produces nothing. The run
-    /// lowers to exactly TWO profiles, one per surrounding move.
+    /// lowers to exactly TWO segments, one per surrounding move.
     #[test]
-    fn back_to_back_splitters_emit_no_empty_middle_profile() {
+    fn back_to_back_splitters_emit_no_empty_middle_segment() {
         let src = "G1 X10\nM104 S200\nM109 S200\nG1 X20";
         let result = lower_gcode(src, GcodeImportDialect::Marlin);
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             2,
-            "back-to-back M-codes must not produce an empty middle profile"
+            "back-to-back M-codes must not produce an empty middle segment"
         );
-        assert_eq!(result.profiles[0].waypoints.len(), 1, "first move only");
-        assert_eq!(result.profiles[0].waypoints[0].x, 10.0, "G1 X10");
-        assert_eq!(result.profiles[1].waypoints.len(), 1, "second move only");
-        assert_eq!(result.profiles[1].waypoints[0].x, 20.0, "G1 X20");
+        assert_eq!(result.segments[0].waypoints.len(), 1, "first move only");
+        assert_eq!(result.segments[0].waypoints[0].x, 10.0, "G1 X10");
+        assert_eq!(result.segments[1].waypoints.len(), 1, "second move only");
+        assert_eq!(result.segments[1].waypoints[0].x, 20.0, "G1 X20");
     }
 
     /// A source ending with an M-code flushes exactly the preceding waypoints
-    /// and produces no empty trailing profile: the splitter closes the open
+    /// and produces no empty trailing segment: the splitter closes the open
     /// segment, and end-of-input then finds an already-empty segment (nothing
-    /// to flush). One profile holding both leading moves results.
+    /// to flush). One segment holding both leading moves results.
     #[test]
-    fn trailing_splitter_flushes_without_empty_trailing_profile() {
+    fn trailing_splitter_flushes_without_empty_trailing_segment() {
         let src = "G1 X10\nG1 X20\nM104 S200";
         let result = lower_gcode(src, GcodeImportDialect::Marlin);
 
         assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
         assert_eq!(
-            result.profiles.len(),
+            result.segments.len(),
             1,
-            "the trailing M-code must not create an empty trailing profile"
+            "the trailing M-code must not create an empty trailing segment"
         );
-        let wps = &result.profiles[0].waypoints;
+        let wps = &result.segments[0].waypoints;
         assert_eq!(wps.len(), 2, "both pre-M104 moves flush together");
         assert_eq!(wps[0].x, 10.0, "G1 X10");
         assert_eq!(wps[1].x, 20.0, "G1 X20");
     }
+
+    // ── Extrusion mode: M82/M83 select how E words resolve to absolute E ──
+
+    /// Lower a Marlin source and return each segment's waypoint `e` values
+    /// (native mm), asserting a clean parse.
+    fn waypoint_e_per_segment(src: &str) -> Vec<Vec<f64>> {
+        let result = lower_gcode(src, GcodeImportDialect::Marlin);
+        assert!(result.parse_error.is_none(), "{:?}", result.parse_error);
+        result
+            .segments
+            .iter()
+            .map(|segment| segment.waypoints.iter().map(|wp| wp.e).collect())
+            .collect()
+    }
+
+    /// Under `M83` each E word is a per-move delta; the published waypoint `e`
+    /// is the accumulated absolute extruder position. A move with no E word
+    /// adds nothing. `M83` precedes every move, so its split emits no segment.
+    #[test]
+    fn m83_relative_e_words_accumulate_into_absolute_waypoint_e() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E1\nG1 X20 E2\nG1 X30\nG1 X40 E0.5");
+        assert_eq!(e, vec![vec![1.0, 3.0, 3.0, 3.5]]);
+    }
+
+    /// `M82` switches back to absolute E words, taken verbatim. Both mode
+    /// codes still split the motion run.
+    #[test]
+    fn m82_restores_absolute_e_after_m83() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E1\nG1 X20 E2\nM82\nG1 X30 E10\nG1 X40 E12");
+        assert_eq!(e, vec![vec![1.0, 3.0], vec![10.0, 12.0]]);
+    }
+
+    /// `G92 E` rebases the absolute extruder position in either mode; later
+    /// relative E words accumulate from the rebased value.
+    #[test]
+    fn g92_e_rebases_the_relative_e_accumulator() {
+        let e = waypoint_e_per_segment("M83\nG1 X10 E2\nG92 E5\nG1 X20 E1");
+        assert_eq!(e, vec![vec![2.0, 6.0]]);
+    }
+
+    /// A `G2`/`G3` arc resolves its E word through the same path as a linear
+    /// move, so relative E accumulates across a mixed linear/arc run.
+    #[test]
+    fn m83_arc_e_word_accumulates_like_a_linear_move() {
+        let e = waypoint_e_per_segment("M83\nG1 X0 Y0 E1\nG2 X10 Y0 I5 J0 E2");
+        assert_eq!(e, vec![vec![1.0, 3.0]]);
+    }
+
+    /// Without `M82`/`M83` the extruder is in absolute mode (the Marlin and
+    /// Klipper power-on default): E words are taken verbatim.
+    #[test]
+    fn absolute_e_is_the_default_without_m82_or_m83() {
+        let e = waypoint_e_per_segment("G1 X10 E1\nG1 X20 E2");
+        assert_eq!(e, vec![vec![1.0, 2.0]]);
+    }
+
     // ── Unit-regime contract: the DSL-visible payload is SI and dimensioned ──
 
     /// Build a `MarlinDialect` dialect value as the eval path receives it: a
@@ -786,43 +862,53 @@ mod tests {
         }))
     }
 
-    /// Drive `eval_gcode_import` and dig out every waypoint record of the
-    /// single lowered profile: `List -> profile Map -> "waypoints" List ->
-    /// waypoint Maps`. Panics with a pointed message at every level.
-    fn waypoint_maps(src: &str) -> Vec<BTreeMap<Value, Value>> {
+    /// Drive `eval_gcode_import` and dig out the fields of every waypoint of
+    /// the single lowered segment: `List -> GcodeMotionSegment instance ->
+    /// "waypoints" List -> GcodeWaypoint instances`. Panics with a pointed
+    /// message at every level.
+    fn waypoint_records(src: &str) -> Vec<PersistentMap<String, Value>> {
         let result = eval_gcode_import(&[Value::String(src.to_string()), marlin_dialect_value()]);
-        let Value::List(profiles) = result else {
-            panic!("expected a Value::List of profiles, got {result:?}")
+        let Value::List(segments) = result else {
+            panic!("expected a Value::List of segments, got {result:?}")
         };
-        assert_eq!(profiles.len(), 1, "expected exactly one profile: {profiles:?}");
-        let Value::Map(profile) = &profiles[0] else {
-            panic!("expected a Value::Map profile record, got {:?}", profiles[0])
+        assert_eq!(
+            segments.len(),
+            1,
+            "expected exactly one segment: {segments:?}"
+        );
+        let Value::StructureInstance(segment) = &segments[0] else {
+            panic!(
+                "expected a GcodeMotionSegment instance, got {:?}",
+                segments[0]
+            )
         };
-        let Some(Value::List(waypoints)) = profile.get(&Value::String("waypoints".to_string()))
-        else {
-            panic!("profile record should carry a \"waypoints\" list, got {profile:?}")
+        assert_eq!(segment.type_name, SEGMENT_TYPE_NAME);
+        let Some(Value::List(waypoints)) = segment.fields.get("waypoints") else {
+            panic!("segment should carry a \"waypoints\" list, got {segment:?}")
         };
         waypoints
             .iter()
             .map(|w| match w {
-                Value::Map(wp) => wp.clone(),
-                other => panic!("expected a Value::Map waypoint record, got {other:?}"),
+                Value::StructureInstance(wp) if wp.type_name == WAYPOINT_TYPE_NAME => {
+                    wp.fields.clone()
+                }
+                other => panic!("expected a GcodeWaypoint instance, got {other:?}"),
             })
             .collect()
     }
 
-    /// [`waypoint_maps`] narrowed to a fixture that must lower to exactly one
-    /// waypoint.
-    fn sole_waypoint_map(src: &str) -> BTreeMap<Value, Value> {
-        let mut wps = waypoint_maps(src);
+    /// [`waypoint_records`] narrowed to a fixture that must lower to exactly
+    /// one waypoint.
+    fn sole_waypoint_record(src: &str) -> PersistentMap<String, Value> {
+        let mut wps = waypoint_records(src);
         assert_eq!(wps.len(), 1, "expected exactly one waypoint: {wps:?}");
         wps.remove(0)
     }
 
     /// Read one field out of a waypoint record, panicking if it is absent.
-    fn field(wp: &BTreeMap<Value, Value>, key: &str) -> Value {
-        wp.get(&Value::String(key.to_string()))
-            .unwrap_or_else(|| panic!("waypoint should carry a {key:?} key: {wp:?}"))
+    fn field(wp: &PersistentMap<String, Value>, key: &str) -> Value {
+        wp.get(key)
+            .unwrap_or_else(|| panic!("waypoint should carry a {key:?} field: {wp:?}"))
             .clone()
     }
 
@@ -844,24 +930,24 @@ mod tests {
     /// precisely what cannot discriminate a one-ULP difference.
     #[test]
     fn waypoint_feedrate_is_si_velocity() {
-        let wp = sole_waypoint_map("G1 X10 Y0 F1800");
+        let wp = sole_waypoint_record("G1 X10 Y0 F1800");
 
-        let got = wp
-            .get(&Value::String("feedrate".to_string()))
-            .unwrap_or_else(|| panic!("waypoint should carry a \"feedrate\" key: {wp:?}"));
-        match got {
+        let Value::Option(Some(got)) = field(&wp, "feedrate") else {
+            panic!("waypoint.feedrate should be Some(<velocity>) under F1800: {wp:?}")
+        };
+        match *got {
             Value::Scalar {
                 si_value,
                 dimension,
             } => {
                 assert_eq!(
-                    *si_value, 0.03,
+                    si_value, 0.03,
                     "F1800 mm/min is exactly 0.03 m/s under the divisor form \
                      (1800.0 / 60_000.0); got {si_value} — a multiply by the \
                      rounded reciprocal yields 0.030000000000000002 instead"
                 );
                 assert_eq!(
-                    *dimension,
+                    dimension,
                     DimensionVector::VELOCITY,
                     "feedrate should carry the VELOCITY dimension, got {dimension:?}"
                 );
@@ -874,8 +960,8 @@ mod tests {
 
         // The positions ride along in the same record and stay SI Lengths.
         assert_eq!(
-            wp.get(&Value::String("x".to_string())),
-            Some(&Value::length(0.01)),
+            field(&wp, "x"),
+            Value::length(0.01),
             "X10 mm is 0.01 m: {wp:?}"
         );
     }
@@ -889,7 +975,7 @@ mod tests {
     /// reproduces. Deleting `* MM_TO_M` from the `z` or `e` insert, or
     /// applying a wrong factor there, would leave every other test in the
     /// module green; `e` is the axis a slicer-emitted program exercises
-    /// hardest. `sole_waypoint_map` additionally asserts a single waypoint, so
+    /// hardest. `sole_waypoint_record` additionally asserts a single waypoint, so
     /// nothing else reaches a second record's conversion.
     ///
     /// Fixture design: the four axes land on four DISTINCT magnitudes
@@ -902,7 +988,7 @@ mod tests {
     /// bits as the divisor form), so `assert_eq!` needs no tolerance.
     #[test]
     fn every_axis_and_every_waypoint_is_an_si_length() {
-        let wps = waypoint_maps("G1 X10 Y20 Z0.3 E5 F1800\nG1 X40");
+        let wps = waypoint_records("G1 X10 Y20 Z0.3 E5 F1800\nG1 X40");
         assert_eq!(wps.len(), 2, "two linear moves lower to two waypoints: {wps:?}");
 
         // Waypoint 0 — every axis named explicitly in the move.
@@ -948,26 +1034,26 @@ mod tests {
         for (i, wp) in wps.iter().enumerate() {
             assert_eq!(
                 field(wp, "feedrate"),
-                Value::Scalar {
+                Value::Option(Some(Box::new(Value::Scalar {
                     si_value: 0.03,
                     dimension: DimensionVector::VELOCITY,
-                },
-                "waypoint[{i}] should carry the modal F1800 as 0.03 m/s"
+                }))),
+                "waypoint[{i}] should carry the modal F1800 as Some(0.03 m/s)"
             );
         }
     }
 
-    /// With no `F` word in effect the `feedrate` key is ABSENT from the
-    /// waypoint record — never a `0.0` velocity sentinel. Pins that the
-    /// SI conversion preserves `waypoint_to_value`'s `if let Some(f)` shape
-    /// rather than defaulting the missing feed to a real (and wrong) speed.
+    /// With no `F` word in effect the declared `feedrate : Option<Velocity>`
+    /// field is `none` — always present, never absent, and never a `0.0`
+    /// velocity sentinel that would default the missing feed to a real (and
+    /// wrong) speed.
     #[test]
-    fn waypoint_without_feed_has_no_feedrate_key() {
-        let wp = sole_waypoint_map("G1 X10 Y0");
-        assert!(
-            !wp.contains_key(&Value::String("feedrate".to_string())),
-            "no feed is in effect, so the record must carry NO \"feedrate\" key \
-             at all (not a 0.0 sentinel); got {wp:?}"
+    fn waypoint_without_feed_has_none_feedrate() {
+        let wp = sole_waypoint_record("G1 X10 Y0");
+        assert_eq!(
+            field(&wp, "feedrate"),
+            Value::Option(None),
+            "no feed is in effect, so feedrate must be none (not a 0.0 sentinel)"
         );
     }
 }

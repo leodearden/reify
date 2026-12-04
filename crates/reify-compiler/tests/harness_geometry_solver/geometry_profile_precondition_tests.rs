@@ -107,7 +107,7 @@ fn extrude_of_box_is_rejected() {
 #[test]
 fn revolve_of_box_is_rejected() {
     let n = profile_required_count(
-        "structure def S { let r = revolve(box(10mm, 10mm, 10mm), 0mm, 0mm, 0mm, 0.0, 1.0, 0.0, 3.14rad) }",
+        "structure def S { let r = revolve(box(10mm, 10mm, 10mm), point3(0mm, 0mm, 0mm), dir(0.0, 1.0, 0.0), 3.14rad) }",
     );
     assert!(
         n >= 1,
@@ -243,7 +243,7 @@ fn extrude_of_circle_is_accepted() {
 #[test]
 fn revolve_of_rectangle_is_accepted() {
     let n = profile_required_count(
-        "structure def S { let r = revolve(rectangle(20mm, 10mm), 0mm, 0mm, 0mm, 0.0, 1.0, 0.0, 3.14rad) }",
+        "structure def S { let r = revolve(rectangle(20mm, 10mm), point3(0mm, 0mm, 0mm), dir(0.0, 1.0, 0.0), 3.14rad) }",
     );
     assert_eq!(
         n, 0,
@@ -364,7 +364,7 @@ fn extrude_of_translated_rectangle_is_accepted() {
 fn sweep_of_posed_circle_along_helix_is_accepted() {
     let n = profile_required_count(
         "structure def S { let r = sweep(\
-            translate(rotate(circle(3mm), 1.0, 0.0, 0.0, 0deg - 90deg), 24mm, 0mm, 0mm), \
+            translate(rotate(circle(3mm), dir(1.0, 0.0, 0.0), 0deg - 90deg), 24mm, 0mm, 0mm), \
             helix(24mm, 7mm, 63mm)) }",
     );
     assert_eq!(
@@ -419,4 +419,36 @@ fn pipe_of_translated_circle_is_rejected() {
         n >= 1,
         "pipe(translate(circle)) must be rejected (Surface≠Curve path), got {n}"
     );
+}
+
+// ─── task #7507: a swept curve is a Surface that is still no profile or path ─
+
+/// Pins that a swept curve (a Surface) is refused by the Closed/Planar clauses.
+#[test]
+fn extrude_of_an_inline_curve_sweep_is_rejected_at_both_profile_slots() {
+    let n = profile_required_count(
+        "structure def S { let r = extrude(sweep(line_segment(0mm, 0mm, 0mm, 20mm, 0mm, 0mm), \
+         line_segment(0mm, 0mm, 0mm, 0mm, 0mm, 200mm)), 10mm) }",
+    );
+    assert_eq!(n, 2, "inner sweep 'profile' + outer extrude 'profile'");
+}
+
+/// Pins that a swept face (a Solid) is refused only at the outer profile slot.
+#[test]
+fn extrude_of_an_inline_face_sweep_is_rejected_once() {
+    let n = profile_required_count(
+        "structure def S { let r = extrude(sweep(circle(5mm), \
+         line_segment(0mm, 0mm, 0mm, 0mm, 0mm, 200mm)), 10mm) }",
+    );
+    assert_eq!(n, 1, "outer extrude 'profile' only");
+}
+
+/// Pins that a swept curve is never a Curve, so it is refused as a pipe path.
+#[test]
+fn pipe_of_an_inline_curve_sweep_is_rejected_at_profile_and_path() {
+    let n = profile_required_count(
+        "structure def S { let r = pipe(sweep(line_segment(0mm, 0mm, 0mm, 20mm, 0mm, 0mm), \
+         line_segment(0mm, 0mm, 0mm, 0mm, 0mm, 200mm)), 5mm) }",
+    );
+    assert_eq!(n, 2, "inner sweep 'profile' + pipe 'path'");
 }

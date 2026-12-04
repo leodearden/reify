@@ -14,12 +14,13 @@
 //! nothing at all.
 //!
 //! The reduction here is driven through `reify_expr::eval_expr` on hand-built
-//! `CompiledExpr`s rather than through `.ri` source. That is deliberate: the
-//! `.ri` spelling `max(von_mises(fea.stress))` types via
-//! `analysis_signatures::tensor_quantity`, which still has no `Type::Field`
-//! arm, so writing it as source would entangle this eval-level regression with
-//! the un-landed compile-time typing gap tracked by #6577. The `Value`-level
-//! contract asserted here is independent of how the expression is spelled.
+//! `CompiledExpr`s rather than through `.ri` source. That is deliberate: it
+//! keeps this eval-level regression independent of compile-time typing. The
+//! `.ri` spelling `max(von_mises(fea.stress))` has typed as `Scalar<Pressure>`
+//! since #6577 (pinned in
+//! `crates/reify-compiler/tests/harness_geometry_solver/solver_elastic_static_stdlib_compile.rs`).
+//! The `Value`-level contract asserted here is independent of how the
+//! expression is spelled.
 
 use reify_core::{ContentHash, DimensionVector, Severity, Type, ValueCellId};
 use reify_expr::{EvalContext, eval_expr};

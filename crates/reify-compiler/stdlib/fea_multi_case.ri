@@ -11,9 +11,8 @@
 //
 // Module placement: `std.fea.multi_case` leaves room for future `std.fea.*`
 // siblings (e.g. `std.fea.modal`, `std.fea.thermal_coupling`) without
-// renaming. Registered immediately after `std.solver.elastic` in
-// `crates/reify-compiler/src/stdlib_loader.rs` so the growing prelude carries
-// `ElasticOptions` and `ElasticResult` in scope when this file compiles.
+// renaming. It imports `std.solver.elastic` for `ElasticOptions` and
+// `ElasticResult`.
 //
 // Encoding deviations from the PRD:
 //   1. PRD writes `loads : List<Load>` and `supports : List<Support>`.
@@ -36,6 +35,14 @@
 //      not as `method def`s here — matching the universal convention in
 //      this stdlib (zero `method def` / `fn def` declarations across all
 //      stdlib `.ri` files).
+
+module std.fea.multi_case
+
+import std.fea.types
+import std.materials.fea
+import std.si_units
+import std.solver.elastic
+import std.units
 
 // ── LoadCase structure ────────────────────────────────────────────────────────
 
@@ -301,63 +308,55 @@ structure def MultiCaseResult {
 // consumers).
 //
 // Trait surface — `Load` and `Support` are empty marker traits declared in
-// the earlier module `std.fea.types` (loaded before `std.solver.elastic`
-// in `stdlib_loader.rs`).  Conforming structure defs in THIS file get their
-// trait bindings from the growing prelude which carries `std.fea.types` by
-// the time `std.fea.multi_case` compiles.  `Real`/`String` placeholders in
-// the structure defs are dimension-typed slots that tighten in follow-up waves
-// once the dimensional type aliases land.
+// `std.fea.types`, which this module imports for the trait bindings of its
+// conforming structure defs.  The load magnitudes are dimensioned (`Force`,
+// `Pressure`, `ForceDensity`), so a bare number at one of them is a compile
+// Error.
 
 // PointLoad — wave-1 replacement for the `point_load` builtin (loads.rs).
-// Field defaults let bare `PointLoad()` calls succeed (covers SIR-α boundary
-// tests in `crates/reify-eval/tests/structure_instance_e2e.rs`); callers may
-// override either field at construction.
+//
+//   `point` — the loaded point, a REQUIRED typed `VertexSelector`, e.g.
+//             `vertex(body, "tip")` (task 5312;
+//             docs/prds/v0_6/fea-load-support-selector-migration.md D10).
+//             A bare String is a compile error. The solver does not read it
+//             yet: every PointLoad loads the cantilever's x_max face until
+//             Bmig2-consume (#5313, PRD D9) applies the force at the
+//             resolved vertex node set.
+//   `force` — applied force magnitude, a `Force`; defaults to 0N.
 structure def PointLoad : Load {
-    param point : String = ""
-    param force : Real = 0.0
-    // Applied-force direction vector.  The total force contribution from this
-    // load is `force * direction` component-wise (see elastic_static.rs
-    // `extract_loads`); callers are expected to supply a unit vector so that
-    // `force` retains its physical magnitude meaning.  Non-unit vectors
-    // silently scale the applied force by |direction| — e.g. vec3(0, 0, -2)
-    // doubles the -Z force.  Default vec3(0, 0, -1) (−Z, the canonical
-    // bending/gravity direction) preserves backward compatibility — a bare
-    // PointLoad() contributes [0, 0, -force], byte-identical to the pre-4245
-    // hardcoded -Z path.
+    param point : VertexSelector
+    param force : Force = 0N
+    // The direction the force acts along, a unit `Direction` by construction
+    // (docs/prds/v0_6/direction-typing.md C1-C3); `force` is the magnitude
+    // along it. Defaults to −Z, the canonical bending/gravity direction.
     //
     // `direction` is declared LAST. Ctor args bind BY NAME (task 4522), and
-    // every call site in the corpus today is either zero-arg `PointLoad()` or
-    // fully labelled (`PointLoad(point: ..., force: ...)`), so none of them
-    // depends on where `direction` sits in the declaration — a directional
-    // caller just appends `direction: vec3(...)` (task 3015's non-colinear
+    // every call site in the corpus today is fully labelled
+    // (`PointLoad(point: ..., force: ...)`), so none of them depends on
+    // where `direction` sits in the declaration — a directional caller just
+    // appends `direction: dir(...)` (task 3015's non-colinear
     // superposition) wherever it likes. Declaration order governs only
     // UNLABELLED args, which fill the remaining slots in order: promoting
     // `direction` ahead of `point`/`force` would silently rebind an
     // all-positional `PointLoad(p, f)` so that `p` lands in `direction`.
     // Declaring it last keeps both spellings meaning what they read as.
-    //
-    // `direction` is `Vector3<Dimensionless>`. Which Q a stdlib 3-vector field
-    // takes is decided by what the field DENOTES (the RULING at trajectory.ri's
-    // Vec3<Q> header, task 5848): a DIRECTION takes a dimensionless slot, a
-    // POSITION or DISPLACEMENT takes Length. An applied-force direction is a
-    // unit vector, so it is genuinely dimensionless — `Vec3` (= `Vector3<Length>`)
-    // would be the wrong type, and the former `List<Real>` spelling was only ever
-    // a stand-in from before a dimensionless 3-tuple could be spelled at all.
-    // Sibling precedents: `ModalOptions.reference_direction` (modal_analysis.ri)
-    // and `FDMProcess.build_direction` (fdm.ri).
-    param direction : Vector3<Dimensionless> = vec3(0.0, 0.0, -1.0)
+    param direction : Direction = dir(0.0, 0.0, -1.0)
 }
 
 // FixedSupport — wave-1 replacement for the `FixedSupport` builtin
 // (supports.rs). The `target` field mirrors the `target` key emitted by the
-// pre-retirement `eval_supports("FixedSupport", ...)` Map. `target : String`
-// is a geometry-selector placeholder; actual migration to a Face/Body selector
-// type is owned by the FEA Load/Support follow-on PRD (depends on
-// docs/prds/topology-selector-value-type.md §10 + task 4092).
+// pre-retirement `eval_supports("FixedSupport", ...)` Map.
+//
+//   `target` — the supported geometry, a REQUIRED kind-agnostic `Selector`
+//              (face, edge, vertex or body), e.g. `face(body, "root")`
+//              (task 5312; docs/prds/v0_6/fea-load-support-selector-migration.md
+//              D10). A bare String is a compile error. The solver reads the
+//              target's Named leaf through an interim name shim until
+//              Bmig2-consume (#5313) resolves it to an FE node set.
 //
 // PRD: docs/prds/topology-selector-value-type.md §8 (FEA loads cross-PRD table).
 structure def FixedSupport : Support {
-    param target : String = ""
+    param target : Selector
 }
 
 // PinnedSupport — wave-2 replacement for the `PinnedSupport` builtin
@@ -366,9 +365,12 @@ structure def FixedSupport : Support {
 // by the pre-retirement `make_kind_map("pinned_support", ...)` call
 // (crates/reify-stdlib/src/supports.rs; Q-SIR-4 preserve-don't-redesign):
 //
-//   `target` — geometry selector target. `String` is a placeholder for
-//              `Selector` until the topology-selector type aliases land;
-//              mirrors the `target` key in the retired builtin.
+//   `target` — the supported geometry, a REQUIRED kind-agnostic `Selector`,
+//              e.g. `face(beam, "x_min")` (task 5312;
+//              docs/prds/v0_6/fea-load-support-selector-migration.md D10).
+//              A bare String is a compile error. As for FixedSupport, the
+//              solver reads the Named leaf through an interim name shim until
+//              Bmig2-consume (#5313) resolves it to an FE node set.
 //
 // The BC-framework semantics (translational-DOF-only constraint, 6-DOF
 // distinction for shell entities — explicit-pin opt-out from rotational
@@ -376,13 +378,15 @@ structure def FixedSupport : Support {
 // DoF logic solver-side preserves the downstream FEA contract unchanged.
 // Same boundary as for FixedSupport.
 //
-// All fields default so a bare `PinnedSupport()` constructor succeeds
-// (covers SIR-β-sup boundary tests in `crates/reify-eval/tests/pinned_support.rs`
-// and the golden in `crates/reify-eval/tests/golden/structure_instance.txt`).
-//
 // PRD: docs/prds/v0_3/structure-instance-runtime.md §8 Phase 2 task SIR-β-sup.
 structure def PinnedSupport : Support {
-    param target : String = ""
+    param target : Selector
+}
+
+// The direction a PressureLoad pushes: see its `direction` field below.
+enum PressureDirection {
+    Normal,
+    Fixed { dir: Direction }
 }
 
 // PressureLoad — wave-2 replacement for the `pressure_load` builtin
@@ -391,9 +395,8 @@ structure def PinnedSupport : Support {
 // pre-retirement `make_kind_map("pressure_load", ...)` call
 // (crates/reify-stdlib/src/loads.rs; Q-SIR-4 preserve-don't-redesign):
 //
-//   `magnitude`  — applied pressure. `Real` is a placeholder for
-//                  `Scalar<PRESSURE>` until the dimensional type aliases land;
-//                  mirrors the `magnitude` key in the retired builtin.
+//   `magnitude`  — applied pressure, a `Pressure`; mirrors the `magnitude`
+//                  key in the retired builtin.
 //   `face`       — geometry selector, now typed `Option<FaceSelector> = none`
 //                  (String → typed-selector migration completed in task 4370;
 //                  docs/prds/topology-selector-value-type.md — typed-selector
@@ -403,14 +406,18 @@ structure def PinnedSupport : Support {
 //                  mints to a `Value::Selector(Leaf { query: Named(name) })`;
 //                  `extract_loads` reads the `Named` name kernel-lessly via
 //                  `box_face_plane`. `none` (the `= none` default) leaves the
-//                  pressure faceless (no traction applied). The legacy
-//                  `face: "x_max"` String form is still accepted for transition
-//                  safety (extract_loads keeps its `Value::String` arm).
-//   `direction`  — outward-normal sentinel or explicit direction. `String` is
-//                  a placeholder; mirrors the `direction` key in the retired
-//                  builtin. The `"normal"` sentinel means "outward face normal";
-//                  explicit dimensionless Vector3 directions are the alternative
-//                  (tightened when the dimensional vector aliases land).
+//                  pressure faceless (no traction applied). The retired
+//                  `face: "x_max"` String form is a compile error (task 5312).
+//   `direction`  — a `PressureDirection`. `PressureDirection.Normal`, the
+//                  default, pushes along the face's INWARD normal: the solver
+//                  applies traction magnitude * inward_normal. `Fixed { dir }`
+//                  applies traction magnitude * dir, with `dir` in the solve's
+//                  global coordinates: not face-relative and not projected
+//                  onto the face, so `Fixed { dir: <inward normal> }` equals
+//                  Normal, and an outward `dir` pulls for a positive
+//                  magnitude. Write `PressureDirection.Normal`; a bare
+//                  `Normal` does not resolve. PRD:
+//                  docs/prds/v0_6/direction-typing.md D9/D9′.
 //
 // All three fields default so a bare `PressureLoad()` constructor succeeds
 // (covers SIR-β-load boundary tests in `crates/reify-eval/tests/pressure_load.rs`
@@ -421,9 +428,9 @@ structure def PinnedSupport : Support {
 //      migration; FEA follow-on PRD owns the field change, task 4092 owns
 //      selector→node-set mapping).
 structure def PressureLoad : Load {
-    param magnitude : Real = 0.0
+    param magnitude : Pressure = 0Pa
     param face      : Option<FaceSelector> = none
-    param direction : String = "normal"
+    param direction : PressureDirection = PressureDirection.Normal
 }
 
 // TractionLoad — wave-3 replacement for the `traction_load` builtin (loads.rs).
@@ -431,27 +438,21 @@ structure def PressureLoad : Load {
 // Q-SIR-4 (preserve-don't-redesign): `face` was the `face` key, `traction` was
 // the `traction` key in the `make_kind_map("traction_load", ...)` call.
 //
-//   `face`     — geometry selector. `String` is a placeholder for `FaceSelector`
-//                (docs/prds/topology-selector-value-type.md — typed-selector
-//                value-type design); actual String → FaceSelector migration is
-//                owned by the FEA Load/Support follow-on PRD (depends on
-//                topology-selector-value-type.md §10 + task 4092). Mirrors the
-//                `face` key emitted by the pre-retirement builtin.
-//   `traction` — applied traction. `Real` is a placeholder for
-//                `Vector3<Pressure>` until the dimensional vector type aliases
-//                land; mirrors the `traction` key in the retired builtin.
-//
-// All fields default so a bare `TractionLoad()` constructor succeeds (covers
-// FEA-2 boundary tests in
-// `crates/reify-eval/tests/harness_fea_solver_e2e/fea_loads_stdlib_smoke.rs`).
+//   `face`     — the loaded face, a REQUIRED typed `FaceSelector`, e.g.
+//                `face(body, "top")` (task 5312;
+//                docs/prds/v0_6/fea-load-support-selector-migration.md D10).
+//                A bare String is a compile error.
+//   `traction` — applied traction magnitude, a `Pressure` (a traction is
+//                physically a `Vector3<Pressure>`; the scalar slot mirrors the
+//                `traction` key in the retired builtin).
 //
 // PRD: task 2881 (FEA-2) design decision 4.
 // PRD: docs/prds/topology-selector-value-type.md §8 (FEA loads — string-to-selector
 //      migration; FEA follow-on PRD owns the field change, task 4092 owns
 //      selector→node-set mapping).
 structure def TractionLoad : Load {
-    param face     : String = ""
-    param traction : Real   = 0.0
+    param face     : FaceSelector
+    param traction : Pressure = 0Pa
 }
 
 // BodyForce — wave-3 replacement for the `body_force` builtin (loads.rs).
@@ -460,40 +461,31 @@ structure def TractionLoad : Load {
 // `force_density` was the `force_density` key in the
 // `make_kind_map("body_force", ...)` call.
 //
-//   `body`          — geometry selector. `String` is a placeholder for
-//                     `BodySelector` (docs/prds/topology-selector-value-type.md —
-//                     typed-selector value-type design); actual String →
-//                     BodySelector migration is owned by the FEA Load/Support
-//                     follow-on PRD (depends on topology-selector-value-type.md
-//                     §10 + task 4092). Mirrors the `body` key emitted by the
-//                     pre-retirement builtin.
-//   `force_density` — applied body-force density. `Real` is a placeholder for
-//                     `Vector3<ForceDensity>` until the dimensional vector type
-//                     aliases land; mirrors the `force_density` key in the
-//                     retired builtin.
-//
-// All fields default so a bare `BodyForce()` constructor succeeds (covers
-// FEA-2 boundary tests in
-// `crates/reify-eval/tests/harness_fea_solver_e2e/fea_loads_stdlib_smoke.rs`).
+//   `body`          — the loaded body, a REQUIRED typed `BodySelector`, e.g.
+//                     `solid_body(body, "all")` (task 5312;
+//                     docs/prds/v0_6/fea-load-support-selector-migration.md
+//                     D10). A bare String is a compile error.
+//   `force_density` — applied body-force density magnitude, a `ForceDensity`
+//                     (physically a `Vector3<ForceDensity>`; the scalar slot
+//                     mirrors the `force_density` key in the retired builtin).
 //
 // PRD: task 2881 (FEA-2) design decision 4.
 // PRD: docs/prds/topology-selector-value-type.md §8 (FEA loads — string-to-selector
 //      migration; FEA follow-on PRD owns the field change, task 4092 owns
 //      selector→node-set mapping).
 structure def BodyForce : Load {
-    param body          : String = ""
-    param force_density : Real   = 0.0
+    param body          : BodySelector
+    param force_density : ForceDensity = 0N/m^3
 }
 
 // Gravity — typed home for self-weight (body-gravity) loads (typed-fea-authoring α,
 // docs/prds/v0_6/typed-fea-authoring-surface.md §4.1).
 //
-// Shape mirrors PointLoad: scalar dimensional magnitude + dimensionless
-// `direction : Vector3<Dimensionless>`.  NOT `Vector3<Acceleration>` —
-// `vec3(0 m/s^2, …)` fails to parse (acceleration has no compound m/s²
-// literal; only the `1m/(1s*1s)` build form works).  The scalar form composes
-// cleanly with `STANDARD_GRAVITY()` / `5 * STANDARD_GRAVITY()` and keeps
-// `direction` general (centrifuge, lateral-g).
+// Shape mirrors PointLoad: a scalar dimensional magnitude along a unit
+// `direction : Direction`, not one `Vector3<Acceleration>` (acceleration has no
+// compound m/s² literal). The scalar form composes cleanly with
+// `STANDARD_GRAVITY()` / `5 * STANDARD_GRAVITY()` and keeps `direction`
+// general (centrifuge, lateral-g).
 //
 //   `magnitude`  — gravitational acceleration applied to the body.
 //                  `Acceleration` resolves to the built-in `DimensionVector::ACCELERATION`
@@ -501,18 +493,9 @@ structure def BodyForce : Load {
 //                  `STANDARD_GRAVITY()` (units.ri) = 9.80665 m/s²
 //                  (standard Earth surface gravity, ISO 80000-3).
 //                  Override with e.g. `5 * STANDARD_GRAVITY()` for 5 g loads.
-//   `direction`  — unit vector pointing in the direction gravity acts.
-//                  `Vector3<Dimensionless>` — NOT `Vec3` (= `Vector3<Length>`).
-//                  Which Q a stdlib 3-vector field takes is decided by what the
-//                  field DENOTES (the RULING at trajectory.ri's Vec3<Q> header,
-//                  task 5848): a DIRECTION takes a dimensionless slot, a POSITION
-//                  or DISPLACEMENT takes Length. A gravity direction is a unit
-//                  vector, so it is genuinely dimensionless (cf.
-//                  `PointLoad.direction` above and `ModalOptions.reference_direction`
-//                  in modal_analysis.ri).
-//                  Default vec3(0, 0, -1) = −Z (canonical downward direction).
-//                  Caller is responsible for supplying a unit vector; non-unit
-//                  vectors silently scale effective gravity by |direction|.
+//   `direction`  — the direction gravity acts along, a unit `Direction` by
+//                  construction (docs/prds/v0_6/direction-typing.md C1-C3);
+//                  `magnitude` is the acceleration along it. Defaults to −Z.
 //                  `direction` is declared LAST for the same reason as
 //                  `PointLoad.direction`: ctor args bind BY NAME (task 4522),
 //                  and declaration order governs only UNLABELLED args, so a
@@ -524,7 +507,7 @@ structure def BodyForce : Load {
 // PRD: docs/prds/v0_6/typed-fea-authoring-surface.md §4.1 task α.
 structure def Gravity : Load {
     param magnitude : Acceleration            = STANDARD_GRAVITY()
-    param direction : Vector3<Dimensionless>  = vec3(0.0, 0.0, -1.0)
+    param direction : Direction               = dir(0.0, 0.0, -1.0)
 }
 
 // ── SIR-β-mlcfea wave-2 closure ──────────────────────────────────────────────

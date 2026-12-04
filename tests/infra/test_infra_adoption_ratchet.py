@@ -23,6 +23,7 @@ sys.path.insert(0, str(INFRA_DIR))
 import adoption_ratchet as ar  # noqa: E402
 
 DISCOVERY_ROW = "inline-discovery-loop"
+RAW_CAPTURE_ROW = "raw-print-plan-capture"
 
 
 def parse(text):
@@ -189,10 +190,16 @@ class Cli(TempRoot):
 
 class RealManifest(TempRoot):
 
-    def discovery_row(self):
+    def real_row(self, pattern_id):
         rows = {row.pattern_id: row for row in ar.load_manifest(ar.DEFAULT_MANIFEST)}
-        self.assertIn(DISCOVERY_ROW, rows)
-        return rows[DISCOVERY_ROW]
+        self.assertIn(pattern_id, sorted(rows))
+        return rows[pattern_id]
+
+    def discovery_row(self):
+        return self.real_row(DISCOVERY_ROW)
+
+    def raw_capture_row(self):
+        return self.real_row(RAW_CAPTURE_ROW)
 
     def test_discovery_row_holds_run_all_at_zero(self):
         row = self.discovery_row()
@@ -237,6 +244,39 @@ class RealManifest(TempRoot):
                 (result,) = ar.evaluate((row,), self.root)
                 self.assertEqual(result.count, 1)
                 self.assertIsNotNone(result.violation)
+
+    def test_raw_capture_row_scans_every_infra_shell_member(self):
+        self.assertEqual(self.raw_capture_row().path_glob, "tests/infra/test_*.sh")
+
+    def test_raw_capture_row_holds_infra_members_at_zero(self):
+        self.assertEqual(self.raw_capture_row().ceiling, 0)
+
+    def test_raw_capture_row_matches_every_historical_raw_capture(self):
+        pattern = self.raw_capture_row().pattern
+        for shape in (
+            r'''LINT_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra --print-plan | grep -v '^#')"''',
+            r'''TEST_PLAN_SEGS="$(bash "$REPO_ROOT/scripts/verify.sh" test --profile both --scope all --include-infra --print-plan | grep -v '^#')"''',
+            r'''PLAN_LINT="$(bash "$VERIFY" lint --scope all --print-plan 2>/dev/null | grep -v '^#')"''',
+            r'''MERGE_PLAN="$(DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all --print-plan 2>/dev/null | grep -v '^#')" || true''',
+            r'''bash -c "! bash '$REPO_ROOT/scripts/verify.sh' test --scope all --include-infra --print-plan | grep -v '^#' | grep -q 'tests/infra/run_all\.sh'"''',
+        ):
+            with self.subTest(shape):
+                self.assertIsNotNone(pattern.search(shape))
+
+    def test_raw_capture_row_ignores_the_capture_lib_forms(self):
+        pattern = self.raw_capture_row().pattern
+        for shape in (
+            'capture_print_plan LINT_PLAN_FULL "${REIFY_PLAN_CAPTURE_RETRIES:-3}" \\',
+            '    bash "$REPO_ROOT/scripts/verify.sh" lint --scope all --include-infra '
+            "--print-plan || true",
+            r'''LINT_PLAN_SEGS="$(plan_strip_comments "$LINT_PLAN_FULL")"''',
+            r'''_plan_segs() { printf '%s\n' "$1" | grep -v '^#' || true; }''',
+            '    env DF_VERIFY_ROLE=merge bash "$VERIFY" all --scope all '
+            "--print-plan 2>/dev/null || true",
+            '''assert "W3: verify.sh all --print-plan still emits 'verify.sh psi-gate'" \\''',
+        ):
+            with self.subTest(shape):
+                self.assertIsNone(pattern.search(shape))
 
 
 class LiveTree(unittest.TestCase):

@@ -44,7 +44,7 @@ use reify_test_support::{
 
 /// Build a fresh Engine (no prior eval) backed by the real constraint checker.
 fn fresh_engine() -> Engine {
-    Engine::new(Box::new(SimpleConstraintChecker), None)
+    Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(SimpleConstraintChecker), None)
 }
 
 /// Bracket source with a single configurable let so tests can drop just the
@@ -321,16 +321,11 @@ fn eviction_fallback_evicted_state_seeds_no_warm_state() {
 /// Assert the pool now holds the donated state and a `checkout`
 /// returns the original 0xBEEF payload.
 ///
-/// TODO(#4685): this test currently invokes
-/// `cache_store_mut().insert_synthetic_realization_entry(&rid)` because
-/// `engine_build.rs` populates Realization cache entries on demand at
-/// `build()`/`check()` time, not at `edit_source()` time. When that
-/// population path moves earlier (or another engine path creates Realization
-/// cache entries during `edit_source`), replace the synthetic-helper call
-/// here with the real production setup so this test exercises the actual
-/// cache-population path rather than a placeholder. See
-/// `CacheStore::insert_synthetic_realization_entry` doc 'When to retire'
-/// note at cache.rs:500-504.
+/// The synthetic entry (`cache_store_mut().insert_synthetic_realization_entry`)
+/// stands in for a production path that does not exist: `eval()` and
+/// `edit_source()` record no Realization cache entry, and `build()`/`check()`
+/// record only geometry-backed ones. See the "When to retire" section of
+/// `CacheStore::insert_synthetic_realization_entry`.
 #[test]
 fn donation_hook_fires_for_realization_removal() {
     let mut engine = fresh_engine();

@@ -21,7 +21,7 @@
 //! own postcondition column gives several rows two halves that cannot live in one test or
 //! even in one crate — row 1 (`reify eval`'s exit code at the process boundary, plus the
 //! `DiagnosticCode` clause, which is not observable there), row 5 (the value form's
-//! rejection, plus the scalar form's no-regression half), row 7 (the `.ri`-expressible
+//! rejection, plus the point form's no-regression half), row 7 (the `.ri`-expressible
 //! form, plus the `Scalar{DIMENSIONLESS}` form, which is not expressible from `.ri`),
 //! row 13 (naming the op kind, AND naming the field), and rows 14/19/20. Binding only
 //! one half of those rows would leave the other half un-bound, which is the exact failure
@@ -57,7 +57,7 @@ const BOUNDARY_GATE: &str = "crates/reify-cli/tests/harness_cli/units_length_bou
 const CLOSURE_GUARD: &str =
     "crates/reify-eval/tests/harness_geometry/units_length_closure_guard.rs";
 const GEOMETRY_OPS: &str = "crates/reify-eval/src/geometry_ops/tests.rs";
-const OCCT_KERNEL: &str = "crates/reify-kernel-occt/src/lib.rs";
+const OCCT_KERNEL: &str = "crates/reify-kernel-occt/tests/harness_occt_kernel/length_tripwire.rs";
 const FIDGET_KERNEL: &str = "crates/reify-kernel-fidget/src/kernel.rs";
 const GUI_ENGINE: &str = "gui/src-tauri/src/tests/engine_tests.rs";
 
@@ -110,8 +110,9 @@ const SECTION_6_ROWS: &[BoundaryRow] = &[
     },
     BoundaryRow {
         row: "5",
-        scenario: "mirror(b, plane_yz(10)) value form is rejected; the scalar form keeps \
-                   its existing per-component wording (no regression)",
+        scenario: "mirror(b, plane_yz(10)) value form is rejected; the point form \
+                   mirror(b, point3(10, 0, 0), dir(1, 0, 0)) keeps per-component \
+                   wording (no regression)",
         discharged_by: &[
             Discharge {
                 file: BOUNDARY_GATE,
@@ -119,7 +120,7 @@ const SECTION_6_ROWS: &[BoundaryRow] = &[
             },
             Discharge {
                 file: BOUNDARY_GATE,
-                test_fn: "the_scalar_mirror_origin_keeps_its_per_component_wording",
+                test_fn: "the_point3_mirror_origin_is_rejected_at_build_by_check_and_eval",
             },
         ],
     },
@@ -170,11 +171,11 @@ const SECTION_6_ROWS: &[BoundaryRow] = &[
     BoundaryRow {
         row: "9b",
         scenario: "linear_pattern_2d(w, 1, 0, 0, 3, 20) at arity 6 — resolved as an arity \
-                   error, not left silently un-slotted",
+                   error naming the 7-arg Direction form",
         discharged_by: &[
             Discharge {
                 file: BOUNDARY_GATE,
-                test_fn: "the_arity_6_linear_pattern_2d_site_is_an_arity_error_not_a_length_slot",
+                test_fn: "the_arity_6_linear_pattern_2d_site_is_an_arity_error_naming_the_7_arg_form",
             },
             Discharge {
                 file: "crates/reify-compiler/tests/harness_compilation_surface/\
@@ -286,7 +287,7 @@ const SECTION_6_ROWS: &[BoundaryRow] = &[
                    `linear_pattern_2d`, not `linear_2d`)",
         discharged_by: &[Discharge {
             file: BOUNDARY_GATE,
-            test_fn: "pattern_spacing_undef_names_the_builtin_the_author_typed",
+            test_fn: "pattern_undef_length_arg_names_the_builtin_the_author_typed",
         }],
     },
     BoundaryRow {
@@ -325,13 +326,9 @@ const SECTION_6_ROWS: &[BoundaryRow] = &[
     },
 ];
 
-/// Resolve the workspace root from `CARGO_MANIFEST_DIR`.
-///
-/// `reify-cli` lives at `<root>/crates/reify-cli`, so the root is two levels up — the
-/// same resolution `harness_cli/corpus_no_bare_scalar.rs` uses.
+/// The running checkout's workspace root, canonicalized.
 fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
+    reify_test_support::workspace_root::workspace_root()
         .canonicalize()
         .expect("workspace root must be accessible")
 }
@@ -519,9 +516,10 @@ fn every_cited_file_resolves() {
 /// otherwise silent: the suite it lived in stays green with one fewer test, and every
 /// prose citation of it goes stale without any gate noticing. Here it reds.
 ///
-/// Definition alone is not enough, and the gap is not hypothetical: four of these rows
-/// (13 and 14) cite `fn`s living in the `src/lib.rs` and `src/kernel.rs` of two kernel
-/// crates, where a non-test `fn` is the norm. Dropping a `#[test]` there, or adding an
+/// Definition alone is not enough, and the gap is not hypothetical: rows 13 and 14 cite
+/// `fn`s in the fidget kernel's `src/kernel.rs`, where a non-test `fn` is the norm, and in
+/// the OCCT kernel's `tests/harness_occt_kernel/length_tripwire.rs`, a test file that can
+/// hold helper `fn`s as easily. Dropping a `#[test]` in either, or adding an
 /// `#[ignore = "blocked on #NNNN"]`, un-covers the row at zero cost while leaving the
 /// identifier exactly where the ledger expects it. Both are rejected, and reported
 /// distinctly, because the fix differs.

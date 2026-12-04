@@ -48,6 +48,8 @@ mod ad_hoc_selector_compile_tests;
 mod analysis_stress_fn_compile;
 #[path = "harness_statement_semantics/aspect_massive_tests.rs"]
 mod aspect_massive_tests;
+#[path = "harness_statement_semantics/constraint_arg_conformance_tests.rs"]
+mod constraint_arg_conformance_tests;
 #[path = "harness_statement_semantics/constraint_def_compile_tests.rs"]
 mod constraint_def_compile_tests;
 #[path = "harness_statement_semantics/constraint_inst_tests.rs"]
@@ -58,6 +60,8 @@ mod display_annotation_tests;
 mod display_style_appearance_tests;
 #[path = "harness_statement_semantics/feature_datum_axis_example_tests.rs"]
 mod feature_datum_axis_example_tests;
+#[path = "harness_statement_semantics/forall_connect_deferred_check_tests.rs"]
+mod forall_connect_deferred_check_tests;
 #[path = "harness_statement_semantics/forall_statement_lower_tests.rs"]
 mod forall_statement_lower_tests;
 #[path = "harness_statement_semantics/forall_statement_stub_tests.rs"]

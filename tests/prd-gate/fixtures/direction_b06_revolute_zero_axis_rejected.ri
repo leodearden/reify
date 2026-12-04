@@ -1,0 +1,9 @@
+// direction-typing §6 B6 (task 9651): a zero Vector3 at Revolute's
+// `axis : Direction` is the same ctor ArgTypeMismatch; nothing reaches eval.
+module direction_b06_revolute_zero_axis_rejected
+
+import std.kinematic
+
+structure def B06Z {
+    let from_zero = Revolute(axis: vec3(0, 0, 0))
+}

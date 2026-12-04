@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createClaudeStore } from '../stores/claudeStore';
+import type { AssistantMessage, ChatMessage, SystemMessage } from '../stores/claudeStore';
 import type { OutboundMessage } from '../../sidecar/src/types';
 
 describe('claudeStore', () => {
@@ -7,12 +8,20 @@ describe('claudeStore', () => {
     onSend?: ReturnType<typeof vi.fn>;
     onAbort?: ReturnType<typeof vi.fn>;
     onPermissionDecision?: ReturnType<typeof vi.fn>;
+    onClearSession?: ReturnType<typeof vi.fn>;
   }) {
     const onSend = overrides?.onSend ?? vi.fn();
     const onAbort = overrides?.onAbort ?? vi.fn();
     const onPermissionDecision = overrides?.onPermissionDecision ?? vi.fn();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return { ...createClaudeStore({ onSend, onAbort, onPermissionDecision } as any), onSend, onAbort, onPermissionDecision };
+    const onClearSession = overrides?.onClearSession ?? vi.fn();
+    return {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ...createClaudeStore({ onSend, onAbort, onPermissionDecision, onClearSession } as any),
+      onSend,
+      onAbort,
+      onPermissionDecision,
+      onClearSession,
+    };
   }
 
   // ─── rAF mock helpers ──────────────────────────────────────────────────────
@@ -242,6 +251,18 @@ describe('claudeStore', () => {
       expect(onSend).toHaveBeenCalledWith(expect.any(String), 'hello', ctx);
     });
 
+    it('hands onSend a distinct turn id per send, each the id its assistant message is filed under', () => {
+      const onSend = vi.fn();
+      const { state, sendMessage } = makeStore({ onSend });
+      sendMessage('first', {});
+      sendMessage('second', {});
+      const sentIds = onSend.mock.calls.map(([id]) => id as string);
+      expect(sentIds).toHaveLength(2);
+      expect(sentIds[0]).not.toBe(sentIds[1]);
+      const assistantIds = state.messages.filter((m) => m.role === 'assistant').map((m) => m.id);
+      expect(assistantIds).toEqual(sentIds);
+    });
+
     it('creates an assistant message shell after user message', () => {
       const { state, sendMessage } = makeStore();
       sendMessage('hello', {});
@@ -293,6 +314,126 @@ describe('claudeStore', () => {
       expect(state.messages.length).toBeGreaterThan(0);
       clearSession();
       expect(state.messages).toEqual([]);
+    });
+
+    it('calls onClearSession once, with no arguments, after the local reset', () => {
+      let messagesWhenCalled: number | undefined;
+      const onClearSession = vi.fn(() => {
+        messagesWhenCalled = store.state.messages.length;
+      });
+      const store = makeStore({ onClearSession });
+      store.sendMessage('hello', {});
+      store.clearSession();
+      expect(onClearSession).toHaveBeenCalledTimes(1);
+      expect(onClearSession).toHaveBeenCalledWith();
+      expect(messagesWhenCalled).toBe(0);
+    });
+  });
+
+  describe('canClearSession', () => {
+    function send(store: ReturnType<typeof makeStore>, text: string): string {
+      store.sendMessage(text, {});
+      return store.state.currentMessageId!;
+    }
+
+    it('is false on an empty transcript', () => {
+      expect(makeStore().canClearSession()).toBe(false);
+    });
+
+    it('is false from sendMessage until that turn’s done, then true', () => {
+      const store = makeStore();
+      const id = send(store, 'hi');
+      expect(store.canClearSession()).toBe(false);
+      store.handleOutboundMessage({ type: 'done', id } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('a terminal error for the turn settles it too', () => {
+      const store = makeStore();
+      const id = send(store, 'hi');
+      store.handleOutboundMessage({ type: 'error', id, message: 'boom' } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('stays false after claudeAbort until the aborted turn’s terminal arrives', () => {
+      const store = makeStore();
+      const id = send(store, 'hi');
+      store.claudeAbort();
+      expect(store.canClearSession()).toBe(false);
+      store.handleOutboundMessage({ type: 'done', id } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('the aborted turn’s late done does not settle the turn sent after it', () => {
+      const store = makeStore();
+      const abortedId = send(store, 'first');
+      store.claudeAbort();
+      const nextId = send(store, 'second');
+      store.handleOutboundMessage({ type: 'done', id: abortedId } as OutboundMessage);
+      expect(store.canClearSession()).toBe(false);
+      store.handleOutboundMessage({ type: 'done', id: nextId } as OutboundMessage);
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('a sidecar crash settles the in-flight turn', () => {
+      const store = makeStore();
+      send(store, 'hi');
+      store.handleSidecarCrashed('sidecar exited unexpectedly');
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('clearSession settles the turn it discards', () => {
+      const store = makeStore();
+      send(store, 'hi');
+      store.clearSession();
+      store.addSystemMessage('auth', 'Authentication required.');
+      expect(store.canClearSession()).toBe(true);
+    });
+  });
+
+  describe('failTurn', () => {
+    it('seals the turn’s assistant message with the error and settles the turn', () => {
+      const store = makeStore();
+      store.sendMessage('hi', {});
+      const id = store.state.currentMessageId!;
+      store.failTurn(id, 'sidecar failed to spawn');
+      const reply = store.state.messages.find((m) => m.role === 'assistant' && m.id === id) as AssistantMessage;
+      expect(reply.complete).toBe(true);
+      expect(reply.thinkingComplete).toBe(true);
+      expect(reply.error).toBe('sidecar failed to spawn');
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('leaves a turn sent after the failed one in flight', () => {
+      const store = makeStore();
+      store.sendMessage('first', {});
+      const failedId = store.state.currentMessageId!;
+      store.sendMessage('second', {});
+      store.failTurn(failedId, 'refused');
+      expect(store.canClearSession()).toBe(false);
+    });
+  });
+
+  describe('clearSession, then a late delta from the aborted turn', () => {
+    withSynchronousRAF();
+
+    it('drops the late delta instead of prepending it to the next reply', () => {
+      const store = makeStore();
+      store.sendMessage('first', {});
+      const abortedId = store.state.currentMessageId!;
+      store.handleOutboundMessage({ type: 'text_delta', id: abortedId, content: 'Hel' } as OutboundMessage);
+      store.claudeAbort();
+      store.clearSession();
+
+      store.handleOutboundMessage({ type: 'text_delta', id: abortedId, content: 'STALE' } as OutboundMessage);
+      store.handleOutboundMessage({ type: 'done', id: abortedId } as OutboundMessage);
+
+      store.sendMessage('second', {});
+      const freshId = store.state.currentMessageId!;
+      store.handleOutboundMessage({ type: 'text_delta', id: freshId, content: 'fresh' } as OutboundMessage);
+
+      const reply = store.state.messages.find((m) => m.role === 'assistant' && m.id === freshId) as AssistantMessage;
+      expect(reply.responseText).toBe('fresh');
     });
   });
 
@@ -599,6 +740,83 @@ describe('claudeStore', () => {
       } as OutboundMessage);
       const systemMsg = state.messages.find((m) => m.role === 'system') as any;
       expect(systemMsg.text).toContain('claude login');
+    });
+  });
+
+  describe('notice messages', () => {
+    withSynchronousRAF();
+
+    const NOTICE_TEXT = 'test-local notice text';
+
+    function systemMessagesOf(messages: readonly ChatMessage[]): SystemMessage[] {
+      return messages.filter((m): m is SystemMessage => m.role === 'system');
+    }
+
+    function assistantMessageOf(messages: readonly ChatMessage[], id: string): AssistantMessage | undefined {
+      return messages.find((m): m is AssistantMessage => m.role === 'assistant' && m.id === id);
+    }
+
+    function notice(id: string, code: string): OutboundMessage {
+      return { type: 'notice', id, code, message: NOTICE_TEXT };
+    }
+
+    it('sandbox_unavailable notice adds one system message carrying the notice text', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { state, sendMessage, handleOutboundMessage } = makeStore();
+      sendMessage('hello', {});
+      const msgId = state.currentMessageId!;
+
+      handleOutboundMessage(notice(msgId, 'sandbox_unavailable'));
+
+      const systemMsgs = systemMessagesOf(state.messages);
+      expect(systemMsgs).toHaveLength(1);
+      expect(systemMsgs[0].errorType).toBe('sandbox');
+      expect(systemMsgs[0].text).toBe(NOTICE_TEXT);
+      expect(warn).toHaveBeenCalled();
+    });
+
+    it.each(['degraded_turn_boundary', 'permission_request_orphaned', 'toString'])(
+      'diagnostic and unknown notice codes add no system message (%s)',
+      (code) => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const { state, sendMessage, handleOutboundMessage } = makeStore();
+        sendMessage('hello', {});
+
+        handleOutboundMessage(notice(state.currentMessageId!, code));
+
+        expect(systemMessagesOf(state.messages)).toHaveLength(0);
+        expect(warn).toHaveBeenCalled();
+      },
+    );
+
+    describe('with a pending rAF buffer', () => {
+      const raf = withQueuedRAF();
+
+      it('sandbox_unavailable notice leaves the in-flight turn running', () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const { state, sendMessage, handleOutboundMessage } = makeStore();
+        sendMessage('hello', {});
+        const msgId = state.currentMessageId!;
+
+        handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'partial ' });
+        handleOutboundMessage(notice(msgId, 'sandbox_unavailable'));
+        expect(assistantMessageOf(state.messages, msgId)?.responseText).toBe('');
+
+        handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'more' });
+        for (const flush of raf.callbacks) flush();
+
+        const inFlight = assistantMessageOf(state.messages, msgId);
+        expect(inFlight?.responseText).toBe('partial more');
+        expect(inFlight?.complete).toBe(false);
+        expect(inFlight?.error).toBeUndefined();
+        expect(state.sessionStatus).toBe('responding');
+        expect(state.currentMessageId).toBe(msgId);
+
+        handleOutboundMessage({ type: 'done', id: msgId });
+
+        expect(state.sessionStatus).toBe('idle');
+        expect(assistantMessageOf(state.messages, msgId)?.complete).toBe(true);
+      });
     });
   });
 

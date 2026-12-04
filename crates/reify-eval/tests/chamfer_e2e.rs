@@ -13,12 +13,14 @@ use reify_test_support::*;
 // ---------------------------------------------------------------------------
 
 /// chamfer() with 1 arg (missing distance) should produce diagnostics.
+/// The target is real geometry (an inline box), so the only error is the
+/// arity error, not a geometry-operand type error.
 /// Before step-2, chamfer is not recognized at all and no realization is built.
 #[test]
 fn chamfer_compiler_rejects_one_arg() {
     let source = r#"structure S {
     param target: Length = 5mm
-    let result = chamfer(target)
+    let result = chamfer(box(target, target, target))
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_ch1"));
     let compiled = reify_compiler::compile(&parsed);
@@ -50,12 +52,13 @@ fn chamfer_compiler_rejects_one_arg() {
 /// recognises it and lowers it to a `Modify(Chamfer)` op carrying the curated
 /// `edges` slot ([target, edges, distance]), mirroring fillet's 2/3-arg
 /// dispatch. (Before β the 3-arg form was rejected as "too many args".)
+/// The target is real geometry (an inline box).
 #[test]
 fn chamfer_compiler_accepts_three_args_curated_edges() {
     let source = r#"structure S {
     param target: Length = 5mm
     param dist: Length = 2mm
-    let result = chamfer(target, dist, dist)
+    let result = chamfer(box(target, target, target), dist, dist)
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_ch3"));
     let compiled = reify_compiler::compile(&parsed);
@@ -84,13 +87,15 @@ fn chamfer_compiler_accepts_three_args_curated_edges() {
 }
 
 /// chamfer() with correct 2 args should produce a Modify(Chamfer) realization.
+/// The target is real geometry (an inline box), so the realization ends in the
+/// Modify(Chamfer) op.
 /// This test fails before step-2 because chamfer is not recognized as a geometry function.
 #[test]
 fn chamfer_compiler_accepts_two_args() {
     let source = r#"structure S {
     param target: Length = 5mm
     param dist: Length = 2mm
-    let result = chamfer(target, dist)
+    let result = chamfer(box(target, target, target), dist)
 }"#;
     let parsed = reify_syntax::parse(source, reify_core::ModulePath::single("test_ch2"));
     assert!(
@@ -106,7 +111,10 @@ fn chamfer_compiler_accepts_two_args() {
         "expected 1 realization for chamfer call, got {}",
         template.realizations.len()
     );
-    let op = &template.realizations[0].operations[0];
+    let op = template.realizations[0]
+        .operations
+        .last()
+        .expect("realization should end in the chamfer op");
     assert!(
         matches!(
             op,
@@ -120,7 +128,7 @@ fn chamfer_compiler_accepts_two_args() {
     );
     assert!(
         compiled.diagnostics.is_empty(),
-        "expected no diagnostics for chamfer(target, dist), got: {:?}",
+        "expected no diagnostics for chamfer(box(...), dist), got: {:?}",
         compiled.diagnostics
     );
 }

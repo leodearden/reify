@@ -1,13 +1,14 @@
 //! PLINECITE — hard line cites in source comments.
 //!
-//! A comment that cites code as `<file>.rs:<line>` or `<file>.ri:<line>`
-//! rots silently: any edit above the target moves it and nothing re-checks
-//! the number. PLINECITE reports each such cite so the author cites the
-//! enclosing symbol instead.
+//! A comment that cites a `.rs` or `.ri` file by line number (`cache.rs:617`,
+//! or any other lead-in in `LINE_NUMBER_LEADS`) rots silently: any edit above
+//! the target moves it and nothing re-checks the number. PLINECITE reports
+//! each such cite so the author cites the enclosing symbol instead.
 //!
 //! It reports and never certifies. The grammar (`line_cites`) is
-//! deliberately decline-only: prose, line-wrapped and string-literal cites go
-//! unseen, so a clean run does not prove a file free of line cites.
+//! deliberately decline-only: prefix prose (`line N of foo.rs`), line-wrapped
+//! and string-literal cites go unseen, so a clean run does not prove a file
+//! free of line cites.
 //!
 //! Every finding is [`Severity::Medium`], so the lane is report-only and
 //! exit-neutral. Kinds, carried as the summary prefix:
@@ -25,10 +26,11 @@
 //! Rationale, scope, measured surface and the normative grammar:
 //! `docs/prds/reify-audit-stale-line-cite-detector.md`.
 
-use crate::plinecite_baseline::{BASELINE_PATH, CiteRow, parse_baseline};
+use crate::plinecite_baseline::{BASELINE_PATH, CiteRow, REGENERATE_COMMAND, parse_baseline};
 use crate::ratchet_ledger::{Ledger, committed_rows};
 use crate::scan_util::{allow_marker_body, find_word_boundary_token, is_word_byte};
-use crate::{AuditContext, EvidenceRef, Finding, Pattern, Severity};
+use crate::kind::{Kind, PlineCiteKind};
+use crate::{AuditContext, Finding, Severity, TrackedFiles};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -43,6 +45,11 @@ const EXCLUDED_PREFIXES: &[&str] = &["crates/reify-audit/"];
 /// The escalation anchor a cite may carry between its extension and its line
 /// number.
 const ESC_ANCHOR: &[u8] = b" esc-";
+
+/// The literal lead-ins a cite's line number may follow, each matched as
+/// written and followed directly by a digit — the closed set of
+/// `docs/prds/reify-audit-stale-line-cite-detector.md` §4.
+const LINE_NUMBER_LEADS: &[&[u8]] = &[b":", b":~", b" ~", b" (~", b" line ", b" lines "];
 
 /// Whether PLINECITE scans the tracked file `path` — the lane's single scope
 /// boundary: the bundled stdlib's `.ri` files, and every `.rs` under a
@@ -69,11 +76,11 @@ fn is_under_a_crate_src(path: &str) -> bool {
 
 /// Every line cite the committed ledger lacks ([`Ledger::new_debt`]), one
 /// `stale-baseline-entry:` per row no live cite matches ([`Ledger::stale`]),
-/// and every malformed allow marker — sorted by `(category, name, path)`. An
-/// empty scope yields its one `scope-empty:` finding instead. An unreadable
-/// file is skipped.
-pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
-    let Audit { scan, ledger } = match audit(ctx) {
+/// and every malformed allow marker — sorted by `(category, name, path)`, over
+/// the `tracked` listing the caller hands in. An empty scope yields its one
+/// `scope-empty:` finding instead. An unreadable file is skipped.
+pub fn check(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Vec<Finding> {
+    let Audit { scan, ledger } = match audit(ctx, tracked) {
         Ok(audit) => audit,
         Err(empty) => return vec![scope_empty(empty).finding],
     };
@@ -91,12 +98,16 @@ pub fn check(ctx: &AuditContext<'_>) -> Vec<Finding> {
 /// derivation [`check`] settles, so a regenerated ledger is by construction
 /// one the ratchet accepts. Refuses an empty scope rather than deriving a
 /// ledger that would wipe the committed one.
-pub fn baseline_ledger(ctx: &AuditContext<'_>) -> Result<Ledger<CiteRow>, ScopeEmpty> {
-    audit(ctx).map(|audit| audit.ledger)
+pub fn baseline_ledger(
+    ctx: &AuditContext<'_>,
+    tracked: &TrackedFiles,
+) -> Result<Ledger<CiteRow>, ScopeEmpty> {
+    audit(ctx, tracked).map(|audit| audit.ledger)
 }
 
-/// No tracked file is in PLINECITE's scope. A failed `git ls-files` reads
-/// this way, so [`check`] reports it and [`baseline_ledger`] refuses it.
+/// No tracked file is in PLINECITE's scope: [`check`] reports it and
+/// [`baseline_ledger`] refuses it. A tree git cannot list never reaches here:
+/// the caller holds no listing to hand in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScopeEmpty;
 
@@ -106,7 +117,7 @@ impl fmt::Display for ScopeEmpty {
             f,
             "no tracked file is in PLINECITE's scope, so {BASELINE_PATH} cannot be \
              settled — every committed row would read as stale; check that \
-             --project-root is the git worktree and that `git ls-files` succeeds there."
+             --project-root is the reify worktree."
         )
     }
 }
@@ -118,9 +129,12 @@ struct Audit {
     ledger: Ledger<CiteRow>,
 }
 
-fn audit(ctx: &AuditContext<'_>) -> Result<Audit, ScopeEmpty> {
-    let tracked = ctx.git.ls_files();
-    let scanned: Vec<&String> = tracked.iter().filter(|path| in_scope(path)).collect();
+fn audit(ctx: &AuditContext<'_>, tracked: &TrackedFiles) -> Result<Audit, ScopeEmpty> {
+    let scanned: Vec<&String> = tracked
+        .paths()
+        .iter()
+        .filter(|path| in_scope(path))
+        .collect();
     if scanned.is_empty() {
         return Err(ScopeEmpty);
     }
@@ -132,7 +146,7 @@ fn audit(ctx: &AuditContext<'_>) -> Result<Audit, ScopeEmpty> {
     }
     let ledger = Ledger {
         live: scan.debt.keys().cloned().collect(),
-        committed: committed_rows(ctx, &tracked, BASELINE_PATH, parse_baseline),
+        committed: committed_rows(ctx, tracked, BASELINE_PATH, parse_baseline),
     };
     Ok(Audit { scan, ledger })
 }
@@ -172,54 +186,46 @@ impl Scan {
 
 /// A finding with its `(category, name, path)` sort key.
 struct Keyed {
-    category: &'static str,
+    kind: PlineCiteKind,
     name: String,
     finding: Finding,
 }
 
 impl Keyed {
     fn key(&self) -> (&str, &str, &str) {
-        (self.category, &self.name, &self.finding.task_id)
+        (self.kind.token(), &self.name, self.finding.subject_key())
     }
 }
 
-/// One finding about `path`, named by `name`; the summary names the same
-/// handle the evidence carries.
-fn keyed(
-    category: &'static str,
+/// One finding about `path:line`, named by `name` — the cited `symbol`
+/// there, or the line itself when `symbol` is `None`. The summary names the
+/// same handle the evidence carries.
+fn line_keyed(
+    kind: PlineCiteKind,
     name: String,
     path: &str,
-    evidence: EvidenceRef,
+    line: usize,
+    symbol: Option<&str>,
     detail: &str,
 ) -> Keyed {
-    let finding = Finding {
-        pattern: Pattern::PLineCite,
-        severity: Severity::Medium,
-        task_id: path.to_string(),
-        summary: format!("{category}: {name} — {detail}"),
-        evidence: vec![evidence],
-    };
-    Keyed {
-        category,
-        name,
-        finding,
-    }
-}
-
-fn file_line(path: &str, line: usize, symbol: Option<&str>) -> EvidenceRef {
-    EvidenceRef::FileLine {
-        path: path.to_string(),
+    let finding = Finding::at_line(
+        Kind::PLineCite(kind),
+        Severity::Medium,
+        path,
         line,
-        symbol: symbol.map(str::to_string),
-    }
+        symbol.map(str::to_string),
+        format!("{name} — {detail}"),
+    );
+    Keyed { kind, name, finding }
 }
 
 fn line_cite(path: &str, line: usize, cite: &str) -> Keyed {
-    keyed(
-        "line-cite",
+    line_keyed(
+        PlineCiteKind::LineCite,
         cite.to_string(),
         path,
-        file_line(path, line, Some(cite)),
+        line,
+        Some(cite),
         &format!(
             "{path}:{line} cites code by line number, which rots silently; cite \
              the enclosing symbol instead, or mark a deliberate dated cite \
@@ -229,11 +235,12 @@ fn line_cite(path: &str, line: usize, cite: &str) -> Keyed {
 }
 
 fn allow_missing_reason(path: &str, line: usize) -> Keyed {
-    keyed(
-        "allow-missing-reason",
+    line_keyed(
+        PlineCiteKind::AllowMissingReason,
         format!("{path}:{line}"),
         path,
-        file_line(path, line, None),
+        line,
+        None,
         &format!(
             "`{ALLOW_TOKEN}` with no reason body exempts nothing; write \
              `{ALLOW_TOKEN} — <reason>`"
@@ -242,27 +249,29 @@ fn allow_missing_reason(path: &str, line: usize) -> Keyed {
 }
 
 /// A finding about the ledger file itself rather than one citing line.
-fn ledger_finding(category: &'static str, name: String, detail: &str) -> Keyed {
-    let evidence = EvidenceRef::File {
-        path: BASELINE_PATH.to_string(),
-    };
-    keyed(category, name, BASELINE_PATH, evidence, detail)
+fn ledger_finding(kind: PlineCiteKind, name: String, detail: &str) -> Keyed {
+    let finding = Finding::at_path(
+        Kind::PLineCite(kind),
+        Severity::Medium,
+        BASELINE_PATH,
+        format!("{name} — {detail}"),
+    );
+    Keyed { kind, name, finding }
 }
 
 fn scope_empty(empty: ScopeEmpty) -> Keyed {
-    ledger_finding("scope-empty", BASELINE_PATH.to_string(), &empty.to_string())
+    ledger_finding(PlineCiteKind::ScopeEmpty, BASELINE_PATH.to_string(), &empty.to_string())
 }
 
 /// The finding for a committed row that absorbs nothing, named by the row's
 /// own text so the line to delete is the one quoted.
 fn stale_baseline_entry(row: &CiteRow) -> Keyed {
     ledger_finding(
-        "stale-baseline-entry",
+        PlineCiteKind::StaleBaselineEntry,
         row.to_string(),
         &format!(
             "listed in {BASELINE_PATH} but matches no live cite, so it absorbs \
-             nothing; delete the line, or regenerate with \
-             `cargo run -p reify-audit --bin plinecite-baseline-gen`"
+             nothing; delete the line, or regenerate with `{REGENERATE_COMMAND}`"
         ),
     )
 }
@@ -312,21 +321,30 @@ fn cite_at(bytes: &[u8], dot: usize, floor: usize) -> Option<(usize, usize)> {
 }
 
 /// Past the first digit run of the line number that follows an extension
-/// ending at `after`: either `:<digits>` or ` esc-<id>:<digits>`.
+/// ending at `after`: an optional ` esc-<id>` anchor, then one of
+/// [`LINE_NUMBER_LEADS`], then the digits.
 fn line_number_end(bytes: &[u8], after: usize) -> Option<usize> {
-    let rest = &bytes[after..];
-    let colon = if rest.starts_with(b":") {
-        after
-    } else if rest.starts_with(ESC_ANCHOR) {
-        let id_start = after + ESC_ANCHOR.len();
-        let id_end = run_end(bytes, id_start, |b| b.is_ascii_digit() || b == b'-');
-        (id_end > id_start && bytes.get(id_end) == Some(&b':')).then_some(id_end)?
-    } else {
+    let lead_start = esc_anchor_end(bytes, after).unwrap_or(after);
+    let rest = &bytes[lead_start..];
+    LINE_NUMBER_LEADS.iter().find_map(|lead| {
+        if !rest.starts_with(lead) {
+            return None;
+        }
+        let digits_start = lead_start + lead.len();
+        let digits_end = run_end(bytes, digits_start, |b| b.is_ascii_digit());
+        (digits_end > digits_start).then_some(digits_end)
+    })
+}
+
+/// Past the ` esc-<digits and hyphens>` anchor starting at `at`; `None` when
+/// there is none or its id is empty.
+fn esc_anchor_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if !bytes[at..].starts_with(ESC_ANCHOR) {
         return None;
-    };
-    let digits_start = colon + 1;
-    let digits_end = run_end(bytes, digits_start, |b| b.is_ascii_digit());
-    (digits_end > digits_start).then_some(digits_end)
+    }
+    let id_start = at + ESC_ANCHOR.len();
+    let id_end = run_end(bytes, id_start, |b| b.is_ascii_digit() || b == b'-');
+    (id_end > id_start).then_some(id_end)
 }
 
 fn is_stem_byte(b: u8) -> bool {
@@ -397,6 +415,89 @@ mod tests {
             line_cites("// (units.ri esc-4026-121:80-91 precedent)"),
             vec!["units.ri esc-4026-121:80"]
         );
+    }
+
+    #[test]
+    fn a_tilde_lead_is_a_cite_reported_verbatim() {
+        assert_eq!(
+            line_cites("// The guards (graph.rs ~429, unfold.rs ~308)"),
+            vec!["graph.rs ~429", "unfold.rs ~308"]
+        );
+    }
+
+    #[test]
+    fn a_parenthesised_tilde_lead_is_a_cite() {
+        assert_eq!(
+            line_cites("// args lookup in entity.rs (~2726-2790):"),
+            vec!["entity.rs (~2726"]
+        );
+    }
+
+    #[test]
+    fn a_colon_tilde_lead_is_a_cite() {
+        assert_eq!(
+            line_cites("/// pre-pass (entity.rs:~531) and (guards.rs:~183)."),
+            vec!["entity.rs:~531", "guards.rs:~183"]
+        );
+    }
+
+    #[test]
+    fn line_and_lines_leads_are_cites() {
+        assert_eq!(
+            line_cites("/// The inline arm (lib.rs line 444) guards"),
+            vec!["lib.rs line 444"]
+        );
+        assert_eq!(
+            line_cites("/// (kernel.rs lines 178–215): x"),
+            vec!["kernel.rs lines 178"]
+        );
+        assert_eq!(
+            line_cites("// see units.ri line 12"),
+            vec!["units.ri line 12"]
+        );
+    }
+
+    #[test]
+    fn the_esc_anchor_composes_with_every_lead() {
+        for lead in LINE_NUMBER_LEADS {
+            let lead = std::str::from_utf8(lead).expect("every lead is ASCII");
+            let cite = format!("units.ri esc-4026-121{lead}80");
+            assert_eq!(
+                line_cites(&format!("// see {cite}-91 precedent")),
+                vec![cite.as_str()],
+                "the esc anchor followed by {lead:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn colon_and_spelled_cites_on_one_line_come_back_in_line_order() {
+        assert_eq!(
+            line_cites("// a.rs:1 then b.rs ~2 and c.rs line 3"),
+            vec!["a.rs:1", "b.rs ~2", "c.rs line 3"]
+        );
+    }
+
+    #[test]
+    fn spelled_near_misses_cite_nothing() {
+        for line in [
+            "// beam.rs (2)",
+            "// foo.rs ~ 12",
+            "// foo.rs~12",
+            "// foo.rs  ~12",
+            "// foo.rs, line 12",
+            "// foo.rs (line 12)",
+            "// foo.rs line ~12",
+            "// foo.rs line",
+            "// foo.rs lines of code",
+            "// foo.rs linear 3",
+            "// foo.rs ~",
+            "// foo.rs (~)",
+            "// foo.rs:~",
+            "// foo.rsx ~1",
+        ] {
+            assert_eq!(line_cites(line), NONE, "{line:?} carries no hard cite");
+        }
     }
 
     #[test]

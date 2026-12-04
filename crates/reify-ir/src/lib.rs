@@ -27,8 +27,12 @@ pub mod boundary_attachment;
 pub mod color;
 pub mod completeness;
 pub mod constraint;
+pub mod dense_sdf;
+pub mod direction;
+pub mod direction_decode;
 pub mod expr;
 pub mod geometry;
+mod geometry_id;
 pub mod indeterminate;
 pub mod kernel_validation;
 pub mod node_traits;
@@ -36,11 +40,18 @@ pub mod persistent;
 pub mod product_tree;
 pub mod provenance;
 pub mod ranked;
+pub mod realized_query;
+pub mod resolution_profile;
 pub mod ri_literal;
 pub mod sampled;
+pub mod solve_termination;
 pub mod structure_registry;
+pub mod structure_type_id;
+#[cfg(test)]
+mod test_rng;
 pub mod traits;
 pub mod value;
+mod value_deep;
 pub mod warm;
 pub mod warm_registry;
 
@@ -51,17 +62,31 @@ pub mod warm_registry;
 
 pub use annotation::{Annotation, AnnotationArg, AnnotationArgValue, has_test_annotation};
 pub use color::Rgb8;
+pub use dense_sdf::{DenseSdfGrid, ImplicitGridError, ImplicitOptions};
+pub use direction::{DirectionFault, UnitVec3};
+pub use direction_decode::{
+    DecodeDirectionError, NotARotation, basis_quaternion, decode_direction, frame_basis,
+};
 pub use boundary_attachment::{BoundaryAssociation, NodeAttachment};
+pub use geometry::boundary_topology::{
+    BoundaryTopology, EdgeKind, EdgePath, TessellatedBody, TopologyBuildError, TopologyInvariant,
+};
 pub use constraint::{
-    AutoParam, ComputeDispatch, ConstraintChecker, ConstraintDiagnostics, ConstraintDomain,
+    AutoParam, ComputeDispatch, ComputeDispatchFailure, ComputeDispatchOutcome,
+    ConstraintChecker, ConstraintDiagnostics, ConstraintDomain,
     ConstraintInput, ConstraintResult, ConstraintSolver, DimensionIncoherence,
     ObjectiveCombination, ObjectiveProvenance, ObjectiveSense, ObjectiveSet, ObjectiveTerm,
     OptimizedImpl, OptimizedImplInput, OptimizedImplOutput, ResolutionProblem, SolveResult,
     TermContribution, dimension_of, objective_terms_coherent,
 };
+pub use resolution_profile::{IterationBudget, ResolutionProfile, StalenessPolicy};
+pub use solve_termination::{
+    BudgetExhaustion, InfeasibilityCertificate, NonFiniteEntry, NonFiniteEvaluation,
+    ResidualSource, RowBlame, SolveFailureCause, SolveStall,
+};
 pub use expr::{
     BinOp, CompiledExpr, CompiledExprKind, CompiledFnBody, CompiledFunction, CompiledMatchArm,
-    CompiledPattern, DeterminacyPredicateKind, ResolvedFunction, SelectorKind, TAG_AD_HOC_SELECTOR,
+    CompiledPattern, CtorGeometryLet, DeterminacyPredicateKind, ResolvedFunction, SelectorKind, TAG_AD_HOC_SELECTOR,
     TAG_BIN_OP, TAG_CONDITIONAL, TAG_DETERMINACY_PREDICATE, TAG_FUNCTION_CALL, TAG_INDEX_ACCESS,
     TAG_LAMBDA, TAG_LIST_LITERAL, TAG_LITERAL, TAG_MAP_LITERAL, TAG_MATCH, TAG_META_ACCESS,
     TAG_METHOD_CALL, TAG_OPTION_NONE, TAG_OPTION_SOME, TAG_QUANTIFIER, TAG_RANGE_CONSTRUCTOR,
@@ -80,8 +105,11 @@ pub use geometry::{
     LoftOpHistoryRecords, Mesh, ModEntry, Operation, ThreeMfOptions, ThreeMfWarning, write_3mf, write_stl_ascii, write_stl_binary,
     QueryCapability, QueryError, ReprKind, ResultFaceDescriptor, Role, StepSchema, SweepOpHistoryRecords, TessError,
     TopologyAttribute, TopologyAttributeTable, VolumeConnectivity, VolumeMesh, VoxelResolution, debug_assert_query_many_invariant,
+    unsupported_dense_sdf_ingest,
 };
-pub use indeterminate::{IndeterminateReason, StructuralReason, TransientReason};
+pub use indeterminate::{
+    ComputeFailureKind, IndeterminateReason, RefusedOperation, StructuralReason, TransientReason,
+};
 pub use kernel_validation::{
     BOX_DIMENSIONS_MUST_BE_FINITE_POSITIVE, SPHERE_RADIUS_MUST_BE_FINITE_POSITIVE,
     check_length_field, non_length_kernel_field_message, non_numeric_kernel_field_message,
@@ -104,12 +132,10 @@ pub use product_tree::{
 pub use provenance::{FieldImportProvenance, SnapshotProvenance};
 pub use completeness::{Completeness, PartialReason, SolutionSet};
 pub use ranked::{BestFoundReason, OptimalityStatus, RankedCandidate, RankedSolveResult};
-pub use structure_registry::{StructureMeta, StructureRegistry, StructureTypeId};
+pub use structure_registry::{StructureMeta, StructureRegistry};
+pub use structure_type_id::StructureTypeId;
 pub use traits::{EnumDef, EnumVariantDef, VariantPayload, TraitBound, TraitDef, TraitMember, TraitRef, TypeParam};
-pub use ri_literal::{
-    RiLiteralError, UnitScope, value_to_ri_literal, value_to_ri_literal_in_scope,
-    value_to_ri_literal_with_unit,
-};
+pub use ri_literal::{RiLiteralError, value_to_ri_literal, value_to_ri_literal_with_unit};
 pub use value::{
     DeterminacyState, ErrorRef, EvalError, FieldSourceKind, Freshness, InterpolationKind,
     KeyedMember, MATERIALIZED_ANNOTATIONS_KEY, MaterializedAnnotation, MemberKey, RegionRef,

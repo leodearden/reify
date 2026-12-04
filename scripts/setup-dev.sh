@@ -610,6 +610,12 @@ else
 fi
 
 # ---------- tree-sitter-cli ----------
+# Tested with tree-sitter-cli 0.26.8 (tests/infra/test_tree_sitter_abi_pin.sh).
+# The install below deliberately carries NO version pin: both generators
+# (scripts/tree-sitter-generate.sh and tree-sitter-reify/build.rs) pass
+# `--abi 14`, the newest ABI the workspace's tree-sitter = "0.24" runtime loads,
+# so a newer CLI that defaults to ABI 15 (0.25+, issue #1) still emits a
+# loadable parser.
 
 if command -v tree-sitter &>/dev/null; then
     ok "tree-sitter $(tree-sitter --version 2>/dev/null | awk '{print $2}')"
@@ -642,10 +648,28 @@ if [ -d gui ] && [ -f gui/package-lock.json ]; then
     ok "gui npm packages"
 fi
 
+# gui/sidecar is its own package (gui/'s workspaces cover only packages/*); build-sidecar.sh refuses without it.
+if [ -f gui/sidecar/package-lock.json ]; then
+    info "Installing GUI sidecar npm dependencies..."
+    (cd gui/sidecar && npm ci --ignore-scripts)
+    ok "gui/sidecar npm packages"
+fi
+
+# ---------- canonical-build-path cargo trampoline ----------
+#
+# Puts the cargo trampoline first on login shells' and systemd --user units'
+# PATH (see the installer's header and CLAUDE.md "Canonical build path").
+# Non-fatal: without it cargo simply builds at the real path.
+if "$(dirname "${BASH_SOURCE[0]}")/install-canon-trampoline.sh"; then
+    ok "canonical-build-path cargo trampoline installed"
+else
+    warn "cargo trampoline install failed (see above) — non-fatal, continuing setup"
+fi
+
 # ---------- Verification ----------
 
 info "Running verification build (cargo check)..."
-cargo check --workspace 2>&1
+"$(dirname "${BASH_SOURCE[0]}")/canon_run.py" cargo check --workspace 2>&1
 ok "cargo check passed"
 
 # ---------- agent toolchain-cache redirect (landlock sandbox) ----------
@@ -706,7 +730,7 @@ fi
 # and gives the user a known-good first command to copy.
 
 info "Building release CLI for smoke test (this may take 5-15 min on first run)..."
-cargo build --release -p reify-cli
+"$(dirname "${BASH_SOURCE[0]}")/canon_run.py" cargo build --release -p reify-cli
 ok "release binary at target/release/reify"
 
 info "Smoke test: reify check examples/m5_geometry.ri"

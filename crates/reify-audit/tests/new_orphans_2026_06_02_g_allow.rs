@@ -23,14 +23,6 @@
 //! wiring is deferred — no in-tree caller exists yet.  These pins carry an
 //! AUTO-RETIREMENT contract (see below).
 //!
-//! - `crates/reify-stdlib/src/trajectory/simulate.rs`
-//!   (simulate_trajectory θ, task #3869, DONE; consumer π Value/ComputeNode
-//!   trampoline, task DONE, wiring deferred; 4 producers)
-//!
-//! - `crates/reify-stdlib/src/trajectory/tots.rs`
-//!   (TOTS SQP optimizer κ, task #3870, DONE; consumer task DONE, wiring
-//!   deferred; 14 internal helpers exposed ahead of full consumer wiring)
-//!
 //! - `crates/reify-eval/src/trajectory_ops.rs`
 //!   (robustness metric seam; deferred consumers #3869 θ/ι and #3870 κ, both done; 1 fn)
 //!
@@ -41,8 +33,6 @@
 //!
 //! # Excluded functions (do NOT pin)
 //!
-//! - `solve_tots` (`tots.rs`) — already wired via `input_shape::run_tots`,
-//!   has callers > 0, and is in NEITHER list; pinning it would fail assertion (b).
 //! - `run_inverse_dynamics` (`dynamics_ops.rs`) — documented false positive
 //!   (reachable ComputeFn), not a target file.
 //!
@@ -61,8 +51,6 @@
 //! the function gains a non-test caller, leaves `allowed[]`, and assertion (b)
 //! auto-trips.  The owning consumer task MUST delete the corresponding
 //! per-file `#[test]` fn (or its rows) as part of the consumer-wiring commit:
-//!   - `simulate_producers`       — owned by consumer task #3869 (θ/π, done; wiring deferred).
-//!   - `tots_producers`           — owned by consumer task #3870 (κ, done; wiring deferred).
 //!   - `trajectory_ops_producer`  — owned by consumer tasks #3869 (θ/ι, done; wiring deferred)
 //!     and #3870 (κ, done; wiring deferred).
 //!   - `prestress_producers`      — owned by consumer task #3796 (done; wiring deferred)
@@ -72,7 +60,7 @@
 //! for them in this file when `G-allow pin(s) failed` appears unexpectedly.
 //!
 //! Audit invocation: the wide-scope audit is run ONCE per test binary and
-//! shared across all four per-file `#[test]` fns via `cached_audit()` (a
+//! shared across both per-file `#[test]` fns via `cached_audit()` (a
 //! process-wide `OnceLock`) — the whole-corpus `python3` sweep fires a single
 //! time, not once per pin.  Graceful skip: if `python3`, `git`, or the audit
 //! script are absent from PATH/disk the test prints a note to stderr and
@@ -93,7 +81,7 @@ use reify_test_support::run_orphan_audit;
 /// Every pin test interrogates the same single fact — the current
 /// orphan/allowed classification of `crates/reify-*/src`. Calling
 /// `run_orphan_audit` once per `#[test]` would re-scan the entire corpus (≈1800
-/// `pub fn` across ≈390 files) four times for one logical query. A process-wide
+/// `pub fn` across ≈390 files) once per pin for one logical query. A process-wide
 /// `OnceLock` pays that cost a single time; Rust's parallel test runner blocks
 /// the other test threads inside `get_or_init` until the first finishes, then
 /// they all read the cached envelope.
@@ -210,105 +198,6 @@ fn assert_pins_are_g_allow_marked(result: &serde_json::Value, pins: &[(&str, &st
             result["allowed"],
         );
     }
-}
-
-/// Bucket 2 — `simulate_trajectory` forward-pass producers
-/// (`crates/reify-stdlib/src/trajectory/simulate.rs`).
-///
-/// These 4 `pub(crate) fn` are internal helpers for the simulate_trajectory
-/// pipeline (task #3869 θ, DONE). The π Value/ComputeNode trampoline consumer
-/// wiring is deferred; no in-tree caller exists yet.  Owned by consumer task #3869 (done; wiring deferred).
-#[test]
-fn simulate_producers_are_g_allow_marked() {
-    let Some(result) = cached_audit() else {
-        return;
-    };
-    const PINS: &[(&str, &str)] = &[
-        (
-            "crates/reify-stdlib/src/trajectory/simulate.rs",
-            "modal_aware_dt",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/simulate.rs",
-            "nominal_fk_chain",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/simulate.rs",
-            "superpose_modes",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/simulate.rs",
-            "forces_to_forcing_history",
-        ),
-    ];
-    assert_pins_are_g_allow_marked(result, PINS);
-}
-
-/// Bucket 2 — TOTS SQP optimizer internal helpers
-/// (`crates/reify-stdlib/src/trajectory/tots.rs`).
-///
-/// These 14 `pub(crate) fn` are internal helpers for the TOTS SQP optimizer
-/// (task #3870 κ, DONE).  The consumer task is DONE (wiring deferred); no in-tree
-/// caller exists yet.  Owned by consumer task #3870 (done; wiring deferred).
-///
-/// NOTE: `solve_tots` is DELIBERATELY EXCLUDED — it is already wired via
-/// `input_shape::run_tots` and has callers > 0; it appears in NEITHER list,
-/// and pinning it would fail assertion (b).
-#[test]
-fn tots_producers_are_g_allow_marked() {
-    let Some(result) = cached_audit() else {
-        return;
-    };
-    const PINS: &[(&str, &str)] = &[
-        ("crates/reify-stdlib/src/trajectory/tots.rs", "n_vars"),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "variable_vector",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "unpack_variable_vector",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "build_spline",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "constraint_violations",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "is_feasible",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "max_violation",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "objective_gradient",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "constraint_jacobian",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "bfgs_update",
-        ),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "solve_qp_step",
-        ),
-        ("crates/reify-stdlib/src/trajectory/tots.rs", "merit"),
-        (
-            "crates/reify-stdlib/src/trajectory/tots.rs",
-            "line_search",
-        ),
-        ("crates/reify-stdlib/src/trajectory/tots.rs", "code_str"),
-    ];
-    assert_pins_are_g_allow_marked(result, PINS);
 }
 
 /// Bucket 2 — trajectory robustness metric seam

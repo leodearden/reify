@@ -26,7 +26,7 @@ describe('panels smoke integration', () => {
           onSetParameter={vi.fn()}
         />
         <ConstraintPanel constraints={{}} values={{}} />
-        <Toolbar onExport={vi.fn()} onFitToView={vi.fn()} />
+        <Toolbar onExport={vi.fn()} onFitToView={vi.fn()} edges={false} onToggleEdges={vi.fn()} />
         <StatusBar
           evalStatus={{ phase: 'idle' }}
           meshes={{}}
@@ -67,7 +67,7 @@ describe('panels smoke integration', () => {
   });
 
   it('ChatPanel mounts with expected data-testid', () => {
-    const store = createClaudeStore({ onSend: vi.fn(), onAbort: vi.fn(), onPermissionDecision: vi.fn() });
+    const store = createClaudeStore({ onSend: vi.fn(), onAbort: vi.fn(), onPermissionDecision: vi.fn(), onClearSession: vi.fn() });
     render(() => <ChatPanel store={store} />);
     expect(screen.getByTestId('chat-panel')).toBeTruthy();
   });

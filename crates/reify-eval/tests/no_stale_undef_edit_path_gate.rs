@@ -33,14 +33,14 @@ use reify_test_support::{MockGeometryKernel, collect_errors, compile_source_with
 /// The ε edit-path premise fixture: param-augmented sibling of the α/δ
 /// premise fixture `geometry_let_selector_consumer.ri`. See its header for
 /// the full rationale.
-const EDIT_FIXTURE_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../tests/prd-gate/fixtures/geometry_let_selector_consumer_edit.ri"
-);
+fn edit_fixture_path() -> std::path::PathBuf {
+    reify_test_support::workspace_root::workspace_root()
+        .join("tests/prd-gate/fixtures/geometry_let_selector_consumer_edit.ri")
+}
 
 fn read_edit_fixture() -> String {
-    std::fs::read_to_string(EDIT_FIXTURE_PATH)
-        .unwrap_or_else(|e| panic!("reading {EDIT_FIXTURE_PATH}: {e}"))
+    std::fs::read_to_string(edit_fixture_path())
+        .unwrap_or_else(|e| panic!("reading {}: {e}", edit_fixture_path().display()))
 }
 
 /// Deliverable 2 + deliverable 1 core: an `edit_param` upstream of a
@@ -57,6 +57,7 @@ fn edit_param_let_backed_selector_consumer_reresolves_and_invariant_green() {
     );
 
     let mut engine = Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(SimpleConstraintChecker),
         Some(Box::new(MockGeometryKernel::new())),
     );
@@ -185,7 +186,7 @@ fn edit_param_let_backed_selector_consumer_reresolves_and_invariant_green() {
 const EDIT_FIXTURE_SOURCE_MODIFIED: &str = r#"structure def GeometryLetSelectorConsumerEdit {
     param w : Length = 50mm
     let loc_box = box(w, 40mm, 10mm)
-    let loc = faces_by_normal(loc_box, vec3(0.0, 0.0, 1.0), 1deg)
+    let loc = faces_by_normal(loc_box, dir(0, 0, 1), 1deg)
     let probe = loc
 }"#;
 
@@ -206,6 +207,7 @@ fn edit_source_geometry_let_selector_chain_invariant_green() {
     );
 
     let mut engine = Engine::new(
+        reify_eval::SolverPosture::SolverFree,
         Box::new(SimpleConstraintChecker),
         Some(Box::new(MockGeometryKernel::new())),
     );

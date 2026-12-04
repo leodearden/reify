@@ -27,8 +27,11 @@
 //! `Err(())` for non-bool, non-undef variants so callers can preserve the
 //! existing "type-error → `Value::Undef`" catch-all), and [`Value::from`] to
 //! convert back.
+//!
+//! [`KleeneOp::left_absorbs`] is the home of the short-circuit rule: when the
+//! left operand alone decides a connective, the right one need not be evaluated.
 
-use reify_ir::Value;
+use reify_ir::{BinOp, Value};
 
 /// A three-valued Kleene truth value.
 ///
@@ -97,6 +100,63 @@ pub fn kleene_not(a: KBool) -> KBool {
         KBool::True => KBool::False,
         KBool::False => KBool::True,
         KBool::Undef => KBool::Undef,
+    }
+}
+
+/// A binary Kleene connective.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KleeneOp {
+    And,
+    Or,
+    Implies,
+}
+
+impl KleeneOp {
+    /// The connective's §9.2.3 truth table.
+    pub fn apply(self, a: KBool, b: KBool) -> KBool {
+        match self {
+            KleeneOp::And => kleene_and(a, b),
+            KleeneOp::Or => kleene_or(a, b),
+            KleeneOp::Implies => kleene_implies(a, b),
+        }
+    }
+
+    /// The result the left operand `lk` decides alone, whatever the right
+    /// operand is; `None` when the right operand can still change it.
+    ///
+    /// `Some` is exactly when an evaluator may skip the right operand. Both
+    /// eval paths (`eval_kleene` in `lib.rs`, `eval_dual_kleene` in
+    /// `dual_eval.rs`) take their short-circuit from here. The rule is read
+    /// off [`Self::apply`], so it cannot disagree with the truth table.
+    pub fn left_absorbs(self, lk: KBool) -> Option<KBool> {
+        let [first, rest @ ..] =
+            [KBool::True, KBool::False, KBool::Undef].map(|r| self.apply(lk, r));
+        rest.iter().all(|r| *r == first).then_some(first)
+    }
+}
+
+impl TryFrom<BinOp> for KleeneOp {
+    /// The operator that is not a Kleene connective.
+    type Error = BinOp;
+
+    fn try_from(op: BinOp) -> Result<Self, BinOp> {
+        match op {
+            BinOp::And => Ok(KleeneOp::And),
+            BinOp::Or => Ok(KleeneOp::Or),
+            BinOp::Implies => Ok(KleeneOp::Implies),
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::Pow
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge => Err(op),
+        }
     }
 }
 
@@ -268,5 +328,104 @@ mod tests {
         assert_eq!(Value::from(KBool::True), Value::Bool(true));
         assert_eq!(Value::from(KBool::False), Value::Bool(false));
         assert_eq!(Value::from(KBool::Undef), Value::Undef);
+    }
+
+    // -----------------------------------------------------------------------
+    // KleeneOp: the connective, its truth table and its short-circuit rule
+    // -----------------------------------------------------------------------
+
+    const ALL_KBOOLS: [KBool; 3] = [KBool::True, KBool::False, KBool::Undef];
+    const ALL_KLEENE_OPS: [KleeneOp; 3] = [KleeneOp::And, KleeneOp::Or, KleeneOp::Implies];
+
+    #[test]
+    fn kleene_op_try_from_binop_maps_exactly_the_connectives() {
+        assert_eq!(KleeneOp::try_from(BinOp::And), Ok(KleeneOp::And));
+        assert_eq!(KleeneOp::try_from(BinOp::Or), Ok(KleeneOp::Or));
+        assert_eq!(KleeneOp::try_from(BinOp::Implies), Ok(KleeneOp::Implies));
+        for op in [
+            BinOp::Add,
+            BinOp::Sub,
+            BinOp::Mul,
+            BinOp::Div,
+            BinOp::Mod,
+            BinOp::Pow,
+            BinOp::Eq,
+            BinOp::Ne,
+            BinOp::Lt,
+            BinOp::Le,
+            BinOp::Gt,
+            BinOp::Ge,
+        ] {
+            assert_eq!(
+                KleeneOp::try_from(op),
+                Err(op),
+                "{op:?} is not a Kleene connective"
+            );
+        }
+    }
+
+    #[test]
+    fn kleene_op_apply_matches_the_truth_tables() {
+        for a in ALL_KBOOLS {
+            for b in ALL_KBOOLS {
+                assert_eq!(
+                    KleeneOp::And.apply(a, b),
+                    kleene_and(a, b),
+                    "And({a:?},{b:?})"
+                );
+                assert_eq!(KleeneOp::Or.apply(a, b), kleene_or(a, b), "Or({a:?},{b:?})");
+                assert_eq!(
+                    KleeneOp::Implies.apply(a, b),
+                    kleene_implies(a, b),
+                    "Implies({a:?},{b:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn left_absorbs_pins_the_short_circuit_rows() {
+        use KBool::*;
+        let rows = [
+            (KleeneOp::And, False, Some(False)),
+            (KleeneOp::And, True, None),
+            (KleeneOp::And, Undef, None),
+            (KleeneOp::Or, True, Some(True)),
+            (KleeneOp::Or, False, None),
+            (KleeneOp::Or, Undef, None),
+            (KleeneOp::Implies, False, Some(True)),
+            (KleeneOp::Implies, True, None),
+            (KleeneOp::Implies, Undef, None),
+        ];
+        for (op, lk, expected) in rows {
+            assert_eq!(op.left_absorbs(lk), expected, "{op:?}.left_absorbs({lk:?})");
+        }
+    }
+
+    #[test]
+    fn left_absorbs_never_changes_the_answer() {
+        for op in ALL_KLEENE_OPS {
+            for lk in ALL_KBOOLS {
+                match op.left_absorbs(lk) {
+                    Some(decided) => {
+                        for r in ALL_KBOOLS {
+                            assert_eq!(
+                                op.apply(lk, r),
+                                decided,
+                                "{op:?}: left {lk:?} absorbs to {decided:?}, but right {r:?} gives a different answer"
+                            );
+                        }
+                    }
+                    None => {
+                        let answers = ALL_KBOOLS.map(|r| op.apply(lk, r));
+                        assert!(
+                            answers.iter().any(|a| *a != answers[0]),
+                            "{op:?}: left {lk:?} decides {:?} for every right operand, yet left_absorbs is None",
+                            answers[0]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

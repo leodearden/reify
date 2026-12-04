@@ -41,6 +41,7 @@
         crate::sweep_classifier::SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: Value::length(0.01),
+            span: crate::sweep_classifier::ExtrudeSpan::OneSided,
             profile: GeometryHandleId(0),
         }
     }
@@ -135,11 +136,19 @@
                 // Assert that the SweepParams delivered to sweep_step are correct
                 // for the Extrude arm (axis forwarded verbatim, length = 0.01).
                 match params {
-                    SweepParams::Extrude { axis, length } => {
+                    SweepParams::Extrude {
+                        axis,
+                        length,
+                        start_offset,
+                    } => {
                         assert_eq!(*axis, [0.0, 0.0, 1.0], "axis must be [0,0,1]");
                         assert!(
                             (length - 0.01).abs() < 1e-12,
                             "length must be 0.01; got {length}"
+                        );
+                        assert_eq!(
+                            *start_offset, 0.0,
+                            "a one-sided extrude must start on the profile plane"
                         );
                     }
                     other => panic!("expected SweepParams::Extrude, got {other:?}"),
@@ -284,6 +293,7 @@
         let kind = crate::sweep_classifier::SweptKind::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: reify_ir::Value::length(0.01),
+            span: crate::sweep_classifier::ExtrudeSpan::OneSided,
             profile: profile_handle,
         };
 

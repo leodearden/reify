@@ -306,7 +306,7 @@ THREE SUB-CLASSES:
    hinge.rs:98 and :252, compound.rs:102 and :281, notch.rs:135, prismatic.rs:110 in
    reify-stdlib/src/flexures/, each above its own file's #[cfg(test)] boundary (261/347/401/
    267/312). The zero-reader claim holds only when scoped to compute_targets/**. (c)
-   thermal_conductivity has a live DSL reader — structural_physical.ri:150
+   thermal_conductivity has a live DSL reader — trait ThermallyConductive (structural_physical.ri) carries
    `constraint thermal_conductivity > 0W/(m*K)` — so its zero-reader claim holds only for
    Rust/host readers. Register: docs/reify-stdlib-reference.md, "Declared-only material
    properties" after §6.3.]

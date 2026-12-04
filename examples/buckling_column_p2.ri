@@ -36,6 +36,12 @@
 // Mirrors the `let opts = ModalOptions(...)` pattern in
 // examples/modal/cantilever_beam_modes.ri.
 
+import std.fea.multi_case
+import std.materials.fea
+import std.si_units
+import std.solver.buckling
+import std.solver.elastic
+
 structure BucklingColumnP2 {
     // Geometry: 800 mm tall column, 20×20 mm cross-section.
     param length : Length = 800mm
@@ -46,10 +52,10 @@ structure BucklingColumnP2 {
     let material = Steel_AISI_1045()
 
     // Load: 1000 N axial compressive load at the column top.
-    let tip_load = PointLoad(point: "top", force: 1000.0)
+    let tip_load = PointLoad(point: vertex(body, "top"), force: 1000.0N)
 
     // Support: pin-pin — fixed supports at both ends (lateral restraint).
-    let base_support = FixedSupport(target: "base")
+    let base_support = FixedSupport(target: face(body, "base"))
 
     // Bundle loads + supports via LoadCase (List<Load>/List<Support>).
     let lc = LoadCase(
@@ -86,4 +92,5 @@ structure BucklingColumnP2 {
 
     // Mode shape: first mode displacement field.
     let ms = mode_shape(result, 0)
+    let body = box(length, width, height)
 }

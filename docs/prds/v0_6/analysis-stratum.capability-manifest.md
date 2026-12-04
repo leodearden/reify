@@ -98,7 +98,7 @@ The D3 `.ri`-fixture workflow applies to ι only (`procedural_prd_d3_verify_work
 | ι | `grammar-fixture` | grammar-fixture:tests/prd-gate/fixtures/s5_tensegrity_load_surface.ri — tree-sitter parse --quiet exit 0; reify check exit 0 at main (probe names) | PASS | manual: grammar gate evidence, committed with the PRD |
 | ι | `BT12-eval` | behavioural: reify eval on ι's committed fixture prints converged: true with per-node displacements | PASS | manual: BT12 is the enforcement |
 | η | `ri-surface-field` | producer:η | PASS | grep `enum RiSurface` present in `crates/reify-compute-contract/src` |
-| η | `lsp-hand-list-gone` | grep: const ALL_PRODUCTION_COMPUTE_TARGETS hand copy (18 of 19) at main | PASS | grep `const ALL_PRODUCTION_COMPUTE_TARGETS` absent in `crates/reify-lsp/src/diagnostics.rs` |
+| η | `lsp-hand-list-gone` | grep: const ALL_PRODUCTION_COMPUTE_TARGETS hand copy (18 of 19) at main | PASS | grep `const ALL_PRODUCTION_COMPUTE_TARGETS` absent in `crates/reify-lsp/src` |
 | η | `internal-result-register` | producer:η | PASS | grep `ENGINE_INTERNAL_RESULT_TYPES` present in `crates` |
 | η | `BT5-BT6` | behavioural: identity parity and register walk; seeded failures name the target / type | PASS | manual: BT5 and BT6 are the enforcement |
 | κ₁ | `workspace-member` | producer:κ₁ | PASS | grep `"crates/reify-analysis"` present in `Cargo.toml` |
@@ -130,3 +130,6 @@ The D3 `.ri`-fixture workflow applies to ι only (`procedural_prd_d3_verify_work
 | ρ | `contract-doc-amended` | docs: §2/§4 describe CancellationHandle per-dispatch fresh and the fns HashMap registry at main | PASS | manual: prose row; asserting wording is forbidden |
 | ρ | `inv-pd-2-pointer` | docs: INV-PD-2 enforcement names PVAC (and, after S15 π, C4) only | PASS | manual: prose row; pointer only |
 | σ | `terminal-stamp` | PRD-close: SHIPPED header with landed leaf ids + AS-AUTHORED freeze + LIVE/AS-AUTHORED map | PASS | manual: committed header is the signal |
+| τ | `incoherent-outcome-code` | producer:τ — no DiagnosticCode names an incoherent ComputeOutcome at main; Completed.diagnostics is documented 'Non-fatal' and nothing enforces it (gap-fill 2026-10-16 K5-1) | PASS | grep `ComputeOutcomeIncoherent` present in `crates/reify-core/src` |
+| τ | `census-first` | behavioural: a census test enumerates every registered target and records which return Completed carrying a Severity::Error before the release conversion lands; a scratch trampoline returning Completed with an Error is asserted Failed with ComputeOutcomeIncoherent | PASS | manual: census and scratch-trampoline tests are the enforcement |
+| τ | `upstream-8525` | producer:#8525 (call_compute_fn_guarded) and S15 ζ₀ (modal error paths already Failed) upstream | PASS | manual: dependency edges are the enforcement |

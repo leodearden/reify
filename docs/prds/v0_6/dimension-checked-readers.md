@@ -138,7 +138,7 @@ dimensioned. The precedent that the target type works end-to-end is
    (`materials_mechanical.ri:100`) and **`thermal_expansion`** (`materials_thermal.ri:41`).
    **`thermal_conductivity` is not one of them** (corrected by ο): the name is declared at two
    independent sites that differ. `ThermallyConductive.thermal_conductivity`
-   (`structural_physical.ri:148`) has a **live DSL reader** — `structural_physical.ri:150`
+   (`structural_physical.ri`) has a **live DSL reader** — the `ThermallyConductive` trait body
    carries `constraint thermal_conductivity > 0W/(m*K)` — so for that site the zero-reader
    claim holds only when scoped to **Rust/host** readers.
    `ThermallyCharacterized.thermal_conductivity` (`materials_thermal.ri:39`) is a separate
@@ -305,6 +305,14 @@ PRD 1 builds the source-text-driven behavioural probe over the compiler's
 (`reify-stdlib/src/geometry.rs:820` is the whole of `plane_yz`). This PRD adds the **second
 probe universe**, additively — no harness rewrite.
 
+*Amended 2026-10-11 (task 7484):* the surface also includes the rest of the construction-datum
+constructors — `midplane`/`axis_through`/`plane_through`/arity-2 `offset`/`frame_at` and
+`bbox`/`bbox_size`/`bbox_center` — arms of the same `eval_geometry` match as `plane_*`/`axis_*`
+(LENGTH-gated at eval: task 6591 for the first five, task 6081 for `bbox`). The compiler's
+`DATUM_CONSTRUCTOR_NAMES`, which lists the whole family, is pinned disjoint from
+`GEOMETRY_FUNCTION_NAMES`, so PRD 1's universe cannot reach any of them; decision 10's derived
+universe does by construction, and row B11 makes that membership a mechanical check.
+
 ### Leg F — the documented surface
 
 Four docs-truth leaves (the overlay's gate), plus the declared-only register. The FEA/flexure
@@ -432,6 +440,8 @@ compute-target work stays inside the existing `@optimized` ComputeNode trampolin
 2. **`Undef` in ⇒ `Undef` out, quietly.** `Acceptance::Undefined` keeps its existing quiet
    degradation. Undef inputs are expected transient state during solver iteration; only
    *defined-but-wrong* values are rejected. This is unchanged `accept_arg` semantics.
+   How the FEA load and support decoders apply it: `trampoline-decode-and-result-build.md`
+   §4 C2, the "[Amended by γ #8683]" block.
 3. **Absent ≠ wrong.** `field_f64`'s current behaviour conflates "field absent" with "field
    present but unreadable" and substitutes a default for both. An absent **optional** field
    keeps its declared default; a **present but wrong-dimension** field is a rejection; an
@@ -568,6 +578,7 @@ pub enum FieldAcceptance { Accepted(f64), Absent, Undefined, Rejected(ArgRejecti
 | B8 | override actually applied | `ElasticOptions(shell_voxel_size: 0.5mm)` vs default | the medial-axis tolerance observably differs (today byte-identical — the override is discarded) |
 | B9 | closure guard, anti-vacuity | shrink the second-universe allowlist by one entry | the guard **fails**; restoring it passes (mirrors `version_id_discipline_gate.rs`'s seeded self-tests) |
 | B10 | closure guard, universe independence | add a new `eval_builtin` match arm with a bare-accepting numeric position | the guard fails **without** the guard file being edited (the universe is derived, decision 10) |
+| B11 | closure guard, datum-family membership | the derived universe (decision 10), and the compiler's `DATUM_CONSTRUCTOR_NAMES` widened from `pub(crate)` and re-exported at the `reify_compiler` crate root, as task 5055 γ did for `GEOMETRY_FUNCTION_NAMES` | every `DATUM_CONSTRUCTOR_NAMES` entry is a member of the derived universe, iterating the re-exported slice itself, never a hand-copied list; a scan that stops reaching `eval_geometry`'s arms, or a datum constructor moved to computed dispatch, makes the self-test **fail**. The registry-driven analogue of λ's `prb_cantilever_beam` membership self-test; its two sources are independent. *Added 2026-10-11 by task 7484* |
 
 ---
 
@@ -672,7 +683,7 @@ waiver. No G7 waivers are required.
 **Phase 6 — guard, docs, integration gate**
 
 - **λ — closure-guard second universe.** Prereq: **PRD 1's harness leaf (hard cross-PRD
-  edge)** + β…ι. *Signal:* B9 + B10. Additive universe + `DimensionVector`-keyed allowlist +
+  edge)** + β…ι. *Signal:* B9 + B10 + B11. Additive universe + `DimensionVector`-keyed allowlist +
   seeded anti-vacuity self-tests. **Drift-guard registrations ship in this same diff** —
   `tests/infra/run-all-classification.manifest` row if it lands a shell test, `.config/nextest.toml`
   partition entry, and no new wall-clock bound (esc-4914-162).
@@ -727,8 +738,8 @@ waiver. No G7 waivers are required.
   tracked (ο), not built here; there is no thermal or orthotropic-shear solver to consume them.
 - **A Rust/host consumer for `thermal_conductivity`** — not built here for the same reason (no
   thermal solver), but it is *not* declared-only and so is deliberately absent from the ο
-  register: `ThermallyConductive.thermal_conductivity` already has a live DSL reader at
-  `structural_physical.ri:150` (§2.4 correction 2).
+  register: `ThermallyConductive.thermal_conductivity` already has a live DSL reader,
+  its own `constraint thermal_conductivity > 0W/(m*K)` in `structural_physical.ri` (§2.4 correction 2).
 - **The `trait Analysis.yield_strength` vs `trait Strong.yield_strength` name collision** —
   flagged for the naming-convergence program.
 

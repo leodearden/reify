@@ -26,17 +26,32 @@ The other **four** tiers, keyed on *who consumes the file* rather than who motiv
 | Language-spec conformance corpus | `crates/reify-spec-conformance/fixtures/<section>/` | run only by the spec-conformance suite's own harness (PRD `docs/prds/v0_6/spec-conformance-suite.md` D2); must-reject fixtures are chartered residents, so no repo-wide walker sweeps it — `corpus_no_bare_scalar` carries a registered exclusion arm |
 
 **A fixture read by a compiled test target does not get special placement — it gets
-registration.** Add its basename to `_RUST_COUPLED_RI_FIXTURES` (`scripts/verify.sh:1080`)
-so an edit to it correctly escalates `pre-commit` to the heavy checks. You do not have to
-remember: `tests/infra/test_verify_scope.sh`'s PG-DRIFT scenario re-derives the coupled
-set from `git grep` over tracked sources and turns RED until the fixture is registered.
-This mechanism is the reason this directory is the standard — it exists here and nowhere
-else.
+registration.** Add its basename to `_RUST_COUPLED_RI_FIXTURES` in `scripts/verify.sh`
+(the list `decide_scope`'s prd-gate fixture arm reads) so an edit to it correctly
+escalates `pre-commit` to the heavy checks. You do not have to remember:
+`tests/infra/test_verify_scope.sh`'s PG-DRIFT scenario re-derives the coupled set from
+`git grep` over tracked sources and turns RED until the fixture is registered. This
+mechanism is the reason this directory is the standard — it exists here and nowhere else.
+
+From the S18 cutover (ζ #9112) there is no list to register in: both coupled sets are
+derived at plan time (PRD `docs/prds/v0_6/verify-structured-plan-and-role-table.md` D6,
+implemented in `scripts/reify_verify/scope.py`). The Rust set comes from tracked `*.rs`
+references, by PG-DRIFT's own predicate; the GUI set from
+`gui/src/__tests__/reifyGrammarCorpus.expected-clean.json`. Until then `scripts/verify.sh`
+is still the gate and classifies by its lists, and PG-DRIFT still reds an unregistered
+reference, so keep registering.
 
 Note that fixtures here are **not** required to parse or to pass `reify check`: several
 are deliberately unparseable or deliberately failing, because they are *probe* inputs
 whose expected observation is a rejection. Nothing in the repo compiles this directory
 wholesale.
+
+The tracked-`.ri` parse guard
+(`crates/reify-syntax/tests/harness_syntax/tracked_ri_parse_guard.rs`) skips this
+directory's undeclared fixtures unread, so adding a fixture stays inert. A fixture listed
+in its `MUST_ERROR_RI_FIXTURES` is read and must keep showing its declared fault; such a
+fixture is Rust-coupled, so it is registered in `scripts/verify.sh`'s
+`_RUST_COUPLED_RI_FIXTURES` like any other (PG-DRIFT reds otherwise).
 
 ## Committed-probe-set format (JSON)
 
@@ -46,13 +61,13 @@ wholesale.
         {
             "capability": "<human name for the capability being probed>",
             "probe_kind": "grammar" | "check" | "ir" | "value",
-            "fixture": "<repo-relative path to the .ri fixture file>",
+            "fixture": "<repo-relative path to the .ri fixture file>",  // non-empty
             "expected": {
                 "observation": "present" | "absent",
-                "match": {
-                    "exit_code": <int>,          // optional
-                    "stderr_contains": "<str>",  // optional
-                    "stdout_contains": "<str>",  // optional
+                "match": {                       // only the keys the kind reads
+                    "exit_code": <int>,          // check only
+                    "stderr_contains": "<str>",  // check, ir
+                    "stdout_contains": "<str>",  // check only
 
                     // value kind ONLY — required there, rejected elsewhere
                     "stdout_value": {
@@ -69,16 +84,36 @@ wholesale.
 }
 ```
 
-**All `match` fields are optional except on a `value` probe.** An empty
-`match: {}` object means "no specific criterion" (used for grammar probes, where
-observation is determined by exit code alone).  A `value` probe is the one kind
-with a mandatory predicate — see [`match` predicate semantics](#match-predicate-semantics).
+`load_probe_set` refuses, as a usage error (exit 64 naming `probe[i]`), any
+probe that would run yet could prove nothing. This list is the one statement of
+those rules; the code's docstrings point here, and its per-kind key table is
+`_MATCH_KEYS_BY_KIND`.
+
+1. **Every kind needs a non-empty `fixture`.** A probe with no target proves
+   nothing.
+2. **Every kind accepts only the `match` keys its observation reads**, as the
+   per-key comments above list them (none for `grammar`). Any other key,
+   misspelt or borrowed from another kind, would be silently ignored, so it is
+   refused.
+3. **A `check` probe needs a constraining key:** an integer `exit_code`, or a
+   non-empty `stderr_contains` / `stdout_contains`. Without one, the predicate
+   holds for every run.
+4. **An `ir` probe expecting `present` needs a non-empty `stderr_contains`.**
+   Without a signature, exit 0 reads ABSENT and any error INDETERMINATE, so the
+   probe can never pass. An `ir` probe expecting `absent` needs none: a clean
+   exit is its claim.
+
+A `grammar` probe's `match` is `{}`: its observation is determined by exit code
+alone. A `value` probe has a mandatory predicate — see
+[`match` predicate semantics](#match-predicate-semantics). Rules 1–3 are PRD
+`docs/prds/v0_6/prd-probe-gate-typed-outcomes.md` §5.3; rule 4 is the `ir`
+counterpart of rule 3.
 
 ## Probe kinds
 
 | `probe_kind` | Command | Observation model |
 |---|---|---|
-| `grammar` | `tree-sitter parse --quiet <fixture>` (CWD = `tree-sitter-reify/`) | exit 0 → **PRESENT** (no parse errors); exit 1 with `(ERROR` in output → **ABSENT**; "Failed to load language" in stderr → **HARNESS ERROR** |
+| `grammar` | `tree-sitter parse --quiet <fixture>` (CWD = `tree-sitter-reify/`) | exit 0 → **PRESENT** (no parse errors); exit 1 with `(ERROR` in output → **ABSENT**; a grammar load failure → **HARNESS ERROR** — α parses tree-sitter's load-failure signature once, at its runner boundary, into `harness_failure` (kind `grammar_load`) |
 | `check` | `reify check <fixture>` | `match` predicate satisfied → **PRESENT**; predicate not satisfied → **ABSENT** |
 | `ir` | `reify eval <fixture>` (eval-error proxy) | exit 0 → **ABSENT** (sound by determinism); exit ≠ 0 with asserted `stderr_contains` signature → **PRESENT**; exit ≠ 0 without signature → **INDETERMINATE** → UNPROVABLE |
 | `value` | `reify eval <fixture>` (same argv as `ir` — the kind names the observation model, not the command) | exit 0 and the `stdout_value` capture satisfies the constraint → **PRESENT**; exit 0 and a capture was read but failed the constraint → **ABSENT**; exit 0 but the `pattern` located nothing → **INDETERMINATE** → UNPROVABLE; exit ≠ 0 → **INDETERMINATE** → UNPROVABLE |
@@ -115,6 +150,11 @@ PRESENT, ABSENT and ABSENT respectively.
 | ABSENT | present | **FAIL** |
 | INDETERMINATE | (any) | **UNPROVABLE** |
 
+A fixture that does not exist when the probe launches makes the observation
+INDETERMINATE → **UNPROVABLE** for every kind (exit 2), unless a `harness_failure`
+is set, which is **HARNESS_ERROR** instead. The probe still runs, so its evidence
+is still recorded.
+
 ## Harness exit codes
 
 | Code | Meaning |
@@ -122,22 +162,32 @@ PRESENT, ABSENT and ABSENT respectively.
 | 0 | All probes PASS |
 | 1 | ≥1 probe FAIL |
 | 2 | ≥1 probe UNPROVABLE, 0 FAIL |
-| 64 | Usage / argument error (`EX_USAGE`) |
-| 70 | Tool / runtime error (`EX_SOFTWARE`) — missing binary, grammar load failure |
+| 64 | Usage / argument error (`EX_USAGE`), or no trusted reify binary: no built profile binary is vouched for (`target/.reify-bin-sha` not naming HEAD), or none is built (a `reify` on PATH is never used) — set `REIFY_BIN` (the D3 workflow: `args.reify_bin`) |
+| 70 | Tool / runtime error (`EX_SOFTWARE`) — a `harness_failure`: missing binary, grammar load failure, … |
 
 ## Running the probe set
 
 ```bash
 python3 scripts/prd-capability-check.py tests/prd-gate/example-probe-set.json
 python3 scripts/prd-capability-check.py --json tests/prd-gate/example-probe-set.json
+REIFY_BIN="$PWD/target/debug/reify" python3 scripts/prd-capability-check.py --json tests/prd-gate/example-probe-set.json
 ```
+
+The `REIFY_BIN` form is for when the runner will not choose a binary itself (exit
+64 above). Name a binary built from the commit under test: `REIFY_BIN` is taken
+verbatim, never refused. Binary trust is SHA identity, and
+`scripts/reify-bin-freshness.sh` holds that rule.
+
+Each `--json` record also carries the typed probe outcome: `fixture` (as written
+in the probe set), `fixture_present` and `harness_failure`. The record contract is
+`docs/prds/v0_6/prd-probe-gate-typed-outcomes.md` §5.1.
 
 ## Fixtures
 
 | File | Probe kind | What it tests |
 |---|---|---|
 | `fixtures/arrow_type.ri` | grammar | No arrow-type grammar production (3979 class) — `param f : (Length) -> Length` → tree-sitter exits 1 |
-| `fixtures/revolute_silent_accept.ri` | check | §3 4575 silent-accept — `revolute("not-an-axis", …)` → `reify check` exits 0, no rejection diagnostic |
+| `fixtures/revolute_silent_accept.ri` | check | §3 4575 silent-accept — `revolute(dir(0, 0, 1), "not-a-range", …)` → `reify check` exits 0, no rejection diagnostic |
 | `fixtures/ir_clean_eval.ri` | ir | Clean eval baseline — `reify eval` exits 0 with no error |
 | `fixtures/value_clean_eval_cells.ri` | value | #6876 worked example and vacuity evidence — one exit-0 run printing `damping_ratio = 0.018` (in range → PRESENT), `degenerate_ratio = 0` (out of range → ABSENT), `undef_ratio = undef` (not a number → ABSENT). An `ir`/absent probe PASSes on all three. |
 | `fixtures/transform3_unresolved.ri` | check | 4577 — `param t : Transform3` → was exit 1, "unresolved type: Transform3"; **removed from corpus** (task 4577 landed Transform3 resolver — probe flipped PASS) |
@@ -150,15 +200,16 @@ python3 scripts/prd-capability-check.py --json tests/prd-gate/example-probe-set.
 | `fixtures/struct_ctor_conformance_string_at_selector_field.ri` | check | §7 row 3 (task δ/5306) — `PressureLoad(face: "x_max")` disallow-string → was exit 0 + `warning:`; now exit 1, "requires selector type 'FaceSelector'", deliberately WITHOUT the pose hint |
 | `fixtures/struct_ctor_conformance_unknown_field.ri` | check | §7 row 11 (task δ/5306) — `Widget(labl: "x")` typo'd named argument → was exit 0 + `warning:`; now exit 1, `E_CTOR_UNKNOWN_FIELD` |
 | `fixtures/struct_ctor_conformance_over_arity.ri` | check | §7 row 12 (task δ/5306) — surplus positional arg on a 1-param ctor → was exit 0 + `warning:`; now exit 1, `E_CTOR_ARITY` |
+| `fixtures/fea_region_target_pose_rejected.ri` | check | P4 π (task 4833) — a `frame3(...)` pose at `PressureLoad.face`, `PointLoad.point` and `FixedSupport.target` → was exit 0 + "All constraints satisfied."; now exit 1, one pose-vs-set hint per field |
 
 ## Committed probe sets
 
 | File | Description |
 |---|---|
-| `example-probe-set.json` | Example showing all four probe kinds (used in README and docs). Pinned one-row-per-kind against `_VALID_PROBE_KINDS`, so a new kind reds until the example covers it. |
+| `example-probe-set.json` | Example showing all four probe kinds (used in README and docs). Pinned one-row-per-kind against `ProbeKind`, so a new kind reds until the example covers it. |
 | `corpus-probe-set.json` | δ historical-false-premise regression corpus — 3 rows, all FAIL |
 | `compiler-type-hygiene-probe-set.json` | §8 boundary-table integration gate (task λ/5070) — 7 rows, **all PASS**: grammar (`SpecLike<Foo>` parses) + 3 flipped POST-state rejections (`E_TYPE_ARG_ON_TRAIT` / `is undefined for operand kinds` / `must be a comparable kind`) + 3 end-to-end integration-fixture rows. Gated by `tests/infra/test_prd_gate_compiler_type_hygiene.sh` (all-PASS, tree-sitter skip-guarded). |
-| `struct-ctor-conformance-probe-set.json` | §7 boundary-row CLI gate for the struct-ctor field-type-conformance PRD (task δ/5306) — 5 rows, **all PASS**, every one `probe_kind: check` with `exit_code: 1`. Rows 1/2/3 are the α type surface (pose-vs-set, Int→String, disallow-string), rows 11/12 the ε structural codes (`E_CTOR_UNKNOWN_FIELD`, `E_CTOR_ARITY`). Each `capability` states the PRE state (exit 0, "All constraints satisfied.") alongside the POST assertion. Gated by `tests/infra/test_prd_gate_struct_ctor_conformance.sh` (all-PASS, reify-binary skip-guarded; no grammar probe, so no tree-sitter substrate guard). C3's span-at-the-offending-argument is NOT assertable here — `reify check` prints neither label nor span nor code — and stays a Rust-level assertion in `struct_ctor_field_conformance_tests.rs`. |
+| `struct-ctor-conformance-probe-set.json` | §7 boundary-row CLI gate for the struct-ctor field-type-conformance PRD (task δ/5306), and the backing for every `CTOR_CONFORMANCE_REJECTION_FIXTURES` entry in `harness_ctor_conformance_survey/disposition.rs` — **all PASS**, every one `probe_kind: check`, and every `present` one with `exit_code: 1`. δ's rows 1/2/3 are the α type surface (pose-vs-set, Int→String, disallow-string), rows 11/12 the ε structural codes (`E_CTOR_UNKNOWN_FIELD`, `E_CTOR_ARITY`); each of their `capability` strings states the PRE state (exit 0, "All constraints satisfied.") alongside the POST assertion. One further row asserts the coordinate-target-fea PRD's BT14 rejection (`coordinate_target_fea_pose_rejected.ri`, the ArgTypeMismatch naming `at`), and two exit-code-only rows back the v0.2-alpha migration note's constructor before-images, whose exact errors are `docs/releases/v0.2-alpha.md`'s. The set also backs the direction-typing PRD's §6 ctor/default rejection rows (B6, B8, the B9 vector case, the B10 `origin` case, the B21 String case and B22; task 9651), one probe per measured error line over the `direction_b*_rejected.ri` fixtures, and the rejection rows task 9651's corpus sweep declared: the PRD §4 study probes `direction_typing_p1_bad_{int,str}.ri`, ζ-a's `crates/reify-cli/tests/fixtures/joint_direction_axis_rejections.ri` and κ's `s15_pressure_direction_unknown.ri`. It also backs the naming-convergence P4 PRD's π rejection rows (`docs/prds/naming-convergence/P4-region-ref-fea-selector-unification.md`; task 4833): three probes, one per FEA region-target field, over `fea_region_target_pose_rejected.ri`. The two `direction_typing_p1_bad_*` files each also carry an `observation: absent` guard on `E_MODULE_PATH_MISMATCH`, pinning that their exit 1 comes from the Frame slot and not from a stale module line. Gated by `tests/infra/test_prd_gate_struct_ctor_conformance.sh` (all-PASS, reify-binary skip-guarded; no grammar probe, so no tree-sitter substrate guard). C3's span-at-the-offending-argument is NOT assertable here — `reify check` prints neither label nor span nor code — and stays a Rust-level assertion in `struct_ctor_field_conformance_tests.rs`. |
 | `generic-enum-type-arg-retention-beta-probe-set.json` | PRD `docs/prds/v0_6/generic-enum-type-arg-retention.md` leaf β (#8014) — 1 row, POST state (FAIL before β): overload tier-3 wildcard narrowing, `getar_wildcard_headed_arg_silent.ri` must exit 1 with "no matching overload for fl(". The binder-form row lives in the delta set: it needs δ's placeholder-typed binder (Leo, esc-8014-3, 2026-10-01). |
 | `generic-enum-type-arg-retention-gamma-probe-set.json` | Same PRD leaf γ (#8015) — 1 row, POST state (FAIL today): args-aware enum-compat oracle, `getar_result_arg_mismatch_assign_silent.ri` exits 1 with "argument 'b' has type". Row-scoped so γ's delivered check does not depend on δ. |
 | `generic-enum-type-arg-retention-epsilon2-probe-set.json` | Same PRD leaf ε2 (#8016) — 2 rows: `getar_decl_match_applied_param_rejected.ri` POST exit 0 (FAIL today) + `getar_decl_match_let_construct_ok.ri` regression guard (PASS today, must stay). |

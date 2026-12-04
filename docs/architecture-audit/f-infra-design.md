@@ -34,7 +34,7 @@ Three triggers, escalating in confidence:
 1. **Pre-done gate via fused-memory MCP** (primary). All `set_task_status(done)` calls route through fused-memory (per CLAUDE.md task-routing policy). A pre-write validator hook calls F's fast subset before the state transition. **The hook does not exist yet** — see §11 dependency D-1: implement session queues a dark-factory task to add it.
    - F's pre-done check runs **only P5** in-line (cheap: bounded SQL query + a `git log` + a `metadata.files` diff). P5 is the only pattern whose evidence is local to the just-closing task and whose false-positive rate is low enough to gate state transition.
    - On P5 detection: hook returns Err, set_task_status raises, the orchestrator workflow's done-transition aborts. F emits an `mcp__escalation__escalate_info` ticket with evidence and the offending task id.
-2. **Periodic sweep via `/audit`** (secondary). The `/audit` skill (§3) runs the full P1+P2+P5 pass over a configurable window (default: last 14 days of `done` task flips + workspace symbol delta). Cadence is human-driven (weekly or per-release), not cron-automated in slice 1 — Reify is solo OSS; a cron daemon adds infra without commensurate value. Cron-isation is a v2 follow-up.
+2. **Periodic sweep via `/audit`** (secondary). The `/audit` skill (§3) runs the full P1+P2+P5 pass over the whole task corpus. (2026-11-01) The original configurable window (default: last 14 days of `done` task flips) was deleted by #8807 with `--since`: whole-corpus sweeps are the contract. Cadence is human-driven (weekly or per-release), not cron-automated in slice 1 — Reify is solo OSS; a cron daemon adds infra without commensurate value. Cron-isation is a v2 follow-up.
 3. **`/review`-invoked** (tertiary). The existing `/review` skill's Phase 2 (architectural coherence) calls `/audit` as one of its passes (Q-F-4 answer). F's findings become Phase-2 evidence; `/review`'s Phase 3 triage routes them per F's severity ladder.
 
 Pre-done is the only state-blocking trigger. The other two are advisory and produce follow-up tasks / log entries.
@@ -43,11 +43,11 @@ Pre-done is the only state-blocking trigger. The other two are advisory and prod
 
 F-infra ships as **two artifacts**:
 
-1. **`reify-audit` library** (Rust crate at `crates/reify-audit/`) — the detector core. Three modules: `p1_producer_orphan`, `p2_consumer_stub`, `p5_phantom_done`. Each exposes `fn check(ctx: AuditContext) -> Vec<Finding>`. `AuditContext` carries: project root, target task id (Option), time window, jcodemunch client handle, fused-memory client handle, runs.db path. The crate is pure logic; no scheduler, no MCP server.
+1. **`reify-audit` library** (Rust crate at `crates/reify-audit/`) — the detector core. Three modules: `p1_producer_orphan`, `p2_consumer_stub`, `p5_phantom_done`. Each exposes `fn check(ctx: AuditContext) -> Vec<Finding>`. `AuditContext` carries: project root, target task id (Option), jcodemunch client handle, fused-memory client handle, runs.db path. The crate is pure logic; no scheduler, no MCP server.
 2. **`/audit` skill** (`.claude/skills/audit/`) — the human entry point + glue. Invokes the library, formats findings, files follow-ups via fused-memory, escalates via `mcp__escalation__*`, writes time-series JSON. Modes:
-   - `/audit` (no args) — full sweep over default window.
+   - `/audit` (no args) — full sweep over the whole task corpus.
    - `/audit --task <id>` — single-task spot-check (matches pre-done-hook semantics; debugging aid).
-   - `/audit --since <date>` — bounded sweep.
+   - (2026-11-01) `/audit --since <date>` was deleted by #8807: whole-corpus sweeps are the contract.
    - `/audit --pattern P1|P2|P5` — restrict patterns.
 
 The pre-done hook (D-1) calls `reify-audit::check_pre_done(task_id)` directly — no skill invocation. The skill exists for human-driven sweeps and `/review` composition.
@@ -96,12 +96,15 @@ Graph-walk invariant (Q-F-6) is **not** an explicit dependency-DAG walk in slice
 - explicit `Value::Undef` arms with comment containing `pending|stub|placeholder`
 - `// stub`, `// placeholder`, `// fixme` (line-comment form)
 
-**Detector:** `git diff main..task-branch` filtered to `metadata.files`; grep for stub patterns on **added** lines (`^+` in diff); report each match with file:line + matched pattern.
+**Detector:** `git diff main..task-branch` filtered to `metadata.files`; grep for stub patterns on **added** lines (`^+` in diff); report each match with file:line + matched pattern. A task whose branch is reaped is read from its merge commit's first-parent diff instead; because that diff is historical, its markers are reported only while the (trimmed) line is still present in the file on `main` — a marker since removed or reworded is gone, not debt. The check fails open: an empty read of `main` counts as "file gone" only when `git ls-tree` confirms `main` no longer tracks the path, so a git error keeps the markers reported rather than silently dropping them. Presence is content membership, not occurrence count: of two identical markers, one since removed, both stay reported while `main` carries the other.
 
 **False-positive guards:**
 - Test files (`*/tests/*`, `*_test.rs`, `__tests__/`) excluded.
 - Stub-pattern matches that were present in pre-task `main` (i.e. moved code) are excluded — diff-based detection handles this.
 - Tasks whose description explicitly names "stub" or "placeholder" in the title (e.g. "Add stub for X") are flagged but with severity downgraded to low.
+- The audit crate itself (`crates/reify-audit/`) is excluded: its stub-pattern string literals, detector code and fixtures self-match. This is the same exemption PTODO's §6.8 allowlist applies, held in one constant (`ptodo::AUDIT_CRATE_PREFIX`) so the two lanes cannot drift; like PTODO, P2 therefore does not see a genuine stub anywhere in the crate.
+- A line carrying PTODO's inline escape `ptodo:allow` is excluded: it is a reviewed, intentional marker.
+- A marker citing (`#NNNN`) a non-terminal task other than the task that introduced it is suppressed: the stub already has a live owner, which PTODO's liveness lane tracks, so a P2 follow-up would duplicate it. Cites of done/cancelled tasks, of tasks absent from the corpus, and of the introducing task itself stay reported. "Introducing task" means the attribution winner (earliest `done_at`, then lowest id, among every task whose diff surfaces the line), so the cited owner re-surfacing the line itself does not turn it into a self-cite.
 
 **Severity:** medium → file follow-up task (carries `audit_cluster=P2`, `audit_origin=2026-05-12+`, `parent_task=<id>`). The follow-up task's title template: `Wire <symbol> consumer (P2 stub introduced in task <id>)`.
 
@@ -118,11 +121,10 @@ Graph-walk invariant (Q-F-6) is **not** an explicit dependency-DAG walk in slice
   SELECT t.task_id, t.done_provenance, t.metadata
   FROM task_results t
   WHERE t.status='done'
-    AND t.updated_at > <window_start>
     AND t.task_id IN (<candidate-ids>);
   ```
 - Per row, run the corroboration checks above.
-- For pre-done invocations: candidate-ids = `[<incoming task id>]`; for periodic: candidate-ids = all done-flips in window.
+- For pre-done invocations: candidate-ids = `[<incoming task id>]`; for periodic: candidate-ids = every done task in the corpus (the window was deleted by #8807).
 
 **False-positive guards:**
 - Convergent fast-forward (sibling-absorbed): if metadata.files diff is empty on main BUT `git log main --grep <id> OR --grep <prd-slug>` returns a sibling-task commit covering the same files, downgrade to low (matches `project_unblock_convergent_ff_worktree_reap.md` pattern).
@@ -175,7 +177,7 @@ Dedupe key for medium follow-ups: `(parent_task_id, audit_cluster, symbol_or_pat
 
 | Artifact | Path | Lifecycle |
 |---|---|---|
-| Per-run JSON | `data/audit-runs/<iso-timestamp>.json` | Append per `/audit` invocation. Contains: timestamp, scope (window/task-id/pattern filter), findings list (each with severity, pattern, evidence refs, action taken, task-id-filed-if-any). Gitignored (under `data/`). |
+| Per-run JSON | `data/audit-runs/<iso-timestamp>.json` | Append per `/audit` invocation. Contains: timestamp, scope (task-id/pattern filter), findings list (each with severity, pattern, evidence refs, action taken, task-id-filed-if-any). Gitignored (under `data/`). |
 | Findings markdown index | `docs/architecture-audit/audit-findings/<run>/` | Per-run, human-readable; one `<finding-id>.md` per medium-or-high finding for browsability. Slice-1 v1: omit; slice-2 add if `data/audit-runs/*.json` proves unbrowsable. **Slice 1 keeps only the JSON time-series; markdown is on-demand via `/audit --format markdown`.** |
 | `gap-register.md` | `docs/architecture-audit/gap-register.md` | Phase-3 manual curation only. F-infra does **not** auto-promote findings into GR-IDs. Leo or a synthesis session reviews `data/audit-runs/*.json`, promotes the load-bearing ones to GR-IDs. |
 | Dedupe index | `data/audit-runs/index.json` | `(parent_task_id, audit_cluster, symbol_or_path) → finding_id` map. Append-only; rewrite on each run. |
@@ -193,9 +195,9 @@ F does **not** rewrite `/prd`-written metadata; it only reads.
 
 ### 8.2 `/review` (peer)
 
-`/review`'s Phase 2 ("Architectural Coherence") historically does its own stub-pattern scanning ad-hoc. After F lands, `/review` Phase 2 invokes `/audit --pattern P1,P2,P5 --since <last-review>` and folds findings into Phase 2's report. `/review` Phase 3 triage continues to do task creation; F's medium-severity finder also creates tasks, so dedupe via the index in §7 prevents double-filing.
+`/review`'s Phase 2 ("Architectural Coherence") historically does its own stub-pattern scanning ad-hoc. After F lands, `/review` Phase 2 invokes `/audit --pattern P1,P2,P5` (whole task corpus) and folds findings into Phase 2's report. `/review` Phase 3 triage continues to do task creation; F's medium-severity finder also creates tasks, so dedupe via the index in §7 prevents double-filing.
 
-`/review`'s briefing.yaml gains an optional `audit.window_days` field; default 14.
+(2026-11-01) `review/briefing.yaml`'s `audit.window_days` (default 14) is still live: dark-factory `/review` Phase 2 Step 1 derives a full review's `--since` from it. Since #8807 the `/audit` skill drops that `--since` before invoking the CLI, so the knob is inert. Dark-factory follow-up tkt_0RWFJ0Z5EKQ18KH7E9G392WP3Z owns ending that derivation and retiring the knob from dark-factory's briefing schema; it edits no reify file, so deleting the key from `review/briefing.yaml` afterwards is owned by reify follow-up #9767.
 
 ### 8.3 Orchestrator (downstream)
 
@@ -277,22 +279,22 @@ If the pre-done hook returns Err, `set_task_status` raises an exception; the orc
 | ID | Description | Who lands it | Blocking? |
 |---|---|---|---|
 | D-1 | dark-factory: pre-write validator hook on `set_task_status(done)` in fused-memory MCP. Configurable per-project via env var: `FUSED_MEMORY_PREDONE_HOOK_REIFY=/home/leo/.cargo/bin/reify-audit --task {id} --pre-done`. On exit-code ≠ 0, the MCP call raises and the done-flip is refused. Landed upstream as `fused_memory.middleware.pre_done_hook`. | dark-factory side; implement session queues the task. | **Done 2026-05-16:** D-1 shipped upstream; activated on Reify host via T-8. Subsequently rewired 2026-05-16+ to flow through `scripts/reify-audit-predone-wrapper.sh` (task 3731) after the Taskmaster removal (2026-05-12) left the CLI's dead default pointing at a non-existent path. |
-| T-8 | Reify-side activation: set `Environment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/home/leo/src/reify/scripts/reify-audit-predone-wrapper.sh --task {id} --pre-done` in `/home/leo/.config/systemd/user/fused-memory.service`; reload + restart fused-memory; verify via `bash scripts/smoke-predone-hook.sh`. Hook invocation flows through `scripts/reify-audit-predone-wrapper.sh`, which materializes a TaskMetadata snapshot from `mcp__fused-memory__get_tasks` before invoking `reify-audit --tasks-file <tempfile>`. | Reify side; this task (3675); rewired by task 3731. | **Done 2026-05-16.** The systemd env var was rewired to the wrapper path and the binary reinstalled on 2026-08-30 via `scripts/deploy-reify-audit-predone-hook.sh` (tasks 6939, 6362) — see §11.1.3. |
+| T-8 | Reify-side activation: set `Environment=FUSED_MEMORY_PREDONE_HOOK_REIFY=/home/leo/src/reify/scripts/reify-audit-predone-wrapper.sh --task {id} --pre-done` in `/home/leo/.config/systemd/user/fused-memory.service`; reload + restart fused-memory; verify via `bash scripts/smoke-predone-hook.sh`. Hook invocation flows through `scripts/reify-audit-predone-wrapper.sh`, which since task 9269 runs the freshness guard and hands the task to the binary's live fused-memory loader (one `get_task`, no snapshot). | Reify side; this task (3675); rewired by task 3731. | **Done 2026-05-16.** The systemd env var was rewired to the wrapper path and the binary reinstalled on 2026-08-30 via `scripts/deploy-reify-audit-predone-hook.sh` (tasks 6939, 6362) — see §11.1.3. |
 | D-2 | jcodemunch repo index reasonably fresh (≤24h). F's invocation triggers `mcp__jcodemunch__index_repo` if stale. | F itself manages this. | Non-blocking. |
 | D-3 | Confirm `runs.db` schema (task_results, events tables) stable enough to pin SQL queries. | Verify during implementation. | Non-blocking; SQL embedded in T-1. |
 | D-4 | `/prd`-decomposed tasks already carry consumer_ref / user_observable_signal / grammar_confirmed. | Already shipped (per `procedural_prd_skill.md`). | Done. |
 
 ### 11.1 Activation status (2026-05-16; updated post-task-3731)
 
-The pre-done gating loop is **active** on the Reify host as of 2026-05-16 (F-infra T-8, task 3675). The hook command was subsequently rewired to flow through a snapshot-materializer wrapper (task 3731, 2026-05-16+) after the Taskmaster removal (2026-05-12) left the direct binary invocation pointing at a non-existent default path.
+The pre-done gating loop is **active** on the Reify host as of 2026-05-16 (F-infra T-8, task 3675). The hook command was subsequently rewired to flow through a snapshot-materializer wrapper (task 3731, 2026-05-16+) after the Taskmaster removal (2026-05-12) left the direct binary invocation pointing at a non-existent default path. Since task 9269 that wrapper materializes no snapshot: it hands the task to the binary's live loader.
 
 - **Systemd unit:** `/home/leo/.config/systemd/user/fused-memory.service`
 - **Env var (live, as measured 2026-08-30 — see §11.1.3):** `FUSED_MEMORY_PREDONE_HOOK_REIFY=/home/leo/src/reify/scripts/reify-audit-predone-wrapper.sh --task {id} --pre-done`
-- **Wrapper (snapshot + invoke):** `/home/leo/src/reify/scripts/reify-audit-predone-wrapper.sh` — materializes a TaskMetadata JSON snapshot from `mcp__fused-memory__get_tasks`, then invokes `reify-audit` with `--tasks-file <tempfile>` (snapshot cleaned up on EXIT). → uses `scripts/reify-audit-snapshot-filter.jq`; see §11.2 for the `done_at` proxy rationale.
-- **Binary:** `/home/leo/.cargo/bin/reify-audit` (installed via `cargo install --path crates/reify-audit --root ~/.cargo --force`). `--tasks-file` defaults to `None`, which loads live from fused-memory MCP at `--fused-memory-url` (env `FUSED_MEMORY_URL`) via `load_tasks_from_fused_memory`; `--tasks-file` is now an opt-in override for fixtures/tests, per the binary's own `--help` ("JSON array of TaskMetadata (overrides live loader; for tests)") — see `crates/reify-audit/src/bin/reify-audit.rs` (default :295, doc :236-242, dispatch :704-713, help :107) and the live loader `crates/reify-audit/src/fused_memory_client.rs`; the raw-binary measurement already recorded in §11.1.3 (`0 findings`, exit 0, no `--tasks-file` needed) corroborates this.
+- **Wrapper (freshness guard + invoke):** `/home/leo/src/reify/scripts/reify-audit-predone-wrapper.sh` — runs the freshness guard, then `reify-audit --runs-db … --project-root … "$@"`, so on `--pre-done` the binary's live loader fetches the one flipping task with `get_task` (task 9269). The endpoint is the binary's alone (`FUSED_MEMORY_URL`, else its built-in default): the wrapper passes no `--fused-memory-url`, so the env var reaches the binary unshadowed. Before task 9269 the wrapper pulled the whole corpus with `get_tasks` and mapped it through a jq filter into a `--tasks-file` snapshot; under load that fetch measured 87 MB and 12.4 s, past its 10 s curl budget. See §11.2 for the one task-corpus adapter and the `done_at` proxy.
+- **Binary:** `/home/leo/.cargo/bin/reify-audit` (installed by `scripts/reify-audit-reinstall.sh` whenever main advances, §11.1.6). With no `--tasks-file` it loads live from fused-memory MCP at `--fused-memory-url` (env `FUSED_MEMORY_URL`) via `load_tasks_from_fused_memory` in `crates/reify-audit/src/bin/reify-audit.rs` and the adapter in `crates/reify-audit/src/fused_memory_client.rs`. `--tasks-file` reads TaskMetadata test fixtures only, per the binary's own `--help`. The raw-binary measurement already recorded in §11.1.3 (`0 findings`, exit 0, no `--tasks-file` needed) corroborates this.
 - **Smoke test:** `bash scripts/smoke-predone-hook.sh` (exits 0 when wiring AND wrapper round-trip both succeed; assertion 2.6 catches re-drift back to the raw binary; assertion 4 round-trips the binary directly with an explicit `--tasks-file` — 4a checks a known-pass case exits 0, 4b checks a known-fail case exits non-zero and not 125 — so per §11.1.3 it exercises neither the wrapper nor the live loader and cannot evidence the rewire on its own). Gated hermetically on every merge by `tests/infra/test_smoke_predone_hook.sh`.
 - **Reload command:** `systemctl --user daemon-reload && systemctl --user restart fused-memory`
-- **Re-deploy path:** `bash scripts/deploy-reify-audit-predone-hook.sh` (task 6939) — idempotent: installs the binary, asserts freshness, rewrites the systemd `Environment=` line (backing the unit up and refusing ambiguous or duplicated hook lines), reloads + restarts, and re-probes end-to-end. Use it rather than hand-editing the unit; confirm with `bash scripts/smoke-predone-hook.sh`. What the wrapper still uniquely buys over pointing the hook straight at the raw binary — narrower justification than before the crate's live loader shipped, but still live: (1) the freshness guard (`scripts/reify-audit-freshness.sh`, wrapper :80), bypassed entirely by a raw invocation, which under the current warn-open policy (§11.1.5) emits an `E_AUDIT_BIN_STALE` advisory and still runs the detector against a stale-but-runnable binary, exiting 125 only for an unrunnable binary (`E_AUDIT_BIN_MISSING`) or an operator-armed `REIFY_AUDIT_FRESHNESS_STRICT=1` — so the raw path's loss is no staleness signal at all, not a lost refusal; (2) the `.metadata.done_at` precedence tier in `scripts/reify-audit-snapshot-filter.jq`, which the crate's live loader does not implement (§11.2.1); and (3) the wrapper's loud-fail stderr WARNING for snapshot rows with `status=="done"` and `done_at==null` (§11.2, "Loud-fail mode").
+- **Re-deploy path:** `bash scripts/deploy-reify-audit-predone-hook.sh` (task 6939) — idempotent: installs the binary by delegating to `scripts/reify-audit-reinstall.sh --no-escalate` (§11.1.6), asserts freshness, rewrites the systemd `Environment=` line (backing the unit up and refusing ambiguous or duplicated hook lines), reloads + restarts, and re-probes end-to-end. Use it rather than hand-editing the unit; confirm with `bash scripts/smoke-predone-hook.sh`. What the wrapper still uniquely buys over pointing the hook straight at the raw binary is one thing: the freshness guard (`scripts/reify-audit-freshness.sh`), bypassed entirely by a raw invocation, which under the current warn-open policy (§11.1.5) emits an `E_AUDIT_BIN_STALE` advisory and still runs the detector against a stale-but-runnable binary, exiting 125 only for an unrunnable binary (`E_AUDIT_BIN_MISSING`) or an operator-armed `REIFY_AUDIT_FRESHNESS_STRICT=1` — so the raw path's loss is no staleness signal at all, not a lost refusal. Its former second purchase, a stderr WARNING for snapshot rows with `status=="done"` and `done_at==null`, went with the snapshot in task 9269, and dropping it loses nothing: the pre-done path loads only the flipping task, whose pre-transition status is not `done`, so `done_at` is never consulted there, and dark-factory discards the stderr of an rc-0 hook run anyway (§11.1.4). (The `.metadata.done_at` precedence tier, formerly a third item here, has been implemented by the live loader since task 7233 — §11.2.)
 - **Procedural memory:** entry keyed `FUSED_MEMORY_PREDONE_HOOK_REIFY systemd activation` in fused-memory memory store
 
 #### 11.1.1 Why the snapshot wrapper? (task 3731; superseded by task 3736)
@@ -307,6 +309,20 @@ substitutes exactly one placeholder, `{id}`, over the `shlex.split` tokens
 one; there is no `.format(`, `%`, or `string.Template` in the module). Launch
 is `asyncio.create_subprocess_exec` with no `env=` kwarg, no stdin written,
 stdout captured-and-discarded, a 30 s timeout, and `cwd=project_root`.
+
+**The fused-memory fetch gets 10 s of those 30 s (task 9269).** The hook
+holds the project's task-mutation write lock for as long as it runs, and a
+kill at 30 s surfaces only as `pre_done_hook_timeout`. Before task 9269 the
+wrapper's own `get_tasks` curl had a 10 s budget. Now the binary fetches, and
+on `--pre-done` it gives its whole fused-memory session (`initialize`,
+`notifications/initialized`, `get_task`) one 10 s budget
+(`PRE_DONE_FUSED_MEMORY_BUDGET` in `crates/reify-audit/src/bin/reify-audit.rs`).
+A stalled fused-memory therefore exits 125 naming the timeout, with the rest of
+the 30 s left for the freshness guard and P5's git legs. The sweep path has no
+session budget: each request is capped at 30 s, the ceiling on every path.
+Pinned by `pre_done_via_http_loader_stalled_get_task_exits_125_inside_the_hook_timeout`
+in `crates/reify-audit/tests/cli.rs`, which holds a corroborated `get_task`
+reply for 20 s and requires a 125.
 
 `task_interceptor.py` calls the hook at step "2d", BEFORE the write, and
 accumulates `done_provenance` in an in-memory `audit_fields` dict that is
@@ -507,6 +523,8 @@ tree-sitter-cli) or is a hint string inside a diagnostic message
 `smoke-predone-hook.sh`, `tree-sitter-generate.sh`). And `hooks/` contains only
 `main-gate-lib.sh`, `pre-commit`, `pre-merge-commit`, `project-checks` and
 `reference-transaction` — there is no post-merge hook to hang a reinstall on.
+(Superseded by §11.1.6: since task 7192, `reference-transaction`'s committed
+state launches a reinstall whenever main advances.)
 
 **Why the tokens are self-describing.** The outage produced three escalations —
 esc-7042-2, esc-6315-2, esc-6120-5 — and all three misattributed it: they
@@ -520,11 +538,14 @@ epoch) — all inside `pre_done_hook.py`'s `_STDERR_CLIP = 2000` (:51), which is
 what bounds what a triager actually sees.
 
 **Why not auto-reinstall instead.** The hook runs INSIDE fused-memory's
-per-project write lock with a 30s timeout (:25-31, :151), while
-`cargo install --path crates/reify-audit` pulls the whole reify compiler stack
-via `reify-test-support`. Inline reinstall would convert a refusal into a
-*timeout* refusal and serialize every task mutation on the project behind a 30s
-stall per flip. `scripts/release-sensitive-crates.txt` is likewise the wrong
+per-project write lock with a 30s timeout (:25-31, :151), and a release build
+of reify-audit does not fit in it: measured for task 7192, 182 s cold and
+12.8 s wall incremental at host load 130-220. Inline reinstall would convert a
+refusal into a *timeout* refusal and serialize every task mutation on the
+project behind a 30s stall per flip. (This paragraph first said the install
+pulls the whole reify compiler stack via `reify-test-support`; that was wrong:
+`reify-test-support` is a dev-dependency of reify-audit only.) The reinstall
+now runs out of band instead, §11.1.6. `scripts/release-sensitive-crates.txt` is likewise the wrong
 lever: it declares debug-vs-release TEST scope, never invokes `cargo install`,
 and is set-equality-gated by `tests/infra/test_release_scoped_scope.sh`.
 
@@ -577,87 +598,152 @@ now treats an `E_AUDIT_BIN_STALE` advisory as fatal *regardless of rc* — witho
 that, a fail-open probe would have reported a green deploy over a stale fleet,
 and that script is the `before_done` action of deterministic task #6939.
 
-**Not closed by this task:** sibling task 6642 replaces the mtime PREDICATE with
-a content-derived one (the case where a stale binary looks FRESH). This task
-changes the POLICY applied once staleness is detected. They are orthogonal and
-compose.
+**Not closed by this task:** a content-derived PREDICATE (the case where a
+stale binary looks FRESH). This task changes the POLICY applied once staleness
+is detected; the two are orthogonal and compose. Since task 7192 the INSTALLED
+binary has a content-derived predicate, its build record (§11.1.6); sibling
+task 6642 still owns `target/release`, whose consumers keep the mtime
+predicate.
 
-### 11.2 Snapshot filter and the `updatedAt`→`done_at` proxy
+#### 11.1.6 Reinstall when main advances (task 7192, ruled by Leo 2026-11-29)
 
-`scripts/reify-audit-predone-wrapper.sh` and the `/audit` skill both materialize their TaskMetadata snapshots through a single canonical jq filter at `scripts/reify-audit-snapshot-filter.jq`. The filter takes a fused-memory `tools/call get_tasks` JSON-RPC response on stdin and emits a JSON array of TaskMetadata-shaped objects (matching `crates/reify-audit/src/lib.rs:127-158`).
+**Why.** Under §11.1.5's warn-open policy a stale binary no longer blocks
+anything, but nothing reinstalled it either, and the mtime predicate was wrong
+in both directions. Measured for this task: `E_AUDIT_BIN_STALE` fired 55-229
+times a day over 2026-11-14..29, and 22 of the 26 `crates/reify-audit`
+landings in the preceding 30 days touched only baselines or tests, which change
+nothing in the binary but advance the crate epoch. Meanwhile a fix in a path
+dependency (`reify-syntax`, `reify-git-env`, `workspace-feature-union`) never
+advanced it.
+
+**The launch.** `hooks/reference-transaction` has a third arm, in the
+`committed` state. It reads every ref line and acts only when one is a genuine
+`refs/heads/main` move (the same `is_genuine_main_move` test the `prepared`
+tripwire applies: old != new, neither all-zero). It then launches the
+installer of the main worktree of the repository being updated
+(`dirname` of `git rev-parse --path-format=absolute --git-common-dir`, plus
+`scripts/reify-audit-reinstall.sh`), only if that file is executable. It runs
+`timeout 10 systemd-run --user --no-block --collect --quiet
+--unit=reify-audit-reinstall -p RuntimeMaxSec=7200`, logs the launch or its
+failure to `reify-main-gate.log` with an `audit-reinstall:` prefix, and always
+exits 0. `--no-block` and the timeout keep the merge worker's `update-ref` off
+a slow user bus. `--collect` and `RuntimeMaxSec` stop a failed or hung run from
+holding the fixed unit name forever. A landing while a run is active collides
+on that name by design, and the active run re-checks main before it exits. The
+installer-presence test keeps every hook fixture that copies `hooks/` without
+the installer inert. Operators opt out through the usual switch resolver
+(`gate_switch_on`): `REIFY_AUDIT_REINSTALL_DISABLE=1`,
+`git config reify.auditReinstall.disable true`, or the flag file
+`<git-common-dir>/reify-audit-reinstall-disable`.
+
+**The installer** (`scripts/reify-audit-reinstall.sh`, idempotent):
+- It takes a blocking `flock`, resolves `refs/heads/main`, and does nothing
+  when the installed binary's build record is current there.
+- Otherwise it checks committed main out, detached, in a dedicated
+  `git clone --shared` under `~/.cache/reify-audit-install/src`. It never
+  builds the main checkout's work in progress, adds no worktree or config to
+  the shared `.git`, and keeps its `target/` between runs, so a rebuild is
+  incremental. A build checkout it cannot detach at main (absent, or left
+  broken by an interrupted clone) is cloned afresh once, so a broken cache
+  heals on the next run rather than failing every run until an operator
+  deletes it.
+- It builds `--release --locked -p reify-audit --bin reify-audit` (the
+  detector only, not the baseline generators). The build goes through the
+  tree's own `scripts/canon_run.py`, as the canon trampoline does, under
+  `nice -n 10` and `ionice -c 2 -n 7`.
+- It uses sccache only through a server that already answers at the sccache
+  client's address (`SCCACHE_SERVER_UDS`, else
+  `127.0.0.1:${SCCACHE_SERVER_PORT:-4226}`, which `sccache.service` holds),
+  probed by a bare connect; with none answering the build runs uncached. It
+  never starts a server: one started inside the transient unit would be
+  killed with the unit's cgroup when the run ends (the default
+  `KillMode=control-group`), under every lane build connected to it
+  meanwhile, and would run at sccache's default cache cap instead of the
+  unit's (the 2026-06-08 regression recorded in the `sccache.service` unit
+  that `scripts/setup-dev.sh` writes). An
+  inherited `RUSTC_WRAPPER` is dropped for the same reason. On a host whose
+  CANON policy runs a private server, `canon_run.py` composes the wrapper
+  itself.
+- It installs atomically (temp file and `mv`), writes the build record only
+  after the install succeeds, and prunes the crate's other bins that an
+  earlier `cargo install` left in `~/.cargo/bin`.
+- It then re-resolves main and loops (at most 5 passes) while main moved.
+
+`scripts/deploy-reify-audit-predone-hook.sh` delegates its install to the same
+script.
+
+**The build record and its predicate.** `<binary>.build-record` (JSON) names
+the commit the binary was built from and the closure pathspecs derived from
+`cargo metadata` at build time: for every path package reachable from
+reify-audit over normal and build edges (never dev): the whole package
+directory when the package has a build script, because a build script may read
+any file in its package (tree-sitter-reify's generates the parser from
+`grammar.js` and `include!`s `build_support.rs`); otherwise its `Cargo.toml`,
+its `src/`, any non-test target outside `src/`, and its package-root
+`build.rs`, recorded although absent because cargo adopts one without a
+manifest edit. Plus the workspace's `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml` (the toolchain pin) and `.cargo/config.toml`. The binary
+is current at a commit when
+`git diff --name-only <recorded> <commit> -- <pathspecs>` is empty
+(`scripts/reify_audit_build_record.py`). Both the installer's skip decision and
+the wrapper's guard use this one implementation, the guard through
+`reify_audit_record_verdict`, so the hot path pays one `python3` and one
+`git diff` and never runs cargo. Recording the pathspecs keeps the set itself
+current: a change to the closure set (a new path dependency, a moved crate, a
+build script added to a package) edits a manifest, `Cargo.lock` or a
+package-root `build.rs`, all of which are already in the recorded set.
+Known limits: in a package with no build script, a non-test `include_str!`
+(or `include!`, `#[path]`) of a file outside `src/` would be missed; none
+exists today (every such `include_str!` in `crates/reify-audit/src` sits in a
+`#[cfg(test)]` module). A build script that reads a file outside its own
+package directory would be missed too, as would a change of an external tool
+it runs: tree-sitter-reify's reads its own package and `OUT_DIR`, and runs the
+`tree-sitter` CLI found on `PATH`, whose version no commit records. Cargo
+configuration from outside the workspace (`$CARGO_HOME/config.toml`, a parent
+directory's `.cargo/`) and the legacy extensionless `rust-toolchain` and
+`.cargo/config` names are not recorded either; reify uses neither name today.
+The guard uses the record only for a binary that has one. Only the installer writes records, so every `target/release`
+consumer keeps the mtime predicate until #6642 lands. An advisory for a
+recorded binary carries the verdict line, which names the recorded commit and
+the changed paths, in place of mtime and crate epoch.
+
+**Failure.** A failed stage exits 1 and files ONE `escalate_info` per failing
+source version through `scripts/reify-audit-reinstall-escalate.py`: subject
+`audit`, `infra_issue`, `terminal_state_is_the_bug`, endpoint from the main
+checkout's `.mcp.json`. The dedupe key is the newest commit at or before the
+failing main that touched the recorded closure (`unrecorded` without a usable
+record). A baseline-only landing on a broken main therefore files nothing new,
+and a success clears the key. The previously installed binary stays in place.
+
+**Operator surface.** `journalctl --user -u reify-audit-reinstall`;
+`~/.cache/reify-audit-install/build.log`, which holds the stage output of the
+last run that installed or failed (a run that finds the binary current leaves
+it in place); a manual run is `bash scripts/reify-audit-reinstall.sh` from the
+main checkout.
+
+### 11.2 The one task-corpus adapter and the `updatedAt`→`done_at` proxy
+
+`crates/reify-audit/src/fused_memory_client.rs::task_metadata_from_wire` is the only mapping from a fused-memory task to the `TaskMetadata` struct in `crates/reify-audit/src/lib.rs`. Both production callers reach it through the binary's live loader: the pre-done wrapper (one `get_task` on `--pre-done`) and the `/audit` skill (one `get_tasks` on a sweep). `--tasks-file` reads already-`TaskMetadata`-shaped test fixtures only.
 
 **The `done_at` derivation.** Fused-memory MCP does NOT currently expose an explicit done-flip timestamp on its task records (probed 2026-05-16; only `updatedAt` is available). P1's orphan-export grace window (see §5 P1) compares `ctx.now - done_at` against 14 days — so without a `done_at` value P1 silently skips every done task and becomes a no-op (this was the reviewer-blocking bug uncovered in task 3731 review cycle 1).
 
-The filter uses `updatedAt` as a proxy: for tasks with `status=="done"`, it parses the ISO-8601 string, accepting the same shapes as the crate's live loader (`Z`, `±HH:MM`, `±HH`, or no TZ read as UTC; optional fractional seconds), and emits epoch-seconds. For non-done tasks `done_at` is always `null` (P1 skips them by status anyway — see `p1_producer_orphan.rs:79`).
+The adapter uses `updatedAt` as a proxy: for tasks with `status=="done"`, `parse_iso8601_to_epoch` parses the ISO-8601 string (`Z`, `±HH:MM`, `±HH`, or no TZ read as UTC; optional fractional seconds) and emits epoch-seconds. For non-done tasks `done_at` is always `None` (P1 skips them by status anyway — see `p1_producer_orphan.rs:79`).
 
-Priority rule: the filter checks `.metadata.done_at` first (via jq `//` fallback). If fused-memory ever exposes an explicit done-flip timestamp on the task record, the filter picks it up automatically and the `updatedAt` fallback becomes unreachable. This makes the filter forward-compatible without requiring a code change on the wrapper path — the crate's live loader does not implement this precedence (see §11.2.1).
+**Precedence and per-row totality** (`done_flip_epoch`, task 7233; pinned by task 9269). An integer epoch-seconds `metadata.done_at` wins. Any other stamp (a string, a float, `null`, `false`, or an absent key) falls back to `updatedAt` for THAT row, and an unparseable or non-string `updatedAt` yields `None` for that row only. A malformed row is degraded, never dropped, and never fails the corpus. If fused-memory ever exposes an explicit done-flip timestamp on the task record, the adapter picks it up automatically and the `updatedAt` fallback becomes unreachable, with no code change.
 
 **Approximation skew.** `updatedAt` is "when the task record was last written," which equals the done-flip time only when nothing further has been written to that task (status, metadata, etc.) after the flip. In practice this is true for most done tasks; the typical skew is hours-to-days, well inside P1's 14-day grace window.
 
-**Loud-fail mode.** The wrapper post-checks the snapshot for any task with `status=="done"` and `done_at==null` (rows where the fallback also failed, e.g. legacy entries with no `updatedAt`) and emits a WARNING line to stderr listing the affected task ids. The wrapper does NOT block in this case — the warning is observability, not gating — so legacy data flows through but the silent-skip mode of the original bug is no longer reachable.
+**Follow-up action (upstream fused-memory).** A future enhancement to the fused-memory task store can stamp an explicit `metadata.done_at` field at the moment a task flips to `status=="done"`, reading from the existing `TaskInterceptor` reconciliation event stream. Once that field is exposed by `get_tasks`, `done_flip_epoch` picks it up automatically, and the `updatedAt` fallback can be deleted. Action item logged via memory (`add_memory` category `procedural_knowledge`, keyed "fused-memory done_at proxy"). Track on the Reify side until upstream lands.
 
-**Single point of truth.** The filter is referenced from both the wrapper and the audit-skill references (`references/cli-invocation.md` §2, `references/modes.md` §§1-4). This prevents copy-paste drift: fixing the filter in one place fixes all consumers. The regression-guard assertion (5e) in `tests/infra/test_reify_audit_predone_wrapper.sh` ensures the wrapper continues referencing the sidecar rather than an inlined copy.
+#### 11.2.1 One adapter, so no divergence (task 9269)
 
-**Follow-up action (upstream fused-memory).** A future enhancement to the fused-memory task store can stamp an explicit `metadata.done_at` field at the moment a task flips to `status=="done"`, reading from the existing `TaskInterceptor` reconciliation event stream. Once that field is exposed by `get_tasks`, the filter's `.metadata.done_at //` precedence picks it up automatically and the `updatedAt` fallback can be deleted on the wrapper path (see §11.2.1 for why the live loader needs a separate change). Action item logged via memory (`add_memory` category `procedural_knowledge`, keyed "fused-memory done_at proxy"). Track on the Reify side until upstream lands.
+Until task 9269 a second adapter existed: a jq filter that materialized a `--tasks-file` snapshot for the pre-done wrapper and the `/audit` skill. Tasks 6985, 7236, 7280 and 7233 re-paired the two one case at a time (the ISO-8601 shapes, the per-row failure tier, the `metadata.done_at` precedence), and one latent divergence was still open: the jq filter passed a non-integer stamp through verbatim, so the `--tasks-file` decode rejected the whole file. Task 9269 deleted the jq filter (plans/gap-fill-deliberation-reify-20261016.md §K9-D9), so there is no second path left to diverge from. A non-integer stamp is now just the per-row fallback above.
 
-#### 11.2.1 Do the two load paths derive `done_at` equivalently? (2026-09-03, task 6985)
+The pins are the `wire_adapter_*` and `corpus_one_malformed_row_does_not_cost_its_neighbour` unit tests in `crates/reify-audit/src/fused_memory_client.rs`, including the string/float/absent stamp × garbage/non-string `updatedAt` matrix, and the `iso8601_*` parser tests, which pin the instant 1778917144. The corpus test drives `get_tasks`' own envelope decode (`tasks_from_get_tasks_reply`) with a degraded row, an undecodable row and a healthy one, so a decode that aborted on its first bad row would fail it.
 
-**Equivalent on the shared tier.** For `status == "done"`, both the jq
-sidecar and the crate's live loader derive `done_at` from the same
-top-level `updatedAt` field. Since task 7280 both loaders map `Z`,
-`±HH:MM`, `±HH` and no-TZ (read as UTC) timestamps, with or without a
-fractional-second suffix, to the same epoch: the sidecar's
-`iso8601_to_epoch_or_null` mirrors
-`crates/reify-audit/src/fused_memory_client.rs` `parse_iso8601_to_epoch` /
-`split_tz`. The pin is a shared instant, not a differential test: Check 5h
-of `tests/infra/test_reify_audit_predone_wrapper.sh` pins every sidecar
-shape to 1778917144, the instant the crate's `iso8601_*` unit tests pin,
-but those unit tests cover only the `Z`-with-fraction, `±HH:MM` and no-TZ
-shapes, so the `±HH`, half-hour-offset and fraction-plus-offset shapes are
-pinned on the sidecar side only. Both yield
-`null`/`None` for non-done tasks and for an absent or `null` `updatedAt`.
-The residual difference is one-directional: the Rust parser also accepts
-some non-ISO input (text after `Z`, a non-numeric fraction, unpadded or
-out-of-range fields) and mis-reads a basic-format `±HHMM` offset, where the
-sidecar yields `null` and the wrapper warns. Tightening the Rust side is
-follow-up ticket `tkt_0RVBKGK1V4N31Q6T8XV5GEC3B9`.
+**Parser leniency (not a divergence).** `parse_iso8601_to_epoch` also accepts some non-ISO input (text after `Z`, a non-numeric fraction, unpadded or out-of-range fields) and mis-reads a basic-format `±HHMM` offset. Tightening it is follow-up ticket `tkt_0RVBKGK1V4N31Q6T8XV5GEC3B9`.
 
-**Not equivalent on the precedence tier.** The jq filter prefers
-`.metadata.done_at` before falling back to `updatedAt`
-(the `.metadata.done_at //` precedence in
-`scripts/reify-audit-snapshot-filter.jq`). `task_metadata_from_wire`
-(`crates/reify-audit/src/fused_memory_client.rs`) does not implement that
-precedence — it derives `done_at` solely from the top-level `updatedAt`.
-Its `metadata` binding is read only for `files`, `done_provenance`, `prd`,
-`consumer_ref`, and `audit_foundation`; `metadata.done_at` is never
-consulted.
-
-**Equivalent on the failure tier (since task 7236).** On an unparseable
-`updatedAt` both paths degrade per row. The sidecar's
-`iso8601_to_epoch_or_null` is total, so that row alone gets
-`done_at = null` and stays in the snapshot (Check 5f of
-`tests/infra/test_reify_audit_predone_wrapper.sh`), where the wrapper's
-missing-`done_at` WARNING names it; `parse_iso8601_to_epoch` returns
-`None` for that row alone and every other task still loads.
-*History (measured under task 6985, before 7236):* the sidecar's
-`fromdateiso8601` raised uncaught on such a row, so jq exited with no
-output, the wrapper took its `exit 125` infrastructure-error arm, and one
-malformed row lost the whole snapshot.
-
-**Consequence: a latent forward-compatibility hazard, not a live bug.**
-§11.2's claim that once fused-memory exposes an explicit `metadata.done_at`
-"the filter picks it up automatically ... without requiring a code change"
-holds for the wrapper path only. Today the divergence is latent — upstream
-does not yet stamp `metadata.done_at`, so both paths compute the identical
-`updatedAt`-derived value and nothing is currently miscomputed. Once
-§11.2's own logged upstream follow-up lands, the wrapper path switches to
-the true done-flip timestamp while the live-loader path — which is what
-the live systemd hook actually runs, per §11.1.3 — silently keeps the
-`updatedAt` proxy; the two would then disagree by the full post-done edit
-skew for exactly the tasks P1 grades against its 14-day grace window (§5
-P1). Closing this is a one-tier change to `task_metadata_from_wire` (read
-`metadata.done_at` first, matching the jq precedence), deliberately left
-to a follow-up: this task holds `fused_memory_client.rs` read-only.
+*History.* Task 6985 compared the two load paths (2026-09-03). Before task 7236 the jq filter's `fromdateiso8601` raised uncaught on an unparseable `updatedAt`, so jq exited with no output, the wrapper took its `exit 125` arm, and one malformed row lost the whole snapshot; task 7236 made the filter total per row. Task 7233 gave the live loader the `metadata.done_at` precedence the filter already had, closing the hazard that the two paths would have disagreed once fused-memory stamped `metadata.done_at`.
 
 ## 12. Implementation cost budget
 

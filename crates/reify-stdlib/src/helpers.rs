@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use reify_core::DimensionVector;
-use reify_ir::{Value, quaternion_is_finite};
+use reify_ir::{PersistentMap, StructureInstanceData, Value, quaternion_is_finite};
 
 /// Apply a function to a single argument (by reference, for pattern matching).
 pub(crate) fn unary(args: &[Value], f: impl FnOnce(&Value) -> Value) -> Value {
@@ -86,12 +86,6 @@ pub(crate) fn sanitize_value(v: Value) -> Value {
         Value::Scalar { si_value, .. } if !si_value.is_finite() => Value::Undef,
         Value::Complex { re, im, .. } if !re.is_finite() || !im.is_finite() => Value::Undef,
         Value::Orientation { w, x, y, z } if !quaternion_is_finite(*w, *x, *y, *z) => Value::Undef,
-        // Direction (β / task 4382): a non-finite component sanitizes to Undef,
-        // mirroring the Orientation guard. (Wildcard below means this is not
-        // compile-forced, but a non-finite Direction must not propagate.)
-        Value::Direction { x, y, z } if !x.is_finite() || !y.is_finite() || !z.is_finite() => {
-            Value::Undef
-        }
         _ => v,
     }
 }
@@ -187,6 +181,26 @@ pub(crate) fn make_kind_map(kind: &str, fields: Vec<(&str, Value)>) -> Value {
     Value::Map(m)
 }
 
+/// Mint a `Value::StructureInstance` of the nominal `type_name` with the given
+/// fields. `eval_builtin` has no `StructureRegistry`, so the `type_name` is the
+/// source of truth, and the type must be declared in a stdlib `.ri` for the
+/// DSL to type the value.
+pub(crate) fn mint_registry_free_instance(type_name: &str, fields: Vec<(String, Value)>) -> Value {
+    let fields: PersistentMap<String, Value> = fields.into_iter().collect();
+    Value::StructureInstance(Box::new(StructureInstanceData::registry_free(
+        type_name, fields,
+    )))
+}
+
+/// The three cells of a `Value::Point` / `Value::Vector` / `Value::List` of
+/// exactly three, or `None` for any other shape or arity.
+pub(crate) fn vec3_cells(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Point(c) | Value::Vector(c) | Value::List(c) if c.len() == 3 => Some(c),
+        _ => None,
+    }
+}
+
 /// Validate that `v` is a usable topology-selector target.
 ///
 /// Three shapes are accepted:
@@ -198,9 +212,8 @@ pub(crate) fn make_kind_map(kind: &str, fields: Vec<(&str, Value)>) -> Value {
 ///   migration lands.
 /// - `Value::Map` — the canonical opaque-selector shape used by the existing
 ///   stub fixtures (e.g. a Map with `kind: "face_stub"`).
-/// - `Value::String` — the pre-migration named-selector sentinel form, analogous
-///   to `PressureLoad`'s `"normal"` direction sentinel. Kept for transition
-///   safety.
+/// - `Value::String` — the pre-migration named-selector sentinel form. Kept
+///   for transition safety.
 ///
 /// Every other variant is rejected, including numeric primitives
 /// (`Real`/`Int`/`Bool`/`Undef`) and dimensioned containers
@@ -284,47 +297,6 @@ pub(crate) fn validate_dimensioned_vec3(v: &Value, expected_dim: DimensionVector
         return None;
     }
     Some(())
-}
-
-/// Validate that `v` is a `Value::Vector` (or Tensor/Point) of exactly 3
-/// dimensionless components, all finite, with a non-zero, finite squared
-/// magnitude — and return the raw (un-normalized) `[x, y, z]` components.
-///
-/// Returns `None` for any of:
-/// - Non-Tensor/Vector/Point input (Real, Int, Bool, Undef, String, …) or empty container.
-/// - Wrong arity (length ≠ 3).
-/// - Non-DIMENSIONLESS dimension (e.g. LENGTH-dimensioned vector).
-/// - Any non-finite component (NaN, ±Inf).
-/// - Zero-magnitude vector `[0, 0, 0]`.
-/// - Squared magnitude overflows to `+inf` (e.g. `[f64::MAX, 0, 0]`).
-///
-/// The `mag_sq.is_finite()` guard is required to catch overflow inputs like
-/// `[f64::MAX, 0, 0]` whose squared magnitude is `+inf`. Without this guard
-/// such inputs would be silently accepted as valid axes — the very
-/// consistency hole this unified helper closes.
-///
-/// Used by `supports::eval_supports` (RollerSupport) and `joints::validate_axis`
-/// (one-line wrapper preserved for rustdoc cross-references and the 8 existing
-/// call sites).  `loads::validate_pressure_direction` was a former caller; it
-/// was deleted in task 3544 (SIR-β-load) when the `pressure_load` builtin
-/// retired and `PressureLoad` became a stdlib `structure def`.
-pub(crate) fn validate_dimensionless_unit_axis_vec3(v: &Value) -> Option<[f64; 3]> {
-    let (comps, dim) = tensor_components_f64(v)?;
-    if comps.len() != 3 {
-        return None;
-    }
-    if dim != DimensionVector::DIMENSIONLESS {
-        return None;
-    }
-    let [x, y, z] = [comps[0], comps[1], comps[2]];
-    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-        return None;
-    }
-    let mag_sq = x * x + y * y + z * z;
-    if mag_sq == 0.0 || !mag_sq.is_finite() {
-        return None;
-    }
-    Some([x, y, z])
 }
 
 /// Shared rank-1 guard loop: validates that `items` is non-empty, that all
@@ -1166,229 +1138,6 @@ mod tests {
         }
     }
 
-    // ── validate_dimensionless_unit_axis_vec3 ─────────────────────────────────
-    //
-    // Unified helper hoisted from supports::validate_unit_axis_vec3,
-    // joints::validate_axis, and the former non-sentinel branch of
-    // loads::validate_pressure_direction (that function was deleted in task 3544
-    // (SIR-β-load) when the pressure_load builtin retired). Returns the raw
-    // (un-normalized) [x, y, z] components on success; rejects wrong arity,
-    // wrong dimension, non-finite components, zero magnitude, and
-    // squared-magnitude overflow (e.g. `[f64::MAX, 0, 0]` whose `mag_sq` is
-    // `+inf`).
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_real_vector_returns_components() {
-        let v = Value::Vector(vec![Value::Real(1.0), Value::Real(2.0), Value::Real(3.0)]);
-        let result = validate_dimensionless_unit_axis_vec3(&v);
-        assert_eq!(
-            result,
-            Some([1.0, 2.0, 3.0]),
-            "Vector of dimensionless Reals should return raw (un-normalized) components"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_dimensionless_tensor_returns_components() {
-        let v = Value::Tensor(vec![Value::Real(0.5), Value::Real(-0.25), Value::Real(1.5)]);
-        assert_eq!(
-            validate_dimensionless_unit_axis_vec3(&v),
-            Some([0.5, -0.25, 1.5]),
-            "Tensor of dimensionless Reals should return raw components"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_dimensionless_point_returns_components() {
-        let v = Value::Point(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(1.0)]);
-        assert_eq!(
-            validate_dimensionless_unit_axis_vec3(&v),
-            Some([0.0, 0.0, 1.0]),
-            "Point of dimensionless Reals should return raw components"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_vec2_returns_none() {
-        let v = Value::Vector(vec![Value::Real(1.0), Value::Real(2.0)]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "Vec2 (wrong arity) should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_vec4_returns_none() {
-        let v = Value::Vector(vec![
-            Value::Real(1.0),
-            Value::Real(2.0),
-            Value::Real(3.0),
-            Value::Real(4.0),
-        ]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "Vec4 (wrong arity) should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_nan_component_returns_none() {
-        let v = Value::Vector(vec![
-            Value::Real(f64::NAN),
-            Value::Real(0.0),
-            Value::Real(1.0),
-        ]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "NaN component should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_pos_inf_component_returns_none() {
-        let v = Value::Vector(vec![
-            Value::Real(f64::INFINITY),
-            Value::Real(0.0),
-            Value::Real(0.0),
-        ]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "+Inf component should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_neg_inf_component_returns_none() {
-        let v = Value::Vector(vec![
-            Value::Real(0.0),
-            Value::Real(f64::NEG_INFINITY),
-            Value::Real(0.0),
-        ]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "-Inf component should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_zero_vector_returns_none() {
-        let v = Value::Vector(vec![Value::Real(0.0), Value::Real(0.0), Value::Real(0.0)]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "Zero-magnitude vector should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_overflow_magnitude_returns_none() {
-        // Regression: `[f64::MAX, 0.0, 0.0]` has `mag_sq` = f64::MAX^2 → +inf.
-        // This is the consistency-hole assertion: the (now-retired)
-        // loads.rs::validate_pressure_direction copy did not guard against
-        // `mag_sq.is_finite()` and silently accepted this input.
-        // That function was deleted in task 3544 (SIR-β-load); the fix
-        // lives here in the shared helper.
-        let v = Value::Vector(vec![
-            Value::Real(f64::MAX),
-            Value::Real(0.0),
-            Value::Real(0.0),
-        ]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "[f64::MAX, 0, 0] (mag_sq overflow to +inf) should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_length_dimensioned_returns_none() {
-        let v = Value::Vector(vec![
-            Value::Scalar {
-                si_value: 1.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Value::Scalar {
-                si_value: 0.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Value::Scalar {
-                si_value: 0.0,
-                dimension: DimensionVector::LENGTH,
-            },
-        ]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "LENGTH-dimensioned vector should return None (not DIMENSIONLESS)"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_real_returns_none() {
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&Value::Real(1.0)).is_none(),
-            "Bare Real should return None (not a Tensor/Vector/Point)"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_int_returns_none() {
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&Value::Int(1)).is_none(),
-            "Int should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_bool_returns_none() {
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&Value::Bool(true)).is_none(),
-            "Bool should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_undef_returns_none() {
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&Value::Undef).is_none(),
-            "Undef should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_string_returns_none() {
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&Value::String("normal".to_string())).is_none(),
-            "String should return None (no sentinel handling at this layer)"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_empty_vector_returns_none() {
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&Value::Vector(vec![])).is_none(),
-            "Empty Vector should return None"
-        );
-    }
-
-    #[test]
-    fn validate_dimensionless_unit_axis_vec3_mixed_dimensions_returns_none() {
-        // Locks the contract at the helper boundary: mixed dimensions
-        // (here `[Real, Scalar<LENGTH>, Real]`) are rejected. The underlying
-        // `tensor_components_f64` enforces dimension consistency, but we
-        // assert it here too so the contract cannot drift if the upstream
-        // helper changes its rejection policy.
-        let v = Value::Vector(vec![
-            Value::Real(1.0),
-            Value::Scalar {
-                si_value: 0.0,
-                dimension: DimensionVector::LENGTH,
-            },
-            Value::Real(0.0),
-        ]);
-        assert!(
-            validate_dimensionless_unit_axis_vec3(&v).is_none(),
-            "Mixed-dimension Vector should return None"
-        );
-    }
-
     // ── validate_selector_target ──────────────────────────────────────────────
     //
     // Hoisted from supports.rs and loads.rs (byte-for-byte identical bodies).
@@ -1488,23 +1237,11 @@ mod tests {
     /// by step-10.
     #[test]
     fn validate_selector_target_selector_accepted() {
-        use reify_core::identity::RealizationNodeId;
         use reify_core::ty::SelectorKind;
-        use reify_ir::value::{GeometryHandleRef, LeafQuery, SelectorValue};
+        use reify_test_support::selector_fixtures::named_leaf_selector;
 
-        let target = GeometryHandleRef {
-            realization_ref: RealizationNodeId::new("TestBody", 0),
-            upstream_values_hash: [0u8; 32],
-            kernel_handle: None,
-        };
-        let sel = SelectorValue::leaf(
-            SelectorKind::Face,
-            target,
-            LeafQuery::Named("x_max".to_string()),
-        )
-        .expect("LeafQuery::Named accepts any SelectorKind");
         assert_eq!(
-            validate_selector_target(&Value::Selector(sel)),
+            validate_selector_target(&named_leaf_selector(SelectorKind::Face, "x_max")),
             Some(()),
             "Value::Selector (typed region reference) should be accepted as a selector target"
         );

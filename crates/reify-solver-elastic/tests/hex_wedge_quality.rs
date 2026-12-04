@@ -205,6 +205,7 @@ fn extruded_plate_hex_mesh_succeeds_with_expected_element_count() {
         &SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 2.0,
+            start_offset: 0.0,
         },
         k,
     )
@@ -278,7 +279,7 @@ fn revolved_disc_hex_or_wedge_mesh_succeeds() {
 /// Phase A contract: `SweepLinear` is byte-identical to `Extrude` on a meshed profile.
 ///
 /// Meshes a 10×5 rectangle at `mesh_size=2.0` once, then sweeps it twice:
-/// - `SweepParams::Extrude { axis: [0,0,1], length: 4.0 }` → `extrude_mesh`
+/// - `SweepParams::Extrude { axis: [0,0,1], length: 4.0, start_offset: 0.0 }` → `extrude_mesh`
 /// - `SweepParams::SweepLinear { axis: [0,0,1], length: 4.0 }` → `linear_mesh`
 ///
 /// Asserts that `extrude_mesh.vertices == linear_mesh.vertices` (byte-equal
@@ -332,6 +333,7 @@ fn simple_linear_sweep_byte_identical_to_extrude_on_meshed_profile() {
         &SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 4.0,
+            start_offset: 0.0,
         },
         k,
     )
@@ -433,6 +435,7 @@ fn drilled_plate_phase_b_positive_case_succeeds() {
         &SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: 2.0,
+            start_offset: 0.0,
         },
         k,
     )
@@ -499,6 +502,7 @@ fn degenerate_sweep_params_proxy_for_twisted_loft() {
         &SweepParams::Extrude {
             axis: [0.0, 0.0, 1.0],
             length: -1.0,
+            start_offset: 0.0,
         },
         1,
     );
