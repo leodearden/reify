@@ -4406,6 +4406,15 @@ pub fn unsupported_dense_sdf_ingest<K: ?Sized>() -> GeometryError {
     ))
 }
 
+/// The error a kernel `K` returns for [`GeometryKernel::release`] when it
+/// cannot free one shape — the one home of that message.
+pub fn unsupported_release<K: ?Sized>() -> GeometryError {
+    GeometryError::OperationFailed(format!(
+        "{} does not release individual shapes",
+        std::any::type_name::<K>()
+    ))
+}
+
 /// Trait for geometry kernels. Lives in reify-types for dependency inversion —
 /// implemented in reify-kernel-occt, consumed by reify-eval via reify-geometry.
 pub trait GeometryKernel: Send + Sync {
@@ -4467,6 +4476,32 @@ pub trait GeometryKernel: Send + Sync {
     /// `reify_eval::Engine::reset_geometry_for_reload`), never on a parameter
     /// (slider) edit — a reset on every tick would needlessly wipe warm shapes.
     fn reset(&mut self) {}
+
+    /// Free the one shape `handle` names. `Ok(())` reclaims the native memory
+    /// only that shape holds; structure it shares with other resident shapes
+    /// stays until they are released too.
+    ///
+    /// After a release every call naming `handle` is refused with an error
+    /// and never dereferenced: a query, an op reading it, export,
+    /// tessellation, extraction from it, and naming it in a sub-shape
+    /// selection.
+    ///
+    /// Releasing a handle that is not resident (never minted, already
+    /// released, or freed by [`reset`](GeometryKernel::reset)) is
+    /// `Err(GeometryError::InvalidReference(handle))`: a double release is an
+    /// error, not a no-op.
+    ///
+    /// Releasing one handle leaves every other handle valid, including
+    /// results built from it and sub-shapes extracted from it. Ids are never
+    /// reused.
+    ///
+    /// The **default** is unsupported ([`unsupported_release`]). A delegating
+    /// wrapper must forward instead of inheriting it (see
+    /// `reify_geometry::SingleKernelHolder`).
+    fn release(&mut self, handle: GeometryHandleId) -> Result<(), GeometryError> {
+        let _ = handle;
+        Err(unsupported_release::<Self>())
+    }
 
     /// Run a query against a handle.
     fn query(&self, query: &GeometryQuery) -> Result<Value, QueryError>;
