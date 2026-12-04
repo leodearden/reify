@@ -244,7 +244,7 @@ fn needed(missing: Vec<(ValueCellId, Ref)>) -> Vec<Needed> {
 mod tests {
     use reify_core::{DimensionVector, PathElement, PathName};
     use reify_eval_core::Ref;
-    use reify_eval_source::Unit;
+    use reify_eval_source::{InstanceQuery, Unit};
     use reify_ir::Value;
 
     use super::{Next, Rounds};
@@ -467,8 +467,19 @@ mod tests {
     }
 
     #[test]
-    fn a_structural_query_is_not_built() {
-        assert_eq!(unsupplied(read_end("n")), Unbuilt::StructuralQuery);
+    fn a_structural_query_reads_its_list_as_a_cell() {
+        let definitions = compiled(READS);
+        let children = Value::List(vec![Value::Bool(true); 3]);
+        let (end, needs) = driven(member_unit(&definitions, "R", "n"), |_| {
+            Answered::Value(children.clone())
+        });
+        assert_eq!(
+            needs,
+            [vec![Ref::binding(INSTANCE).step(
+                step_map::structural_query(InstanceQuery::Children)
+            )]]
+        );
+        assert_eq!(finished(end), Value::Int(3));
     }
 
     const ELEMENTS: &str = "structure def Vent { param w : Length = 2mm }\n\

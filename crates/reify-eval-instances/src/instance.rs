@@ -1039,12 +1039,13 @@ fn written_with_no_unit() -> InstanceFailure {
 mod tests {
     use reify_core::PathName;
     use reify_eval_core::{Kind, KindId, Step};
-    use reify_eval_source::{DefinitionList, MemberKind};
+    use reify_eval_source::{DefinitionList, InstanceQuery, MemberKind};
 
     use super::{InstanceKind, PresentInstance, Written};
     use crate::declarations::{self, AsValueReads, CellSource};
     use crate::kind_ids;
     use crate::member_kinds::MemberKinds;
+    use crate::member_lists::{Listed, MemberValues};
     use crate::step_map;
     use crate::test_support::{compiled, declared_steps, in_entry, member_of};
     use crate::unit_key;
@@ -1148,7 +1149,10 @@ mod tests {
                 step_map::guard(0),
                 step_map::summary(),
                 step_map::arguments(),
-                step_map::as_value()
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         assert!(InstanceKind::declares(&root, &member("nothing")).is_none());
@@ -1169,7 +1173,10 @@ mod tests {
                 step_map::guard(0),
                 step_map::summary(),
                 step_map::arguments(),
-                step_map::as_value()
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         assert!(InstanceKind::declares(&below, &step_map::defs()).is_none());
@@ -1191,7 +1198,10 @@ mod tests {
                 step_map::braces_guard(1),
                 step_map::summary(),
                 step_map::arguments(),
-                step_map::as_value()
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         assert!(InstanceKind::declares(&p, &member("u")).is_none());
@@ -1224,7 +1234,10 @@ mod tests {
                 step_map::count(&vents),
                 step_map::summary(),
                 step_map::arguments(),
-                step_map::as_value()
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         let count_unit = definitions
@@ -1274,6 +1287,50 @@ mod tests {
                 Some(expected.clone()),
                 "at_root {at_root}"
             );
+        }
+    }
+
+    /// A single sub, a guarded sub, a list collection with its count
+    /// constraint, a parameter, a `let` and a constraint.
+    const LISTS: &str = "structure def Fan { param d : Length = 40mm }\nstructure def V { param w \
+                         : Length = 2mm }\nstructure def L { param a : Bool = true  sub f : Fan  \
+                         sub g : Fan where a  sub vs : List<V>  constraint vs.count == 2  let k \
+                         = 1  constraint k > 0 }\n";
+
+    #[test]
+    fn an_instance_declares_its_member_lists_from_its_subs_and_collections_in_order() {
+        let definitions = compiled(LISTS);
+        let value = |m: &str| Listed::Value(vec![member(m), step_map::as_value()]);
+        let spliced = |m: &str| Listed::Splice(vec![member(m), step_map::as_value()]);
+        let below = |m: &str| {
+            Listed::Splice(vec![
+                member(m),
+                step_map::structural_query(InstanceQuery::Descendants),
+            ])
+        };
+        let lists = [
+            (
+                InstanceQuery::Children,
+                vec![value("f"), value("g"), value("vs")],
+            ),
+            (
+                InstanceQuery::Members,
+                vec![value("f"), value("g"), spliced("vs")],
+            ),
+            (
+                InstanceQuery::Descendants,
+                vec![value("f"), below("f"), value("g"), below("g"), below("vs")],
+            ),
+        ];
+        for at_root in [true, false] {
+            let l = instance_of(&definitions, "L", at_root);
+            for (query, listed) in &lists {
+                assert_eq!(
+                    InstanceKind::declares(&l, &step_map::structural_query(*query)),
+                    Some(declarations::member_values(&MemberValues(listed.clone()))),
+                    "{query:?}, at_root {at_root}"
+                );
+            }
         }
     }
 }
