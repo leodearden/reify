@@ -2,13 +2,20 @@ use reify_test_support::{test_package, workspace_root::workspace_root};
 use serde_json::Value;
 use std::process::Command;
 
-// Test fixture for gui subcommand integration tests.
-// Uses the same pattern as cli_smoke.rs.
+/// `reify` with no display to reach: a regression that lets a test past
+/// argument validation launches the real `reify-gui`, which then fails GTK
+/// init and exits non-zero instead of opening a window and hanging the test.
+/// XDG_RUNTIME_DIR goes too, since without WAYLAND_DISPLAY a Wayland client
+/// still falls back to `$XDG_RUNTIME_DIR/wayland-0`.
 fn reify_cmd() -> Command {
     let mut cmd = Command::new(test_package::bin_exe("reify"));
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR");
     cmd
 }
 
