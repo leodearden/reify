@@ -309,6 +309,45 @@ pub fn length_spec() -> ArgSpec {
     }
 }
 
+/// Returns the [`ArgSpec`] for an ANGLE-semantic builtin argument: a
+/// `Value::Scalar` with `DimensionVector::ANGLE` (radians). Mirrors
+/// [`length_spec`].
+///
+/// Three families of position share this spec:
+///
+/// - the PRODUCER angles — `rotate`'s and `rotate_around`'s rotation angle,
+///   `revolve`'s sweep angle, `arc`'s `start_angle` and `end_angle`, `draft`'s
+///   draft angle and `circular_pattern`'s total sweep;
+/// - the SELECTOR tolerances — the `tol` of the four directional face
+///   selectors (`faces_by_normal` and siblings), which is an angular tolerance
+///   rather than a length;
+/// - the FORCING phases — `HarmonicForce.phase`, the phase offset φ of the
+///   modal transient's `A·sin(ωt + φ)`.
+///
+/// A bare `Value::Real`/`Int` in one of these positions is silently read as SI
+/// **radians** by `Value::as_f64`, so an author writing `45` meaning 45° gets
+/// 45 radians — the ≈57× analogue of the 10-vs-10mm 1000× hazard `length_spec`
+/// documents. `circular_pattern` is the one position where the bare reading
+/// was DEGREES instead, which is precisely why it cannot stay bare: two
+/// neighbouring angle slots disagreeing on what a bare number means is the
+/// hole this spec closes. See PRD
+/// `docs/prds/v0_6/angle-units-surface-convergence.md` (leaves β/γ/δ/ε).
+///
+/// Example rendered rejection:
+/// `"faces_by_normal: tol argument expects Angle, got Real; pass a dimensioned angle such as \`45deg\` or \`1.5rad\`"`
+///
+/// The rendered rejection for a dimensionless `Scalar` reads "...expects
+/// Angle, got dimensionless Scalar" — [`value_short_label`]'s existing wording,
+/// deliberately NOT overridden here, so the angle text stays uniform with the
+/// LENGTH one rather than growing a per-dimension special case.
+pub fn angle_spec() -> ArgSpec {
+    ArgSpec {
+        type_name: "Angle",
+        dimension: reify_core::DimensionVector::ANGLE,
+        migration_hint: Some(reify_core::units::ANGLE_MIGRATION_HINT),
+    }
+}
+
 // ── PRD 5 §3 Leg B: the DIMENSIONED reader specs ──────────────────────────────
 //
 // Task 5791 (PRD `docs/prds/v0_6/dimension-checked-readers.md` §3 Leg B) adds
@@ -351,45 +390,6 @@ pub fn length_spec() -> ArgSpec {
 /// `TractionLoad.traction`.
 ///
 /// `migration_hint` is intentionally `None` — see the section banner above.
-/// Returns the [`ArgSpec`] for an ANGLE-semantic builtin argument: a
-/// `Value::Scalar` with `DimensionVector::ANGLE` (radians). Mirrors
-/// [`length_spec`].
-///
-/// Three families of position share this spec:
-///
-/// - the PRODUCER angles — `rotate`'s and `rotate_around`'s rotation angle,
-///   `revolve`'s sweep angle, `arc`'s `start_angle` and `end_angle`, `draft`'s
-///   draft angle and `circular_pattern`'s total sweep;
-/// - the SELECTOR tolerances — the `tol` of the four directional face
-///   selectors (`faces_by_normal` and siblings), which is an angular tolerance
-///   rather than a length;
-/// - the FORCING phases — `HarmonicForce.phase`, the phase offset φ of the
-///   modal transient's `A·sin(ωt + φ)`.
-///
-/// A bare `Value::Real`/`Int` in one of these positions is silently read as SI
-/// **radians** by `Value::as_f64`, so an author writing `45` meaning 45° gets
-/// 45 radians — the ≈57× analogue of the 10-vs-10mm 1000× hazard `length_spec`
-/// documents. `circular_pattern` is the one position where the bare reading
-/// was DEGREES instead, which is precisely why it cannot stay bare: two
-/// neighbouring angle slots disagreeing on what a bare number means is the
-/// hole this spec closes. See PRD
-/// `docs/prds/v0_6/angle-units-surface-convergence.md` (leaves β/γ/δ/ε).
-///
-/// Example rendered rejection:
-/// `"faces_by_normal: tol argument expects Angle, got Real; pass a dimensioned angle such as \`45deg\` or \`1.5rad\`"`
-///
-/// The rendered rejection for a dimensionless `Scalar` reads "...expects
-/// Angle, got dimensionless Scalar" — [`value_short_label`]'s existing wording,
-/// deliberately NOT overridden here, so the angle text stays uniform with the
-/// LENGTH one rather than growing a per-dimension special case.
-pub fn angle_spec() -> ArgSpec {
-    ArgSpec {
-        type_name: "Angle",
-        dimension: reify_core::DimensionVector::ANGLE,
-        migration_hint: Some(reify_core::units::ANGLE_MIGRATION_HINT),
-    }
-}
-
 pub fn pressure_spec() -> ArgSpec {
     ArgSpec {
         type_name: "Pressure",
