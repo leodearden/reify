@@ -107,7 +107,6 @@ const REQUIRED_TOOLS: &[&str] = &[
     "find_references",
     "get_dead_code_v2",
     "get_untested_symbols",
-    "get_layer_violations",
 ];
 
 /// Cold start measured on this host: ~37 s with the wheels already in the uv

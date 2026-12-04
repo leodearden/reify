@@ -75,7 +75,7 @@ requires a census row in the same change.**
 | producer-orphan symbols | P1 | shipped |
 | doc-chunk ↔ registry truth | PDOCCOVER | shipped |
 | `dimensionless_scalar()` reintroduction | PDSSENTINEL | shipped |
-| layer-rule imports | PLAYER | shipped |
+| layer-rule imports | PLAYER retired; crate layering is gated on declared Cargo edges by `scripts/assert-crate-dag.sh` and `scripts/assert-crate-strata.py` (`docs/notes/jcodemunch-player-determination.md`) | retired (task 6116) |
 | intra-crate module import cycles | module_scc_ratchet (INV-ARCH-1; reify-compiler excluded until S7 κ) | shipped |
 | code-less `Diagnostic::error`/`warning` sites | PDIAG | shipped |
 | PRD terminal-status markers | PPRDSTATUS (#6346) | chartered |

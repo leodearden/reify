@@ -381,6 +381,8 @@ C-as-integration-gate leaf that Phase 1's foundation tasks unlock.
   `assert-crate-dag.sh` cannot — or, if there is none, PLAYER's retirement with the overlap documented.
   *Prereqs:* α, β, γ.
 
+  > **RESOLVED (task 6116): retired** — determination: `docs/notes/jcodemunch-player-determination.md`.
+
 ### Phase 4 — docs truth
 
 - **μ — Correct the record.**

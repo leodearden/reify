@@ -80,11 +80,10 @@ pub const PDEAD_CALL: &[&str] = &[PDEAD_GET_DEAD_CODE];
 
 /// Every per-call breadcrumb `--pattern P1` can emit.
 ///
-/// Deliberately NOT listed here: `get_untested_symbols` /
-/// `get_layer_violations` (the other two `RealJCodemunchOps` `Err` arms).
-/// Neither op is reachable from PDEAD or P1, so asserting their breadcrumbs is
-/// decorative — a check that can never fire reads like coverage while
-/// providing none.
+/// Deliberately NOT listed here: `get_untested_symbols` (the other
+/// `RealJCodemunchOps` `Err` arm). It is not reachable from PDEAD or P1, so
+/// asserting its breadcrumb is decorative — a check that can never fire reads
+/// like coverage while providing none.
 #[allow(dead_code)]
 pub const P1_CALL: &[&str] = &[P1_GET_CHANGED_SYMBOLS, P1_FIND_REFERENCES];
 

@@ -39,9 +39,9 @@
 //! by column name, letting each adapter read fields by name (mirroring
 //! `task_metadata_from_wire`'s `.get(field)` style).
 //!
-//! The two `get_layer_violations` variants return plain JSON payloads (not
-//! MUNCH). [`decode_tool_result`] routes between the two formats by inspecting
-//! the `#MUNCH/` prefix.
+//! A tool result whose text is not MUNCH is read as plain JSON, from
+//! `structuredContent` or `content[0].text`. [`decode_tool_result`] routes
+//! between the two formats by inspecting the `#MUNCH/` prefix.
 
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
@@ -55,7 +55,7 @@ use serde_json::{json, Value};
 use crate::mcp_handshake::check_initialize_response;
 use crate::{
     ChangedSymbol, DeadSymbol, DeclSuppression, JCodemunchCallFailed, JCodemunchOps,
-    LayerViolation, SymbolReference, UntestedSymbol,
+    SymbolReference, UntestedSymbol,
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -537,9 +537,6 @@ fn u64_from_integral_f64(f: f64) -> Option<u64> {
 /// spec delivers it as a `Value::String`.
 ///
 /// The pair covers every numeric column the adapters treat as MANDATORY.
-/// `layer_violations_from_wire`'s `rule_index` keeps a bare `as_u64()`
-/// deliberately: it is OPTIONAL, so a string there degrades the synthesized
-/// `rule[..]` label instead of dropping the violation.
 fn row_f64(row: &Value, key: &str) -> Option<f64> {
     let v = row.get(key)?;
     v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())
@@ -741,48 +738,6 @@ fn changed_symbols_from_wire(decoded: &Value) -> Vec<ChangedSymbol> {
                 file,
                 line,
                 suppression: None,
-            })
-        })
-        .collect()
-}
-
-/// Adapter: plain-JSON decoded value → `Vec<LayerViolation>`.
-///
-/// Reads the `violations` array; maps `from_file=from`, `to_file=to`;
-/// synthesizes `rule` from `rule_index + from_symbol + to_symbol`.
-/// Skips records where `allowed == true`.
-fn layer_violations_from_wire(decoded: &Value) -> Vec<LayerViolation> {
-    let violations = match decoded.get("violations").and_then(|v| v.as_array()) {
-        Some(a) => a,
-        None => return Vec::new(),
-    };
-    violations
-        .iter()
-        .filter_map(|v| {
-            let allowed = v.get("allowed").and_then(|a| a.as_bool()).unwrap_or(false);
-            if allowed {
-                return None;
-            }
-            let from_file = v.get("from")?.as_str()?.to_string();
-            let to_file = v.get("to")?.as_str()?.to_string();
-            let rule_index = v
-                .get("rule_index")
-                .and_then(|r| r.as_u64())
-                .map(|n| n.to_string())
-                .unwrap_or_default();
-            let from_symbol = v
-                .get("from_symbol")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            let to_symbol = v
-                .get("to_symbol")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
-            let rule = format!("rule[{rule_index}]: {from_symbol} → {to_symbol}");
-            Some(LayerViolation {
-                from_file,
-                to_file,
-                rule,
             })
         })
         .collect()
@@ -1650,17 +1605,6 @@ impl JCodemunchOps for RealJCodemunchOps {
         }
         Ok(symbols)
     }
-
-    fn get_layer_violations(&self) -> Result<Vec<LayerViolation>, JCodemunchCallFailed> {
-        let decoded = self.call_or_fail(
-            "get_layer_violations",
-            None,
-            json!({
-                "repo": self.repo,
-            }),
-        )?;
-        Ok(layer_violations_from_wire(&decoded))
-    }
 }
 
 // -----------------------------------------------------------------------
@@ -2374,37 +2318,6 @@ mod tests {
             1,
             "diagnostic must stay one line regardless of the dropped count; got: {msg:?}"
         );
-    }
-
-    // ------------------------------------------------------------------
-    // step-11 / step-12: layer_violations_from_wire (both fixtures)
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn layer_violations_from_wire_empty_fixture() {
-        let fixture = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/jcodemunch/get_layer_violations.json"
-        ));
-        // This fixture is plain JSON (not MUNCH), returned directly
-        let payload: Value = serde_json::from_str(fixture).expect("fixture is valid JSON");
-        let violations = layer_violations_from_wire(&payload);
-        assert_eq!(violations.len(), 0, "expected 0 violations");
-    }
-
-    #[test]
-    fn layer_violations_from_wire_populated_fixture() {
-        let fixture = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/jcodemunch/get_layer_violations_populated.json"
-        ));
-        let payload: Value = serde_json::from_str(fixture).expect("fixture is valid JSON");
-        let violations = layer_violations_from_wire(&payload);
-        assert_eq!(violations.len(), 1, "expected 1 violation");
-        let v = &violations[0];
-        assert_eq!(v.from_file, "crates/reify-cli");
-        assert_eq!(v.to_file, "crates/reify-kernel");
-        assert!(v.rule.contains('0'), "rule should contain rule_index 0");
     }
 
     // ------------------------------------------------------------------
@@ -3441,7 +3354,7 @@ mod tests {
                     Self::ToolsNotAnArray => json!({"tools": {"name": "not-an-array"}}),
                     Self::EntryWithoutName => json!({
                         "tools": [
-                            {"name": "get_layer_violations"},
+                            {"name": "get_dead_code_v2"},
                             {"description": "an entry with no name at all"},
                             {"name": "find_references"},
                         ],
@@ -3839,7 +3752,7 @@ mod tests {
             // The stub's fallback arm answers `200 {}`, so the decoded
             // result is irrelevant here — the claim is about the request
             // headers this call puts on the wire.
-            let _ = client.call_tool("get_layer_violations", json!({}));
+            let _ = client.call_tool("get_dead_code_v2", json!({}));
 
             assert_eq!(
                 stub.request_for("notifications/initialized").session_header(),
