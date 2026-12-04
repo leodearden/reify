@@ -13,22 +13,22 @@
 //!      it: only `LltError::Numeric` (non-positive pivot) becomes `Err(KNotSpd)`, while
 //!      `LltError::Generic` (`OutOfMemory` / `IndexOverflow`) still panics, so a
 //!      resource failure on a large mesh cannot be reported to the user as
-//!      `W_ModalRigidBodyMode: K_free is singular`. The `Generic` arm is NOT
-//!      pinned by a test here: faer offers no hook to inject an allocation or
-//!      index-overflow failure, and provoking a real OOM in a merge-gate test is
-//!      not a trade worth making. The arm is a one-line `panic!` immediately
-//!      beside the `Err(KNotSpd)` it is distinguished from.
+//!      `W_ModalRigidBodyMode: K_free is singular`. The `Generic` arm IS pinned
+//!      here, through the fault hook of the crate's one Cholesky driver
+//!      (`linear_solve::fault_injection`): an injected out-of-memory while
+//!      factoring `K`, or `K − σB`, panics naming the resource failure, and is
+//!      never reported as `Err(KNotSpd)` or a singular shift.
 //!   2. **`Ok` is bit-identical to `solve_eigen_shift_invert`.** On SPD `K` the
 //!      two entry points stay numerically interchangeable, so the healthy path
 //!      returns the same numbers and callers can swap one for the other freely.
 //!
 //! The implementation also factors `K` exactly once and reuses that
-//! factorization, rather than probing with a throwaway `sp_cholesky` and then
-//! calling the panicking entry point. That property is deliberately NOT claimed
-//! as a pinned clause here: `sp_cholesky` is deterministic, so the probe-then-
-//! refactor shape would return bit-identical numbers and pass clause 2
-//! unchanged. Pinning it would take a counting/instrumented factorization; this
-//! file pins the observable contract only.
+//! factorization, rather than probing with a throwaway Cholesky and then
+//! calling the panicking entry point. Clause 2 cannot see that: the Cholesky is
+//! deterministic, so the probe-then-refactor shape would return bit-identical
+//! numbers. The driver's fault probe counts factorizations instead, so
+//! factor-once is pinned by count, for both Lanczos operators (`B = cI` and
+//! `B ≠ cI`), at σ = 0 and on the shifted pencil.
 //!
 //! # Fixture
 //!
@@ -40,12 +40,14 @@
 
 use faer::sparse::{SparseRowMat, Triplet};
 use reify_solver_elastic::eigensolve::test_support::{
-    identity as identity_of, laplacian_lambda, laplacian_lambdas, laplacian_pencil,
+    graded_diagonal_b_pencil, identity as identity_of, laplacian_lambda, laplacian_lambdas,
+    laplacian_pencil,
 };
 use reify_solver_elastic::eigensolve::{
     EigenSolverOptions, EigenSolverResult, ShiftInvertFailure, solve_eigen_shift_invert,
     try_solve_eigen_shift_invert,
 };
+use reify_solver_elastic::linear_solve::fault_injection::{FaultProbe, ReservationSite};
 use reify_test_support::panic_message_of;
 
 const N: usize = 80;
@@ -104,6 +106,34 @@ fn opts() -> EigenSolverOptions {
 /// Closed-form smallest 5 eigenvalues of the N-DOF Dirichlet Laplacian.
 fn expected_5() -> [f64; 5] {
     laplacian_lambdas(N)
+}
+
+/// Four modes nearest `sigma`.
+fn opts_at(sigma: f64) -> EigenSolverOptions {
+    EigenSolverOptions {
+        n_modes: 4,
+        tol: 1e-10,
+        max_iters: 1000,
+        sigma,
+    }
+}
+
+/// A pencil `(K, B)`.
+type Pencil = (SparseRowMat<usize, f64>, SparseRowMat<usize, f64>);
+
+/// One pencil per Lanczos operator: `B = I` takes the Euclidean operator,
+/// `B = diag(1 + i/n)` the Cholesky-symmetrized one.
+fn one_pencil_per_operator() -> [(&'static str, Pencil); 2] {
+    [
+        ("B = I", laplacian_pencil(N)),
+        ("B = diag(1 + i/n)", graded_diagonal_b_pencil(N)),
+    ]
+}
+
+/// A shift below λ₁ of both pencils, so `K − σB` is SPD and its Cholesky
+/// runs: the graded pencil's λ₁ ≥ λ₁(K)/max B > ½·λ₁(K).
+fn sigma_below_the_first_mode() -> f64 {
+    0.25 * laplacian_lambda(N, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +300,92 @@ fn try_level_distinguishes_a_non_spd_k_from_a_singular_shift() {
 }
 
 // ---------------------------------------------------------------------------
+// Both operators factor through the crate's one Cholesky driver: its fault
+// probe counts each factorization and can inject a resource failure into it.
+// ---------------------------------------------------------------------------
+
+/// Each solve factors its SPD matrix (`K` at σ = 0, `K − σB` below λ₁) once,
+/// through the crate's Cholesky driver: one symbolic analysis and one numeric
+/// factorization, both seen by the installed probe.
+#[test]
+fn each_spd_factorisation_runs_once_through_the_crate_cholesky_driver() {
+    for (label, (k, b)) in one_pencil_per_operator() {
+        for sigma in [0.0, sigma_below_the_first_mode()] {
+            let probe = FaultProbe::new();
+            let _guard = probe.install();
+
+            let got = try_solve_eigen_shift_invert(&k, &b, opts_at(sigma));
+
+            assert!(
+                got.is_ok(),
+                "{label}, σ = {sigma}: the pencil is SPD below λ₁, so the solve must return Ok",
+            );
+            assert_eq!(
+                probe.symbolic_calls(),
+                1,
+                "{label}, σ = {sigma}: the SPD factorization must run exactly one symbolic \
+                 analysis through the crate's Cholesky driver",
+            );
+            assert_eq!(
+                probe.numeric_calls(),
+                1,
+                "{label}, σ = {sigma}: the SPD factorization must run exactly one numeric \
+                 factorization through the crate's Cholesky driver",
+            );
+        }
+    }
+}
+
+/// An out-of-memory while factoring `K` (σ = 0) is a resource failure, not a
+/// property of the model: it panics naming it, and is never `Err(KNotSpd)`
+/// (`panic_message_of` fails the test if the call returns at all).
+#[test]
+fn a_resource_failure_factoring_k_panics_rather_than_reporting_k_not_spd() {
+    for (label, (k, b)) in one_pencil_per_operator() {
+        let probe = FaultProbe::new();
+        probe.fail_reservation(ReservationSite::FactorValues);
+        let _guard = probe.install();
+
+        let message = panic_message_of(|| try_solve_eigen_shift_invert(&k, &b, opts_at(0.0)));
+
+        assert!(
+            message.contains("sparse Cholesky of K failed for a non-numeric reason"),
+            "{label}: the panic must name the failed Cholesky of K as a non-numeric \
+             failure. Got: {message}",
+        );
+        assert!(
+            message.contains("OutOfMemory"),
+            "{label}: the panic must name the resource failure. Got: {message}",
+        );
+    }
+}
+
+/// An out-of-memory while factoring `K − σB` is a resource failure, not a
+/// singular shift: it panics naming it, and is never `Err(ShiftAtEigenvalue)`
+/// nor a silent fall-through to LU.
+#[test]
+fn a_resource_failure_factoring_the_shifted_pencil_panics_rather_than_reporting_a_singular_shift() {
+    let sigma = sigma_below_the_first_mode();
+    for (label, (k, b)) in one_pencil_per_operator() {
+        let probe = FaultProbe::new();
+        probe.fail_reservation(ReservationSite::FactorValues);
+        let _guard = probe.install();
+
+        let message = panic_message_of(|| try_solve_eigen_shift_invert(&k, &b, opts_at(sigma)));
+
+        assert!(
+            message.contains("sparse Cholesky of K − σB failed for a non-numeric reason"),
+            "{label}, σ = {sigma}: the panic must name the failed Cholesky of K − σB as a \
+             non-numeric failure. Got: {message}",
+        );
+        assert!(
+            message.contains("OutOfMemory"),
+            "{label}, σ = {sigma}: the panic must name the resource failure. Got: {message}",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Clause 2: on SPD K the healthy path is unchanged.
 // ---------------------------------------------------------------------------
 
@@ -282,10 +398,10 @@ fn try_level_distinguishes_a_non_spd_k_from_a_singular_shift() {
 /// on SPD K: any change that makes `try_` return a merely-close spectrum (a
 /// different shift, a different tolerance, a re-ordered assembly) reds here rather
 /// than drifting silently past an epsilon. It does NOT pin the "factors K exactly
-/// once" property — `sp_cholesky` is deterministic, so an implementation that
+/// once" property — the Cholesky is deterministic, so an implementation that
 /// probed with one factorization and then re-factored would produce bit-identical
-/// output and pass unchanged. Detecting that would need an instrumented or
-/// counting factorization, not an output comparison.
+/// output and pass unchanged. The driver probe's count pins that instead
+/// (`each_spd_factorisation_runs_once_through_the_crate_cholesky_driver`).
 ///
 /// The closed-form check keeps the test meaningful (rather than tautological) if
 /// the delegation is ever restructured.
