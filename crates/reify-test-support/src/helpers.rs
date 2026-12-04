@@ -8,6 +8,9 @@ use reify_compiler::TopologyTemplate;
 use reify_core::{Diagnostic, DiagnosticCode, ModulePath, Severity};
 use reify_ir::{CompiledExpr, CompiledExprKind, CompiledFunction};
 
+use crate::diagnostics::collect_errors;
+#[cfg(feature = "eval-helpers")]
+use crate::diagnostics::assert_no_error_diagnostics;
 #[cfg(feature = "eval-helpers")]
 use crate::mocks::{MockConstraintChecker, MockGeometryKernel};
 
@@ -362,79 +365,6 @@ pub fn compile_template(source: &str, name: &str) -> (TopologyTemplate, Vec<Diag
     (template, diagnostics)
 }
 
-/// Filter a diagnostic slice to only `Severity::Error` entries.
-///
-/// This is the primitive; [`errors_only`] is the convenience wrapper
-/// that takes a `&CompiledModule`.
-pub fn collect_errors(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
-    diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect()
-}
-
-/// Return only the `Severity::Error` entries from a diagnostic slice.
-///
-/// Short-named convenience wrapper for use in eval-integration tests where
-/// the filter-collect pattern `.filter(|d| d.severity == Severity::Error)
-/// .collect::<Vec<_>>()` otherwise repeats at every assertion site.
-///
-/// Semantically equivalent to [`collect_errors`]; prefer this name when the
-/// returned value will be bound to a local called `error_diags` so the call
-/// site reads as `let error_diags = error_diags(&diags);`.
-pub fn error_diags(diags: &[Diagnostic]) -> Vec<&Diagnostic> {
-    diags
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect()
-}
-
-/// Every diagnostic in the slice carrying `code`, in input order.
-///
-/// Matches on the structured CODE, never on message text: a coded
-/// diagnostic's message is explicitly not a stable contract, so a text match
-/// would break on rewording rather than on behaviour.
-///
-/// Severity-blind, unlike [`collect_errors`] and [`error_diags`].
-pub fn diags_with_code(diagnostics: &[Diagnostic], code: DiagnosticCode) -> Vec<&Diagnostic> {
-    diagnostics
-        .iter()
-        .filter(|d| d.code == Some(code))
-        .collect()
-}
-
-/// [`diags_with_code`] specialised to `Underdetermined`.
-///
-/// `W_UNDERDETERMINED` is a warning today, so a severity filter added here
-/// would silently change what the call sites detect without going red at the
-/// ones that merely count. Pinned by `underdetermined_diags_is_severity_blind`.
-///
-/// Call sites read the result positionally (task #6524).
-pub fn underdetermined_diags(diagnostics: &[Diagnostic]) -> Vec<&Diagnostic> {
-    diags_with_code(diagnostics, DiagnosticCode::Underdetermined)
-}
-
-/// Return only the `Severity::Error` diagnostics from a compiled module.
-///
-/// Convenience wrapper around [`collect_errors`].
-pub fn errors_only(module: &reify_compiler::CompiledModule) -> Vec<&Diagnostic> {
-    collect_errors(&module.diagnostics)
-}
-
-/// The codes of the module's `Severity::Error` diagnostics, in order.
-pub fn error_codes(module: &reify_compiler::CompiledModule) -> Vec<Option<DiagnosticCode>> {
-    errors_only(module).iter().map(|d| d.code).collect()
-}
-
-/// Return only the `Severity::Warning` diagnostics from a compiled module.
-pub fn warnings_only(module: &reify_compiler::CompiledModule) -> Vec<&Diagnostic> {
-    module
-        .diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Warning)
-        .collect()
-}
-
 /// Assert that an [`reify_eval::EvalResult`] contains no Error-severity
 /// diagnostics. Panics with diagnostic details if any errors are found.
 ///
@@ -544,191 +474,6 @@ pub fn parse_compile_expect_err(source: &str, needle: &str) -> reify_compiler::C
         );
     }
     compiled
-}
-
-/// Assert that `diagnostics` contains at least one entry whose severity equals
-/// `severity` and whose message contains `contains`.
-///
-/// Use this to verify that a specific diagnostic was emitted — for example, to
-/// confirm that a particular error or warning appears after a compile step.
-///
-/// # Panics
-/// Panics if no diagnostic matches both `severity` and `contains`. The panic
-/// message includes the full `diagnostics` list for debugging.
-#[track_caller]
-pub fn assert_has_diagnostic(diagnostics: &[Diagnostic], severity: Severity, contains: &str) {
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.severity == severity && d.message.contains(contains)),
-        "expected diagnostic with severity={:?} containing {:?}, got: {:?}",
-        severity,
-        contains,
-        diagnostics
-    );
-}
-
-/// Assert that `diagnostics` contains no entry whose severity equals `severity`
-/// and whose message contains `contains`.
-///
-/// Use this as a negative assertion — for example, to confirm that a specific
-/// warning was suppressed, or that a particular error was not emitted.
-///
-/// # Panics
-/// Panics if any diagnostic matches both `severity` and `contains`. The panic
-/// message includes the matching diagnostics so it's clear which ones violated
-/// the assertion.
-#[track_caller]
-pub fn assert_no_diagnostic(diagnostics: &[Diagnostic], severity: Severity, contains: &str) {
-    let matched: Vec<_> = diagnostics
-        .iter()
-        .filter(|d| d.severity == severity && d.message.contains(contains))
-        .collect();
-    assert!(
-        matched.is_empty(),
-        "expected no diagnostic with severity={:?} containing {:?}, got: {:?}",
-        severity,
-        contains,
-        matched
-    );
-}
-
-/// Assert that `diagnostics` contains no `Severity::Error` entries.
-///
-/// `context` is a short label that appears in the panic message to identify
-/// which compilation or evaluation phase failed — e.g. `"compile"`, `"eval"`,
-/// or `"post-link"`. This is useful when a single test exercises multiple
-/// pipeline stages and you need to identify which one produced errors.
-///
-/// Warnings, Info, and other non-Error severities are allowed and do not
-/// cause a panic. Use [`assert_no_diagnostics`] instead when all severities
-/// must be absent.
-///
-/// # Vacuity hazard
-///
-/// An assertion of absence is vacuous wherever the compiler defers checking —
-/// notably a `trait` body with no conforming structure, which emits nothing
-/// however broken it is. The rule and its executable pins live with
-/// `trait_body_without_conformer_is_not_dimension_checked` in reify-compiler's
-/// trait harness.
-///
-/// # Panics
-/// Panics if any `Severity::Error` diagnostic is present. The panic message
-/// includes `context` and the list of error messages.
-#[track_caller]
-pub fn assert_no_error_diagnostics(diagnostics: &[Diagnostic], context: &str) {
-    let errors: Vec<_> = diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
-    assert!(
-        errors.is_empty(),
-        "{context}: expected no error diagnostics, got: {:?}",
-        errors.iter().map(|d| &d.message).collect::<Vec<_>>()
-    );
-}
-
-/// Assert that `diagnostics` is completely empty — no diagnostics of any severity.
-///
-/// This is stricter than [`assert_no_error_diagnostics`]: it fails on Warnings,
-/// Info, and any other severity in addition to Errors. Use this for
-/// characterization tests where the intent is "absolutely nothing is emitted".
-///
-/// `context` is a short label that appears in the panic message to identify
-/// which compilation or evaluation phase failed — e.g. `"compile"`, `"guard block"`.
-///
-/// # Panics
-/// Panics if `diagnostics` is non-empty. The panic message includes `context`
-/// and the full list of diagnostic messages.
-#[track_caller]
-pub fn assert_no_diagnostics(diagnostics: &[Diagnostic], context: &str) {
-    assert!(
-        diagnostics.is_empty(),
-        "{context}: expected no diagnostics at all, got: {:?}",
-        diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
-    );
-}
-
-/// The phrase a compile-layer LENGTH-slot rejection carries right after the
-/// name of the slot it blames, as in `reify_compiler::builtin_signatures`'
-/// documented template `"box: size_x argument expects Length, got Int; …"`.
-///
-/// The compile layer exports no constant for this phrase (the module that
-/// emits it is private to `reify-compiler`), so this is the one place tests
-/// spell it. A rewording of the diagnostic surfaces as tests that read
-/// LENGTH-slot names suddenly finding none; update this constant, not the
-/// tests that read it.
-pub const LENGTH_SLOT_DIAGNOSTIC_MARKER: &str = " argument expects Length";
-
-/// The slot name a LENGTH-slot rejection blames, or `None` if `message` is not
-/// one: the token immediately before [`LENGTH_SLOT_DIAGNOSTIC_MARKER`], so
-/// `"box: size_x argument expects Length, got Int"` yields `size_x`.
-pub fn named_length_argument(message: &str) -> Option<&str> {
-    let (before, _) = message.split_once(LENGTH_SLOT_DIAGNOSTIC_MARKER)?;
-    before.split_whitespace().next_back()
-}
-
-/// Assert that some `Severity::Error` diagnostic carries `code`.
-///
-/// `context` is a short label that appears in the panic message to identify
-/// which fixture or phase was being checked.
-///
-/// # Why assert on a code rather than on a count
-///
-/// Prefer this over a bare "at least one error" check, and prefer
-/// [`assert_error_code_absent`] over a bare [`assert_no_error_diagnostics`],
-/// whenever a *specific* diagnostic is the thing under test. A bare non-empty
-/// check is satisfied by *any* error, so an unrelated future diagnostic on an
-/// unrelated line keeps the test green while the guard it was written to
-/// protect rots away silently.
-///
-/// This is not only the stronger pin, it is sometimes the only expressible
-/// one: a fixture that must supply a struct-typed param via a struct-literal
-/// default emits an unavoidable unrelated `unknown variant` error, so no
-/// count-based assertion can be written against it at all.
-///
-/// Only Error severity counts: a Warning carrying `code` does not satisfy this.
-///
-/// # Panics
-/// Panics if no Error-severity diagnostic carries `code`. The panic message
-/// includes `context` and the errors that *were* observed.
-#[track_caller]
-pub fn assert_error_code_present(diagnostics: &[Diagnostic], code: DiagnosticCode, context: &str) {
-    assert!(
-        diags_with_code(diagnostics, code)
-            .iter()
-            .any(|d| d.severity == Severity::Error),
-        "{context}: expected an Error-severity diagnostic with \
-         DiagnosticCode::{code:?}, but none was present; observed errors: {errors:?}",
-        errors = collect_errors(diagnostics),
-    );
-}
-
-/// Assert that no `Severity::Error` diagnostic carries `code`.
-///
-/// The absence-of-*code* counterpart to [`assert_no_error_diagnostics`]'s
-/// absence-of-*errors*. Use this when the fixture legitimately emits unrelated
-/// errors that a blanket "no errors" assertion would trip over, but the
-/// specific diagnostic under test must still be absent. See
-/// [`assert_error_code_present`] for why code-keyed assertions are preferred.
-///
-/// Unrelated error codes — and codeless (`code: None`) errors — do not
-/// falsify this.
-///
-/// # Panics
-/// Panics if any Error-severity diagnostic carries `code`. The panic message
-/// includes `context` and the offending diagnostics.
-#[track_caller]
-pub fn assert_error_code_absent(diagnostics: &[Diagnostic], code: DiagnosticCode, context: &str) {
-    let matching: Vec<_> = diags_with_code(diagnostics, code)
-        .into_iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
-    assert!(
-        matching.is_empty(),
-        "{context}: expected no Error-severity diagnostic with \
-         DiagnosticCode::{code:?}, but found: {matching:?}"
-    );
 }
 
 /// Run a full geometry pipeline for a given [`reify_compiler::ModifyKind`].
@@ -1233,64 +978,6 @@ pub fn get_function_in<'a>(
     }
 }
 
-/// Assert the anti-cascade contract: exactly the expected root-cause error(s) are present
-/// and no unexpected additional errors appear.
-///
-/// # Parameters
-/// - `diagnostics`: All diagnostics from the compiled module.
-/// - `expected_root_fragments`: One or more substrings.  At least one
-///   `Severity::Error` diagnostic must contain at least one of the fragments
-///   (the root-cause error).  EVERY error must match at least one fragment;
-///   any error that matches none is treated as an unexpected cascade error and
-///   causes the assertion to fail.
-///
-/// ## Multi-fragment use case
-/// When a single compilation triggers more than one legitimate root-cause error
-/// (e.g. "duplicate function signature" and "ambiguous function call"), pass all
-/// expected fragments as a slice: `&["ambiguous", "duplicate"]`.  This avoids
-/// an inline cascade check and keeps all cascade assertions in one place.
-///
-/// ## Rationale
-/// The previous approach (`!message.contains("mismatch") || !message.contains("incompatible")`)
-/// is fragile: it misses cascade diagnostics with different wording.  The positive-whitelist
-/// approach here fails on ANY unexpected error, making it both stricter and easier to maintain
-/// from a single definition.
-///
-/// ## Fragment selection
-/// Each fragment is matched using [`str::contains`], so a short or common word like
-/// `"ambiguous"` would also match an unrelated diagnostic that happens to contain it,
-/// silently treating that unrelated error as an expected root-cause and weakening the
-/// whitelist.  Callers should therefore prefer specific, distinctive phrases
-/// (e.g. `"unknown member"`, `"duplicate function signature"`, `"ambiguous function call"`)
-/// over standalone common English words.  If a fragment collision ever surfaces and causes
-/// a spurious assertion pass, the heavier alternative — accepting a predicate
-/// (`impl Fn(&str) -> bool`) instead of `&[&str]` — can be revisited at that point.
-///
-/// # Panics
-/// - `"expected root-cause error matching one of ..."` if no error matches any fragment.
-/// - `"unexpected cascade errors ..."` if any error matches no fragment.
-#[track_caller]
-pub fn assert_no_type_cascade(diagnostics: &[Diagnostic], expected_root_fragments: &[&str]) {
-    let errors: Vec<_> = diagnostics
-        .iter()
-        .filter(|d| d.severity == Severity::Error)
-        .collect();
-
-    let matches_any = |msg: &str| expected_root_fragments.iter().any(|f| msg.contains(f));
-
-    assert!(
-        errors.iter().any(|d| matches_any(&d.message)),
-        "expected root-cause error matching one of {expected_root_fragments:?}; got: {errors:?}",
-    );
-
-    let unexpected: Vec<_> = errors.iter().filter(|d| !matches_any(&d.message)).collect();
-
-    assert!(
-        unexpected.is_empty(),
-        "unexpected cascade errors (must all match one of {expected_root_fragments:?}): {unexpected:?}",
-    );
-}
-
 /// Compute the axis-aligned bounding box of a tessellated [`reify_ir::Mesh`]
 /// by scanning its flat `[x0,y0,z0,x1,y1,z1,...]` vertex buffer.
 ///
@@ -1385,7 +1072,9 @@ pub fn scalar_si(value: &reify_ir::Value, what: &str) -> f64 {
 mod tests {
     use crate::fixtures::bracket_source;
     use crate::panic_capture::panic_message_of;
-    use reify_core::{Diagnostic, DiagnosticCode, Severity};
+    #[cfg(feature = "eval-helpers")]
+    use reify_core::Diagnostic;
+    use reify_core::{DiagnosticCode, Severity};
 
     /// Build a `reify_eval::EvalResult` from the only two fields these unit
     /// tests ever vary. `EvalResult` derives no `Default`, so keeping its
@@ -1920,7 +1609,7 @@ mod tests {
             r#"structure def OneBox { let body = box(10mm, 10mm, 10mm) }"#,
         );
         let result = super::make_engine_with_mock_kernel().tessellate_realizations(&compiled);
-        let errors = super::collect_errors(&result.diagnostics);
+        let errors = crate::diagnostics::collect_errors(&result.diagnostics);
         assert!(
             errors.is_empty(),
             "tessellating a dimensioned box must produce zero Error diagnostics; got: {errors:?}"
@@ -2043,7 +1732,7 @@ mod tests {
     #[test]
     fn test_parse_and_compile_valid() {
         let compiled = super::parse_and_compile(bracket_source());
-        let errors = super::collect_errors(&compiled.diagnostics);
+        let errors = crate::diagnostics::collect_errors(&compiled.diagnostics);
         assert!(errors.is_empty(), "unexpected compile errors: {:?}", errors);
         assert!(
             !compiled.templates.is_empty(),
@@ -2090,7 +1779,7 @@ mod tests {
             "modify/sweep magnitude",
         );
 
-        let errors = super::collect_errors(&compiled.diagnostics);
+        let errors = crate::diagnostics::collect_errors(&compiled.diagnostics);
         assert_eq!(
             errors.len(),
             1,
@@ -2179,7 +1868,7 @@ mod tests {
             r#"structure def OneBox { let body = box(10mm, 10mm, 10mm) }"#,
         ));
 
-        let errors = super::collect_errors(&diagnostics);
+        let errors = crate::diagnostics::collect_errors(&diagnostics);
         assert!(
             errors.is_empty(),
             "a dimensioned box must build with zero Error diagnostics; got: {errors:?}"
@@ -2562,7 +2251,7 @@ mod tests {
             }
         "#;
         let (template, diags) = super::compile_template(source, "Manifold");
-        super::assert_no_diagnostics(&diags, "Vent/Manifold fixture");
+        crate::diagnostics::assert_no_diagnostics(&diags, "Vent/Manifold fixture");
 
         let colliding_ids: Vec<ValueCellId> = template
             .value_cells
@@ -2638,7 +2327,7 @@ mod tests {
             }
         "#;
         let module = super::compile_source(source);
-        super::assert_no_diagnostics(&module.diagnostics, "two-subs Vent/Manifold fixture");
+        crate::diagnostics::assert_no_diagnostics(&module.diagnostics, "two-subs Vent/Manifold fixture");
 
         let message = panic_message_of(|| {
             super::get_let_expr_in(&module, "Manifold", "area");
@@ -2841,7 +2530,7 @@ mod tests {
     fn test_get_function_in_panics_on_overloaded_name() {
         let source = "fn convert(x: Real) -> Real { x }\nfn convert(x: Int) -> Int { x }";
         let module = super::compile_source_named(source, "fn_lookup");
-        super::assert_no_diagnostics(&module.diagnostics, "overloaded convert fixture");
+        crate::diagnostics::assert_no_diagnostics(&module.diagnostics, "overloaded convert fixture");
         let message = panic_message_of(|| {
             super::get_function_in(&module, "convert");
         });

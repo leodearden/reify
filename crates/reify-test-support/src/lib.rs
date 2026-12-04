@@ -72,6 +72,7 @@ pub mod workspace_sweep;
 pub use builders::*;
 pub use ctor_conformance::*;
 pub use declaration_diagnostics::*;
+pub use diagnostics::*;
 pub use fixtures::*;
 pub use helpers::*;
 pub use lsp_fixtures::*;

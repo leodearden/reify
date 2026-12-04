@@ -22,7 +22,9 @@ use std::ops::Range;
 
 use reify_core::ValueCellId;
 use reify_ir::Value;
-use reify_test_support::{compile_source_with_stdlib_allow_parse_errors, error_diags, make_engine};
+use reify_test_support::{
+    collect_errors, compile_source_with_stdlib_allow_parse_errors, make_engine,
+};
 
 /// What a variant must produce.
 #[derive(Clone, Copy)]
@@ -185,7 +187,7 @@ fn values_agree(a: &Value, b: &Value) -> bool {
 /// Compile `expr` as `T.v` with the stdlib, and evaluate it when clean.
 fn observe(expr: &str) -> Observed {
     let compiled = compile_source_with_stdlib_allow_parse_errors(&source_of(expr));
-    let errors = error_diags(&compiled.diagnostics);
+    let errors = collect_errors(&compiled.diagnostics);
     if !errors.is_empty() {
         return Observed::Refused {
             error_starts: errors

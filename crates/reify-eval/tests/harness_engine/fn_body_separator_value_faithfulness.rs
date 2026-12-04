@@ -18,7 +18,7 @@
 use reify_core::ValueCellId;
 use reify_ir::Value;
 use reify_test_support::{
-    cell_value, compile_source_with_stdlib_allow_parse_errors, error_diags, eval_source,
+    cell_value, collect_errors, compile_source_with_stdlib_allow_parse_errors, eval_source,
     make_engine,
 };
 
@@ -211,7 +211,7 @@ fn adjacent_token_variation_cannot_silently_change_a_value() {
 
         // A hard error is a CONFORMING outcome — "a parse error at the ambiguity site" is
         // precisely the acceptance criterion's second arm.
-        if !error_diags(&diagnostics).is_empty() {
+        if !collect_errors(&diagnostics).is_empty() {
             refused += 1;
             continue;
         }
@@ -271,7 +271,7 @@ fn adjacent_token_variation_cannot_silently_change_a_value() {
 fn separated_twins_are_all_clean() {
     for v in VARIANTS {
         let compiled = compile_source_with_stdlib_allow_parse_errors(v.intended);
-        let errors = error_diags(&compiled.diagnostics);
+        let errors = collect_errors(&compiled.diagnostics);
         assert!(
             errors.is_empty(),
             "{}: the well-separated twin must compile cleanly — the fix may not start \
@@ -321,7 +321,7 @@ fn a_design_calling_a_user_fn_still_evaluates_its_cell() {
     // `compile_source_with_stdlib` panics on any parse error, which is itself half the guard:
     // this example must continue to parse cleanly.
     let compiled = reify_test_support::compile_source_with_stdlib(&source);
-    let errors = error_diags(&compiled.diagnostics);
+    let errors = collect_errors(&compiled.diagnostics);
     assert!(
         errors.is_empty(),
         "{}: a checked-in example stopped compiling. Promoting parse errors to ERROR \

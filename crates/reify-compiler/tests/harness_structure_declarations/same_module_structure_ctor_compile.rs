@@ -1160,13 +1160,13 @@ fn fn_body_call_of_non_structure_def_name_draws_no_ordering_error() {
             diag_lines(&module)
         );
         assert!(
-            reify_test_support::helpers::errors_only(&module).is_empty(),
+            reify_test_support::errors_only(&module).is_empty(),
             "{what}: a new Error means the fixture no longer compiles to a clean call, so \
              the absence check above proves nothing; all diagnostics: {:#?}",
             diag_lines(&module)
         );
         assert!(
-            reify_test_support::helpers::diags_with_code(
+            reify_test_support::diags_with_code(
                 &module.diagnostics,
                 DiagnosticCode::UnresolvedFunction
             )
