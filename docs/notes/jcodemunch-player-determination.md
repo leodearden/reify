@@ -264,7 +264,10 @@ spine).
   its own test;
 - the `.jcodemunch.jsonc` line in `.gitignore`. It predates PLAYER, and
   jcodemunch's adaptive-language config can write that file into an indexed root;
-- the D6 freshness gate and the jcodemunch harness for PDEAD and PUNTESTED.
+- the D2 / §4.3 freshness gate and the jcodemunch harness for PDEAD and
+  PUNTESTED (decisions and sections of
+  `docs/prds/jcodemunch-substrate-restoration.md`);
+- D6's advisory-severity discipline for both, unchanged.
 
 ---
 
