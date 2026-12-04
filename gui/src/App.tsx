@@ -408,6 +408,7 @@ const App: Component = () => {
     onSend: (id, text, context) => {
       claudeSendMessage(id, text, context).catch((err) => {
         const msg = errorMessage(err);
+        claudeStore.failTurn(id, msg);
         claudeStore.addSystemMessage('ipc_error', `Failed to send message: ${msg}`);
       });
     },

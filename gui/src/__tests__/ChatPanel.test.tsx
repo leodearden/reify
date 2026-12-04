@@ -580,5 +580,19 @@ describe('ChatPanel', () => {
       store.handleOutboundMessage({ type: 'done', id: msgId });
       expect(newConversationButton().disabled).toBe(false);
     });
+
+    it('is enabled after a refused send, and disabled again while the sidecar streams', () => {
+      const store = makeStore();
+      const msgId = sendTurn(store, 'hi');
+      store.failTurn(msgId, 'sidecar failed to spawn');
+      render(() => <ChatPanel store={store} />);
+      expect(newConversationButton().disabled).toBe(false);
+
+      store.handleOutboundMessage({ type: 'text_delta', id: msgId, content: 'late' });
+      expect(newConversationButton().disabled).toBe(true);
+
+      store.handleOutboundMessage({ type: 'done', id: msgId });
+      expect(newConversationButton().disabled).toBe(false);
+    });
   });
 });

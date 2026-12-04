@@ -391,6 +391,29 @@ describe('claudeStore', () => {
     });
   });
 
+  describe('failTurn', () => {
+    it('seals the turn’s assistant message with the error and settles the turn', () => {
+      const store = makeStore();
+      store.sendMessage('hi', {});
+      const id = store.state.currentMessageId!;
+      store.failTurn(id, 'sidecar failed to spawn');
+      const reply = store.state.messages.find((m) => m.role === 'assistant' && m.id === id) as AssistantMessage;
+      expect(reply.complete).toBe(true);
+      expect(reply.thinkingComplete).toBe(true);
+      expect(reply.error).toBe('sidecar failed to spawn');
+      expect(store.canClearSession()).toBe(true);
+    });
+
+    it('leaves a turn sent after the failed one in flight', () => {
+      const store = makeStore();
+      store.sendMessage('first', {});
+      const failedId = store.state.currentMessageId!;
+      store.sendMessage('second', {});
+      store.failTurn(failedId, 'refused');
+      expect(store.canClearSession()).toBe(false);
+    });
+  });
+
   describe('clearSession, then a late delta from the aborted turn', () => {
     withSynchronousRAF();
 

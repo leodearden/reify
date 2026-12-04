@@ -327,6 +327,25 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
     options.onSend(id, text, context);
   }
 
+  /** Settle a turn whose send was refused, so the sidecar will never end it: seal its reply with `error`. */
+  function failTurn(id: string, error: string): void {
+    batch(() => {
+      settleTurn(id);
+      const idx = findAssistantIdx(id);
+      if (idx === -1) return;
+      setState(
+        'messages',
+        idx,
+        produce((m: ChatMessage) => {
+          if (m.role !== 'assistant') return;
+          m.error = error;
+          m.complete = true;
+          m.thinkingComplete = true;
+        }),
+      );
+    });
+  }
+
   function claudeAbort(): void {
     cancelAndClear();
     setState('sessionStatus', 'idle');
@@ -422,6 +441,7 @@ export function createClaudeStore(options: ClaudeStoreOptions) {
     state,
     handleOutboundMessage,
     sendMessage,
+    failTurn,
     addSystemMessage,
     claudeAbort,
     clearSession,

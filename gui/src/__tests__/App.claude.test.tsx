@@ -148,6 +148,18 @@ describe('App new conversation', () => {
     expect(within(screen.getByTestId('chat-panel')).queryAllByTestId('user-message')).toHaveLength(0);
   });
 
+  it('is enabled after the sidecar refuses a send', async () => {
+    vi.mocked(bridge.claudeSendMessage).mockRejectedValueOnce(new Error('sidecar failed to spawn'));
+    render(() => <App />);
+    await waitFor(() => expect(screen.getByTestId('app-layout')).toBeTruthy());
+
+    fireEvent.input(screen.getByTestId('chat-input'), { target: { value: 'hi' } });
+    fireEvent.click(screen.getByTestId('send-button'));
+    await waitFor(() => expect(screen.getByTestId('system-message').textContent).toContain('sidecar failed to spawn'));
+
+    expect((screen.getByTestId('new-conversation-button') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('shows an error toast when claudeClearSession is refused', async () => {
     const refusal = new Error('sidecar not ready (still starting)');
     vi.mocked(bridge.claudeClearSession).mockRejectedValue(refusal);
