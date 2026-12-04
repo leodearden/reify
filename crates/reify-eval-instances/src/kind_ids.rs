@@ -12,3 +12,6 @@ pub(crate) const CELL: KindId = KindId("instances.cell");
 pub(crate) const CONSTRAINT: KindId = KindId("instances.constraint");
 pub(crate) const ARGUMENTS_VERDICT: KindId = KindId("instances.arguments-verdict");
 pub(crate) const SUMMARY: KindId = KindId("instances.summary");
+pub(crate) const COLLECTION: KindId = KindId("instances.collection");
+pub(crate) const FORALL_BLOCK: KindId = KindId("instances.forall-block");
+pub(crate) const FORALL_VALUES: KindId = KindId("instances.forall-values");

@@ -1,0 +1,13 @@
+tests = "a `forall` block over a range whose bound is undefined is itself of undetermined presence, and the summary counts it once."
+rule = "decisions E28 (a `forall` block over a collection whose count is undefined is `presence-undetermined` and counts once), applied to a range; Part 5; Leo's ruling of esc-10887-2, 2026-12-02 (option D)"
+provenance = "Leo's ruling of esc-10887-2 (2026-12-02); added by ι, #10649."
+needs = ["instance", "collection", "constraint", "summary"]
+answer_basis = "traced. `n` has no value at the root, so the range `0..n` is undefined and the block's presence is undetermined, as a `forall` block over a collection whose count is undefined is (decisions E28, applied to a range). The block is `constraint[0]`; nothing below it is counted. Undetermined 1."
+
+[[expect]]
+path = "Asm/constraint[0]"
+presence = "undetermined"
+
+[[expect]]
+path = "Asm/summary"
+summary = { violated = 0, undetermined = 1, failed = 0 }

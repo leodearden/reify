@@ -3,7 +3,8 @@
 //! value (O7). Every content is std `Hash` fed to one xxh3 hasher.
 //!
 //! A member table's content is hashed field by field: `Member`, `Argument`,
-//! `Guard`, `DeclaredType`, `MemberOrigin`, `Visibility` and `ArgumentScope` are
+//! `Guard`, `DeclaredType`, `MemberOrigin`, `Visibility`, `ArgumentScope`,
+//! `CollectionMember`, `ForallOver`, `CollectionRoot` and `KeyedEntry` are
 //! destructured with no `..` and matched with no `_`, so a field or variant
 //! the second output adds is a compile error here rather than a content that
 //! silently stops covering it. A unit is hashed as its id: its tree and its
@@ -14,8 +15,8 @@ use std::hash::{Hash, Hasher};
 
 use reify_eval_core::Hash128;
 use reify_eval_source::{
-    Argument, ArgumentScope, DeclaredType, Guard, Member, MemberOrigin, MemberTable, UnitId,
-    Visibility,
+    Argument, ArgumentScope, CollectionMember, CollectionRoot, DeclaredType, ForallOver, Guard,
+    KeyedEntry, Member, MemberOrigin, MemberTable, UnitId, Visibility,
 };
 use xxhash_rust::xxh3::Xxh3;
 
@@ -58,6 +59,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         visibility,
         unit,
         arguments,
+        collection,
         branches,
         braces,
         rejected,
@@ -70,10 +72,18 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     hash_visibility(*visibility, state);
     hash_unit(*unit, state);
     hash_arguments(arguments, state);
+    hash_collection(collection.as_ref(), state);
     state.write_usize(branches.len());
     for branch in branches {
         hash_table(branch, state);
     }
+    hash_braces(braces.as_ref(), state);
+    rejected.hash(state);
+}
+
+/// The members braces write besides their assignments, hashed as whether
+/// braces were written, then their table.
+fn hash_braces<H: Hasher>(braces: Option<&MemberTable>, state: &mut H) {
     match braces {
         None => state.write_u8(0),
         Some(braces) => {
@@ -81,7 +91,6 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
             hash_table(braces, state);
         }
     }
-    rejected.hash(state);
 }
 
 /// A list of arguments, hashed as its count, then each argument in order.
@@ -106,6 +115,53 @@ fn hash_argument<H: Hasher>(argument: &Argument, state: &mut H) {
     }
     hash_guard(*guard, state);
     hash_unit(*unit, state);
+}
+
+fn hash_collection<H: Hasher>(collection: Option<&CollectionMember>, state: &mut H) {
+    match collection {
+        None => state.write_u8(0),
+        Some(CollectionMember::List) => state.write_u8(1),
+        Some(CollectionMember::Keyed(entries)) => {
+            state.write_u8(2);
+            state.write_usize(entries.len());
+            for KeyedEntry {
+                key,
+                arguments,
+                braces,
+            } in entries
+            {
+                key.hash(state);
+                hash_arguments(arguments, state);
+                hash_braces(braces.as_ref(), state);
+            }
+        }
+        Some(CollectionMember::Count { collection }) => {
+            state.write_u8(3);
+            collection.hash(state);
+        }
+        Some(CollectionMember::Forall { over }) => {
+            state.write_u8(4);
+            hash_forall_over(over.as_ref(), state);
+        }
+    }
+}
+
+fn hash_forall_over<H: Hasher>(over: Option<&ForallOver>, state: &mut H) {
+    match over {
+        None => state.write_u8(0),
+        Some(ForallOver::Collection { root, steps }) => {
+            state.write_u8(1);
+            state.write_u8(match root {
+                CollectionRoot::Instance => 0,
+                CollectionRoot::Writer => 1,
+            });
+            steps.hash(state);
+        }
+        Some(ForallOver::Values(unit)) => {
+            state.write_u8(2);
+            hash_unit(Some(*unit), state);
+        }
+    }
 }
 
 fn hash_visibility<H: Hasher>(visibility: Visibility, state: &mut H) {

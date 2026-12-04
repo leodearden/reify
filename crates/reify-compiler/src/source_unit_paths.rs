@@ -1,8 +1,10 @@
 //! How the source-unit mode resolves a name or a path to a local reference.
 //!
-//! A path's root is `self` or a bare name the definition declares; its steps
-//! are `.member`, `[n]` with a literal `n >= 0`, and `["key"]`. Each resolved
-//! path becomes one entry of the unit's reference table. What is not such a
+//! A path's root is `self`, a bare name the definition declares, or a forall
+//! block's variable (an element instance, or a value); its steps are
+//! `.member`, `[n]` with a literal `n >= 0`, `["key"]`, and `.count` on a list
+//! collection. Each resolved path becomes one entry of the unit's reference
+//! table. What is not such a
 //! path is compiled as usual, with its receiver resolved as the longest path it
 //! starts with.
 
@@ -18,7 +20,7 @@ use crate::expr::{
 };
 use crate::member_path::{self, MemberPathError};
 use crate::scope::CompilationScope;
-use crate::source_unit::{SourceUnitNames, SourceUnitRecorder};
+use crate::source_unit::{ElementBinder, ElementStanding, SourceUnitNames, SourceUnitRecorder};
 use crate::source_unit_tables::{
     MissingMember, ReferenceRead, ReferenceRoot, SourceStep, StructuralQuery,
 };
@@ -45,7 +47,8 @@ pub(crate) fn compile_bare_name(
     scope: &CompilationScope,
     recorder: &SourceUnitRecorder,
 ) -> Option<CompiledExpr> {
-    let (root, steps, target) = root_target(name, scope, recorder.names()).ok()?;
+    let (root, steps, target) =
+        root_target(name, scope, recorder.names(), recorder.element()).ok()?;
     let ty = target.value_type()?;
     Some(recorder.reference(root, steps, ReferenceRead::Value, ty))
 }
@@ -57,7 +60,14 @@ pub(crate) fn compile_member_path(
     recorder: &SourceUnitRecorder,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> PathOutcome {
-    let Walked { root, steps, end } = match walk_path(expr, scope, recorder.names(), diagnostics) {
+    let walked = walk_path(
+        expr,
+        scope,
+        recorder.names(),
+        recorder.element(),
+        diagnostics,
+    );
+    let Walked { root, steps, end } = match walked {
         Ok(walked) => walked,
         Err(Halt::Poison(poison)) => return Ok(*poison),
         Err(Halt::NoSuchMember { poison, missing }) => {
@@ -105,7 +115,13 @@ pub(crate) fn compile_presence(
         root,
         steps,
         end: End::Target(target),
-    }) = walk_path(argument, scope, recorder.names(), &mut unreported)
+    }) = walk_path(
+        argument,
+        scope,
+        recorder.names(),
+        recorder.element(),
+        &mut unreported,
+    )
     else {
         return None;
     };
@@ -140,7 +156,7 @@ fn qualified_member(
     span: SourceSpan,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<CompiledExpr, Box<CompiledExpr>> {
-    let rooted = root_target(sub, scope, recorder.names()).ok();
+    let rooted = root_target(sub, scope, recorder.names(), recorder.element()).ok();
     let (root, mut steps, target) = match rooted {
         Some(rooted @ (_, _, Target::Instance(Definition::Named(_)) | Target::Cluster(_))) => {
             rooted
@@ -249,6 +265,7 @@ fn walk_path<'s>(
     expr: &reify_ast::Expr,
     scope: &'s CompilationScope<'s>,
     names: SourceUnitNames<'s>,
+    element: Option<ElementBinder>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Walked<'s>, Halt> {
     let (name, hops) = path_of(expr).ok_or(Halt::NotAPath(NotAPath::ByReceiverType))?;
@@ -256,7 +273,7 @@ fn walk_path<'s>(
         match opened_binder(name, &hops, scope, expr.span, diagnostics)? {
             Some(root) => (root, &hops[1..]),
             None => {
-                let root = root_target(name, scope, names).map_err(Halt::NotAPath)?;
+                let root = root_target(name, scope, names, element).map_err(Halt::NotAPath)?;
                 (root, &hops[..])
             }
         };
@@ -466,14 +483,27 @@ enum Halt {
 /// and what they reach.
 type Rooted<'s> = (ReferenceRoot, Vec<SourceStep>, Target<'s>);
 
-/// The root of a path, `self` or a bare name, resolved in the order `names`
+/// The root of a path, `self` or a bare name: a forall block's variable is
+/// the element it ranges over (an instance, or a value typed as it is, whose
+/// further hops type by that type as any cell's do); any other name resolves
+/// in the order `names`
 /// gives: in a sub's braces a `let` of the braces, then a member of the sub's
 /// definition, then a member of the writer; `self` is the writer.
 fn root_target<'s>(
     name: &str,
     scope: &'s CompilationScope<'s>,
     names: SourceUnitNames<'s>,
+    element: Option<ElementBinder>,
 ) -> Result<Rooted<'s>, NotAPath> {
+    if let Some(element) = element.filter(|element| element.name == name) {
+        let target = match element.stands_at {
+            ElementStanding::Instance(definition) => {
+                Target::Instance(Definition::Named(definition.to_string()))
+            }
+            ElementStanding::Value(ty) => Target::Cell(ty.clone()),
+        };
+        return Ok((ReferenceRoot::Element, Vec::new(), target));
+    }
     if name == "none" || binder(name, scope).is_some() {
         return Err(NotAPath::ByReceiverType);
     }
@@ -578,6 +608,10 @@ fn next_target<'s>(
                 Err(member_not_found(&owner, member, span, diagnostics))
             }
         },
+        (Target::Collection(_), Hop::Member("count")) => {
+            steps.push(SourceStep::Count);
+            Ok(Next::Into(Target::Cell(Type::Int)))
+        }
         (Target::Collection(definition), Hop::Index(index)) => match literal_position(index) {
             Some(position) => {
                 steps.push(SourceStep::Index(position));

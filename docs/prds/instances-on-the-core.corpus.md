@@ -30,7 +30,7 @@
 | `guard` | leaf θ₁ | 60 |
 | `one-name` | leaf θ₂ | 10 |
 | `collection` | leaf ι | 23 |
-| `value` | leaf κ₁ | 33 |
+| `value` | leaf κ₁ | 34 |
 | `made` | leaf κ₂ | 43 |
 | `open` | leaf κ₃ | 32 |
 | `braces` | leaf λ | 25 |
@@ -1916,7 +1916,7 @@ structure def Rack {
 - Tests: A `forall` block that declares constraints gives one verdict per element, also when the count is an expression, while a quantifier inside an expression gives one verdict.
 - Rule: Part 5; decision 12 (`forall`, ruled "Your rec LGTM")
 - Provenance: design Part 5; Part 14 decision 12. examples/keyed_forall.ri (keyed form). language-1 L21.
-- Needs: instance, collection, constraint, summary
+- Needs: instance, collection, constraint, summary, value
 - Answer basis: traced. Count 2 * 2 = 4 elements, each w = 2 mm. The count constraint is not a verdict and takes no position (decisions A), so the block is `constraint[0]` and the expression form `constraint[1]`. The block gives four verdicts `2mm > 5mm`, `constraint[0][0]` to `[0][3]`, all violated; the expression form gives one, violated. Five in all.
 - Today: `count == n*2` gives no per-element verdicts (design Part 5).
 

@@ -171,6 +171,7 @@ pub fn settings(entry: &LoadedEntry) -> Settings {
             .settings
             .as_ref()
             .map(|settings| settings.path_depth),
+        children_per_node: None,
     }
 }
 

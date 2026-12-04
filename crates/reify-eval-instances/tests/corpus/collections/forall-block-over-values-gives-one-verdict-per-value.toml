@@ -1,0 +1,37 @@
+tests = "a `forall` block over a range, or over a list of values, gives one verdict per value, addressed by the value's position."
+rule = "Part 5 (a `forall` block gives one constraint per element); decision 10 (an element's identity is its position); Leo's ruling of esc-10887-2, 2026-12-02 (option D: a `forall` block over a range or another list of values is built at ι)"
+provenance = "Leo's ruling of esc-10887-2 (2026-12-02), which asked for an entry pinning the range `forall`; added by ι, #10649."
+needs = ["instance", "collection", "constraint", "summary"]
+answer_basis = "traced. `0..n` with n = 2 is 0, 1, 2: the parser makes `..` inclusive at both ends (`..<` excludes the upper one). Neither block has a count constraint before it, so the blocks are `constraint[0]` and `constraint[1]`, and each value's constraint is addressed by its position (decision 10). `i < 2` holds for 0 and 1 and fails for 2; there is no fourth value, so `constraint[0][3]` is absent. `w > 2mm` fails for 1 mm and holds for 3 mm. Violated 2."
+
+[[expect]]
+path = "Asm/constraint[0]"
+presence = "present"
+
+[[expect]]
+path = "Asm/constraint[0][0]"
+verdict = "satisfied"
+
+[[expect]]
+path = "Asm/constraint[0][1]"
+verdict = "satisfied"
+
+[[expect]]
+path = "Asm/constraint[0][2]"
+verdict = "violated"
+
+[[expect]]
+path = "Asm/constraint[0][3]"
+presence = "absent"
+
+[[expect]]
+path = "Asm/constraint[1][0]"
+verdict = "violated"
+
+[[expect]]
+path = "Asm/constraint[1][1]"
+verdict = "satisfied"
+
+[[expect]]
+path = "Asm/summary"
+summary = { violated = 2, undetermined = 0, failed = 0 }

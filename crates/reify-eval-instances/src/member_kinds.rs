@@ -4,9 +4,13 @@
 //!
 //! `built()` holds the rows this crate builds: `sub`, to the instance kind,
 //! so one kind makes every instance, a root or a sub; `cell`, to the cell
-//! kind; and `constraint`, to the constraint kind. Every other row is
-//! empty, the geometry and `solves` rows included, and a member whose row
-//! is empty answers `no-kind-supplied`.
+//! kind; `constraint`, to the constraint kind; `collection`, to the
+//! collection kind; a forall block, to the forall-block kind (the instance
+//! declares a block over a range or a list of values with the forall-values
+//! kind instead); and a count constraint, to the cell kind, since it gives
+//! its collection's count cell.
+//! Every other row is empty, the geometry and `solves` rows included, and a
+//! member whose row is empty answers `no-kind-supplied`.
 
 use reify_eval_core::{Hash128, KindId};
 use reify_eval_source::MemberKind;
@@ -28,6 +32,9 @@ impl MemberKinds {
                 (MemberKind::Sub, kind_ids::INSTANCE),
                 (MemberKind::Cell, kind_ids::CELL),
                 (MemberKind::Constraint, kind_ids::CONSTRAINT),
+                (MemberKind::Collection, kind_ids::COLLECTION),
+                (MemberKind::ForallConstraint, kind_ids::FORALL_BLOCK),
+                (MemberKind::CountConstraint, kind_ids::CELL),
             ],
         }
     }

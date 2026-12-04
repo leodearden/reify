@@ -7,7 +7,7 @@ use std::path::Path;
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Kind, Step};
-use reify_eval_source::{DefinitionList, Member, Unit, compile_entry};
+use reify_eval_source::{DefinitionList, Member, MemberKind, Unit, compile_entry};
 
 use crate::step_map;
 
@@ -69,6 +69,19 @@ pub(crate) fn argument_unit<'d>(
         .find(|argument| argument.parameter.as_str() == parameter)
         .and_then(|argument| argument.unit)
         .unwrap_or_else(|| panic!("{definition}.{sub} writes {parameter} with a unit"));
+    unit_of(definitions, definition, unit)
+}
+
+/// The unit of the first forall block of the entry definition `definition`.
+pub(crate) fn forall_unit<'d>(definitions: &'d DefinitionList, definition: &str) -> &'d Unit {
+    let unit = definitions
+        .get(&in_entry(definition))
+        .unwrap_or_else(|| panic!("the source defines {definition}"))
+        .members
+        .iter()
+        .find(|member| member.kind == MemberKind::ForallConstraint)
+        .and_then(|block| block.unit)
+        .unwrap_or_else(|| panic!("{definition} writes a forall block with a unit"));
     unit_of(definitions, definition, unit)
 }
 

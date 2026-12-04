@@ -105,7 +105,9 @@ pub use prelude_context::PreludeContext;
 #[doc(hidden)]
 pub use scope::{ArmMemberMap, AssocFnDispatchCandidate, CompilationScope, SubClusterEntry};
 #[doc(hidden)]
-pub use source_unit::{SourceUnitNames, SourceUnitSpec, compile_source_unit};
+pub use source_unit::{
+    ElementBinder, ElementStanding, SourceUnitNames, SourceUnitSpec, compile_source_unit,
+};
 #[doc(hidden)]
 pub use source_unit_tables::{
     CompiledSourceUnit, InstanceRequest, LOCAL_REFERENCE_ENTITY, LocalReference, MissingMember,
