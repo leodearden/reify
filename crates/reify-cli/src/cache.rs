@@ -786,9 +786,11 @@ fn cmd_cache_import(args: &[String]) -> ExitCode {
     // the import), and convert via a runtime check rather than `expect`: a
     // future refactor that changes the constant's length (or its byte width
     // via non-ASCII) should produce a controlled diagnostic, not panic
-    // every `cache import` invocation.  The `engine_version_hash_const_is_32_chars`
-    // test in persistent_cache.rs pins the invariant — this guard is for
-    // the case where that test is removed or its invariant is broken.
+    // every `cache import` invocation.  The
+    // `engine_version_hash_const_is_thirty_two_lowercase_hex_chars` test in
+    // crates/reify-eval/src/engine_hash_tests.rs pins the invariant — this
+    // guard is for the case where that test is removed or its invariant is
+    // broken.
     let evh_bytes: [u8; 32] = match ENGINE_VERSION_HASH.as_bytes().try_into() {
         Ok(b) => b,
         Err(_) => {

@@ -451,7 +451,7 @@ write_hazard_at() {
 # record is what is authoritative here and in decision 9.
 HK_EXCLUDED=(
     'crates/reify-eval/src/engine_build.rs'
-    'crates/reify-eval/src/persistent_cache.rs'
+    'crates/reify-eval/src/persistent_cache/eviction.rs'
     'crates/reify-eval/src/warm_pool.rs'
     'crates/reify-ir/src/value.rs'
 )
