@@ -95,7 +95,6 @@
 //! (Earlier figures, ordinary lane contention: α 1.495 s slowest / 1.513 s over
 //! 10 tests; β 2.449 s / 2.461 s over 15 tests.)
 
-use faer::Side;
 use faer::Mat;
 use faer::sparse::{SparseRowMat, Triplet};
 use reify_solver_elastic::SplitCholesky;
@@ -1639,7 +1638,7 @@ fn scalar_identity_b_keeps_the_euclidean_operator() {
             "{label}: must exercise Lanczos (n_converged > 0)",
         );
 
-        let llt = k.sp_cholesky(Side::Lower).expect("K is SPD");
+        let llt = SplitCholesky::try_new(&k).expect("K is SPD");
         let reference = lanczos_shift_invert(
             &SparseStiffnessOp {
                 factor: SparseFactorRef::Cholesky(&llt),

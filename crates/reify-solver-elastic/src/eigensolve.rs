@@ -197,7 +197,7 @@
 //! release with no collateral drift (CG solver, assembly, buckling, shell
 //! benchmarks all unaffected by the dep opt-level override).
 
-use faer::{Col, Conj, Mat, Par, Side};
+use faer::{Col, Conj, Mat, Par};
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::gevd::{ComputeEigenvectors, gevd_real, gevd_scratch};
 use faer::linalg::solvers::SolveCore;
@@ -209,7 +209,7 @@ use faer::matrix_free::eigen::{
 use faer::sparse::linalg::LltError as SparseLltError;
 use faer::sparse::linalg::LuError as SparseLuError;
 use faer::sparse::{SparseColMat, SparseRowMat, SparseRowMatRef};
-use faer::sparse::linalg::solvers::{Llt, Lu};
+use faer::sparse::linalg::solvers::Lu;
 use faer::reborrow::ReborrowMut;
 
 use crate::split_cholesky::SplitCholesky;
@@ -485,8 +485,9 @@ pub trait MetricOp: Sync {
 /// fat pointer — no heap allocation and no matrix copy, the same zero-cost
 /// shape [`SparseStiffnessOp`] has always had.
 pub enum SparseFactorRef<'a> {
-    /// `LLᵀ` of a positive-definite matrix.
-    Cholesky(&'a Llt<usize, f64>),
+    /// `LLᵀ` of a positive-definite matrix, from the crate's one Cholesky
+    /// driver.
+    Cholesky(&'a SplitCholesky),
     /// `PAQ = LU` of a matrix that is not positive definite.
     Lu(&'a Lu<usize, f64>),
 }
@@ -508,14 +509,12 @@ impl StiffnessOp for SparseStiffnessOp<'_> {
 
     #[inline]
     fn solve_in_place(&self, out: MatMut<'_, f64>) {
-        // Both arms issue the SAME faer call with the SAME arguments in the
-        // SAME order; only the factor object differs.  The match is a branch,
-        // not an arithmetic change, so the Cholesky arm remains byte-equivalent
-        // to the pre-enum shape and the σ=0 goldens are untouched.
+        // The Cholesky arm runs the driver's composed solve at `Par::Seq`: the
+        // same faer `LltRef` solve faer's own `Llt` runs, pinned bit for bit by
+        // tests/split_cholesky.rs, so the σ=0 goldens are untouched.  The LU
+        // arm is faer's `Lu` solve.
         match self.factor {
-            SparseFactorRef::Cholesky(llt) => {
-                SolveCore::<f64>::solve_in_place_with_conj(llt, Conj::No, out);
-            }
+            SparseFactorRef::Cholesky(split) => split.solve_in_place(out),
             SparseFactorRef::Lu(lu) => {
                 SolveCore::<f64>::solve_in_place_with_conj(lu, Conj::No, out);
             }
@@ -626,9 +625,9 @@ fn any_eigenvalue_skipped_between_zero_and_shift(
 /// Assemble `K − σB` over the UNION of the two sparsity patterns.
 ///
 /// Returned COLUMN-major, deliberately.  `faer::sparse::ops::binary_op` is
-/// CSC-only, and `sp_cholesky` / `sp_lu` both exist on the column-major type
-/// (faer-0.24 `sparse/solvers.rs`), so factoring this result directly also skips
-/// the `to_col_major()` copy the row-major forms make internally.
+/// CSC-only, and `SplitCholesky::try_new_col_major` and `sp_lu` both take the
+/// column-major type, so factoring this result directly also skips the
+/// `to_col_major()` copy the row-major forms make internally.
 ///
 /// # The result carries EXPLICIT ZEROS, and that is why σ=0 is special-cased
 ///
@@ -1376,7 +1375,8 @@ pub fn solve_eigen_shift_invert(
     match try_solve_eigen_shift_invert(k, b, opts) {
         Ok(result) => result,
         Err(ShiftInvertFailure::KNotSpd) => panic!(
-            "eigensolve: K must be SPD; sp_cholesky failed — check that BCs have been applied"
+            "eigensolve: K must be SPD; its Cholesky met a non-positive pivot — check that BCs \
+             have been applied"
         ),
         // Shares NO wording with the message above, deliberately: this is a
         // fault in where σ was placed, and reporting it in the vocabulary of a
@@ -1442,7 +1442,7 @@ pub fn solve_eigen_shift_invert(
 /// The factorization is performed exactly ONCE: on `Ok` the very same factor
 /// feeds [`SparseStiffnessOp`], so the healthy path pays no extra cost relative
 /// to calling [`solve_eigen_shift_invert`] directly. (This is why the shape
-/// here is `try_` + delegate rather than "probe with a throwaway `sp_cholesky`,
+/// here is `try_` + delegate rather than "probe with a throwaway Cholesky,
 /// then call the panicking entry point", which would factor K twice on every
 /// well-posed solve.)
 ///
@@ -1515,27 +1515,16 @@ fn is_scalar_multiple_of_identity(b: &SparseRowMat<usize, f64>) -> bool {
 }
 
 /// What differs between the two Lanczos operators, as [`solve_with_operator`]
-/// sees it: how an SPD matrix is factored for the operator, and how the
-/// operator runs on that factor or on an LU of an indefinite `K − σB`.
+/// sees it: how the operator runs on the Cholesky factor of an SPD `K` or
+/// `K − σB`, or on an LU of an indefinite `K − σB`.
 ///
 /// Everything else is the dispatch's own and is written once: σ=0 routing,
-/// the dense fallback, the Cholesky-first dispatch, the C6 guard and the C5
-/// evidence.
+/// the dense fallback, the SPD factorization, the Cholesky-first dispatch,
+/// the C6 guard and the C5 evidence.
 trait PencilOperator {
-    /// The Cholesky factor of an SPD `K` or `K − σB`.
-    type SpdFactor;
-
-    /// The σ=0 factorization: a Cholesky of `K` itself, read verbatim.
-    fn factor_stiffness(k: &SparseRowMat<usize, f64>) -> Result<Self::SpdFactor, SparseLltError>;
-
-    /// A Cholesky of the assembled `K − σB`.
-    fn factor_shifted_pencil(
-        shifted: &SparseColMat<usize, f64>,
-    ) -> Result<Self::SpdFactor, SparseLltError>;
-
     /// The Lanczos on the SPD matrix `factor` factors.
     fn lanczos_on_spd_factor(
-        factor: &Self::SpdFactor,
+        factor: &SplitCholesky,
         b_op: &SparseMetricOp<'_>,
         opts: EigenSolverOptions,
     ) -> EigenSolverResult;
@@ -1554,26 +1543,16 @@ trait PencilOperator {
 struct EuclideanOperator;
 
 impl PencilOperator for EuclideanOperator {
-    type SpdFactor = Llt<usize, f64>;
-
-    fn factor_stiffness(k: &SparseRowMat<usize, f64>) -> Result<Self::SpdFactor, SparseLltError> {
-        k.sp_cholesky(Side::Lower)
-    }
-
-    fn factor_shifted_pencil(
-        shifted: &SparseColMat<usize, f64>,
-    ) -> Result<Self::SpdFactor, SparseLltError> {
-        shifted.sp_cholesky(Side::Lower)
-    }
-
     fn lanczos_on_spd_factor(
-        factor: &Self::SpdFactor,
+        factor: &SplitCholesky,
         b_op: &SparseMetricOp<'_>,
         opts: EigenSolverOptions,
     ) -> EigenSolverResult {
         // The chained matvec+backsolve through the adapters is byte-equivalent
         // to the former ShiftInvertOp composition (same faer calls in the same
-        // order), so the B = cI goldens pass bit-for-bit.
+        // order; the composed Cholesky solve is faer's `Llt` solve bit for bit,
+        // pinned by tests/split_cholesky.rs), so the B = cI goldens pass
+        // bit-for-bit.
         let k_op = SparseStiffnessOp {
             factor: SparseFactorRef::Cholesky(factor),
             n: b_op.n(),
@@ -1604,20 +1583,8 @@ impl PencilOperator for EuclideanOperator {
 struct SymmetrizedOperator;
 
 impl PencilOperator for SymmetrizedOperator {
-    type SpdFactor = SplitCholesky;
-
-    fn factor_stiffness(k: &SparseRowMat<usize, f64>) -> Result<Self::SpdFactor, SparseLltError> {
-        SplitCholesky::try_new(k)
-    }
-
-    fn factor_shifted_pencil(
-        shifted: &SparseColMat<usize, f64>,
-    ) -> Result<Self::SpdFactor, SparseLltError> {
-        SplitCholesky::try_new_col_major(shifted.as_ref())
-    }
-
     fn lanczos_on_spd_factor(
-        factor: &Self::SpdFactor,
+        factor: &SplitCholesky,
         b_op: &SparseMetricOp<'_>,
         opts: EigenSolverOptions,
     ) -> EigenSolverResult {
@@ -1666,7 +1633,7 @@ fn solve_with_operator<O: PencilOperator>(
     if opts.sigma == 0.0 {
         // A NUMERIC failure here means K is not SPD — the one condition this
         // entry point reports rather than panics on.
-        let factor = stiffness_factor_or_k_not_spd(O::factor_stiffness(k))?;
+        let factor = stiffness_factor_or_k_not_spd(SplitCholesky::try_new(k))?;
 
         if routes_to_dense_fallback(n, opts.n_modes) {
             // Problem too small for Lanczos; delegate to the direct dense solver.
@@ -1706,7 +1673,7 @@ fn solve_with_operator<O: PencilOperator>(
     //
     // PRD §5.3 PART A — the one singular-shift case faer reports directly —
     // lives in `lu_of_indefinite_shifted_pencil`.
-    let (result, cholesky_succeeded) = match O::factor_shifted_pencil(&shifted) {
+    let (result, cholesky_succeeded) = match SplitCholesky::try_new_col_major(shifted.as_ref()) {
         Ok(factor) => (O::lanczos_on_spd_factor(&factor, &b_op, opts), true),
         // `K − σB` is indefinite — the expected case for a σ above some mode,
         // not an error. LU handles it.

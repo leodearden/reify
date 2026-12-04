@@ -20,7 +20,7 @@
 //!   and for the non-convergence signal (max_iters=1, tol=1e-300 —
 //!   pathologically under-budgeted).
 
-use faer::{Mat, Side};
+use faer::Mat;
 use faer::sparse::{SparseRowMat, Triplet};
 use reify_solver_elastic::eigensolve::test_support::{
     graded_diagonal_b_pencil, indefinite_b_pencil, laplacian_lambdas, laplacian_pencil,
@@ -587,7 +587,7 @@ fn lanczos_shift_invert_recovers_modal_eigenpairs_on_uniform_mass_laplacian() {
     let m = SparseRowMat::try_new_from_triplets(n, n, &m_trips).unwrap();
 
     // Factor K.
-    let llt = k.sp_cholesky(Side::Lower).expect("K must be SPD");
+    let llt = SplitCholesky::try_new(&k).expect("K must be SPD");
 
     // Build generic operator pair.
     let k_op = SparseStiffnessOp { factor: SparseFactorRef::Cholesky(&llt), n };
@@ -658,7 +658,7 @@ fn lanczos_shift_invert_panics_on_dimension_mismatch() {
         if i + 1 < n_k { k_trips.push(Triplet::new(i, i + 1, -1.0)); }
     }
     let k = SparseRowMat::try_new_from_triplets(n_k, n_k, &k_trips).unwrap();
-    let llt = k.sp_cholesky(Side::Lower).expect("K must be SPD");
+    let llt = SplitCholesky::try_new(&k).expect("K must be SPD");
     let k_op = SparseStiffnessOp {
         factor: SparseFactorRef::Cholesky(&llt),
         n: n_k,
@@ -696,7 +696,7 @@ fn lanczos_shift_invert_panics_on_zero_n_modes() {
         if i + 1 < n { k_trips.push(Triplet::new(i, i + 1, -1.0)); }
     }
     let k = SparseRowMat::try_new_from_triplets(n, n, &k_trips).unwrap();
-    let llt = k.sp_cholesky(Side::Lower).expect("K must be SPD");
+    let llt = SplitCholesky::try_new(&k).expect("K must be SPD");
     let k_op = SparseStiffnessOp { factor: SparseFactorRef::Cholesky(&llt), n };
 
     let m_trips: Vec<Triplet<usize, usize, f64>> =
@@ -723,7 +723,7 @@ fn lanczos_shift_invert_panics_on_non_finite_tol() {
         if i + 1 < n { k_trips.push(Triplet::new(i, i + 1, -1.0)); }
     }
     let k = SparseRowMat::try_new_from_triplets(n, n, &k_trips).unwrap();
-    let llt = k.sp_cholesky(Side::Lower).expect("K must be SPD");
+    let llt = SplitCholesky::try_new(&k).expect("K must be SPD");
     let k_op = SparseStiffnessOp { factor: SparseFactorRef::Cholesky(&llt), n };
 
     let m_trips: Vec<Triplet<usize, usize, f64>> =
@@ -750,7 +750,7 @@ fn lanczos_shift_invert_panics_on_zero_max_iters() {
         if i + 1 < n { k_trips.push(Triplet::new(i, i + 1, -1.0)); }
     }
     let k = SparseRowMat::try_new_from_triplets(n, n, &k_trips).unwrap();
-    let llt = k.sp_cholesky(Side::Lower).expect("K must be SPD");
+    let llt = SplitCholesky::try_new(&k).expect("K must be SPD");
     let k_op = SparseStiffnessOp { factor: SparseFactorRef::Cholesky(&llt), n };
 
     let m_trips: Vec<Triplet<usize, usize, f64>> =
@@ -1071,7 +1071,7 @@ fn euclidean_core_solve(
     b: &SparseRowMat<usize, f64>,
     opts: EigenSolverOptions,
 ) -> EigenSolverResult {
-    let llt = k.sp_cholesky(Side::Lower).expect("K is SPD");
+    let llt = SplitCholesky::try_new(k).expect("K is SPD");
     lanczos_shift_invert(
         &SparseStiffnessOp {
             factor: SparseFactorRef::Cholesky(&llt),

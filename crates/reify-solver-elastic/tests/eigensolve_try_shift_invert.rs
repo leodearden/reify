@@ -8,7 +8,7 @@
 //!
 //!   1. **`Err(KNotSpd)` means EXACTLY "`K` is not SPD".** A stiffness matrix carrying a
 //!      free (zero-stiffness) DOF — the shape an under-constrained modal model
-//!      assembles — returns `Err(KNotSpd)` instead of panicking in `sp_cholesky`.
+//!      assembles — returns `Err(KNotSpd)` instead of panicking in its Cholesky.
 //!      "EXACTLY" is enforced by matching faer's error rather than `.ok()?`-ing
 //!      it: only `LltError::Numeric` (non-positive pivot) becomes `Err(KNotSpd)`, while
 //!      `LltError::Generic` (`OutOfMemory` / `IndexOverflow`) still panics, so a
@@ -53,7 +53,7 @@ use reify_test_support::panic_message_of;
 const N: usize = 80;
 
 /// `K = tridiag(-1, 2, -1)` (N×N Dirichlet Laplacian) — symmetric positive
-/// definite, so `sp_cholesky` succeeds. From the crate's shared test-support
+/// definite, so its Cholesky succeeds. From the crate's shared test-support
 /// seam, which owns the pencil and its closed form.
 fn spd_laplacian() -> SparseRowMat<usize, f64> {
     laplacian_pencil(N).0
