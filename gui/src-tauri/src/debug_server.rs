@@ -3302,16 +3302,7 @@ pub async fn spawn_debug_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Process-global lock serializing the tests IN THIS MODULE against each
-    // other when they touch the process-global mesh-morph counters in
-    // reify_mesh_morph::diagnostics (eight AtomicU64). Acquire this before
-    // reset_for_test() + handler call. Scope: private to `debug_server::tests`.
-    // Any test elsewhere in this binary that evaluates a morphing design
-    // would reach `reify_mesh_morph::compose_morph` via the producer
-    // `EngineSession::from_engine` registers and perturb these counters
-    // unserialized; none does today.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use reify_mesh_morph::diagnostics::TEST_LOCK;
 
     #[tokio::test]
     async fn run_on_engine_does_not_poison_mutex_when_closure_panics() {

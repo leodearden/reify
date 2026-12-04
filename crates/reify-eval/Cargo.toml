@@ -180,7 +180,8 @@ reify-kernel-gmsh = { workspace = true, features = ["mesh-morph"] }
 # dep back would cycle. A dev-dep applies ONLY to reify-eval's own test binaries
 # and does NOT enter the normal dep graph (the same cyclic-dev-dep pattern Cargo
 # permits, mirroring the reify-runtime note above). The `testing` feature exposes
-# `diagnostics::reset_for_test()` so the cross-crate morph e2e can reset the
+# `diagnostics::reset_for_test()` and the shared `diagnostics::TEST_LOCK`, so the
+# cross-crate morph e2e (tests/morph_arm_e2e.rs) can serialize on and reset the
 # process-global counters between cases. NOTE: this does NOT enable occt's
 # `mesh-morph` feature — the engine seam projects through GeometryKernel trait
 # methods (closest_point_on_shape/vertex_point), not the legacy OcctProjector.
