@@ -96,8 +96,8 @@ use reify_solver_elastic::{
 };
 
 use super::stdlib_inputs::{
-    BucklingMode, BucklingOptions, DecodeFailure, DecodeStdlibInput, InputDecodeError, LoadPath,
-    LoadSpec, decode_loads, read_positional,
+    BucklingMode, BucklingOptions, DecodeFailure, DecodeStdlibInput, DecodedLoads,
+    InputDecodeError, LoadPath, LoadSpec, decode_loads, read_positional,
 };
 use crate::arg_acceptance::length_spec;
 use crate::{CancellationHandle, ComputeOutcome, RealizationReadHandle};
@@ -670,10 +670,11 @@ fn read_buckling_inputs(value_inputs: &[Value]) -> Result<BucklingInputs, InputD
 
 /// The load λ scales: the sum of the `PointLoad` forces the `loads` list
 /// decodes to on the buckling column, which refuses every other kind. A zero
-/// total has no meaningful λ, so it is refused. A list whose every load was
-/// omitted as unresolved is `Unresolved`: the quiet failure of decision 2.
+/// total has no meaningful λ, so it is refused, unless a load was omitted as
+/// unresolved: that load may yet make the total non-zero, so the zero is
+/// `Unresolved`, the quiet failure of decision 2.
 fn reference_load(val: &Value) -> Result<f64, InputDecodeError> {
-    let loads = decode_loads(val, LoadPath::BucklingColumn)?;
+    let DecodedLoads { loads, omitted } = decode_loads(val, LoadPath::BucklingColumn)?;
     let total: f64 = loads
         .iter()
         .map(|load| match load {
@@ -687,9 +688,7 @@ fn reference_load(val: &Value) -> Result<f64, InputDecodeError> {
     if total != 0.0 {
         return Ok(total);
     }
-    let every_load_unresolved =
-        loads.is_empty() && matches!(val, Value::List(items) if !items.is_empty());
-    Err(if every_load_unresolved {
+    Err(if omitted > 0 {
         InputDecodeError::new("loads", None, DecodeFailure::Unresolved)
     } else {
         InputDecodeError::wrong_shape(
@@ -1428,14 +1427,22 @@ mod tests {
         }
     }
 
-    /// Decision 2: an unresolved load is omitted quietly, and with every load
-    /// omitted the solve fails with no diagnostic rather than erroring on a
-    /// transient.
+    /// Decision 2: an unresolved load is omitted quietly, and when the loads
+    /// that did resolve sum to zero (none at all, or a zero beside it) the
+    /// solve fails with no diagnostic rather than erroring on a transient.
     #[test]
-    fn buckling_with_every_load_unresolved_fails_quietly() {
-        crate::compute_targets::stdlib_inputs::test_support::assert_quiet_failure(
-            &buckling_outcome(vec![point_load(Value::Undef)]),
-        );
+    fn buckling_with_an_unresolved_load_and_a_zero_total_fails_quietly() {
+        for loads in [
+            vec![point_load(Value::Undef)],
+            vec![
+                point_load(Value::Undef),
+                point_load(scalar(0.0, DimensionVector::FORCE)),
+            ],
+        ] {
+            crate::compute_targets::stdlib_inputs::test_support::assert_quiet_failure(
+                &buckling_outcome(loads),
+            );
+        }
     }
 
     /// S15 γ (task 8683): no solver supports a `TractionLoad`, so buckling

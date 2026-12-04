@@ -10,7 +10,9 @@
 //! (the item, a magnitude, the direction, a pressure's face or direction, a
 //! point load's build-time target) is omitted, quietly. Applying it along a
 //! direction the author never fully specified would be a plausible wrong
-//! number. [`decode_loads`] states that once, as its one fold. An unresolved
+//! number. [`decode_loads`] states that once, as its one fold, and counts
+//! what it omitted, so a caller can tell an empty list from one whose loads
+//! have not resolved yet. An unresolved
 //! `loads` list has no load to omit: it is `Unresolved`, which
 //! [`InputDecodeError::into_failed`] turns into the quiet `Failed`, as an
 //! unresolved `supports` list is.
@@ -27,7 +29,7 @@ use reify_ir::{StructureInstanceData, UnitVec3, Value};
 use super::{
     DecodeFailure, HonourOwner, InputDecodeError, Target, VariantPayload, closed_set_member,
     decode_optional_target, read_direction, required_direction, required_field,
-    required_variant_and_payload, spellings_of, structure_fields,
+    required_variant_and_payload, spellings_of, structure_fields, table_member,
 };
 use crate::arg_acceptance::{acceleration_spec, force_spec, pressure_spec};
 
@@ -176,12 +178,20 @@ const PRESSURE_DIRECTIONS: [(&str, PressureDirectionDecoder); 2] =
 const PRESSURE_DIRECTION_NAMES: [&str; PRESSURE_DIRECTIONS.len()] =
     spellings_of(&PRESSURE_DIRECTIONS);
 
-/// The positional `loads` input as `path` reads it, one [`LoadSpec`] per
-/// decoded item in order.
+/// A `loads` list as one solver path reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecodedLoads {
+    /// One per decoded item, in order.
+    pub loads: Vec<LoadSpec>,
+    /// How many items were omitted as unresolved.
+    pub omitted: usize,
+}
+
+/// The positional `loads` input as `path` reads it.
 pub(crate) fn decode_loads(
     value: &Value,
     path: LoadPath,
-) -> Result<Vec<LoadSpec>, InputDecodeError> {
+) -> Result<DecodedLoads, InputDecodeError> {
     let items = match value {
         Value::List(items) => items,
         Value::Undef => {
@@ -200,11 +210,16 @@ pub(crate) fn decode_loads(
             ));
         }
     };
-    items
-        .iter()
-        .map(|item| decode_load(item, path))
-        .filter(|load| !matches!(load, Err(err) if err.is_unresolved()))
-        .collect()
+    let mut loads = Vec::with_capacity(items.len());
+    let mut omitted = 0;
+    for item in items {
+        match decode_load(item, path) {
+            Ok(load) => loads.push(load),
+            Err(err) if err.is_unresolved() => omitted += 1,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(DecodedLoads { loads, omitted })
 }
 
 /// One item, as `path` reads it: an `Undef` item, or one with an unresolved
@@ -239,11 +254,7 @@ fn decode_load(item: &Value, path: LoadPath) -> Result<LoadSpec, InputDecodeErro
 /// The kind a load's `type_name` names: a name no stdlib load declares is
 /// an `UnsupportedKind`.
 fn load_kind(type_name: &str) -> Result<LoadKind, InputDecodeError> {
-    LOAD_KINDS
-        .iter()
-        .find(|(spelling, _)| *spelling == type_name)
-        .map(|(_, kind)| *kind)
-        .ok_or_else(|| unsupported_kind(type_name, None))
+    table_member(type_name, &LOAD_KINDS).ok_or_else(|| unsupported_kind(type_name, None))
 }
 
 fn unsupported_kind(type_name: &str, owner: Option<HonourOwner>) -> InputDecodeError {
@@ -342,7 +353,7 @@ mod tests {
     /// `items` decoded for the elastic box, the path that honours every
     /// kind but `TractionLoad` and `BodyForce`.
     fn decode(items: Vec<Value>) -> Result<Vec<LoadSpec>, InputDecodeError> {
-        decode_loads(&Value::List(items), LoadPath::ElasticBox)
+        decode_loads(&Value::List(items), LoadPath::ElasticBox).map(|decoded| decoded.loads)
     }
 
     fn newtons(n: f64) -> Value {
@@ -800,6 +811,85 @@ mod tests {
         }
     }
 
+    /// The whole support matrix, one row per (kind, path) cell: `None` is
+    /// applied, `Some(task)` refused naming that live owner. A row
+    /// `honoured_kind` gains or loses is a one-line change here.
+    #[test]
+    fn every_load_kind_on_every_path_is_applied_or_refused_naming_its_owner() {
+        use LoadPath::{BucklingColumn, ElasticBox, ElasticRealized};
+        const PATHS: [LoadPath; 3] = [ElasticBox, ElasticRealized, BucklingColumn];
+        let matrix: [(&str, LoadPath, Option<u32>); 15] = [
+            ("PointLoad", ElasticBox, None),
+            ("PointLoad", ElasticRealized, None),
+            ("PointLoad", BucklingColumn, None),
+            ("PressureLoad", ElasticBox, None),
+            ("PressureLoad", ElasticRealized, Some(5313)),
+            ("PressureLoad", BucklingColumn, Some(7081)),
+            ("Gravity", ElasticBox, None),
+            ("Gravity", ElasticRealized, None),
+            ("Gravity", BucklingColumn, Some(7081)),
+            ("TractionLoad", ElasticBox, Some(5800)),
+            ("TractionLoad", ElasticRealized, Some(5800)),
+            ("TractionLoad", BucklingColumn, Some(5800)),
+            ("BodyForce", ElasticBox, Some(5800)),
+            ("BodyForce", ElasticRealized, Some(5800)),
+            ("BodyForce", BucklingColumn, Some(5800)),
+        ];
+        for (kind, _) in LOAD_KINDS {
+            for path in PATHS {
+                assert_eq!(
+                    matrix
+                        .iter()
+                        .filter(|(k, p, _)| *k == kind && *p == path)
+                        .count(),
+                    1,
+                    "the matrix has exactly one {kind} on {path:?} row"
+                );
+            }
+        }
+        let well_formed = |kind: &str| match kind {
+            "PointLoad" => point_load(newtons(1.0), down()),
+            "PressureLoad" => pressure_load(
+                pascals(1.0),
+                named_target("x_max"),
+                normal_pressure_direction(),
+            ),
+            "Gravity" => gravity_load(g(), down()),
+            refused => structure(refused, vec![]),
+        };
+        let decoded_kind = |load: &LoadSpec| match load {
+            LoadSpec::Point(_) => "PointLoad",
+            LoadSpec::Pressure(_) => "PressureLoad",
+            LoadSpec::Gravity(_) => "Gravity",
+        };
+        for (kind, path, owner) in matrix {
+            let decoded = decode_loads(&Value::List(vec![well_formed(kind)]), path);
+            match owner {
+                None => {
+                    let loads = decoded
+                        .unwrap_or_else(|err| panic!("{kind} on {path:?} is applied, got {err:?}"))
+                        .loads;
+                    assert_eq!(
+                        loads.iter().map(decoded_kind).collect::<Vec<_>>(),
+                        [kind],
+                        "{kind} on {path:?}"
+                    );
+                }
+                Some(task) => assert_eq!(
+                    decoded,
+                    Err(unsupported_kind(
+                        kind,
+                        Some(HonourOwner {
+                            on: path.on(),
+                            task
+                        })
+                    )),
+                    "{kind} on {path:?} is refused naming #{task}"
+                ),
+            }
+        }
+    }
+
     /// A realized mesh cannot apply a PressureLoad yet, so that path refuses
     /// it naming the live owner, while the elastic box decodes it.
     #[test]
@@ -876,9 +966,15 @@ mod tests {
         ];
         for load in unresolved {
             assert_eq!(
-                decode(vec![load.clone(), point_load(newtons(7.0), down())]),
-                Ok(vec![point(7.0, [0.0, 0.0, -1.0])]),
-                "{load:?} must be omitted and its neighbour kept"
+                decode_loads(
+                    &Value::List(vec![load.clone(), point_load(newtons(7.0), down())]),
+                    LoadPath::ElasticBox
+                ),
+                Ok(DecodedLoads {
+                    loads: vec![point(7.0, [0.0, 0.0, -1.0])],
+                    omitted: 1,
+                }),
+                "{load:?} must be omitted, and counted, and its neighbour kept"
             );
         }
     }

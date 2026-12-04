@@ -36,8 +36,8 @@ pub(crate) use elastic_options::{
 };
 pub(crate) use fdm::{AsPrintedOptions, FdmProcess};
 pub(crate) use loads::{
-    GravitySpec, LoadPath, LoadSpec, PointLoadSpec, PressureDirection, PressureLoadSpec,
-    decode_loads,
+    DecodedLoads, GravitySpec, LoadPath, LoadSpec, PointLoadSpec, PressureDirection,
+    PressureLoadSpec, decode_loads,
 };
 pub(crate) use supports::{SupportSpec, decode_supports, support_structure_name};
 pub(crate) use target::{Target, decode_optional_target, decode_target};
@@ -480,20 +480,25 @@ pub(crate) fn closed_set_member<T: Copy>(
     table: &'static [(&'static str, T)],
     spellings: &'static [&'static str],
 ) -> Result<T, InputDecodeError> {
+    table_member(name, table).ok_or_else(|| {
+        InputDecodeError::new(
+            input,
+            Some(key),
+            DecodeFailure::UnknownVariant {
+                got: name.to_string(),
+                supported: spellings,
+            },
+        )
+    })
+}
+
+/// The member of `table`, a closed set of `.ri` spellings, spelled `name`:
+/// what a name outside it means is the caller's to say.
+pub(crate) fn table_member<T: Copy>(name: &str, table: &[(&'static str, T)]) -> Option<T> {
     table
         .iter()
         .find(|(spelling, _)| *spelling == name)
         .map(|(_, member)| *member)
-        .ok_or_else(|| {
-            InputDecodeError::new(
-                input,
-                Some(key),
-                DecodeFailure::UnknownVariant {
-                    got: name.to_string(),
-                    supported: spellings,
-                },
-            )
-        })
 }
 
 /// The spellings of a closed-set `table`, in its order: what an

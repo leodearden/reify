@@ -608,7 +608,7 @@ pub fn solve_elastic_static_trampoline(
     } else {
         LoadPath::ElasticBox
     };
-    let loads: &[LoadSpec] = &gate_or_fail!(decode_loads(&value_inputs[4], load_path));
+    let loads: &[LoadSpec] = &gate_or_fail!(decode_loads(&value_inputs[4], load_path)).loads;
     let has_gravity = loads
         .iter()
         .any(|load| matches!(load, LoadSpec::Gravity(_)));
@@ -5277,7 +5277,9 @@ mod tests {
     }
 
     fn decoded_loads(loads: &Value) -> Vec<LoadSpec> {
-        decode_loads(loads, LoadPath::ElasticBox).expect("these loads decode")
+        decode_loads(loads, LoadPath::ElasticBox)
+            .expect("these loads decode")
+            .loads
     }
 
     /// The trampoline's load step on a raw `loads` input: the decode gate,
@@ -5289,7 +5291,7 @@ mod tests {
         density: Option<f64>,
     ) -> Result<ExtractedLoads, InputDecodeError> {
         Ok(collect_loads(
-            &decode_loads(loads, LoadPath::ElasticBox)?,
+            &decode_loads(loads, LoadPath::ElasticBox)?.loads,
             density,
         ))
     }
