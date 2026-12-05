@@ -3,12 +3,14 @@
 //! equality row, and a `!=` row as its complement, is accepted under the same
 //! toleranced policy the `==` verdict uses (task #6653); an order row is
 //! accepted exactly, as the checker compares; a NaN or Undef row is never
-//! accepted. A genuine conflict stays Infeasible and reports its worst
+//! accepted, and a NaN seed or bound is a typed failure, never a panic. A
+//! genuine conflict stays Infeasible and reports its worst
 //! REJECTED row, the early exit stays tight, an accepted seed still backs the
 //! drift fallback, and no dimension's equality acceptance gets stricter than
 //! the pre-#6653 gate.
 
 use std::borrow::Cow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use reify_constraints::{DimensionalSolver, SimpleConstraintChecker};
 use reify_core::{ConstraintNodeId, DiagnosticCode, DimensionVector, Type};
@@ -17,7 +19,7 @@ use reify_ir::{
     ObjectiveSense, ObjectiveSet, ResolutionProblem, Satisfaction, SolveResult, Value, ValueMap,
 };
 use reify_test_support::{
-    and, binop, cnid, conditional_expr, eq, ge, gt, le, literal, meters, mm, ne, or,
+    and, binop, cnid, conditional_expr, eq, ge, gt, le, literal, lt, meters, mm, ne, or,
     value_ref_typed, vcid,
 };
 
@@ -541,27 +543,100 @@ fn a_crossing_inside_the_refutation_slack_is_infeasible_not_solved() {
 }
 
 /// A NaN seed with no centrality objective and no derived box (the sole row
-/// is an `Or`) must not come back Solved at x = NaN.
+/// is an `Or`) must not come back Solved at x = NaN, nor at any other point
+/// the checker rejects.
 #[test]
 fn a_nan_seed_row_is_never_reported_satisfied() {
     let length = Type::length();
     let x = || cell("x", &length);
     let mut seed = ValueMap::new();
     seed.insert(vcid(ENTITY, "x"), meters(f64::NAN));
+    assert_checker_accepts_any_solved_point(
+        &problem(
+            vec![AutoParam {
+                free: true,
+                ..auto("x", &length)
+            }],
+            vec![or(gt(x(), literal(mm(1.0))), gt(x(), literal(mm(2.0))))],
+            seed,
+        ),
+        "free x > 1mm or x > 2mm from a NaN seed",
+    );
+}
+
+/// The executor.run() error path, reached through a NaN seed: every simplex
+/// vertex is NaN (`build_simplex`'s clamp keeps a NaN), so the bound penalty
+/// `(val − val.clamp(lo, hi))²` and the cost are NaN, and argmin's NelderMead
+/// errors with "Reached unreachable point". The reason must carry that error
+/// as "solver error: ...".
+#[test]
+fn executor_error_returns_no_progress_with_reason() {
+    let length = Type::length();
+    let mut seed = ValueMap::new();
+    seed.insert(vcid(ENTITY, "x"), meters(f64::NAN));
     let result = DimensionalSolver.solve(&problem(
-        vec![AutoParam {
-            free: true,
-            ..auto("x", &length)
-        }],
-        vec![or(gt(x(), literal(mm(1.0))), gt(x(), literal(mm(2.0))))],
+        vec![auto("x", &length)],
+        vec![gt(cell("x", &length), literal(mm(1.0)))],
         seed,
     ));
-    match &result {
+    match result {
         SolveResult::NoProgress { reason } => assert!(
             reason.starts_with("solver error: "),
-            "a NaN seed poisons the simplex; got reason {reason:?}"
+            "executor error reason should start with 'solver error: ', got: {reason}"
         ),
-        other => panic!("x > 1mm or x > 2mm from a NaN seed must be NoProgress; got {other:?}"),
+        other => panic!("a NaN seed must reach the executor-error path; got {other:?}"),
+    }
+}
+
+/// A NaN-valued bound constraint is a typed failure, never a panic: no clamp
+/// box is built from it, and the solve reports NoProgress or Infeasible.
+#[test]
+fn a_nan_bound_is_a_typed_failure_never_a_panic() {
+    let length = Type::length();
+    let x = || cell("x", &length);
+    let nan = || literal(meters(f64::NAN));
+    let mut five_mm_seed = ValueMap::new();
+    five_mm_seed.insert(vcid(ENTITY, "x"), mm(5.0));
+    let cases = [
+        (
+            "free x > NaN m",
+            true,
+            vec![gt(x(), nan())],
+            ValueMap::new(),
+        ),
+        (
+            "strict x > NaN m",
+            false,
+            vec![gt(x(), nan())],
+            ValueMap::new(),
+        ),
+        (
+            "free x < NaN m and x > 1mm",
+            true,
+            vec![and(lt(x(), nan()), gt(x(), literal(mm(1.0))))],
+            ValueMap::new(),
+        ),
+        (
+            "free x > NaN m from a 5mm seed",
+            true,
+            vec![gt(x(), nan())],
+            five_mm_seed,
+        ),
+    ];
+    for (label, free, constraints, current_values) in cases {
+        let nan_bounded = problem(
+            vec![AutoParam {
+                free,
+                ..auto("x", &length)
+            }],
+            constraints,
+            current_values,
+        );
+        match catch_unwind(AssertUnwindSafe(|| DimensionalSolver.solve(&nan_bounded))) {
+            Ok(SolveResult::NoProgress { .. } | SolveResult::Infeasible { .. }) => {}
+            Ok(other) => panic!("{label}: expected NoProgress or Infeasible; got {other:?}"),
+            Err(_) => panic!("{label}: the solve panicked"),
+        }
     }
 }
 
