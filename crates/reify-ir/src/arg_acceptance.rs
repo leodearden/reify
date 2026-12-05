@@ -185,7 +185,9 @@ pub enum Acceptance {
 }
 
 /// Carried by [`Acceptance::Rejected`]; contains the information needed to
-/// format a `Severity::Warning` diagnostic via [`ArgRejection::message`].
+/// render the rejection: [`ArgRejection::to_error`] for the coded
+/// `Severity::Error`, or [`ArgRejection::message`]'s wording under a severity
+/// the caller chooses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArgRejection {
     /// Short description of the actual value type/dimension that was received.
@@ -197,7 +199,13 @@ pub struct ArgRejection {
 }
 
 impl ArgRejection {
-    /// Format a `Severity::Warning` diagnostic message for this rejection.
+    /// Format the message TEXT of this rejection; the severity is the caller's.
+    ///
+    /// Most rejections are emitted as coded `Severity::Error` diagnostics, the
+    /// form [`ArgRejection::to_error`] renders. Some eval-side readers
+    /// deliberately emit a `Severity::Warning` instead; for the `ArgSpec`-backed
+    /// scalar readers (`resolve_spec_arg` and the density ladder) the reason
+    /// lives in the `SEVERITY SPLIT` comment in reify-eval `geometry_ops`.
     ///
     /// `builtin` is the calling builtin name (e.g. `"moment_of_inertia"`);
     /// `arg_name` is the argument name (e.g. `"density"`).
@@ -309,48 +317,6 @@ pub fn length_spec() -> ArgSpec {
     }
 }
 
-// ── PRD 5 §3 Leg B: the DIMENSIONED reader specs ──────────────────────────────
-//
-// Task 5791 (PRD `docs/prds/v0_6/dimension-checked-readers.md` §3 Leg B) adds
-// the eleven ADDITIVE spec constructors the reader chokepoints of leaves β…ι
-// consume. Each mirrors the shape of [`density_spec`] / [`length_spec`] above
-// and reads its `dimension` from the `reify_core::DimensionVector` REGISTRY
-// const BY NAME — never from a hand-written `from_exps` exponent tuple — so a
-// later re-dimensioning is a one-line registry edit rather than a hunt through
-// every reader. (Precedent: task #5799 re-dimensioned `ROTATIONAL_STIFFNESS`
-// from rad⁻¹ to rad⁻²; a reader carrying its own tuple would have silently
-// disagreed with the registry from that day on.)
-//
-// Later tasks add constructors under the same rule (task 8674:
-// [`impulse_spec`], for `ImpulseForce.impulse`), seventeen in all; the
-// registry test `prd5_spec_constructors_read_dimensions_from_the_core_registry`
-// lists every one of them.
-//
-// # Why every one of them sets `migration_hint: None`
-//
-// `reify_core::units` today holds exactly two shared hint consts —
-// [`reify_core::units::LENGTH_MIGRATION_HINT`] and
-// [`reify_core::units::DENSITY_MIGRATION_HINT`] — and its "Why a HOIST and not
-// a copy" module doc records precisely why: those two are IRREGULAR hard-coded
-// literals that the EVAL layer (this module) and the COMPILE layer
-// (`reify-compiler::builtin_signatures`) must render byte-identically for the
-// same authoring mistake, so they genuinely can drift and that is what earns
-// them a shared const. None of the specs below has a compile-layer twin to
-// keep byte-identical yet, so minting more consts there would add an
-// edit site with nothing on the other end of it. The slot is left
-// INTENTIONALLY EMPTY until a consuming leaf grows that twin; the leaf
-// that does is the one that should hoist the const, following the same
-// hoist-not-a-copy argument.
-
-/// Returns the [`ArgSpec`] for a PRESSURE-semantic reader position (Pa =
-/// kg·m⁻¹·s⁻²).
-///
-/// PRD §3 Leg B routes these here: `ElasticMaterial`'s `youngs_modulus`,
-/// `yield_stress` and `shear_modulus`; the `FDMCouponOverride` orthotropic
-/// moduli `ex`/`ey`/`ez`/`gxy`; `yield_val`; `PressureLoad.magnitude`; and
-/// `TractionLoad.traction`.
-///
-/// `migration_hint` is intentionally `None` — see the section banner above.
 /// Returns the [`ArgSpec`] for an ANGLE-semantic builtin argument: a
 /// `Value::Scalar` with `DimensionVector::ANGLE` (radians). Mirrors
 /// [`length_spec`].
@@ -390,6 +356,51 @@ pub fn angle_spec() -> ArgSpec {
     }
 }
 
+// ── PRD 5 §3 Leg B: the DIMENSIONED reader specs ──────────────────────────────
+//
+// Task 5791 (PRD `docs/prds/v0_6/dimension-checked-readers.md` §3 Leg B) adds
+// the eleven ADDITIVE spec constructors the reader chokepoints of leaves β…ι
+// consume. Each mirrors the shape of [`density_spec`] / [`length_spec`] above
+// and reads its `dimension` from the `reify_core::DimensionVector` REGISTRY
+// const BY NAME — never from a hand-written `from_exps` exponent tuple — so a
+// later re-dimensioning is a one-line registry edit rather than a hunt through
+// every reader. (Precedent: task #5799 re-dimensioned `ROTATIONAL_STIFFNESS`
+// from rad⁻¹ to rad⁻²; a reader carrying its own tuple would have silently
+// disagreed with the registry from that day on.)
+//
+// Later tasks add constructors under the same rule (task 8674:
+// [`impulse_spec`], for `ImpulseForce.impulse`), seventeen in all; the
+// registry test `prd5_spec_constructors_read_dimensions_from_the_core_registry`
+// lists every one of them.
+//
+// # Why every one of them sets `migration_hint: None`
+//
+// `reify_core::units` holds three shared hint consts —
+// [`reify_core::units::LENGTH_MIGRATION_HINT`],
+// [`reify_core::units::DENSITY_MIGRATION_HINT`] and
+// [`reify_core::units::ANGLE_MIGRATION_HINT`] — and its "Why a HOIST and not
+// a copy" module doc records why: they are IRREGULAR hard-coded literals that
+// the EVAL layer (this module) and the COMPILE layer
+// (`reify-compiler::builtin_signatures`) must render byte-identically for the
+// same authoring mistake, so they can drift, and that is what earns each a
+// shared const. They serve the three hint-carrying specs ABOVE this banner:
+// [`density_spec`], [`length_spec`] and [`angle_spec`]. The compile layer's
+// counterpart for the dimensions below is the ctor-slot conformance check,
+// which COMPUTES its hint from the dimension
+// (`dimensioned_scalar_migration_hint` in `reify-compiler`'s
+// `conformance/mod.rs`) rather than reading a fixed literal, so no clause
+// exists for a shared const to hoist, and a runtime rejection at one of these
+// positions carries no hint.
+
+/// Returns the [`ArgSpec`] for a PRESSURE-semantic reader position (Pa =
+/// kg·m⁻¹·s⁻²).
+///
+/// PRD §3 Leg B routes these here: `ElasticMaterial`'s `youngs_modulus`,
+/// `yield_stress` and `shear_modulus`; the `FDMCouponOverride` orthotropic
+/// moduli `ex`/`ey`/`ez`/`gxy`; `yield_val`; `PressureLoad.magnitude`; and
+/// `TractionLoad.traction`.
+///
+/// `migration_hint` is intentionally `None` — see the section banner above.
 pub fn pressure_spec() -> ArgSpec {
     ArgSpec {
         type_name: "Pressure",
@@ -469,11 +480,10 @@ pub fn velocity_spec() -> ArgSpec {
 /// Returns the [`ArgSpec`] for an ACCELERATION-semantic reader position
 /// (m·s⁻²).
 ///
-/// PRD §3 Leg B routes `acceleration_limit` and `max_accel` here. Note the
-/// already-shipped `validate_dimensioned_scalar` call at
-/// `reify-stdlib/src/fea/loads.rs:161` passes an `accel_dim` of
-/// `DimensionVector::ACCELERATION`, so this is the spec its consuming leaf
-/// adopts.
+/// PRD §3 Leg B routes `acceleration_limit` and `max_accel` here. The Gravity
+/// `magnitude` reader of reify-eval's `stdlib_inputs::loads` reads through the
+/// same spec, so every acceleration position shares the one
+/// `DimensionVector::ACCELERATION` wording.
 ///
 /// `migration_hint` is intentionally `None` — see the section banner above.
 pub fn acceleration_spec() -> ArgSpec {
@@ -490,6 +500,7 @@ pub fn acceleration_spec() -> ArgSpec {
 /// PRD §3 Leg B routes `BodyForce.force_density` here.
 ///
 /// `migration_hint` is intentionally `None` — see the section banner above.
+// G-allow: consumer is the BodyForce.force_density reader in the shared FEA load reader (reify-eval stdlib_inputs/loads.rs), owned by #5800
 pub fn force_density_spec() -> ArgSpec {
     ArgSpec {
         type_name: "ForceDensity",
@@ -519,11 +530,10 @@ pub fn moment_of_inertia_spec() -> ArgSpec {
 /// position (N·m⁻¹ = kg·s⁻²).
 ///
 /// `DimensionVector::TRANSLATIONAL_STIFFNESS` is a NAME ALIAS of
-/// `DimensionVector::STIFFNESS` (`reify-core/src/dimension.rs:302`); the alias
-/// is used here so the reader names the joint kind it serves. Its revolute
-/// sibling [`rotational_stiffness_spec`] is a genuinely DISTINCT vector — PRD
-/// §3 Leg B routes `spring_rate` to one or the other BY JOINT KIND, so the two
-/// must never collapse. Pinned by
+/// `DimensionVector::STIFFNESS`; the alias is used here so the reader names
+/// the joint kind it serves. Its revolute sibling [`rotational_stiffness_spec`]
+/// is a genuinely DISTINCT vector — PRD §3 Leg B routes `spring_rate` to one or
+/// the other BY JOINT KIND, so the two must never collapse. Pinned by
 /// `translational_stiffness_and_stiffness_are_the_same_vector`.
 ///
 /// `migration_hint` is intentionally `None` — see the section banner above.
@@ -633,7 +643,6 @@ pub fn impulse_spec() -> ArgSpec {
     }
 }
 
-
 /// Returns the [`ArgSpec`] for a DELIBERATELY-BARE reader position — one whose
 /// quantity is genuinely dimensionless (a ratio, a count, a relative
 /// tolerance), so demanding a dimension of it would reject correct `.ri` code.
@@ -661,6 +670,8 @@ pub fn dimensionless_spec() -> ArgSpec {
     }
 }
 
+// ── the acceptance predicate and its positional readers ───────────────────────
+
 /// Classify `value` against `spec`.
 ///
 /// - `Value::Undef` → [`Acceptance::Undefined`] (quiet, no diagnostic needed).
@@ -677,11 +688,11 @@ pub fn dimensionless_spec() -> ArgSpec {
 ///   This arm is the **ONLY** departure from the seam frozen by amendment A1,
 ///   and it is provably INERT at every pre-existing call site: MEASURED, the
 ///   only `ArgSpec`s constructed anywhere in the workspace before task 5791
-///   were [`density_spec`] (MASS_DENSITY), [`length_spec`] (LENGTH) and the
-///   single inline literal at `reify-eval/src/geometry_ops.rs:10300`, whose
-///   lone caller (`resolve_scalar_dim_arg`, :10326) passes ANGLE. None is
-///   DIMENSIONLESS, so the guard is false for all of them and their observable
-///   behaviour is byte-identical. Pinned by
+///   were [`density_spec`] (MASS_DENSITY), [`length_spec`] (LENGTH) and a
+///   single inline literal in `geometry_ops`' angle reader, which carried
+///   ANGLE (since replaced by [`angle_spec`]). None is DIMENSIONLESS, so the
+///   guard is false for all of them and their observable behaviour is
+///   byte-identical. Pinned by
 ///   `bare_real_int_stay_rejected_at_every_dimensioned_spec`, which must be
 ///   read as the other half of this arm: without the guard, a bare `10` at a
 ///   LENGTH position would be silently read as 10 SI **metres** instead of
@@ -1162,9 +1173,9 @@ mod tests {
         );
     }
 
-    /// `TRANSLATIONAL_STIFFNESS` is a NAME ALIAS of `STIFFNESS` (dimension.rs:302)
-    /// while `ROTATIONAL_STIFFNESS` (dimension.rs:283) is a DISTINCT vector,
-    /// re-dimensioned by task #5799 to carry slot 7 (angle) at -2.
+    /// `TRANSLATIONAL_STIFFNESS` is a NAME ALIAS of `STIFFNESS` while
+    /// `ROTATIONAL_STIFFNESS` is a DISTINCT vector, re-dimensioned by task
+    /// #5799 to carry slot 7 (angle) at -2.
     ///
     /// PRD §3 Leg B routes a joint's `spring_rate` to ONE OR THE OTHER by joint
     /// kind (prismatic → translational, revolute → rotational), so a silent
@@ -1177,7 +1188,7 @@ mod tests {
         assert_eq!(
             translational_stiffness_spec().dimension,
             DV::STIFFNESS,
-            "TRANSLATIONAL_STIFFNESS aliases STIFFNESS (dimension.rs:302)"
+            "TRANSLATIONAL_STIFFNESS aliases STIFFNESS"
         );
         assert_ne!(
             rotational_stiffness_spec().dimension,
@@ -1578,10 +1589,11 @@ mod tests {
             "bare Real at a PRESSURE position must stay Rejected"
         );
 
-        // The ONLY other ArgSpec constructed anywhere in the workspace is the
-        // inline literal at `reify-eval/src/geometry_ops.rs:10300`, whose lone
-        // caller (`resolve_scalar_dim_arg`, :10326) passes ANGLE. Reconstructed
-        // here byte-for-byte so the freeze is asserted over the real shape.
+        // The ONLY other ArgSpec constructed in the workspace when this seam
+        // was frozen was the inline ANGLE literal in `geometry_ops`' angle
+        // reader (since replaced by `angle_spec()`). Reconstructed here
+        // byte-for-byte so the freeze is asserted over the shape that literal
+        // had.
         let angle_spec = ArgSpec {
             type_name: "Angle",
             dimension: DV::ANGLE,
@@ -1593,8 +1605,8 @@ mod tests {
                 Acceptance::Rejected(_)
             ),
             "bare Real at the inline ANGLE spec must stay Rejected — this is \
-             the shape geometry_ops.rs:10300 builds, and amendment A1 freezes \
-             its behaviour"
+             the shape the former inline literal had, and amendment A1 \
+             freezes its behaviour"
         );
     }
 
