@@ -73,12 +73,16 @@
 //! its arguments, and `as-value`, itself read as a value. The verdict is
 //! given the parameters its declarer wrote an argument for, each with its
 //! argument's braces guard and whether the instance's table declares it.
-//! The value is given the definition and each name of its table whose
-//! deciding declaration is a `param`. Every instance also declares its
-//! member lists, `children`, `members` and `descendants`, each a list of
-//! member values ([`crate::member_lists`]) over the names of its table whose
-//! deciding declaration is a sub or a collection, in declaration order;
-//! braces declare neither. The summary is handed what it reads:
+//! The value is given the definition and each name of its table whose role
+//! is a parameter. Every instance also declares its member lists,
+//! `children`, `members` and `descendants`, each a list of member values
+//! ([`crate::member_lists`]) over the names of its table whose role is a sub
+//! or a collection, in declaration order; braces declare neither. A name
+//! one declaration decides takes that declaration's role. A name of θ₂'s,
+//! which answers no-kind-supplied, takes every role any of its declarations
+//! gives it ([`Role::of_any`]), so the value and the lists read it and are
+//! blocked, whatever its declarations' order, rather than leave it out.
+//! The summary is handed what it reads:
 //! each constraint, each forall block, each member that is an instance or a
 //! collection, every other named member, and each guard and count cell; it
 //! reads the verdict on arguments, a fixed child, untold.
@@ -135,9 +139,9 @@ struct Declared {
 }
 
 /// A named member, how it is evaluated, the guard cells it is declared
-/// under, outermost first, whether its deciding declaration is a `param`,
-/// and whether it is a sub or a collection, which its instance's member
-/// lists list.
+/// under, outermost first, and its role ([`Role`]): whether its instance's
+/// value reads it as a parameter, and whether its instance's member lists
+/// list it as a sub or a collection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeclaredMember {
     name: PathName,
