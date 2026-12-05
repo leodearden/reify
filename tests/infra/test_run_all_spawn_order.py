@@ -17,7 +17,10 @@ records are in spawn order. With a weights file the pool starts its members
 heaviest first and a weighted intra-run-serial member stays in the serial
 phase; without one it starts them in discovered order. Either way every
 member runs once and the `--- Running:` replay stays in discovered order.
-Assertions are on order only; the one time bound is a hang guard.
+RunAllBrokenSpawnOrder gives the same run a spawn_order that doubles one
+member and drops another: the pool warns and starts every member once, in
+discovered order. Assertions are on order only; the one time bound is a hang
+guard.
 
 RealWeightsFile lints the tracked tests/infra/run-all-spawn-weights.manifest
 through the same lib functions: it has rows, none is malformed, and every
@@ -150,7 +153,7 @@ class RunAllFixture:
             "".join(f"{name} pool\n" for name in POOL_MEMBERS) + f"{SERIAL_MEMBER} intra-run-serial\n"
         )
 
-    def run(self, label, weights):
+    def run(self, label, weights, **env_overrides):
         """Run run_all.sh on the fixture with `weights` rows (None: no weights file)."""
         weights_file = self.infra / WEIGHTS_FILENAME
         weights_file.unlink(missing_ok=True)
@@ -163,6 +166,7 @@ class RunAllFixture:
             REIFY_RUN_ALL_POOL_CONCURRENCY="1",
             TMPDIR=str(self.tmp),
             REIFY_VERIFY_EVENT_LOG=str(channel),
+            **env_overrides,
         )
         result = subprocess.run(
             ["bash", str(RUN_ALL), str(self.infra)],
@@ -212,6 +216,27 @@ class RunAllSpawnOrder(unittest.TestCase):
     def test_without_a_weights_file_the_pool_starts_in_discovered_order(self):
         self.assert_passed(self.unweighted)
         self.assertEqual(first_attempt_starts(self.unweighted_events), list(DISCOVERED))
+
+
+# A spawn_order that prints the first name twice and drops the last. run_all.sh
+# imports it from the environment, and the lib's include guard keeps the lib's
+# own definition from replacing it.
+BROKEN_SPAWN_ORDER_ENV = {
+    "_REIFY_RUN_ALL_SPAWN_ORDER_LIB_SOURCED": "1",
+    "BASH_FUNC_spawn_order%%": """() { shift; printf '%s\\n' "$1" "$1" "${@:2:$#-2}"; }""",
+}
+
+
+class RunAllBrokenSpawnOrder(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fx = RunAllFixture(cls.addClassCleanup)
+        cls.result, cls.events = fx.run("broken", ("test_c.sh 300",), **BROKEN_SPAWN_ORDER_ENV)
+
+    def test_the_pool_falls_back_to_discovered_order_and_warns(self):
+        self.assertEqual(self.result.returncode, 0, self.result.stdout + self.result.stderr)
+        self.assertEqual(first_attempt_starts(self.events), list(DISCOVERED))
+        self.assertIn("WARNING: run_all.sh: spawn_order", self.result.stderr)
 
 
 class RealWeightsFile(unittest.TestCase):

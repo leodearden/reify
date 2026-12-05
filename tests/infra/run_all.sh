@@ -2313,6 +2313,13 @@ elif [ "$_H2_POOL_ACTIVE" -eq 1 ]; then
     done
     # Only Phase 1's start order follows this; every other phase keeps discovered order.
     mapfile -t _h2_spawn_order < <(spawn_order "$INFRA_DIR" "${_h2_pool_members[@]+"${_h2_pool_members[@]}"}")
+    # An order that does not hold each pool member exactly once would drop or
+    # double a member, changing a verdict: start in discovered order instead.
+    if [ "$(printf '%s\n' "${_h2_spawn_order[@]+"${_h2_spawn_order[@]}"}" | LC_ALL=C sort)" \
+        != "$(printf '%s\n' "${_h2_pool_members[@]+"${_h2_pool_members[@]}"}" | LC_ALL=C sort)" ]; then
+        echo "WARNING: run_all.sh: spawn_order printed ${#_h2_spawn_order[@]} names that are not the ${#_h2_pool_members[@]} pool members, each once; the pool starts them in discovered order" >&2
+        _h2_spawn_order=("${_h2_pool_members[@]+"${_h2_pool_members[@]}"}")
+    fi
 
     discovered="${#_h2_discovered_list[@]}"
 
