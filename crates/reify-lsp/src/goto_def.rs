@@ -544,7 +544,7 @@ fn admitted_decl_name_and_span(decl: &reify_ast::Declaration) -> Option<(&str, S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decl_oracle::test_fixtures::test_uri;
+    use crate::test_fixtures::test_uri;
     use tower_lsp::lsp_types::Url;
 
     /// Test helper: return the UTF-16 code unit count of the Nth line of `source`.
@@ -978,8 +978,8 @@ mod tests {
     // --- task 6388: uniform same-file declaration-name resolution ---
 
     /// The snippet table and `occurrences` are SHARED, not mirrored — see
-    /// `crate::decl_oracle::test_fixtures`.
-    use crate::decl_oracle::test_fixtures::{NAMED_DECL_SNIPPETS, occurrences};
+    /// `crate::test_fixtures`.
+    use crate::test_fixtures::{NAMED_DECL_SNIPPETS, occurrences};
 
     /// Convert an LSP range back to the `[start, end)` byte range it covers.
     fn range_to_byte_range(source: &str, range: Range) -> (usize, usize) {

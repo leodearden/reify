@@ -1,7 +1,7 @@
 use super::*;
-use crate::decl_oracle::test_fixtures::{find_sub, occurrences, span_of};
 use crate::convert::offset_to_position;
 use crate::references::test_support::apply_edits;
+use crate::test_fixtures::{find_sub, occurrences, span_of};
 use reify_core::ModulePath;
 use tower_lsp::lsp_types::Range;
 

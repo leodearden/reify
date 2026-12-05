@@ -9,13 +9,6 @@ use tower_lsp::lsp_types::Url;
 
 use crate::convert::is_ident_byte;
 
-/// Fixtures and helpers shared by several modules' `tests`, in their own file
-/// so no production module carries test data. Declared here, next to the
-/// `decl_name_and_span` oracle whose per-kind table is the largest of them.
-#[cfg(test)]
-#[path = "test_fixtures.rs"]
-pub(crate) mod test_fixtures;
-
 /// Extract a module name from a file URI.
 ///
 /// e.g., `file:///path/to/test.ri` → `"test"`.
@@ -254,8 +247,8 @@ pub fn name_token_span(source: &str, member_span: SourceSpan, name: &str) -> Sou
 
 #[cfg(test)]
 mod tests {
-    use super::test_fixtures::{NAMED_DECL_SNIPPETS, parse_one_clean};
     use super::*;
+    use crate::test_fixtures::{NAMED_DECL_SNIPPETS, parse_one_clean};
     use reify_core::ModulePath;
 
     // --- module_name_from_uri tests ---

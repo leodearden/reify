@@ -1,6 +1,6 @@
 use super::*;
-use crate::decl_oracle::test_fixtures::{find_sub, occurrences, span_of};
 use crate::convert::offset_to_position;
+use crate::test_fixtures::{find_sub, occurrences, span_of};
 use reify_core::ModulePath;
 
 /// Whether `span` lies fully within the byte range `[lo, hi)`.

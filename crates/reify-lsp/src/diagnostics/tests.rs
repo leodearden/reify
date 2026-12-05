@@ -5,7 +5,7 @@ use super::{
     freshness_diagnostics,
 };
 use crate::convert;
-use crate::decl_oracle::test_fixtures::{FEA_BEARING_SRC, FEA_WITH_AUTO_PARAM_SRC, test_uri};
+use crate::test_fixtures::{FEA_BEARING_SRC, FEA_WITH_AUTO_PARAM_SRC, test_uri};
 use reify_constraints::SimpleConstraintChecker;
 use reify_core::{Diagnostic, DiagnosticCode, ModulePath, Severity, ValueCellId, VersionId};
 use reify_ir::Satisfaction;

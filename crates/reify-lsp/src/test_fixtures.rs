@@ -6,9 +6,6 @@
 //! belongs in that module's own `tests`. The point of the single home is that
 //! the verbatim copies it replaced had to be edited in lockstep on every
 //! grammar change.
-//!
-//! Declared from `decl_oracle.rs` rather than the crate root, so the path is
-//! `crate::decl_oracle::test_fixtures`.
 
 use reify_ast::{Declaration, MemberDecl, ParsedModule, SubDecl};
 use reify_core::{ModulePath, SourceSpan};
