@@ -1,25 +1,17 @@
 //! Tests for ConstraintClassifier — classifying constraint expressions
 //! into their appropriate ConstraintDomain.
 
+use reify_compiler::relation_signatures::RELATION_FN_NAMES;
 use reify_constraints::ConstraintClassifier;
+use reify_core::Type;
+use reify_ir::{CompiledExpr, ConstraintDomain, Value};
 use reify_test_support::*;
-use reify_core::{ContentHash, Type};
-use reify_ir::{CompiledExpr, CompiledExprKind, ConstraintDomain, ResolvedFunction, Value};
 
-// --- Helper: build a geometry function call expression ---
-fn geometry_function_call(name: &str) -> CompiledExpr {
-    let arg = literal(mm(10.0));
-    CompiledExpr {
-        kind: CompiledExprKind::FunctionCall {
-            function: ResolvedFunction {
-                name: name.to_string(),
-                qualified_name: format!("std::geo::{}", name),
-            },
-            args: vec![arg],
-        },
-        result_type: Type::dimensionless_scalar(),
-        content_hash: ContentHash::of(b"geo_test"),
-    }
+/// The first constraint of `template`, as the compiler emits it from `source`.
+#[track_caller]
+fn compiled_constraint(source: &str, template: &str) -> CompiledExpr {
+    let mut problem = compiled_resolution_problem(source, template);
+    problem.constraints.remove(0).1
 }
 
 /// Scalar comparisons (thickness > 2mm) should classify as Dimensional.
@@ -74,57 +66,85 @@ fn classify_dimensionless_real_as_dimensional() {
     assert_eq!(domain, ConstraintDomain::Dimensional);
 }
 
-/// Expression with geometry function call should classify as Geometric.
+/// The compiler's arity-2 `distance` query over `point3`s, inline in a
+/// `constraint`, classifies as Geometric.
 #[test]
-fn classify_geometry_function_as_geometric() {
-    let geo_call = geometry_function_call("distance");
-    let threshold = literal(mm(5.0));
-    let expr = gt(geo_call, threshold);
+fn classify_compiled_inline_distance_as_geometric() {
+    let expr = compiled_constraint(
+        r#"structure def P {
+    let x : Length = auto
+    let y : Length = auto
+    constraint distance(point3(x, y, 0mm), point3(0mm, 0mm, 0mm)) == 10mm
+}"#,
+        "P",
+    );
 
-    let domain = ConstraintClassifier::classify(&expr);
-    assert_eq!(domain, ConstraintDomain::Geometric);
+    assert_eq!(
+        ConstraintClassifier::classify(&expr),
+        ConstraintDomain::Geometric,
+        "the compiler's `distance` over points must route Geometric: {expr:?}"
+    );
 }
 
-/// Conditional with mixed branches exercises all arms of collect_flags.
-///
-/// condition: ratio > 0.5 (numeric/Dimensional)
-/// then_branch: std::geo::distance(...) (Geometric)
-/// else_branch: flag == true (Logical)
-///
-/// Expected: CrossDomain (has all three domain flags).
-/// This locks in behavior before refactoring collect_flags to use walk().
+/// A conditional whose only geometric call sits in its then-branch, with a
+/// numeric condition and a numeric else-branch, is Geometric. It would be
+/// Dimensional if the walk missed the call inside the branch.
 #[test]
-fn classify_conditional_with_mixed_branches() {
-    // Condition: ratio > 0.5 (numeric → Dimensional)
-    let ratio = value_ref_typed("Part", "ratio", Type::dimensionless_scalar());
-    let half = literal(Value::Real(0.5));
-    let condition = gt(ratio, half);
+fn classify_conditional_with_geometric_branch_as_geometric() {
+    let expr = compiled_constraint(
+        r#"structure def P {
+    param ratio : Real = 0.7
+    let x : Length = auto
+    constraint if ratio > 0.5 then distance(point3(x, 0mm, 0mm), point3(0mm, 0mm, 0mm)) == 10mm else x > 1mm
+}"#,
+        "P",
+    );
 
-    // Then branch: geometry function call → Geometric
-    let then_branch = geometry_function_call("distance");
-
-    // Else branch: flag == true → Logical
-    let flag = value_ref_typed("Part", "flag", Type::Bool);
-    let t = literal(Value::Bool(true));
-    let else_branch = eq(flag, t);
-
-    let expr = CompiledExpr {
-        kind: CompiledExprKind::Conditional {
-            condition: Box::new(condition),
-            then_branch: Box::new(then_branch),
-            else_branch: Box::new(else_branch),
-        },
-        result_type: Type::Bool,
-        content_hash: ContentHash::of(b"test_cond"),
-    };
-
-    let domain = ConstraintClassifier::classify(&expr);
-    // Has numeric (from ratio > 0.5), geometric (from geo::distance), and logical (from flag == true)
-    // → CrossDomain
     assert_eq!(
-        domain,
-        ConstraintDomain::CrossDomain,
-        "Conditional with numeric condition, geometric then, and logical else should be CrossDomain"
+        ConstraintClassifier::classify(&expr),
+        ConstraintDomain::Geometric,
+        "the geometric call in the then-branch must route the conditional Geometric: {expr:?}"
+    );
+}
+
+/// The compiler's `angle` query takes Directions, so it stays Dimensional.
+#[test]
+fn compiled_angle_query_does_not_classify_geometric() {
+    let expr = compiled_constraint(
+        r#"structure def A {
+    constraint angle(dir(1, 0, 0), dir(0, 1, 0)) >= 10deg
+}"#,
+        "A",
+    );
+
+    assert_eq!(
+        ConstraintClassifier::classify(&expr),
+        ConstraintDomain::Dimensional,
+        "SolveSpace's angle pattern needs segment operands, while the compiler's `angle` \
+         takes Directions, so routing it Geometric would hand SolveSpace a shape it cannot \
+         lower: {expr:?}"
+    );
+}
+
+/// Every relation name in the compiler's own vocabulary, called with the
+/// compiler's `std::<name>` qualification, classifies as Geometric. The shared
+/// verbs `angle`/`distance` are not in that table; the compiled tests above
+/// cover them.
+#[test]
+fn relation_vocabulary_classifies_geometric() {
+    let not_geometric: Vec<(&str, ConstraintDomain)> = RELATION_FN_NAMES
+        .iter()
+        .map(|&name| {
+            let call = std_call(name, vec![], Type::Relation);
+            (name, ConstraintClassifier::classify(&call))
+        })
+        .filter(|(_, domain)| *domain != ConstraintDomain::Geometric)
+        .collect();
+
+    assert!(
+        not_geometric.is_empty(),
+        "relation names from the compiler's RELATION_FN_NAMES that do not classify \
+         Geometric: {not_geometric:?}"
     );
 }
 

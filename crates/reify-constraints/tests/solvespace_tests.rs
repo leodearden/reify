@@ -1,26 +1,12 @@
 //! Tests for SolveSpaceSolver — geometric constraint solving via libslvs FFI.
 
 use reify_constraints::SolveSpaceSolver;
-use reify_test_support::*;
 use reify_core::{ContentHash, DiagnosticCode, DimensionVector, Type};
-use reify_ir::{AutoParam, CompiledExpr, CompiledExprKind, ConstraintSolver, ResolutionProblem, ResolvedFunction, SolveResult, Value, ValueMap};
-
-// --- Helpers ---
-
-/// Build a geometry function call expression (e.g., std::geo::pt_pt_distance).
-fn geo_fn(name: &str, args: Vec<CompiledExpr>, result_type: Type) -> CompiledExpr {
-    CompiledExpr {
-        kind: CompiledExprKind::FunctionCall {
-            function: ResolvedFunction {
-                name: name.to_string(),
-                qualified_name: format!("std::geo::{}", name),
-            },
-            args,
-        },
-        result_type,
-        content_hash: ContentHash::of(format!("geo_{}", name).as_bytes()),
-    }
-}
+use reify_ir::{
+    AutoParam, CompiledExpr, CompiledExprKind, ConstraintSolver, ResolutionProblem, SolveResult,
+    Value, ValueMap,
+};
+use reify_test_support::*;
 
 /// SolveSpaceSolver must be Send + Sync (required by ConstraintSolver trait).
 #[test]
@@ -36,65 +22,32 @@ fn solvespace_solver_as_trait_object() {
     let _boxed: Box<dyn ConstraintSolver> = Box::new(solver);
 }
 
+// === Compiled sources ===
+
+/// The point `(x, y, 0)` constrained to lie 10mm from the origin.
+const POINT_10MM_FROM_ORIGIN: &str = r#"structure def P {
+    let x : Length = auto
+    let y : Length = auto
+    constraint distance(point3(x, y, 0mm), point3(0mm, 0mm, 0mm)) == 10mm
+}"#;
+
+/// The point `(x, y, 0)` constrained to lie both 10mm and 20mm from the origin.
+const POINT_10MM_AND_20MM_FROM_ORIGIN: &str = r#"structure def P {
+    let x : Length = auto
+    let y : Length = auto
+    constraint distance(point3(x, y, 0mm), point3(0mm, 0mm, 0mm)) == 10mm
+    constraint distance(point3(x, y, 0mm), point3(0mm, 0mm, 0mm)) == 20mm
+}"#;
+
 /// Solve a simple point-to-point distance constraint.
 ///
 /// Two auto params (x, y) for a point, constrained to be 10mm from origin.
-/// Expression: eq(pt_pt_distance(point(x, y, 0), point(0, 0, 0)), 10mm)
 #[test]
 fn solve_simple_point_distance_constraint() {
     let solver = SolveSpaceSolver;
-
-    let x_id = vcid("Point", "x");
-    let y_id = vcid("Point", "y");
-
-    // Build expression: pt_pt_distance(point(x, y, 0), origin) == 10mm
-    let pt_x = value_ref_typed("Point", "x", Type::length());
-    let pt_y = value_ref_typed("Point", "y", Type::length());
-    let zero = literal(Value::Scalar {
-        si_value: 0.0,
-        dimension: DimensionVector::LENGTH,
-    });
-
-    // First point: (x, y, 0) — auto params
-    let point_a = geo_fn(
-        "point3d",
-        vec![pt_x, pt_y, zero.clone()],
-        Type::dimensionless_scalar(), // placeholder result type for points
-    );
-
-    // Origin: (0, 0, 0)
-    let origin = geo_fn(
-        "point3d",
-        vec![zero.clone(), zero.clone(), zero],
-        Type::dimensionless_scalar(),
-    );
-
-    // distance(point_a, origin)
-    let dist_call = geo_fn("pt_pt_distance", vec![point_a, origin], Type::length());
-
-    // distance == 10mm
-    let ten_mm = literal(mm(10.0));
-    let constraint_expr = eq(dist_call, ten_mm);
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![
-            AutoParam {
-                id: x_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: y_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-        ],
-        constraints: vec![(cnid("Point", 0), constraint_expr)],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
+    let problem = compiled_resolution_problem(POINT_10MM_FROM_ORIGIN, "P");
+    let x_id = vcid("P", "x");
+    let y_id = vcid("P", "y");
 
     let result = solver.solve(&problem);
     match result {
@@ -113,6 +66,196 @@ fn solve_simple_point_distance_constraint() {
         }
         other => panic!("expected Solved, got {:?}", other),
     }
+}
+
+/// Overconstrained system returns Infeasible.
+#[test]
+fn solve_overconstrained_returns_infeasible() {
+    let solver = SolveSpaceSolver;
+    let problem = compiled_resolution_problem(POINT_10MM_AND_20MM_FROM_ORIGIN, "P");
+
+    let result = solver.solve(&problem);
+    match result {
+        SolveResult::Infeasible { diagnostics } => {
+            assert!(!diagnostics.is_empty(), "should have diagnostics");
+        }
+        other => panic!(
+            "overconstrained system should be Infeasible, got {:?}",
+            other
+        ),
+    }
+}
+
+/// Inconsistent geometric constraints must carry DiagnosticCode::ConstraintUnsatisfiable.
+/// Reuses the overconstrained source from solve_overconstrained_returns_infeasible.
+#[test]
+fn inconsistent_geometric_diagnostic_carries_constraint_unsatisfiable_code() {
+    let solver = SolveSpaceSolver;
+    let problem = compiled_resolution_problem(POINT_10MM_AND_20MM_FROM_ORIGIN, "P");
+
+    let result = solver.solve(&problem);
+    match result {
+        SolveResult::Infeasible { diagnostics } => {
+            assert!(!diagnostics.is_empty(), "should have diagnostics");
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.code == Some(DiagnosticCode::ConstraintUnsatisfiable)),
+                "inconsistent geometric diagnostic must carry ConstraintUnsatisfiable code; got: {:?}",
+                diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            );
+        }
+        other => panic!(
+            "overconstrained system should be Infeasible, got {:?}",
+            other
+        ),
+    }
+}
+
+/// Underconstrained system still solves (finds any valid position).
+#[test]
+fn solve_underconstrained_solves_with_dof() {
+    let solver = SolveSpaceSolver;
+    let problem = compiled_resolution_problem(
+        r#"structure def P {
+    let x : Length = auto
+    let y : Length = auto
+    let z : Length = auto
+    constraint distance(point3(x, y, z), point3(0mm, 0mm, 0mm)) == 15mm
+}"#,
+        "P",
+    );
+    let x_id = vcid("P", "x");
+    let y_id = vcid("P", "y");
+    let z_id = vcid("P", "z");
+
+    let result = solver.solve(&problem);
+    match result {
+        SolveResult::Solved { values, .. } => {
+            let x = values.get(&x_id).unwrap().as_f64().unwrap();
+            let y = values.get(&y_id).unwrap().as_f64().unwrap();
+            let z = values.get(&z_id).unwrap().as_f64().unwrap();
+            let dist = (x * x + y * y + z * z).sqrt();
+            assert!(
+                (dist - 0.015).abs() < 1e-6,
+                "distance should be ~15mm (0.015m), got {} m",
+                dist,
+            );
+        }
+        other => panic!("expected Solved for underconstrained, got {:?}", other),
+    }
+}
+
+/// SolveSpaceSolver.solve() must never panic on valid input.
+///
+/// This is a regression guard documenting the no-panic contract.
+/// Uses catch_unwind to detect any panics.
+#[test]
+fn solve_never_panics_on_valid_input() {
+    use std::panic;
+
+    let result = panic::catch_unwind(|| {
+        let solver = SolveSpaceSolver;
+        let problem = compiled_resolution_problem(POINT_10MM_FROM_ORIGIN, "P");
+        solver.solve(&problem)
+    });
+
+    assert!(
+        result.is_ok(),
+        "SolveSpaceSolver.solve() panicked on valid input"
+    );
+    // Also verify it actually solved
+    match result.unwrap() {
+        SolveResult::Solved { .. } => {} // expected
+        other => panic!("expected Solved, got {:?}", other),
+    }
+}
+
+// NOTE: Lock poisoning of the internal SLVS_LOCK mutex is untestable from
+// outside the module because the static Mutex is private. The solver's
+// poisoned-lock path (returning NoProgress) is verified by code inspection
+// and the fact that `Mutex::lock()` returns `Result` which is matched
+// in the `solve_raw` implementation. The `solve_never_panics_on_valid_input`
+// test above provides coverage for the no-panic contract.
+
+/// A compiled constraint SolveSpace has no pattern for — an inequality over the
+/// compiler's `distance` — returns NoProgress, not a panic.
+#[test]
+fn solve_unrecognized_pattern_falls_through() {
+    let solver = SolveSpaceSolver;
+    let problem = compiled_resolution_problem(
+        r#"structure def P {
+    let x : Length = auto
+    constraint distance(point3(x, 0mm, 0mm), point3(0mm, 0mm, 0mm)) >= 1mm
+}"#,
+        "P",
+    );
+
+    let result = solver.solve(&problem);
+    match result {
+        SolveResult::NoProgress { reason } => {
+            assert!(
+                reason.contains("unrecognized"),
+                "reason should mention unrecognized, got: {}",
+                reason,
+            );
+        }
+        other => panic!(
+            "expected NoProgress for unrecognized pattern, got {:?}",
+            other
+        ),
+    }
+}
+
+/// solve() must return SolveResult::NoProgress when a point coordinate is a
+/// non-auto cell (here the param `fy`), even though its value is in current_values.
+///
+/// Because extract_coord only accepts auto params and literals, a ValueRef that
+/// is not in auto_params causes recognize_pattern to return None, which means
+/// solve() returns NoProgress with "unrecognized geometric constraint pattern".
+/// This exercises the NoProgress return path in solve() at the constraint-loop level.
+#[test]
+fn solve_returns_no_progress_for_non_auto_coordinate() {
+    let solver = SolveSpaceSolver;
+    let problem = compiled_resolution_problem(
+        r#"structure def P {
+    param fy : Length = 5mm
+    let x : Length = auto
+    constraint distance(point3(x, fy, 0mm), point3(0mm, 0mm, 0mm)) == 10mm
+}"#,
+        "P",
+    );
+
+    let result = solver.solve(&problem);
+    match result {
+        SolveResult::NoProgress { reason } => {
+            // The non-auto ValueRef (fy) causes pattern recognition to fail,
+            // so the reason is "unrecognized geometric constraint pattern".
+            assert!(
+                !reason.is_empty(),
+                "NoProgress reason should be non-empty, got empty string"
+            );
+            // Verify it's not a spurious "no constraints recognized" failure
+            // — we DO have a constraint, it's just unrecognizable.
+            assert!(
+                reason.contains("unrecognized"),
+                "reason should explain why progress was impossible, got: {}",
+                reason
+            );
+        }
+        other => panic!(
+            "expected NoProgress for constraint with a non-auto coordinate, got {:?}",
+            other
+        ),
+    }
+}
+
+// === Hand-built IR ===
+
+/// A `std::<name>` call built by hand, for shapes the compiler refuses or must not be
+/// relied on to emit; these tests pin SolveSpace's pattern lowering on hand-built IR only.
+fn hand_built_call(name: &str, args: Vec<CompiledExpr>, result_type: Type) -> CompiledExpr {
+    std_call(name, args, result_type)
 }
 
 /// Solve an angle constraint between two lines.
@@ -138,13 +281,13 @@ fn solve_angle_constraint() {
     });
 
     // Fixed points for line1
-    let origin = geo_fn(
-        "point3d",
+    let origin = hand_built_call(
+        "point3",
         vec![zero.clone(), zero.clone(), zero.clone()],
         Type::dimensionless_scalar(),
     );
-    let pt_x_axis = geo_fn(
-        "point3d",
+    let pt_x_axis = hand_built_call(
+        "point3",
         vec![ten_mm, zero.clone(), zero.clone()],
         Type::dimensionless_scalar(),
     );
@@ -152,26 +295,26 @@ fn solve_angle_constraint() {
     // Auto point for line2 endpoint
     let pt2_x = value_ref_typed("Line2", "x", Type::length());
     let pt2_y = value_ref_typed("Line2", "y", Type::length());
-    let pt2 = geo_fn(
-        "point3d",
+    let pt2 = hand_built_call(
+        "point3",
         vec![pt2_x, pt2_y, zero.clone()],
         Type::dimensionless_scalar(),
     );
 
     // line1 and line2 as line_segment expressions
-    let line1 = geo_fn(
+    let line1 = hand_built_call(
         "line_segment",
         vec![origin.clone(), pt_x_axis],
         Type::dimensionless_scalar(),
     );
-    let line2 = geo_fn(
+    let line2 = hand_built_call(
         "line_segment",
         vec![origin, pt2],
         Type::dimensionless_scalar(),
     );
 
     // angle(line1, line2) == 90deg (in radians: pi/2)
-    let angle_call = geo_fn("angle", vec![line1, line2], Type::dimensionless_scalar());
+    let angle_call = hand_built_call("angle", vec![line1, line2], Type::dimensionless_scalar());
     let ninety_deg = literal(deg(90.0));
     let constraint_expr = eq(angle_call, ninety_deg);
 
@@ -263,25 +406,25 @@ fn solve_parallel_constraint() {
     };
 
     // line1: (0,0,0) → (0.01, 0.01, 0)
-    let origin = geo_fn(
-        "point3d",
+    let origin = hand_built_call(
+        "point3",
         vec![zero.clone(), zero.clone(), zero.clone()],
         Type::dimensionless_scalar(),
     );
-    let pt1_end = geo_fn(
-        "point3d",
+    let pt1_end = hand_built_call(
+        "point3",
         vec![l(0.01), l(0.01), zero.clone()],
         Type::dimensionless_scalar(),
     );
 
     // line2: (0.02, 0, 0) → (x2, y2, 0) — auto params
-    let pt2_start = geo_fn(
-        "point3d",
+    let pt2_start = hand_built_call(
+        "point3",
         vec![l(0.02), zero.clone(), zero.clone()],
         Type::dimensionless_scalar(),
     );
-    let pt2_end = geo_fn(
-        "point3d",
+    let pt2_end = hand_built_call(
+        "point3",
         vec![
             value_ref_typed("Line2", "ex", Type::length()),
             value_ref_typed("Line2", "ey", Type::length()),
@@ -290,19 +433,19 @@ fn solve_parallel_constraint() {
         Type::dimensionless_scalar(),
     );
 
-    let line1 = geo_fn(
+    let line1 = hand_built_call(
         "line_segment",
         vec![origin, pt1_end],
         Type::dimensionless_scalar(),
     );
-    let line2 = geo_fn(
+    let line2 = hand_built_call(
         "line_segment",
         vec![pt2_start, pt2_end],
         Type::dimensionless_scalar(),
     );
 
     // parallel(line1, line2) — boolean constraint (top-level function call)
-    let constraint_expr = geo_fn("parallel", vec![line1, line2], Type::Bool);
+    let constraint_expr = hand_built_call("parallel", vec![line1, line2], Type::Bool);
 
     let mut current = ValueMap::new();
     current.insert(
@@ -379,8 +522,8 @@ fn solve_coincident_constraint() {
         dimension: DimensionVector::LENGTH,
     });
 
-    let pt1 = geo_fn(
-        "point3d",
+    let pt1 = hand_built_call(
+        "point3",
         vec![
             value_ref_typed("P1", "x", Type::length()),
             value_ref_typed("P1", "y", Type::length()),
@@ -388,8 +531,8 @@ fn solve_coincident_constraint() {
         ],
         Type::dimensionless_scalar(),
     );
-    let pt2 = geo_fn(
-        "point3d",
+    let pt2 = hand_built_call(
+        "point3",
         vec![
             value_ref_typed("P2", "x", Type::length()),
             value_ref_typed("P2", "y", Type::length()),
@@ -398,7 +541,7 @@ fn solve_coincident_constraint() {
         Type::dimensionless_scalar(),
     );
 
-    let constraint_expr = geo_fn("coincident", vec![pt1, pt2], Type::Bool);
+    let constraint_expr = hand_built_call("coincident", vec![pt1, pt2], Type::Bool);
 
     let mut current = ValueMap::new();
     current.insert(
@@ -480,280 +623,7 @@ fn solve_coincident_constraint() {
     }
 }
 
-/// Overconstrained system returns Infeasible.
-#[test]
-fn solve_overconstrained_returns_infeasible() {
-    let solver = SolveSpaceSolver;
-
-    let x_id = vcid("Point", "x");
-    let y_id = vcid("Point", "y");
-
-    let zero = literal(Value::Scalar {
-        si_value: 0.0,
-        dimension: DimensionVector::LENGTH,
-    });
-
-    let pt = geo_fn(
-        "point3d",
-        vec![
-            value_ref_typed("Point", "x", Type::length()),
-            value_ref_typed("Point", "y", Type::length()),
-            zero.clone(),
-        ],
-        Type::dimensionless_scalar(),
-    );
-    let origin = geo_fn(
-        "point3d",
-        vec![zero.clone(), zero.clone(), zero],
-        Type::dimensionless_scalar(),
-    );
-
-    // distance(pt, origin) == 10mm
-    let dist1 = geo_fn(
-        "pt_pt_distance",
-        vec![pt.clone(), origin.clone()],
-        Type::length(),
-    );
-    let c1 = eq(dist1, literal(mm(10.0)));
-
-    // distance(pt, origin) == 20mm — contradicts c1
-    let dist2 = geo_fn("pt_pt_distance", vec![pt, origin], Type::length());
-    let c2 = eq(dist2, literal(mm(20.0)));
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![
-            AutoParam {
-                id: x_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: y_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-        ],
-        constraints: vec![(cnid("Over", 0), c1), (cnid("Over", 1), c2)],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::Infeasible { diagnostics } => {
-            assert!(!diagnostics.is_empty(), "should have diagnostics");
-        }
-        other => panic!(
-            "overconstrained system should be Infeasible, got {:?}",
-            other
-        ),
-    }
-}
-
-/// Underconstrained system still solves (finds any valid position).
-#[test]
-fn solve_underconstrained_solves_with_dof() {
-    let solver = SolveSpaceSolver;
-
-    let x_id = vcid("Point", "x");
-    let y_id = vcid("Point", "y");
-    let z_id = vcid("Point", "z");
-
-    let zero = literal(Value::Scalar {
-        si_value: 0.0,
-        dimension: DimensionVector::LENGTH,
-    });
-
-    let pt = geo_fn(
-        "point3d",
-        vec![
-            value_ref_typed("Point", "x", Type::length()),
-            value_ref_typed("Point", "y", Type::length()),
-            value_ref_typed("Point", "z", Type::length()),
-        ],
-        Type::dimensionless_scalar(),
-    );
-    let origin = geo_fn(
-        "point3d",
-        vec![zero.clone(), zero.clone(), zero],
-        Type::dimensionless_scalar(),
-    );
-
-    let dist = geo_fn("pt_pt_distance", vec![pt, origin], Type::length());
-    let constraint_expr = eq(dist, literal(mm(15.0)));
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![
-            AutoParam {
-                id: x_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: y_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: z_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-        ],
-        constraints: vec![(cnid("Under", 0), constraint_expr)],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::Solved { values, .. } => {
-            let x = values.get(&x_id).unwrap().as_f64().unwrap();
-            let y = values.get(&y_id).unwrap().as_f64().unwrap();
-            let z = values.get(&z_id).unwrap().as_f64().unwrap();
-            let dist = (x * x + y * y + z * z).sqrt();
-            assert!(
-                (dist - 0.015).abs() < 1e-6,
-                "distance should be ~15mm (0.015m), got {} m",
-                dist,
-            );
-        }
-        other => panic!("expected Solved for underconstrained, got {:?}", other),
-    }
-}
-
-/// SolveSpaceSolver.solve() must never panic on valid input.
-///
-/// This is a regression guard documenting the no-panic contract.
-/// Uses catch_unwind to detect any panics.
-#[test]
-fn solve_never_panics_on_valid_input() {
-    use std::panic;
-
-    let result = panic::catch_unwind(|| {
-        let solver = SolveSpaceSolver;
-
-        let x_id = vcid("Point", "x");
-        let y_id = vcid("Point", "y");
-
-        let zero = literal(Value::Scalar {
-            si_value: 0.0,
-            dimension: DimensionVector::LENGTH,
-        });
-
-        let pt = geo_fn(
-            "point3d",
-            vec![
-                value_ref_typed("Point", "x", Type::length()),
-                value_ref_typed("Point", "y", Type::length()),
-                zero.clone(),
-            ],
-            Type::dimensionless_scalar(),
-        );
-        let origin = geo_fn(
-            "point3d",
-            vec![zero.clone(), zero.clone(), zero],
-            Type::dimensionless_scalar(),
-        );
-        let dist = geo_fn("pt_pt_distance", vec![pt, origin], Type::length());
-        let constraint_expr = eq(dist, literal(mm(10.0)));
-
-        let problem = ResolutionProblem {
-            dependent_cells: Vec::new(),
-            auto_params: vec![
-                AutoParam {
-                    id: x_id,
-                    param_type: Type::length(),
-                    free: false,
-                },
-                AutoParam {
-                    id: y_id,
-                    param_type: Type::length(),
-                    free: false,
-                },
-            ],
-            constraints: vec![(cnid("NoPanic", 0), constraint_expr)],
-            current_values: ValueMap::new(),
-            objective: None,
-            functions: vec![].into(),
-        };
-
-        solver.solve(&problem)
-    });
-
-    assert!(
-        result.is_ok(),
-        "SolveSpaceSolver.solve() panicked on valid input"
-    );
-    // Also verify it actually solved
-    match result.unwrap() {
-        SolveResult::Solved { .. } => {} // expected
-        other => panic!("expected Solved, got {:?}", other),
-    }
-}
-
-// NOTE: Lock poisoning of the internal SLVS_LOCK mutex is untestable from
-// outside the module because the static Mutex is private. The solver's
-// poisoned-lock path (returning NoProgress) is verified by code inspection
-// and the fact that `Mutex::lock()` returns `Result` which is matched
-// in the `solve_raw` implementation. The `solve_never_panics_on_valid_input`
-// test above provides coverage for the no-panic contract.
-
-/// Unrecognized geometric pattern returns NoProgress, not a panic.
-#[test]
-fn solve_unrecognized_pattern_falls_through() {
-    let solver = SolveSpaceSolver;
-
-    let x_id = vcid("Point", "x");
-
-    // A complex nested expression that doesn't match any known pattern
-    let unknown_fn = CompiledExpr {
-        kind: CompiledExprKind::FunctionCall {
-            function: ResolvedFunction {
-                name: "some_exotic_constraint".to_string(),
-                qualified_name: "std::geo::some_exotic_constraint".to_string(),
-            },
-            args: vec![value_ref_typed("Point", "x", Type::length())],
-        },
-        result_type: Type::dimensionless_scalar(),
-        content_hash: ContentHash::of(b"exotic"),
-    };
-    let constraint_expr = gt(unknown_fn, literal(Value::Real(5.0)));
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![AutoParam {
-            id: x_id,
-            param_type: Type::length(),
-            free: false,
-        }],
-        constraints: vec![(cnid("Unknown", 0), constraint_expr)],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            assert!(
-                reason.contains("unrecognized"),
-                "reason should mention unrecognized, got: {}",
-                reason,
-            );
-        }
-        other => panic!(
-            "expected NoProgress for unrecognized pattern, got {:?}",
-            other
-        ),
-    }
-}
-
-/// A point3d with a non-numeric coordinate (e.g., boolean literal) should not
+/// A point3 with a non-numeric coordinate (e.g., boolean literal) should not
 /// be recognized as a valid geometric pattern. Previously, extract_coord silently
 /// returned CoordRef::Fixed(0.0) for non-numeric values, causing wrong coordinates.
 #[test]
@@ -774,22 +644,22 @@ fn non_numeric_coord_returns_none() {
         dimension: DimensionVector::LENGTH,
     });
 
-    // point3d(x, true, 0) — second arg is non-numeric
-    let bad_point = geo_fn(
-        "point3d",
+    // point3(x, true, 0) — second arg is non-numeric
+    let bad_point = hand_built_call(
+        "point3",
         vec![pt_x, bool_literal, zero.clone()],
         Type::dimensionless_scalar(),
     );
 
     // origin: (0, 0, 0)
-    let origin = geo_fn(
-        "point3d",
+    let origin = hand_built_call(
+        "point3",
         vec![zero.clone(), zero.clone(), zero],
         Type::dimensionless_scalar(),
     );
 
     // distance(bad_point, origin) == 10mm
-    let dist_call = geo_fn("pt_pt_distance", vec![bad_point, origin], Type::length());
+    let dist_call = hand_built_call("distance", vec![bad_point, origin], Type::length());
     let ten_mm = literal(mm(10.0));
     let constraint_expr = eq(dist_call, ten_mm);
 
@@ -818,171 +688,6 @@ fn non_numeric_coord_returns_none() {
         }
         other => panic!(
             "expected NoProgress for non-numeric coordinate, got {:?}",
-            other
-        ),
-    }
-}
-
-/// solve() must return SolveResult::NoProgress when a constraint expression
-/// contains a non-auto ValueRef cell_id that is absent from current_values.
-///
-/// Because extract_coord only accepts auto params and literals, a ValueRef that
-/// is not in auto_params causes recognize_pattern to return None, which means
-/// solve() returns NoProgress with "unrecognized geometric constraint pattern".
-/// This exercises the NoProgress return path in solve() at the constraint-loop level.
-#[test]
-fn solve_returns_no_progress_for_missing_non_auto_value() {
-    let solver = SolveSpaceSolver;
-
-    const AUTO_ENTITY: &str = "Auto";
-    const X_MEMBER: &str = "x";
-    const FIXED_ENTITY: &str = "Fixed";
-    const Y_MEMBER: &str = "y";
-
-    // A cell_id that is NOT in auto_params — simulates an incomplete eval pass.
-    // (Used as FIXED_ENTITY/Y_MEMBER in the ValueRef below; intentionally absent from auto_params)
-
-    // Auto param for x (present in auto_params so the problem is non-trivial)
-    let x_id = vcid(AUTO_ENTITY, X_MEMBER);
-
-    let zero = literal(Value::Scalar {
-        si_value: 0.0,
-        dimension: DimensionVector::LENGTH,
-    });
-
-    // Point with x=auto, y=non-auto ValueRef (FIXED_ENTITY/Y_MEMBER NOT in auto_params)
-    let pt_x = value_ref_typed(AUTO_ENTITY, X_MEMBER, Type::length());
-    let pt_y = value_ref_typed(FIXED_ENTITY, Y_MEMBER, Type::length());
-    let point_a = geo_fn(
-        "point3d",
-        vec![pt_x, pt_y, zero.clone()],
-        Type::dimensionless_scalar(),
-    );
-
-    // Origin: (0, 0, 0)
-    let origin = geo_fn(
-        "point3d",
-        vec![zero.clone(), zero.clone(), zero],
-        Type::dimensionless_scalar(),
-    );
-
-    let dist_call = geo_fn("pt_pt_distance", vec![point_a, origin], Type::length());
-    let ten_mm = literal(mm(10.0));
-    let constraint_expr = eq(dist_call, ten_mm);
-
-    // fixed_y_id is intentionally absent from both auto_params and current_values.
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![AutoParam {
-            id: x_id.clone(),
-            param_type: Type::length(),
-            free: false,
-        }],
-        constraints: vec![(cnid("Test", 0), constraint_expr)],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            // The non-auto ValueRef (fixed_y_id) causes pattern recognition to fail,
-            // so the reason is "unrecognized geometric constraint pattern".
-            assert!(
-                !reason.is_empty(),
-                "NoProgress reason should be non-empty, got empty string"
-            );
-            // Verify it's not a spurious "no constraints recognized" failure
-            // — we DO have a constraint, it's just unrecognizable.
-            assert!(
-                reason.contains("unrecognized"),
-                "reason should explain why progress was impossible, got: {}",
-                reason
-            );
-        }
-        other => panic!(
-            "expected NoProgress for constraint with non-auto missing value, got {:?}",
-            other
-        ),
-    }
-}
-
-/// Inconsistent geometric constraints must carry DiagnosticCode::ConstraintUnsatisfiable.
-/// Reuses the overconstrained setup from solve_overconstrained_returns_infeasible.
-#[test]
-fn inconsistent_geometric_diagnostic_carries_constraint_unsatisfiable_code() {
-    let solver = SolveSpaceSolver;
-
-    let x_id = vcid("Point", "x");
-    let y_id = vcid("Point", "y");
-
-    let zero = literal(Value::Scalar {
-        si_value: 0.0,
-        dimension: DimensionVector::LENGTH,
-    });
-
-    let pt = geo_fn(
-        "point3d",
-        vec![
-            value_ref_typed("Point", "x", Type::length()),
-            value_ref_typed("Point", "y", Type::length()),
-            zero.clone(),
-        ],
-        Type::dimensionless_scalar(),
-    );
-    let origin = geo_fn(
-        "point3d",
-        vec![zero.clone(), zero.clone(), zero],
-        Type::dimensionless_scalar(),
-    );
-
-    // distance(pt, origin) == 10mm
-    let dist1 = geo_fn(
-        "pt_pt_distance",
-        vec![pt.clone(), origin.clone()],
-        Type::length(),
-    );
-    let c1 = eq(dist1, literal(mm(10.0)));
-
-    // distance(pt, origin) == 20mm — contradicts c1
-    let dist2 = geo_fn("pt_pt_distance", vec![pt, origin], Type::length());
-    let c2 = eq(dist2, literal(mm(20.0)));
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![
-            AutoParam {
-                id: x_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: y_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-        ],
-        constraints: vec![(cnid("Over", 0), c1), (cnid("Over", 1), c2)],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::Infeasible { diagnostics } => {
-            assert!(!diagnostics.is_empty(), "should have diagnostics");
-            assert!(
-                diagnostics
-                    .iter()
-                    .any(|d| d.code == Some(DiagnosticCode::ConstraintUnsatisfiable)),
-                "inconsistent geometric diagnostic must carry ConstraintUnsatisfiable code; got: {:?}",
-                diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
-            );
-        }
-        other => panic!(
-            "overconstrained system should be Infeasible, got {:?}",
             other
         ),
     }

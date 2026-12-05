@@ -288,11 +288,10 @@ const EVAL_FAMILY_POSTURE: reify_eval::SolverPosture =
 /// wires the production [`reify_constraints::SolverRegistry`]; all compute
 /// trampolines are then registered so `@optimized` targets dispatch correctly.
 ///
-/// The production registry installs `DimensionalSolver` (dimensional constraints)
-/// and `SolveSpaceSolver` (geometric constraints: `std::distance`,
-/// `std::angle_between`, `std::parallel`, `std::tangent`, `std::geo::*`).
-/// This mirrors the GUI's `EngineSession::with_registered_kernel` solver so that
-/// CLI and GUI resolve auto-params identically.
+/// The solver set is [`reify_constraints::SolverRegistry::production`], the one
+/// set the CLI and GUI share. This mirrors the GUI's
+/// `EngineSession::with_registered_kernel` solver so that CLI and GUI resolve
+/// auto-params identically.
 ///
 /// [`geometry_routing::geometry_routed_front_end`] picks the constructor this
 /// function is handed. Keeping the posture, [`register_compute_trampolines`] and

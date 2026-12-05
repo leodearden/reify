@@ -3,7 +3,7 @@
 use reify_constraints::{DimensionalSolver, SolveSpaceSolver, SolverRegistry};
 use reify_test_support::*;
 use reify_core::{ContentHash, DimensionVector, Type};
-use reify_ir::{AutoParam, BinOp, CompiledExpr, CompiledExprKind, ConstraintSolver, ObjectiveCombination, ObjectiveSense, ObjectiveSet, ObjectiveTerm, RankedSolveResult, ResolutionProblem, ResolvedFunction, SolveResult, Value, ValueMap};
+use reify_ir::{AutoParam, BinOp, CompiledExpr, CompiledExprKind, ConstraintSolver, ObjectiveCombination, ObjectiveSense, ObjectiveSet, ObjectiveTerm, RankedSolveResult, ResolutionProblem, SolveResult, Value, ValueMap};
 
 /// The box `lo <= Part.x <= hi` (metres) written the way a model states one: two
 /// length constraints, numbered `first` and `first + 1`, which the domain
@@ -1053,79 +1053,24 @@ fn solve_ranked_registry_empty_problem_maps_through_unchanged() {
 
 // === SolveSpace geometric solver integration via registry ===
 
-/// Build a geometry function call expression (e.g., std::geo::pt_pt_distance).
-fn geo_fn(name: &str, args: Vec<CompiledExpr>, result_type: Type) -> CompiledExpr {
-    CompiledExpr {
-        kind: CompiledExprKind::FunctionCall {
-            function: ResolvedFunction {
-                name: name.to_string(),
-                qualified_name: format!("std::geo::{}", name),
-            },
-            args,
-        },
-        result_type,
-        content_hash: ContentHash::of(format!("geo_{}", name).as_bytes()),
-    }
-}
-
-/// Returns `(x_id, y_id, problem)` for a `pt_pt_distance == 10mm` geometric problem.
+/// Returns `(x_id, y_id, problem)` for the compiled template `P` constraining the
+/// point `(x, y, 0)` to lie 10mm from the origin: the compiler's `std::distance`
+/// over two `std::point3`s.
 ///
 /// Both `registry_dispatches_geometric_to_solvespace` and
 /// `production_registry_routes_geometric_to_solvespace` use this fixture — only the
 /// registry construction differs between the two.  If the geometric fixture changes,
 /// edit here once.
 fn pt_pt_distance_problem() -> (reify_core::ValueCellId, reify_core::ValueCellId, ResolutionProblem) {
-    let x_id = vcid("Point", "x");
-    let y_id = vcid("Point", "y");
-
-    let zero = literal(Value::Scalar {
-        si_value: 0.0,
-        dimension: DimensionVector::LENGTH,
-    });
-
-    // point3d(x, y, 0) — auto params for x, y
-    let pt = geo_fn(
-        "point3d",
-        vec![
-            value_ref_typed("Point", "x", Type::length()),
-            value_ref_typed("Point", "y", Type::length()),
-            zero.clone(),
-        ],
-        Type::dimensionless_scalar(),
+    let problem = compiled_resolution_problem(
+        r#"structure def P {
+    let x : Length = auto
+    let y : Length = auto
+    constraint distance(point3(x, y, 0mm), point3(0mm, 0mm, 0mm)) == 10mm
+}"#,
+        "P",
     );
-
-    // origin at (0, 0, 0)
-    let origin = geo_fn(
-        "point3d",
-        vec![zero.clone(), zero.clone(), zero],
-        Type::dimensionless_scalar(),
-    );
-
-    // distance(pt, origin) == 10mm
-    let dist_call = geo_fn("pt_pt_distance", vec![pt, origin], Type::length());
-    let constraint_expr = eq(dist_call, literal(mm(10.0)));
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![
-            AutoParam {
-                id: x_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: y_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-        ],
-        constraints: vec![(cnid("Point", 0), constraint_expr)],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
-
-    (x_id, y_id, problem)
+    (vcid("P", "x"), vcid("P", "y"), problem)
 }
 
 /// Asserts `result` is `SolveResult::Solved` and `sqrt(x²+y²) ≈ 0.01 m` (10 mm) within 1e-6 m.
@@ -1152,8 +1097,8 @@ fn assert_solved_distance_10mm(
 /// SolverRegistry dispatches geometric constraints to SolveSpaceSolver.
 ///
 /// Creates a registry with DimensionalSolver + SolveSpaceSolver, then sends
-/// a geometric constraint (pt_pt_distance via std::geo::*). The classifier
-/// identifies it as Geometric, and the registry dispatches to SolveSpaceSolver.
+/// the compiler's `std::distance` constraint. The classifier identifies it as
+/// Geometric, and the registry dispatches to SolveSpaceSolver.
 #[test]
 fn registry_dispatches_geometric_to_solvespace() {
     let registry = SolverRegistry::with_solvers(
@@ -1163,13 +1108,17 @@ fn registry_dispatches_geometric_to_solvespace() {
         None,
     );
     let (x_id, y_id, problem) = pt_pt_distance_problem();
+    assert_eq!(
+        sole_component_domain(&problem),
+        reify_ir::ConstraintDomain::Geometric
+    );
     assert_solved_distance_10mm(registry.solve(&problem), &x_id, &y_id);
 }
 
 /// `SolverRegistry::production()` dispatches geometric constraints to SolveSpaceSolver.
 ///
 /// Proves that the production factory installs SolveSpaceSolver as the geometric
-/// slot: feeds the same `pt_pt_distance` geometric ResolutionProblem used by
+/// slot: feeds the same compiled distance ResolutionProblem used by
 /// `registry_dispatches_geometric_to_solvespace` but constructs the registry via
 /// `SolverRegistry::production()`.  This is the single source of truth that both
 /// the CLI and GUI engines install.
@@ -1177,6 +1126,10 @@ fn registry_dispatches_geometric_to_solvespace() {
 fn production_registry_routes_geometric_to_solvespace() {
     let registry = SolverRegistry::production();
     let (x_id, y_id, problem) = pt_pt_distance_problem();
+    assert_eq!(
+        sole_component_domain(&problem),
+        reify_ir::ConstraintDomain::Geometric
+    );
     assert_solved_distance_10mm(registry.solve(&problem), &x_id, &y_id);
 }
 
@@ -1476,7 +1429,7 @@ fn production_registry_resolves_a_multi_model_bool_component_identically_every_t
 ///
 /// Two independent sub-problems:
 /// 1. Dimensional: thickness > 2mm AND thickness < 20mm (handled by DimensionalSolver)
-/// 2. Geometric: distance(point, origin) == 10mm (handled by SolveSpaceSolver)
+/// 2. Geometric: distance(point3(x, y, 0mm), origin) == 15mm (handled by SolveSpaceSolver)
 ///
 /// The registry decomposes them, dispatches each to the appropriate solver,
 /// and merges the results.
@@ -1489,67 +1442,37 @@ fn registry_mixed_dimensional_and_geometric() {
         None,
     );
 
-    // --- Dimensional sub-problem ---
-    let thickness_id = vcid("Bracket", "thickness");
-    let gt_expr = gt(value_ref("Bracket", "thickness"), literal(mm(2.0)));
-    let lt_expr = lt(value_ref("Bracket", "thickness"), literal(mm(20.0)));
-
-    // --- Geometric sub-problem ---
-    let x_id = vcid("Point", "x");
-    let y_id = vcid("Point", "y");
-
-    let zero = literal(Value::Scalar {
-        si_value: 0.0,
-        dimension: DimensionVector::LENGTH,
-    });
-
-    let pt = geo_fn(
-        "point3d",
-        vec![
-            value_ref_typed("Point", "x", Type::length()),
-            value_ref_typed("Point", "y", Type::length()),
-            zero.clone(),
-        ],
-        Type::dimensionless_scalar(),
+    let problem = compiled_resolution_problem(
+        r#"structure def M {
+    let thickness : Length = auto
+    let x : Length = auto
+    let y : Length = auto
+    constraint thickness > 2mm
+    constraint thickness < 20mm
+    constraint distance(point3(x, y, 0mm), point3(0mm, 0mm, 0mm)) == 15mm
+}"#,
+        "M",
     );
+    let thickness_id = vcid("M", "thickness");
+    let x_id = vcid("M", "x");
+    let y_id = vcid("M", "y");
 
-    let origin = geo_fn(
-        "point3d",
-        vec![zero.clone(), zero.clone(), zero],
-        Type::dimensionless_scalar(),
+    let components = reify_constraints::decompose_into_components(
+        &problem.auto_params,
+        &problem.constraints,
+        None,
+        &problem.dependent_cells,
     );
-
-    let dist_call = geo_fn("pt_pt_distance", vec![pt, origin], Type::length());
-    let geo_expr = eq(dist_call, literal(mm(15.0)));
-
-    let problem = ResolutionProblem {
-        dependent_cells: Vec::new(),
-        auto_params: vec![
-            AutoParam {
-                id: thickness_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: x_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-            AutoParam {
-                id: y_id.clone(),
-                param_type: Type::length(),
-                free: false,
-            },
-        ],
-        constraints: vec![
-            (cnid("Bracket", 0), gt_expr),
-            (cnid("Bracket", 1), lt_expr),
-            (cnid("Point", 0), geo_expr),
-        ],
-        current_values: ValueMap::new(),
-        objective: None,
-        functions: vec![].into(),
-    };
+    let domains: std::collections::HashSet<reify_ir::ConstraintDomain> =
+        components.iter().map(|c| c.domain).collect();
+    assert_eq!(
+        domains,
+        std::collections::HashSet::from([
+            reify_ir::ConstraintDomain::Dimensional,
+            reify_ir::ConstraintDomain::Geometric,
+        ]),
+        "the compiled template must split into a Dimensional and a Geometric component"
+    );
 
     let result = registry.solve(&problem);
     match result {

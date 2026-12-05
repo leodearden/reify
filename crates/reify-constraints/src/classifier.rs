@@ -14,7 +14,7 @@ struct DomainFlags {
     has_numeric: bool,
     /// Saw a Bool leaf or Bool-typed ValueRef.
     has_logical: bool,
-    /// Saw a geometry-related function call.
+    /// Saw a call that routes to the geometric solver (`is_geometry_qualified_name`).
     has_geometric: bool,
 }
 
@@ -37,34 +37,31 @@ impl DomainFlags {
     }
 }
 
-/// Known geometry-related function qualified name prefixes.
+/// Whether a call routes its constraint to the geometric solver. Entries are the
+/// compiler's emitted `std::<name>`:
+/// - `std::distance`, the arity-2 query, is the one a compile-clean `constraint` reaches;
+/// - every name in the compiler's `RELATION_FN_NAMES` is present (held by
+///   `relation_vocabulary_classifies_geometric`), although the compiler refuses a
+///   relation in `constraint` position.
 ///
-/// The trailing `matches!` arm names individual geometry builtins that do not
-/// share the `std::geo::` / `std::geometry::` prefixes. It includes the
-/// geometric-relation vocabulary (geometric-relations γ, task 4383): a relation
-/// is a DOF-removal directive over geometry, so a relation call classifies as
-/// `Geometric` exactly like the geometry queries. `std::parallel`/`std::tangent`
-/// were already present (they are also relation names); the remaining seven
-/// (`coincident`/`on`/`antiparallel`/`perpendicular`/`concentric`/`flush`/`offset`)
-/// are added here. `std::distance`/`std::angle` already route via this arm and
-/// the `starts_with` prefixes, so the arity-3 DRIVE forms route too.
+/// `std::angle` is deliberately absent: SolveSpace's angle pattern needs segment
+/// operands, while the compiler's `angle` takes Directions (held by
+/// `compiled_angle_query_does_not_classify_geometric`).
 fn is_geometry_qualified_name(qualified_name: &str) -> bool {
-    qualified_name.starts_with("std::geo::")
-        || qualified_name.starts_with("std::geometry::")
-        || matches!(
-            qualified_name,
-            "std::distance"
-                | "std::angle_between"
-                | "std::parallel"
-                | "std::tangent"
-                | "std::concentric"
-                | "std::flush"
-                | "std::offset"
-                | "std::coincident"
-                | "std::perpendicular"
-                | "std::antiparallel"
-                | "std::on"
-        )
+    matches!(
+        qualified_name,
+        "std::distance"
+            | "std::parallel"
+            | "std::tangent"
+            | "std::concentric"
+            | "std::flush"
+            | "std::offset"
+            | "std::coincident"
+            | "std::perpendicular"
+            | "std::antiparallel"
+            | "std::on"
+            | "std::fasten"
+    )
 }
 
 /// Classifies constraint expressions into their constraint domain.
@@ -129,7 +126,7 @@ impl ConstraintClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reify_core::{ContentHash, DimensionVector};
+    use reify_core::DimensionVector;
     use reify_ir::{BinOp, Value};
 
     #[test]
@@ -172,26 +169,6 @@ mod tests {
         assert_eq!(
             ConstraintClassifier::classify(&expr),
             ConstraintDomain::Dimensional
-        );
-    }
-
-    #[test]
-    fn geometry_function_sets_geometric_flag() {
-        use reify_ir::ResolvedFunction;
-        let expr = CompiledExpr {
-            kind: CompiledExprKind::FunctionCall {
-                function: ResolvedFunction {
-                    name: "distance".to_string(),
-                    qualified_name: "std::geo::distance".to_string(),
-                },
-                args: vec![],
-            },
-            result_type: Type::dimensionless_scalar(),
-            content_hash: ContentHash::of(b"test"),
-        };
-        assert_eq!(
-            ConstraintClassifier::classify(&expr),
-            ConstraintDomain::Geometric
         );
     }
 
@@ -244,42 +221,5 @@ mod tests {
             ConstraintClassifier::classify(&expr),
             ConstraintDomain::Logical
         );
-    }
-
-    /// Relation-vocabulary calls (geometric-relations γ, task 4383) classify as
-    /// `Geometric`. The constraint classifier must route the relation builtins
-    /// (`concentric`/`coincident`/`offset`/…) through `is_geometry_qualified_name`
-    /// exactly like the existing geometry queries (`distance`/`angle_between`):
-    /// a relation is a DOF-removal directive over geometry, so its constraint
-    /// domain is Geometric.
-    ///
-    /// RED until `is_geometry_qualified_name` is extended with the relation
-    /// names — until then these calls match no geometry prefix and fall through
-    /// to the `Dimensional` default.
-    #[test]
-    fn relation_calls_classify_as_geometric() {
-        use reify_ir::ResolvedFunction;
-        for (name, qualified) in [
-            ("concentric", "std::concentric"),
-            ("coincident", "std::coincident"),
-            ("offset", "std::offset"),
-        ] {
-            let expr = CompiledExpr {
-                kind: CompiledExprKind::FunctionCall {
-                    function: ResolvedFunction {
-                        name: name.to_string(),
-                        qualified_name: qualified.to_string(),
-                    },
-                    args: vec![],
-                },
-                result_type: Type::Relation,
-                content_hash: ContentHash::of(qualified.as_bytes()),
-            };
-            assert_eq!(
-                ConstraintClassifier::classify(&expr),
-                ConstraintDomain::Geometric,
-                "{qualified} must classify as Geometric (relation vocabulary, task 4383)"
-            );
-        }
     }
 }
