@@ -732,9 +732,10 @@ _recoverable() {
 # Purely existence/readability tests: no `>`-open, no touch, no mkdir.
 #
 # `[ -f ]` FOLLOWS symlinks, which is what makes the common real-lane shape
-# degrade correctly with no special case: since the W11 relocation .task/plan.json
-# is an absolute symlink into <worktree_base>/.task-meta/<lane>/, and it dangles
-# on every lane until the architect writes the plan.
+# degrade correctly with no special case: .task/plan.json is an absolute symlink
+# into dark-factory's task-meta storage, and it dangles until the architect
+# writes the plan. Where to find that layout's definition: the runbook's "What a
+# lane's `.task/` holds" (docs/notes/warm-lane-audit-runbook.md).
 _plan_record() {
     local dir="$1"
     local record="$dir/.task/plan.json"
