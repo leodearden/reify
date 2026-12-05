@@ -1276,8 +1276,8 @@ fn multi_param_warm_start_with_objective() {
 /// because p1=10mm). Crucially, p1's box constraints are [1mm, 15mm] — the
 /// optimizer CANNOT reach p1 > 20mm. p1's constraints read it through the cell
 /// `let q1 = p1`, which the domain derivation cannot read, so the conflict
-/// reaches the solver rather than being refuted before it runs. Since max_constraint_residual checks ALL
-/// constraints, this partially-feasible point is treated as infeasible
+/// reaches the solver rather than being refuted before it runs. Since the solver's
+/// acceptance judges ALL constraints, this partially-feasible point is treated as infeasible
 /// (initially_feasible = false) and with no feasible region reachable, the
 /// solver must return Infeasible.
 ///

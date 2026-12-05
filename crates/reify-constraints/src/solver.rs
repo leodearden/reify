@@ -23,7 +23,7 @@ use reify_ir::{
     ObjectiveCombination, ObjectiveSense, ObjectiveSet, ResolutionProblem, SolveResult,
     TAG_CONDITIONAL, Value, ValueMap, dimension_of,
 };
-use residual::{collect_slack_terms, compute_total_violation, max_constraint_residual};
+use residual::{collect_slack_terms, compute_total_violation, judge_constraints};
 
 /// Maximum iterations for Nelder-Mead.
 const MAX_ITERS: u64 = 5000;
@@ -57,7 +57,7 @@ const FEASIBLE_OPT_ITERS_PER_DIM: u64 = 500;
 /// Because the cost is quadratic in the linear residual `d`, a cost-SD floor of `S`
 /// corresponds to a **linear residual floor** of approximately `√S`. To guarantee
 /// that a satisfied residual (an `==` leaf's `|l − r|`, which the early exit's
-/// `RowResidual::is_converged` compares against `FEASIBILITY_THRESHOLD = 1e-12`)
+/// `ConstraintSetVerdict::is_converged` compares against `FEASIBILITY_THRESHOLD = 1e-12`)
 /// can actually reach the threshold, we need:
 ///
 /// ```text
@@ -363,7 +363,7 @@ fn constraints_witness(
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
 ) -> Option<ValueMap> {
     let satisfies_target = |values: &ValueMap| {
-        max_constraint_residual(target, values, &problem.functions, dispatch).is_accepted()
+        judge_constraints(target, values, &problem.functions, dispatch).is_accepted()
     };
 
     // ── rung 1: a point the caller already holds (free) ──────────────────────
@@ -1263,7 +1263,7 @@ fn solve_core_with_sd_tolerance(
     // immediately below, and (2) the fallback objective validation when the
     // optimizer drifts infeasible (see `eval_objective_set(&trial_values, …)`).
     // Do not inline into the feasibility check.
-    let seed_residual = max_constraint_residual(
+    let seed_verdict = judge_constraints(
         &effective_constraints,
         &trial_values,
         &problem.functions,
@@ -1274,8 +1274,8 @@ fn solve_core_with_sd_tolerance(
     // `verify_uniqueness` compare it against a re-solve converged ~1e-16 away
     // and report a false `ConstraintNonUnique`. The drift fallback needs only
     // what the final gate needs of any answer, so it takes an ACCEPTED seed.
-    let seed_converged = seed_residual.is_converged();
-    let seed_accepted = seed_residual.is_accepted();
+    let seed_converged = seed_verdict.is_converged();
+    let seed_accepted = seed_verdict.is_accepted();
 
     // Synthesise a default centrality (Chebyshev-centre) objective when the scope has
     // inequality constraints but no explicit user objective (PRD η).  The synthetic
@@ -1423,13 +1423,13 @@ fn solve_core_with_sd_tolerance(
     // Check feasibility by re-evaluating constraint violations
     // (best_cost may include the objective term, so we check violations separately)
     let final_values = build_trial_values(&trial_model, &clamped);
-    let final_residual = max_constraint_residual(
+    let final_verdict = judge_constraints(
         &effective_constraints,
         &final_values,
         &problem.functions,
         dispatch,
     );
-    if let Some(worst_rejected_residual) = final_residual.rejected {
+    if let Some(worst_rejected_residual) = final_verdict.rejected {
         // If the initial point was feasible but the optimizer drifted infeasible
         // while chasing an objective, fall back to the initial feasible values
         // rather than reporting a false Infeasible.

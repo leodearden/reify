@@ -3,8 +3,8 @@
 
 use reify_core::ConstraintNodeId;
 use reify_expr::EvalContext;
-use reify_expr::kleene::{KBool, KleeneOp};
-use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, Value, ValueMap};
+use reify_expr::kleene::{KBool, KleeneOp, kleene_not};
+use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, CompiledFunction, UnOp, Value, ValueMap};
 
 use crate::inequality::{for_each_inequality_leaf, for_each_leaf_conjunct};
 use crate::trial::ctx_with;
@@ -27,17 +27,20 @@ const _: () = assert!(
 );
 
 /// One leaf conjunct's verdict at a candidate point, by the language's own
-/// comparison semantics: a leaf is Satisfied exactly when the checker
-/// evaluates it true.
+/// comparison semantics. Satisfied implies that the checker evaluates the
+/// leaf true. The converse fails only for a NaN operand, which is Undecidable
+/// even where the checker evaluates its comparison true (`x != 1mm` at
+/// x = NaN).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum LeafVerdict {
     /// The leaf holds. `residual` is `|l − r|` for an `==` leaf, which holds
     /// within the toleranced `==` verdict, and 0 for every other leaf: what
     /// convergence is judged on, never acceptance.
     Satisfied { residual: f64 },
-    /// The leaf fails, missing by `magnitude`: `|l − r|` for a numeric order
-    /// or `==` leaf, and 1.0 where there is no distance (`!=`, non-numeric
-    /// operands, a false boolean row).
+    /// The leaf fails, missing by `magnitude`, which is never zero: `|l − r|`
+    /// for a numeric order or `==` leaf, one floating-point step for a strict
+    /// order leaf at its bound, and 1.0 where there is no distance (`!=`,
+    /// non-numeric operands, a negated leaf, a false boolean row).
     Violated { magnitude: f64 },
     /// The leaf has no verdict: a NaN or Undef operand, or operands the
     /// comparison cannot judge. Never accepted.
@@ -69,17 +72,23 @@ impl LeafVerdict {
         }
     }
 
-    /// `self op other` for an `And` or `Or` nested inside one leaf. The truth
-    /// is the evaluator's own Kleene table; the number folds the sides that
-    /// decide it: the closer of an `Or`'s sides, the worse of an `And`'s.
+    /// `!self`, by the evaluator's own Kleene table.
+    fn negate(self) -> Self {
+        Self::of_truth(kleene_not(self.truth()).into())
+    }
+
+    /// `self op other` for a connective nested inside one leaf. The truth is
+    /// the evaluator's own Kleene table; the number folds the sides that
+    /// decide it: the closer of an `Or`'s sides, the worse of an `And`'s, and
+    /// for `self implies other` the closer of `!self` and `other`.
     fn connect(self, op: KleeneOp, other: Self) -> Self {
         let truth = op.apply(self.truth(), other.truth());
-        let pick = if op == KleeneOp::Or {
-            f64::min
-        } else {
-            f64::max
+        let (left, pick): (Self, fn(f64, f64) -> f64) = match op {
+            KleeneOp::And => (self, f64::max),
+            KleeneOp::Or => (self, f64::min),
+            KleeneOp::Implies => (self.negate(), f64::min),
         };
-        let deciding = [self, other]
+        let deciding = [left, other]
             .into_iter()
             .filter(|side| side.truth() == truth)
             .filter_map(Self::number)
@@ -100,37 +109,50 @@ pub(super) fn comparison_verdict(op: BinOp, lv: &Value, rv: &Value) -> LeafVerdi
     if numeric.is_some_and(|(l, r)| l.is_nan() || r.is_nan()) {
         return LeafVerdict::Undecidable;
     }
-    let distance = numeric
-        .filter(|_| op != BinOp::Ne)
-        .map(|(l, r)| if l == r { 0.0 } else { (l - r).abs() });
+    let distanced = numeric.filter(|_| op != BinOp::Ne);
     match reify_expr::eval_comparison(op, lv, rv) {
         Some(Value::Bool(true)) => LeafVerdict::Satisfied {
-            residual: distance.filter(|_| op == BinOp::Eq).unwrap_or(0.0),
+            residual: distanced
+                .filter(|_| op == BinOp::Eq)
+                .map_or(0.0, |(l, r)| if l == r { 0.0 } else { (l - r).abs() }),
         },
         Some(Value::Bool(false)) => LeafVerdict::Violated {
-            magnitude: distance.unwrap_or(1.0),
+            magnitude: distanced.map_or(1.0, |(l, r)| miss(l, r)),
         },
         _ => LeafVerdict::Undecidable,
     }
 }
 
+/// How far a failing numeric comparison of `l` against `r` misses: `|l − r|`,
+/// or, for a strict comparison failing at its bound (`l == r`), the one
+/// floating-point step to the nearest value it accepts.
+fn miss(l: f64, r: f64) -> f64 {
+    if l == r {
+        (l.next_up() - l).min(l - l.next_down())
+    } else {
+        (l - r).abs()
+    }
+}
+
 /// The verdict on one leaf conjunct: a comparison by [`comparison_verdict`],
-/// an `And` or `Or` nested inside it by Kleene folding, anything else by its
-/// evaluated truth.
+/// a `!` or a connective nested inside it by Kleene folding, anything else by
+/// its evaluated truth. So a NaN operand leaves undecided every comparison it
+/// reaches, however deeply nested.
 fn leaf_verdict(expr: &CompiledExpr, ctx: &EvalContext) -> LeafVerdict {
-    let CompiledExprKind::BinOp { op, left, right } = &expr.kind else {
-        return LeafVerdict::of_truth(reify_expr::eval_expr(expr, ctx));
-    };
-    match KleeneOp::try_from(*op) {
-        Ok(connective @ (KleeneOp::And | KleeneOp::Or)) => {
-            leaf_verdict(left, ctx).connect(connective, leaf_verdict(right, ctx))
-        }
-        Ok(KleeneOp::Implies) => LeafVerdict::of_truth(reify_expr::eval_expr(expr, ctx)),
-        Err(op) => comparison_verdict(
-            op,
-            &reify_expr::eval_expr(left, ctx),
-            &reify_expr::eval_expr(right, ctx),
-        ),
+    match &expr.kind {
+        CompiledExprKind::UnOp {
+            op: UnOp::Not,
+            operand,
+        } => leaf_verdict(operand, ctx).negate(),
+        CompiledExprKind::BinOp { op, left, right } => match KleeneOp::try_from(*op) {
+            Ok(connective) => leaf_verdict(left, ctx).connect(connective, leaf_verdict(right, ctx)),
+            Err(op) => comparison_verdict(
+                op,
+                &reify_expr::eval_expr(left, ctx),
+                &reify_expr::eval_expr(right, ctx),
+            ),
+        },
+        _ => LeafVerdict::of_truth(reify_expr::eval_expr(expr, ctx)),
     }
 }
 
@@ -150,22 +172,23 @@ pub(super) fn leaf_verdicts(
     verdicts
 }
 
-/// A set of leaf verdicts read for acceptance and convergence.
+/// A constraint set's leaf verdicts, summarised for acceptance and
+/// convergence.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct RowResidual {
+pub(super) struct ConstraintSetVerdict {
     /// The worst residual among the satisfied leaves: what convergence is
     /// judged on.
-    satisfied: f64,
+    worst_satisfied_residual: f64,
     /// The worst miss among the rejected leaves, `None` when every leaf is
-    /// satisfied: what an Infeasible report quotes. NaN when any leaf is
-    /// Undecidable: a NaN is kept, never folded away, so a rejected row
-    /// cannot report as a zero residual.
+    /// satisfied: what an Infeasible report quotes. Never zero, since no
+    /// Violated leaf misses by zero, and NaN when any leaf is Undecidable: a
+    /// NaN is kept, never folded away.
     pub(super) rejected: Option<f64>,
 }
 
-impl RowResidual {
+impl ConstraintSetVerdict {
     fn of(verdicts: &[LeafVerdict]) -> Self {
-        let satisfied = verdicts
+        let worst_satisfied_residual = verdicts
             .iter()
             .filter_map(|verdict| match verdict {
                 LeafVerdict::Satisfied { residual } => Some(*residual),
@@ -181,7 +204,7 @@ impl RowResidual {
             .reduce(f64::max);
         let undecidable = verdicts.contains(&LeafVerdict::Undecidable);
         Self {
-            satisfied,
+            worst_satisfied_residual,
             rejected: if undecidable {
                 Some(f64::NAN)
             } else {
@@ -196,7 +219,7 @@ impl RowResidual {
 
     /// Accepted, with every satisfied residual within [`FEASIBILITY_THRESHOLD`].
     pub(super) fn is_converged(&self) -> bool {
-        self.is_accepted() && self.satisfied <= FEASIBILITY_THRESHOLD
+        self.is_accepted() && self.worst_satisfied_residual <= FEASIBILITY_THRESHOLD
     }
 }
 
@@ -209,7 +232,7 @@ impl RowResidual {
 /// - An `==` leaf with numeric operands costs `(l − r)²` (0 within 1e-15)
 ///   whether satisfied or not: the squared pull is cost shaping, not a
 ///   satisfaction claim, and it drives an equality tight enough for
-///   `RowResidual::is_converged`.
+///   `ConstraintSetVerdict::is_converged`.
 /// - Any other satisfied leaf costs 0.
 /// - A violated numeric order leaf costs `(magnitude + 1e-12)²`, and any
 ///   other violated leaf (`!=`, non-numeric operands) a fixed 1.0.
@@ -290,15 +313,15 @@ fn constraint_violation(
     }
 }
 
-/// The constraint set's [`leaf_verdicts`] at `values`, read for acceptance:
-/// the set is accepted only when every leaf is Satisfied.
-pub(super) fn max_constraint_residual(
+/// The constraint set's [`leaf_verdicts`] at `values`, summarised: the set is
+/// accepted only when every leaf is Satisfied.
+pub(super) fn judge_constraints(
     constraints: &[(ConstraintNodeId, CompiledExpr)],
     values: &ValueMap,
     functions: &[CompiledFunction],
     dispatch: Option<&dyn reify_ir::ComputeDispatch>,
-) -> RowResidual {
-    RowResidual::of(&leaf_verdicts(constraints, values, functions, dispatch))
+) -> ConstraintSetVerdict {
+    ConstraintSetVerdict::of(&leaf_verdicts(constraints, values, functions, dispatch))
 }
 
 /// Compute the total violation across all constraints.
@@ -461,9 +484,10 @@ mod tests {
 
     mod verdicts {
         use reify_core::{ConstraintNodeId, DimensionVector, Type, ValueCellId};
-        use reify_ir::{BinOp, CompiledExpr, Value, ValueMap};
+        use reify_expr::kleene::{KleeneOp, kleene_not};
+        use reify_ir::{BinOp, CompiledExpr, CompiledExprKind, UnOp, Value, ValueMap};
 
-        use super::super::{LeafVerdict, leaf_verdicts, max_constraint_residual};
+        use super::super::{LeafVerdict, judge_constraints, leaf_verdicts};
         use crate::trial::ctx_with;
 
         const ONE_MM: f64 = 1e-3;
@@ -511,6 +535,10 @@ mod tests {
             cmp(BinOp::And, left, right)
         }
 
+        fn not(operand: CompiledExpr) -> CompiledExpr {
+            CompiledExpr::unop(UnOp::Not, operand, Type::Bool)
+        }
+
         fn rows(exprs: Vec<CompiledExpr>) -> Vec<(ConstraintNodeId, CompiledExpr)> {
             exprs
                 .into_iter()
@@ -542,7 +570,7 @@ mod tests {
         }
 
         fn is_accepted(expr: CompiledExpr, values: &ValueMap) -> bool {
-            max_constraint_residual(&rows(vec![expr]), values, &[], None).is_accepted()
+            judge_constraints(&rows(vec![expr]), values, &[], None).is_accepted()
         }
 
         fn violated_by(verdict: LeafVerdict) -> f64 {
@@ -638,6 +666,11 @@ mod tests {
                     at_x(2.0 * ONE_MM),
                 ),
                 (
+                    "x != 1mm at NaN",
+                    cmp(BinOp::Ne, x(), len_lit(ONE_MM)),
+                    at_x(f64::NAN),
+                ),
+                (
                     "\"a\" == \"b\"",
                     cmp(
                         BinOp::Eq,
@@ -649,14 +682,23 @@ mod tests {
             ]
         }
 
+        /// The nearest value `x > 1mm` accepts is one step above 1mm, so that
+        /// step is the miss an Infeasible report quotes, never a zero.
         #[test]
-        fn a_strict_leaf_at_its_bound_is_violated_by_zero_and_rejected() {
-            let at_bound = || cmp(BinOp::Gt, x(), len_lit(ONE_MM));
-            assert_eq!(
-                verdict_of(at_bound(), &at_x(ONE_MM)),
-                LeafVerdict::Violated { magnitude: 0.0 }
-            );
-            assert!(!is_accepted(at_bound(), &at_x(ONE_MM)));
+        fn a_strict_leaf_at_its_bound_misses_by_one_step_and_is_rejected() {
+            let one_step = ONE_MM.next_up() - ONE_MM;
+            for (label, op) in [("x > 1mm", BinOp::Gt), ("x < 1mm", BinOp::Lt)] {
+                let at_bound = || cmp(op, x(), len_lit(ONE_MM));
+                assert_eq!(
+                    verdict_of(at_bound(), &at_x(ONE_MM)),
+                    LeafVerdict::Violated {
+                        magnitude: one_step
+                    },
+                    "{label} at 1mm"
+                );
+                let verdict = judge_constraints(&rows(vec![at_bound()]), &at_x(ONE_MM), &[], None);
+                assert_eq!(verdict.rejected, Some(one_step), "{label} at 1mm");
+            }
         }
 
         #[test]
@@ -699,7 +741,7 @@ mod tests {
                     LeafVerdict::Satisfied { residual: 0.0 },
                     "{label}"
                 );
-                let residual = max_constraint_residual(&rows(vec![expr]), &values, &[], None);
+                let residual = judge_constraints(&rows(vec![expr]), &values, &[], None);
                 assert!(residual.is_converged(), "{label}: {residual:?}");
             }
         }
@@ -751,7 +793,7 @@ mod tests {
                 panic!("p == q 5e-7 m apart is within the Length floor");
             };
             assert!((residual - 5e-7).abs() < 1e-12, "residual {residual:e}");
-            let row = max_constraint_residual(&rows(vec![near()]), &p_q, &[], None);
+            let row = judge_constraints(&rows(vec![near()]), &p_q, &[], None);
             assert!(row.is_accepted() && !row.is_converged(), "{row:?}");
         }
 
@@ -790,7 +832,7 @@ mod tests {
         fn a_nan_operand_is_undecidable_and_rejected() {
             let gt = || cmp(BinOp::Gt, x(), len_lit(ONE_MM));
             assert_eq!(verdict_of(gt(), &at_x(f64::NAN)), LeafVerdict::Undecidable);
-            let residual = max_constraint_residual(&rows(vec![gt()]), &at_x(f64::NAN), &[], None);
+            let residual = judge_constraints(&rows(vec![gt()]), &at_x(f64::NAN), &[], None);
             assert!(
                 !residual.is_accepted() && residual.rejected.is_some_and(f64::is_nan),
                 "{residual:?}"
@@ -798,7 +840,7 @@ mod tests {
         }
 
         #[test]
-        fn max_constraint_residual_keeps_a_nan_rejected_residual() {
+        fn judge_constraints_keeps_a_nan_rejected_residual() {
             let nan_equality = cmp(BinOp::Eq, len_lit(f64::NAN), len_lit(0.01));
             let false_row = lit(Value::Bool(false));
             let values = ValueMap::new();
@@ -813,7 +855,7 @@ mod tests {
                     vec![nan_equality, false_row],
                 ),
             ] {
-                let res = max_constraint_residual(&rows(constraints), &values, &[], None);
+                let res = judge_constraints(&rows(constraints), &values, &[], None);
                 assert!(
                     res.rejected.is_some_and(f64::is_nan),
                     "{label}: the rejected residual must stay NaN, got {res:?}"
@@ -950,7 +992,7 @@ mod tests {
                 ("x > 2 ∧ y > 1", vec![and_row], x_y),
                 ("three rows at x = 2", three_rows, at_x(2.0)),
             ] {
-                let res = max_constraint_residual(&rows(constraints), &values, &[], None);
+                let res = judge_constraints(&rows(constraints), &values, &[], None);
                 let rejected = res.rejected.expect("a violated leaf is rejected");
                 assert!(
                     (rejected - 1e-5).abs() < 1e-10,
@@ -969,7 +1011,7 @@ mod tests {
                 ),
                 ("no constraints", vec![], ValueMap::new()),
             ] {
-                let res = max_constraint_residual(&rows(constraints), &values, &[], None);
+                let res = judge_constraints(&rows(constraints), &values, &[], None);
                 assert!(
                     res.is_accepted() && res.is_converged() && res.rejected.is_none(),
                     "{label}: {res:?}"
@@ -977,22 +1019,128 @@ mod tests {
             }
         }
 
-        /// The acceptance verdict IS the checker's: a comparison leaf is
-        /// Satisfied exactly when `reify_expr::eval_expr` evaluates it true.
+        fn has_a_nan_operand(expr: &CompiledExpr, values: &ValueMap) -> bool {
+            let CompiledExprKind::BinOp { left, right, .. } = &expr.kind else {
+                panic!("a comparison case is a BinOp: {expr:?}");
+            };
+            let ctx = ctx_with(values, &[], None);
+            [left, right].into_iter().any(|side| {
+                reify_expr::eval_expr(side, &ctx)
+                    .as_f64()
+                    .is_some_and(f64::is_nan)
+            })
+        }
+
+        /// The acceptance verdict IS the checker's, one way: a comparison leaf
+        /// is Satisfied only where `reify_expr::eval_expr` evaluates it true.
+        /// The converse holds except on a NaN operand, which is Undecidable
+        /// even where the checker evaluates its comparison true.
         #[test]
-        fn every_comparison_verdict_agrees_with_the_evaluator() {
+        fn a_comparison_verdict_is_the_evaluators_except_on_a_nan_operand() {
             for (label, expr, values) in comparison_cases() {
-                let satisfied = matches!(
-                    verdict_of(expr.clone(), &values),
-                    LeafVerdict::Satisfied { .. }
-                );
+                let verdict = verdict_of(expr.clone(), &values);
+                let satisfied = matches!(verdict, LeafVerdict::Satisfied { .. });
                 let checker = reify_expr::eval_expr(&expr, &ctx_with(&values, &[], None));
+                if has_a_nan_operand(&expr, &values) {
+                    assert_eq!(verdict, LeafVerdict::Undecidable, "{label}");
+                } else {
+                    assert_eq!(
+                        satisfied,
+                        checker == Value::Bool(true),
+                        "{label}: the checker evaluates {checker:?}"
+                    );
+                }
+            }
+        }
+
+        /// The one-way exception is real: the checker accepts `x != 1mm` at
+        /// x = NaN, and the solver does not.
+        #[test]
+        fn a_nan_inequality_is_undecidable_though_the_evaluator_accepts_it() {
+            let ne = cmp(BinOp::Ne, x(), len_lit(ONE_MM));
+            let at_nan = at_x(f64::NAN);
+            assert_eq!(
+                reify_expr::eval_expr(&ne, &ctx_with(&at_nan, &[], None)),
+                Value::Bool(true)
+            );
+            assert_eq!(verdict_of(ne.clone(), &at_nan), LeafVerdict::Undecidable);
+            assert!(!is_accepted(ne, &at_nan));
+        }
+
+        /// `a implies b` and `!a` fold by the evaluator's own Kleene tables,
+        /// so a NaN operand they wrap leaves them undecided where it decides
+        /// them, though the checker evaluates them true.
+        #[test]
+        fn implies_and_not_inside_a_leaf_fold_with_kleene_semantics() {
+            let at = at_x(1.5 * ONE_MM);
+            let holds = || cmp(BinOp::Gt, x(), len_lit(ONE_MM));
+            let fails = || cmp(BinOp::Gt, x(), len_lit(2.0 * ONE_MM));
+            let undecided = || cmp(BinOp::Gt, x(), len_lit(f64::NAN));
+            let sides = [holds, fails, undecided];
+            for left in sides {
+                for right in sides {
+                    let expected = KleeneOp::Implies.apply(
+                        verdict_of(left(), &at).truth(),
+                        verdict_of(right(), &at).truth(),
+                    );
+                    let implication = cmp(BinOp::Implies, left(), right());
+                    assert_eq!(
+                        verdict_of(implication.clone(), &at).truth(),
+                        expected,
+                        "{implication:?}"
+                    );
+                }
+                let negation = not(left());
                 assert_eq!(
-                    satisfied,
-                    checker == Value::Bool(true),
-                    "{label}: the checker evaluates {checker:?}"
+                    verdict_of(negation.clone(), &at).truth(),
+                    kleene_not(verdict_of(left(), &at).truth()),
+                    "{negation:?}"
                 );
             }
+
+            let checker =
+                |expr: &CompiledExpr| reify_expr::eval_expr(expr, &ctx_with(&at, &[], None));
+            for (label, expr) in [
+                (
+                    "(x > NaN m) implies (x > 2mm)",
+                    cmp(BinOp::Implies, undecided(), fails()),
+                ),
+                ("!(x > NaN m)", not(undecided())),
+            ] {
+                assert_eq!(checker(&expr), Value::Bool(true), "{label}");
+                assert_eq!(
+                    verdict_of(expr.clone(), &at),
+                    LeafVerdict::Undecidable,
+                    "{label}"
+                );
+                assert!(!is_accepted(expr, &at), "{label}");
+            }
+        }
+
+        /// An implication's number is that of `!a or b`: a held `==`
+        /// consequent carries its residual, a failed one its miss.
+        #[test]
+        fn an_implication_carries_the_number_of_its_deciding_side() {
+            let p_q = cells(&[
+                ("x", length(1.5 * ONE_MM)),
+                ("p", length(0.01)),
+                ("q", length(0.0100005)),
+            ]);
+            let holds = || cmp(BinOp::Gt, x(), len_lit(ONE_MM));
+            let near = || cmp(BinOp::Eq, cell("p"), cell("q"));
+            let LeafVerdict::Satisfied { residual } =
+                verdict_of(cmp(BinOp::Implies, holds(), near()), &p_q)
+            else {
+                panic!("a held antecedent and a held consequent");
+            };
+            assert!((residual - 5e-7).abs() < 1e-12, "residual {residual:e}");
+
+            let below = cmp(BinOp::Lt, x(), len_lit(ONE_MM));
+            let magnitude = violated_by(verdict_of(cmp(BinOp::Implies, holds(), below), &p_q));
+            assert!(
+                (magnitude - 0.5 * ONE_MM).abs() < 1e-15,
+                "x < 1mm at 1.5mm misses by 0.5mm; got {magnitude:e}"
+            );
         }
     }
 }
