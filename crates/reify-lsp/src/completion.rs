@@ -56,15 +56,17 @@ pub fn determine_context(source: &str, position: Position, ctx: &AnalysisContext
         }
     }
 
-    // Check for TypePosition: look for ':' without intervening '=' on the line prefix
-    // Must check before Expression since 'param x: ' has no '=' yet
+    // TypePosition: the cursor follows the declaration's name/type separator, i.e. the
+    // first ':' on the line, with no '=' or '(' before it (else it is a named argument)
+    // and no '=' after it. Must precede Expression since 'param x: ' has no '=' yet.
     {
         let trimmed = line_prefix.trim_start();
         if starts_with_decl_keyword(trimmed)
-            && let Some(colon_pos) = line_prefix.rfind(':')
+            && let Some(colon_pos) = line_prefix.find(':')
         {
+            let before_colon = &line_prefix[..colon_pos];
             let after_colon = &line_prefix[colon_pos + 1..];
-            if !after_colon.contains('=') {
+            if !before_colon.contains(['=', '(']) && !after_colon.contains('=') {
                 return CursorContext::TypePosition;
             }
         }
@@ -2550,6 +2552,39 @@ type Speed = Length
             "expected TypePosition after ':' in let, got {:?}",
             result
         );
+    }
+
+    fn context_at_end_of_line(line: &str) -> CursorContext {
+        let source = format!("structure Foo {{\n{line}\n}}");
+        let ctx = AnalysisContext::new(&source, &test_uri());
+        determine_context(&source, Position::new(1, line.len() as u32), &ctx)
+    }
+
+    #[test]
+    fn determine_context_named_argument_colon_is_expression() {
+        for line in [
+            "    sub s = Foo(a: ",
+            "    let x = f(a: ",
+            "    constraint c(x: ",
+            "    let x: Int = f(a: ",
+        ] {
+            let result = context_at_end_of_line(line);
+            assert!(
+                matches!(result, CursorContext::Expression { .. }),
+                "expected Expression for {line:?}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn determine_context_declaration_colon_stays_type_position() {
+        for line in ["    param x: ", "    let x: ", "    sub s: "] {
+            let result = context_at_end_of_line(line);
+            assert!(
+                matches!(result, CursorContext::TypePosition),
+                "expected TypePosition for {line:?}, got {result:?}"
+            );
+        }
     }
 
     #[test]
