@@ -6827,6 +6827,15 @@ mod tests {
         assert_failed_with_error(outcome, "E_ModalNoMassMatrix");
     }
 
+    /// The modal family's one non-decode failure point refuses to build a
+    /// failure that carries no `Error`, so a loud modal failure cannot go quiet.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Severity::Error")]
+    fn modal_failure_refuses_a_failure_without_an_error() {
+        let _ = super::modal_failure(vec![Diagnostic::warning("W_Probe: advisory")]);
+    }
+
     /// step-11 (RED → GREEN in step-12): no-mass-matrix density guard at the
     /// trampoline boundary.
     ///
@@ -10257,58 +10266,89 @@ mod tests {
         assert_failed_with_error(outcome, "E_TransientModalResultMissing");
     }
 
-    /// A defined `modal_result` with no modes to superpose is malformed input,
-    /// never an empty or all-zero history: an empty `modes` list, an absent
-    /// `modes` field, a structure of another type carrying `modes: []`, and a
-    /// non-structure value each fail with exactly one `ComputeInputMalformed`
-    /// Error naming the path. The forcing and grid are valid, so no other guard
-    /// fires.
-    #[test]
-    fn transient_response_refuses_a_modal_result_without_modes_as_malformed() {
-        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
-        let forcing = forcing_history(vec![step_force("tip", [0.0, 0.0, 1.0], 10.0, 0.0)]);
+    /// Run the transient trampoline on `modal_result` with a valid forcing and
+    /// a valid non-empty time grid, so neither the empty-forcing nor the
+    /// degenerate-grid guard can fire.
+    fn run_transient_with_valid_forcing_and_grid(modal_result: Value) -> ComputeOutcome {
         let (t_start, t_end, dt) = (0.0_f64, 0.1_f64, 0.005_f64);
         assert!(
             uniform_time_grid(t_start, t_end, dt).len() > 1,
             "fixture grid must be non-empty so the degenerate-grid guard cannot fire",
         );
-        for (modal_result, path) in [
-            (modal_result_with_modes(vec![]), "ModalResult.modes"),
+        let value_inputs = vec![
+            modal_result,
+            forcing_history(vec![step_force("tip", [0.0, 0.0, 1.0], 10.0, 0.0)]),
+            time_scalar(t_start),
+            time_scalar(t_end),
+            time_scalar(dt),
+        ];
+        solve_transient_response_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
+
+    /// A defined `modal_result` with no modes to superpose is malformed input,
+    /// never an empty or all-zero history: an empty `modes` list, an absent
+    /// `modes` field, a `modes` that is not a list, and a non-structure value
+    /// each fail with exactly one `ComputeInputMalformed` Error naming the path
+    /// and the decoder arm's own reason.
+    #[test]
+    fn transient_response_refuses_a_modal_result_without_modes_as_malformed() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        for (modal_result, path, reason) in [
+            (
+                modal_result_with_modes(vec![]),
+                "ModalResult.modes",
+                "expected at least one Mode",
+            ),
             (
                 struct_instance(
                     "ModalResult",
                     vec![("part".to_string(), Value::String(String::new()))],
                 ),
                 "ModalResult.modes",
+                "missing",
             ),
             (
-                struct_instance(
-                    "SomeOtherStruct",
-                    vec![("modes".to_string(), Value::List(vec![]))],
-                ),
+                struct_instance("ModalResult", vec![("modes".to_string(), Value::Real(1.0))]),
                 "ModalResult.modes",
+                "expected a list of Mode",
             ),
-            (Value::Real(1.0), "ModalResult"),
+            (Value::Real(1.0), "ModalResult", "expected a structure"),
         ] {
-            let value_inputs = vec![
-                modal_result,
-                forcing.clone(),
-                time_scalar(t_start),
-                time_scalar(t_end),
-                time_scalar(dt),
-            ];
-            let outcome = solve_transient_response_trampoline(
-                &value_inputs,
-                &[],
-                &Value::Undef,
-                None,
-                &CancellationHandle::new(),
-            );
-            assert_one_coded_error(
+            let outcome = run_transient_with_valid_forcing_and_grid(modal_result);
+            let diagnostic = assert_one_coded_error(
                 &outcome,
                 reify_core::DiagnosticCode::ComputeInputMalformed,
                 path,
             );
+            assert!(
+                diagnostic.message.contains(reason),
+                "the message must give the reason {reason:?}: {:?}",
+                diagnostic.message
+            );
+        }
+    }
+
+    /// An Undef `modes` is unresolved, not malformed: the solve fails quietly,
+    /// Undef in, Undef out.
+    #[test]
+    fn transient_response_fails_an_unresolved_modes_quietly() {
+        let modal_result =
+            struct_instance("ModalResult", vec![("modes".to_string(), Value::Undef)]);
+        match run_transient_with_valid_forcing_and_grid(modal_result) {
+            ComputeOutcome::Failed {
+                diagnostics,
+                structured_detail,
+            } => {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                assert!(structured_detail.is_empty());
+            }
+            other => panic!("an Undef ModalResult.modes must fail quietly, got {other:?}"),
         }
     }
 
