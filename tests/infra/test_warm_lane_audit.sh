@@ -2172,9 +2172,9 @@ make_lane "$R_MOUNT/_lane-noplan" "task/9003"
 _add_ahead_commit "$R_MOUNT/_lane-noplan"
 
 # ── R4 — a DANGLING plan symlink, the normal pre-architect state.
-# In real lanes .task/plan.json is an ABSOLUTE symlink into
-# <worktree_base>/.task-meta/<lane>/plan.json (the W11 relocation), and it
-# dangles until the architect writes the plan. `[ -f ]` follows symlinks, so
+# In real lanes .task/plan.json is an ABSOLUTE symlink into dark-factory's
+# task-meta storage, and it dangles until the architect writes the plan. The
+# fixture's target path below is arbitrary: nothing under test depends on it. `[ -f ]` follows symlinks, so
 # this must fall out of the existence guard rather than needing a special case.
 make_lane "$R_MOUNT/_lane-dangling" "task/9004"
 mkdir -p "$R_MOUNT/_lane-dangling/.task"
