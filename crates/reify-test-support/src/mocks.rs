@@ -2239,9 +2239,9 @@ impl QueryCounts {
 ///   `IsWatertight`, `IsManifold`, `IsOrientable`).
 /// * **Counted via default** — `query_many()` (the trait default forwards
 ///   per-element to `query()`, so each element is counted; see section below).
-/// * **Forwarded uncounted** — `execute`, `export`, `tessellate`,
-///   `extract_edges`, `extract_faces`, and `extract_vertices` are delegated
-///   to the inner kernel without touching any counter.
+/// * **Forwarded uncounted** — `execute`, `reset`, `release`, `export`,
+///   `tessellate`, `extract_edges`, `extract_faces`, and `extract_vertices`
+///   are delegated to the inner kernel without touching any counter.
 ///
 /// ## Arc-sharing contract
 ///
@@ -2292,6 +2292,14 @@ impl CountingMockKernel {
 impl GeometryKernel for CountingMockKernel {
     fn execute(&mut self, op: &GeometryOp) -> Result<GeometryHandle, GeometryError> {
         self.inner.execute(op)
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset()
+    }
+
+    fn release(&mut self, handle: GeometryHandleId) -> Result<(), GeometryError> {
+        self.inner.release(handle)
     }
 
     fn query(&self, query: &GeometryQuery) -> Result<Value, QueryError> {

@@ -6,7 +6,7 @@ use reify_ir::{
     ExportError, ExportFormat, GeometryError, GeometryHandleId, GeometryKernel, GeometryOp,
     GeometryQuery, QueryError, TessError, Value,
 };
-use reify_test_support::mocks::MockGeometryKernel;
+use reify_test_support::mocks::{CountingMockKernel, MockGeometryKernel};
 
 fn box_op() -> GeometryOp {
     GeometryOp::Box {
@@ -24,7 +24,9 @@ fn released_handle_is_refused_and_a_second_release_is_an_error() {
         MockGeometryKernel::new()
             .with_volume_result(released, Value::Real(6.0))
             .with_volume_result(live, Value::Real(7.0))
-            .with_extracted_faces(released, vec![GeometryHandleId(10)]),
+            .with_extracted_edges(released, vec![GeometryHandleId(20)])
+            .with_extracted_faces(released, vec![GeometryHandleId(10)])
+            .with_extracted_vertices(released, vec![GeometryHandleId(30)]),
     );
     let minted = [
         kernel.execute(&box_op()).expect("mock execute").id,
@@ -51,10 +53,20 @@ fn released_handle_is_refused_and_a_second_release_is_an_error() {
         matches!(exported, Err(ExportError::InvalidHandle(id)) if id == released),
         "exporting a released handle is refused; got {exported:?}"
     );
+    let edges = kernel.extract_edges(released);
+    assert!(
+        matches!(edges, Err(QueryError::InvalidHandle(id)) if id == released),
+        "a seeded edge extraction from a released handle is refused; got {edges:?}"
+    );
     let faces = kernel.extract_faces(released);
     assert!(
         matches!(faces, Err(QueryError::InvalidHandle(id)) if id == released),
-        "a seeded extraction from a released handle is refused; got {faces:?}"
+        "a seeded face extraction from a released handle is refused; got {faces:?}"
+    );
+    let vertices = kernel.extract_vertices(released);
+    assert!(
+        matches!(vertices, Err(QueryError::InvalidHandle(id)) if id == released),
+        "a seeded vertex extraction from a released handle is refused; got {vertices:?}"
     );
 
     let second = kernel.release(released);
@@ -67,5 +79,29 @@ fn released_handle_is_refused_and_a_second_release_is_an_error() {
     assert!(
         matches!(control, Ok(Value::Real(v)) if v == 7.0),
         "the live handle still answers its seeded value; got {control:?}"
+    );
+}
+
+#[test]
+fn counting_mock_kernel_forwards_release_to_its_inner_mock() {
+    let handle = GeometryHandleId(1);
+    let mut kernel: Box<dyn GeometryKernel> = Box::new(CountingMockKernel::new(
+        MockGeometryKernel::new().with_volume_result(handle, Value::Real(6.0)),
+    ));
+
+    let first = kernel.release(handle);
+    assert!(
+        first.is_ok(),
+        "releasing {handle:?} through the wrapper: {first:?}"
+    );
+    let volume = kernel.query(&GeometryQuery::Volume(handle));
+    assert!(
+        matches!(volume, Err(QueryError::InvalidHandle(id)) if id == handle),
+        "the inner mock refuses the released handle; got {volume:?}"
+    );
+    let second = kernel.release(handle);
+    assert!(
+        matches!(second, Err(GeometryError::InvalidReference(id)) if id == handle),
+        "a second release through the wrapper is an error; got {second:?}"
     );
 }

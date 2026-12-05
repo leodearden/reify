@@ -4493,7 +4493,8 @@ pub trait GeometryKernel: Send + Sync {
     ///
     /// Releasing one handle leaves every other handle valid, including
     /// results built from it and sub-shapes extracted from it. Ids are never
-    /// reused.
+    /// reused, so extraction from a live parent keeps listing a released
+    /// sub-shape's id, and that id stays refused.
     ///
     /// The **default** is unsupported ([`unsupported_release`]). A delegating
     /// wrapper must forward instead of inheriting it (see
