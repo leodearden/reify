@@ -6,6 +6,7 @@
 #   A: arg-contract (EX_USAGE=64 on bad/missing args)               host-independent
 #   B: lib_cgroup.sh detection/resolution                            host-independent (fixture)
 #   C: fail-open / degrade execution                                 host-independent (fixture)
+#   E: scope lifetime tie (stubbed systemd-run argv, PRD C-G5)       needs /sys/fs/cgroup only
 #
 # Real governed cgroup-placement assertions (scope, weight, cpu.max, exit
 # code — formerly "D" in this file) live in the host-exclusive sibling
@@ -403,5 +404,119 @@ assert "C7: sustained CPU PSI + no-cpu-controllers degrade, no caller ADMIT_DISA
         rc=$?
         [ "$rc" -ne 124 ] && printf "%s\n" "$out" | grep -q "SENTINEL"
     ' _ "$WRAPPER" "$WORK/controllers_no_cpu" "$WORK/psi_cpu_stuck" "$WORK/psi_mem_quiet"
+
+# ---------------------------------------------------------------------------
+# E: scope lifetime tie (stubbed systemd-run) — task 5908, PRD C-G5.
+# The wrapper binds its scope (BindsTo=) to the user service its caller runs
+# in. These rows pin the argv it hands systemd-run, through PATH stubs and the
+# two read-redirect seams; the live behaviour is section F of the sibling
+# test_cpu_governed_exec_hostexcl.sh.
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- E: scope lifetime tie (stubbed systemd-run) ---"
+
+# cgroup_governance_supported's one prerequisite no seam can redirect.
+if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+    echo "  SKIP E: no cgroup-v2 unified hierarchy (/sys/fs/cgroup/cgroup.controllers absent)"
+else
+    E_STUB="$WORK/e_stub_bin"
+    E_STUB_REFUSE="$WORK/e_stub_refuse_bin"
+    mkdir -p "$E_STUB" "$E_STUB_REFUSE"
+
+    # systemctl: a no-op, so cgroup_set_slice_weight touches no real unit.
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$E_STUB/systemctl"
+    cp "$E_STUB/systemctl" "$E_STUB_REFUSE/systemctl"
+
+    # systemd-run: log the argv as one line of space-delimited %q words (a
+    # leading and a trailing space, so a whole-word match is a plain substring
+    # match), then exec everything after the first `--`.
+    cat > "$E_STUB/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+{ printf ' %q' "$@"; printf ' \n'; } >> "$E_SYSTEMD_RUN_LOG"
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+STUB
+
+    # Refusing variant: a tied `true` probe is refused without exec'ing, as
+    # systemd refuses a BindsTo= scope whose owner has a stop job queued
+    # ("Transaction ... is destructive", observed live 2026-12-05).
+    cat > "$E_STUB_REFUSE/systemd-run" <<'STUB'
+#!/usr/bin/env bash
+{ printf ' %q' "$@"; printf ' \n'; } >> "$E_SYSTEMD_RUN_LOG"
+tied=0
+for word in "$@"; do
+    case "$word" in BindsTo=*) tied=1 ;; esac
+done
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+if [ "$tied" = 1 ] && [ "$*" = "true" ]; then
+    echo "Failed to start transient scope unit: Transaction for stub.scope/start is destructive" >&2
+    exit 1
+fi
+exec "$@"
+STUB
+    chmod +x "$E_STUB/systemctl" "$E_STUB/systemd-run" \
+        "$E_STUB_REFUSE/systemctl" "$E_STUB_REFUSE/systemd-run"
+
+    echo "cpu memory pids" > "$WORK/controllers_cpu"
+    E_OWNED_CGROUP="/user.slice/user-1000.slice/user@1000.service/df.slice/df-x.slice/orchestrator-x.service/daemon"
+    E_UNOWNED_CGROUP="/user.slice/user-1000.slice/user@1000.service/df.slice/df-x.slice/df-verify-x-merge-1.scope"
+    printf '0::%s\n' "$E_OWNED_CGROUP" > "$WORK/e_cgroup_owned"
+    printf '0::%s\n' "$E_UNOWNED_CGROUP" > "$WORK/e_cgroup_unowned"
+
+    # e_run <name> <stub-dir> <proc-cgroup-fixture>
+    #   Runs the wrapper once; leaves $WORK/<name>.{log,out,err,rc}.
+    e_run() {
+        local name="$1" stub="$2" proc_cgroup="$3" rc=0
+        : > "$WORK/$name.log"
+        env -u REIFY_CPU_GOVERN_DISABLE \
+            PATH="$stub:$PATH" \
+            E_SYSTEMD_RUN_LOG="$WORK/$name.log" \
+            REIFY_CPU_GOVERN_CONTROLLERS_PATH="$WORK/controllers_cpu" \
+            REIFY_CPU_GOVERN_PROC_CGROUP_PATH="$proc_cgroup" \
+            REIFY_CPU_GOVERN_SLICE_TASK=reify-e-fake.slice \
+            bash "$WRAPPER" --role task -- bash -c 'echo SENTINEL; exit 7' \
+            > "$WORK/$name.out" 2> "$WORK/$name.err" || rc=$?
+        echo "$rc" > "$WORK/$name.rc"
+    }
+
+    # E1: an owned caller ties BOTH the `true` probe and the placement.
+    e_run e1 "$E_STUB" "$WORK/e_cgroup_owned"
+    assert "E1: owned caller → probe and placement both carry -p BindsTo=orchestrator-x.service" \
+        bash -c '
+            cat "$1"
+            [ "$(wc -l < "$1")" -eq 2 ] &&
+                [ "$(grep -cF -- " -p BindsTo=orchestrator-x.service " "$1")" -eq 2 ] &&
+                sed -n 1p "$1" | grep -qE " -- true $" &&
+                grep -qx SENTINEL "$2"
+        ' _ "$WORK/e1.log" "$WORK/e1.out"
+
+    # E2: a caller with no owning user service (merge verify) stays untied.
+    e_run e2 "$E_STUB" "$WORK/e_cgroup_unowned"
+    assert "E2: unowned caller (df-verify scope) → no BindsTo, CMD runs, exit 7" \
+        bash -c '
+            cat "$1"
+            [ "$(wc -l < "$1")" -eq 2 ] &&
+                ! grep -qF BindsTo "$1" &&
+                grep -qx SENTINEL "$2" &&
+                [ "$(cat "$3")" -eq 7 ]
+        ' _ "$WORK/e2.log" "$WORK/e2.out" "$WORK/e2.rc"
+
+    # E3: systemd refuses the tied probe → the existing fail-open path runs CMD
+    # in the caller's own cgroup. No untied placement: a retry without the tie
+    # would reopen prerequisite (b), a scope that outlives its owner.
+    e_run e3 "$E_STUB_REFUSE" "$WORK/e_cgroup_owned"
+    assert "E3: refused tied probe → fail-open (SENTINEL, exit 7, warning), no untied placement" \
+        bash -c '
+            cat "$1"; cat "$3"
+            [ "$(wc -l < "$1")" -eq 1 ] &&
+                grep -qF -- " -p BindsTo=orchestrator-x.service " "$1" &&
+                grep -qE " -- true $" "$1" &&
+                grep -qx SENTINEL "$2" &&
+                grep -qF "degrading (fail-open)" "$3" &&
+                [ "$(cat "$4")" -eq 7 ]
+        ' _ "$WORK/e3.log" "$WORK/e3.out" "$WORK/e3.err" "$WORK/e3.rc"
+fi
 
 test_summary
