@@ -128,6 +128,50 @@ fn reset_evicts_shape_and_keeps_next_id_monotonic() {
     );
 }
 
+/// Channel-routed `release` through `&mut dyn GeometryKernel` (the shape a
+/// consumer's `Box<dyn GeometryKernel>` call takes) frees exactly the named
+/// shape and refuses it afterwards, a second release included; the inherent
+/// `&self` method does the same.
+#[test]
+fn release_through_the_trait_frees_the_shape_and_refuses_reuse() {
+    let mut handle = OcctKernelHandle::spawn();
+    let op = GeometryOp::Box {
+        size_x: Value::Real(10.0),
+        size_y: Value::Real(20.0),
+        size_z: Value::Real(30.0),
+    };
+    let a = handle.execute(&op).unwrap().id;
+    let b = handle.execute(&op).unwrap().id;
+    {
+        let k: &mut dyn reify_ir::GeometryKernel = &mut handle;
+        let released = k.release(a);
+        assert!(released.is_ok(), "releasing resident {a:?}: {released:?}");
+        let volume = k.query(&GeometryQuery::Volume(a));
+        assert!(
+            matches!(volume, Err(reify_ir::QueryError::InvalidHandle(id)) if id == a),
+            "a released handle is refused; got {volume:?}"
+        );
+        let again = k.release(a);
+        assert!(
+            matches!(again, Err(reify_ir::GeometryError::InvalidReference(id)) if id == a),
+            "a second release is an error, not a no-op; got {again:?}"
+        );
+        let sibling = k.query(&GeometryQuery::Volume(b));
+        assert!(
+            sibling.is_ok(),
+            "the live sibling still answers; got {sibling:?}"
+        );
+    }
+
+    let released = handle.release(b);
+    assert!(released.is_ok(), "releasing resident {b:?}: {released:?}");
+    let volume = handle.query(&GeometryQuery::Volume(b));
+    assert!(
+        matches!(volume, Err(reify_ir::QueryError::InvalidHandle(id)) if id == b),
+        "a handle released through the inherent method is refused; got {volume:?}"
+    );
+}
+
 #[test]
 fn query_many_returns_ordered_values_for_heterogeneous_batch() {
     let handle = OcctKernelHandle::spawn();
@@ -671,6 +715,32 @@ async fn reset_inside_tokio_runtime_evicts_without_panicking() {
         "the kernel must keep serving after an in-runtime reset with a monotonic id: {} !> {}",
         fresh.id.0,
         before.id.0
+    );
+}
+
+/// A consumer may let go of a shape from inside a tokio runtime, where
+/// tokio's blocking send/recv panic; `release()` must still free it and
+/// report the kernel's answer.
+#[tokio::test]
+async fn release_inside_tokio_runtime_frees_without_panicking() {
+    let handle = OcctKernelHandle::spawn();
+    let op = GeometryOp::Box {
+        size_x: Value::Real(5.0),
+        size_y: Value::Real(5.0),
+        size_z: Value::Real(5.0),
+    };
+    let id = handle.execute_async(&op).await.unwrap().id;
+
+    let released = handle.release(id);
+    assert!(
+        released.is_ok(),
+        "an in-runtime release of {id:?}: {released:?}"
+    );
+
+    let after = handle.query_async(&GeometryQuery::Volume(id)).await;
+    assert!(
+        matches!(after, Err(reify_ir::QueryError::InvalidHandle(h)) if h == id),
+        "a handle released inside the runtime is refused; got {after:?}"
     );
 }
 

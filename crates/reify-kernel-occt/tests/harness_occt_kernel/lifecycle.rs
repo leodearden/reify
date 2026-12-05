@@ -1,10 +1,12 @@
 //! `OcctKernel` state lifecycle: the warm-start trait no-op, `reset`, the
-//! resident shape count, and the vertex-extraction cache.
+//! resident shape count, the vertex-extraction cache, and the per-shape
+//! `release`.
 
 #![cfg(has_occt)]
 
 use reify_ir::{
-    BRepKind, GeometryOp, GeometryQuery, OpaqueState, QueryError, Value, WarmStartable,
+    BRepKind, ExportError, ExportFormat, GeometryError, GeometryHandleId, GeometryOp,
+    GeometryQuery, OpaqueState, QueryError, TessError, Value, WarmStartable,
 };
 use reify_kernel_occt::OcctKernel;
 
@@ -363,5 +365,319 @@ fn extract_vertices_idempotency_returns_same_handles() {
     assert_eq!(
         v1, v2,
         "extract_vertices must be idempotent: second call must return same ids in same order"
+    );
+}
+
+fn mint_box(kernel: &mut OcctKernel, side: f64) -> GeometryHandleId {
+    kernel
+        .execute(&GeometryOp::Box {
+            size_x: Value::length(side),
+            size_y: Value::length(side),
+            size_z: Value::length(side),
+        })
+        .expect("Box should succeed")
+        .id
+}
+
+fn mint_cylinder(kernel: &mut OcctKernel, radius: f64, height: f64) -> GeometryHandleId {
+    kernel
+        .execute(&GeometryOp::Cylinder {
+            radius: Value::length(radius),
+            height: Value::length(height),
+        })
+        .expect("Cylinder should succeed")
+        .id
+}
+
+fn real_answer(kernel: &OcctKernel, query: GeometryQuery) -> f64 {
+    match kernel.query(&query) {
+        Ok(Value::Real(v)) => v,
+        other => panic!("expected Ok(Value::Real) from {query:?}, got {other:?}"),
+    }
+}
+
+fn assert_relatively_equal(after: f64, before: f64, what: &str) {
+    assert!(
+        ((after - before) / before).abs() <= 1e-9,
+        "{what} must be unchanged by the release: {before} before, {after} after"
+    );
+}
+
+/// `release` frees exactly one resident native shape per call, whatever the
+/// shape is (primitive or boolean result), until nothing is resident.
+#[test]
+fn release_frees_each_shape_until_the_resident_count_is_zero() {
+    let mut kernel = OcctKernel::new();
+    let a = mint_box(&mut kernel, 0.01);
+    let c = mint_cylinder(&mut kernel, 0.004, 0.02);
+    let s = kernel
+        .execute(&GeometryOp::Sphere {
+            radius: Value::length(0.005),
+        })
+        .expect("Sphere should succeed")
+        .id;
+    let u = kernel
+        .execute(&GeometryOp::Union { left: a, right: c })
+        .expect("Union should succeed")
+        .id;
+    let ids = [a, c, s, u];
+    assert_eq!(kernel.shape_count(), ids.len(), "every shape is resident");
+
+    for id in ids {
+        let before = kernel.shape_count();
+        let released = kernel.release(id);
+        assert!(released.is_ok(), "releasing resident {id:?}: {released:?}");
+        assert_eq!(
+            kernel.shape_count(),
+            before - 1,
+            "releasing {id:?} frees exactly one resident shape"
+        );
+    }
+    assert_eq!(kernel.shape_count(), 0, "every shape has been released");
+}
+
+/// A released handle is refused by every call that names it, a second
+/// release included, and never dereferenced; its sibling stays live and id
+/// minting never reuses the released id.
+#[test]
+fn a_released_handle_is_refused_everywhere_and_a_second_release_is_an_error() {
+    let mut kernel = OcctKernel::new();
+    let b = mint_box(&mut kernel, 0.01);
+    let s = mint_box(&mut kernel, 0.02);
+
+    let released = kernel.release(b);
+    assert!(released.is_ok(), "releasing resident {b:?}: {released:?}");
+
+    let volume = kernel.query(&GeometryQuery::Volume(b));
+    assert!(
+        matches!(volume, Err(QueryError::InvalidHandle(id)) if id == b),
+        "a query of a released handle is refused; got {volume:?}"
+    );
+    let mesh = kernel.tessellate(b, 1e-4);
+    assert!(
+        matches!(mesh, Err(TessError::InvalidHandle(id)) if id == b),
+        "tessellating a released handle is refused; got {mesh:?}"
+    );
+    let mut written = Vec::new();
+    let exported = kernel.export(b, ExportFormat::Step, &mut written);
+    assert!(
+        matches!(exported, Err(ExportError::InvalidHandle(id)) if id == b),
+        "exporting a released handle is refused; got {exported:?}"
+    );
+    let union = kernel.execute(&GeometryOp::Union { left: b, right: s });
+    assert!(
+        matches!(union, Err(GeometryError::InvalidReference(id)) if id == b),
+        "an op reading a released handle is refused; got {union:?}"
+    );
+    assert_eq!(kernel.repr_of(b), None, "a released handle has no repr");
+
+    let again = kernel.release(b);
+    assert!(
+        matches!(again, Err(GeometryError::InvalidReference(id)) if id == b),
+        "a second release is an error, not a no-op; got {again:?}"
+    );
+    let never_minted = GeometryHandleId(u64::MAX);
+    let unknown = kernel.release(never_minted);
+    assert!(
+        matches!(unknown, Err(GeometryError::InvalidReference(id)) if id == never_minted),
+        "releasing a never-minted id is an error; got {unknown:?}"
+    );
+
+    assert_relatively_equal(
+        real_answer(&kernel, GeometryQuery::Volume(s)),
+        0.02_f64.powi(3),
+        "the live sibling's volume",
+    );
+    let later = mint_box(&mut kernel, 0.01);
+    assert!(
+        later.0 > b.0.max(s.0),
+        "id minting continues past every earlier id: minted {later:?} after {b:?} and {s:?}"
+    );
+}
+
+/// A handle freed by `reset` is no longer resident, so releasing it
+/// afterwards is an error like any other non-resident release.
+#[test]
+fn releasing_a_handle_freed_by_reset_is_an_error() {
+    let mut kernel = OcctKernel::new();
+    let b = mint_box(&mut kernel, 0.01);
+    kernel.reset();
+
+    let released = kernel.release(b);
+    assert!(
+        matches!(released, Err(GeometryError::InvalidReference(id)) if id == b),
+        "releasing a handle reset already freed is an error; got {released:?}"
+    );
+}
+
+/// Releasing operands leaves the boolean results built from them intact,
+/// although the results share sub-shapes with them; releasing a result leaves
+/// its operands intact.
+#[test]
+fn releasing_operands_leaves_results_that_share_their_sub_shapes_intact() {
+    let mut kernel = OcctKernel::new();
+    let a = mint_box(&mut kernel, 0.01);
+    let c = mint_cylinder(&mut kernel, 0.004, 0.02);
+    let u = kernel
+        .execute(&GeometryOp::Union { left: a, right: c })
+        .expect("Union should succeed")
+        .id;
+    let d = kernel
+        .execute(&GeometryOp::Difference { left: a, right: c })
+        .expect("Difference should succeed")
+        .id;
+    let union_volume = real_answer(&kernel, GeometryQuery::Volume(u));
+    let difference_volume = real_answer(&kernel, GeometryQuery::Volume(d));
+
+    for operand in [a, c] {
+        let released = kernel.release(operand);
+        assert!(
+            released.is_ok(),
+            "releasing operand {operand:?}: {released:?}"
+        );
+    }
+
+    assert_relatively_equal(
+        real_answer(&kernel, GeometryQuery::Volume(u)),
+        union_volume,
+        "the union's volume",
+    );
+    assert_relatively_equal(
+        real_answer(&kernel, GeometryQuery::Volume(d)),
+        difference_volume,
+        "the difference's volume",
+    );
+    let mesh = kernel
+        .tessellate(u, 1e-4)
+        .expect("the union still tessellates after its operands are released");
+    if let Err(violation) = mesh.validate(0.0) {
+        panic!("the union's mesh must satisfy the mesh contract: {violation:?}");
+    }
+    let faces = kernel
+        .extract_faces(u)
+        .expect("the union's faces still extract after its operands are released");
+    assert!(!faces.is_empty(), "the union has faces");
+
+    let a2 = mint_box(&mut kernel, 0.01);
+    let c2 = mint_cylinder(&mut kernel, 0.004, 0.02);
+    let u2 = kernel
+        .execute(&GeometryOp::Union {
+            left: a2,
+            right: c2,
+        })
+        .expect("Union should succeed")
+        .id;
+    let box_volume = real_answer(&kernel, GeometryQuery::Volume(a2));
+    let cylinder_volume = real_answer(&kernel, GeometryQuery::Volume(c2));
+
+    let released = kernel.release(u2);
+    assert!(released.is_ok(), "releasing the union {u2:?}: {released:?}");
+
+    assert_relatively_equal(
+        real_answer(&kernel, GeometryQuery::Volume(a2)),
+        box_volume,
+        "the box operand's volume",
+    );
+    assert_relatively_equal(
+        real_answer(&kernel, GeometryQuery::Volume(c2)),
+        cylinder_volume,
+        "the cylinder operand's volume",
+    );
+}
+
+/// Releasing a body leaves the sub-shapes extracted from it resident and
+/// answering, and drops the body's extraction caches: extracting from the
+/// released body is refused rather than served from the cache.
+#[test]
+fn releasing_a_body_keeps_its_extracted_sub_shapes_and_drops_its_extraction_cache() {
+    let mut kernel = OcctKernel::new();
+    let b = mint_box(&mut kernel, 0.01);
+    let faces = kernel.extract_faces(b).expect("extract_faces on the box");
+    let edges = kernel.extract_edges(b).expect("extract_edges on the box");
+    let vertices = kernel
+        .extract_vertices(b)
+        .expect("extract_vertices on the box");
+    let areas: Vec<f64> = faces
+        .iter()
+        .map(|face| real_answer(&kernel, GeometryQuery::SurfaceArea(*face)))
+        .collect();
+
+    let released = kernel.release(b);
+    assert!(released.is_ok(), "releasing the body {b:?}: {released:?}");
+
+    for (face, area) in faces.iter().zip(&areas) {
+        assert_relatively_equal(
+            real_answer(&kernel, GeometryQuery::SurfaceArea(*face)),
+            *area,
+            "an extracted face's area",
+        );
+    }
+    assert_eq!(
+        kernel.shape_count(),
+        faces.len() + edges.len() + vertices.len(),
+        "only the body was freed; every extracted sub-shape stays resident"
+    );
+    for (kind, extracted) in [
+        ("faces", kernel.extract_faces(b)),
+        ("edges", kernel.extract_edges(b)),
+        ("vertices", kernel.extract_vertices(b)),
+    ] {
+        assert!(
+            matches!(extracted, Err(QueryError::InvalidHandle(id)) if id == b),
+            "release must drop the body's {kind} cache, so extracting from it \
+             reports InvalidHandle; got {extracted:?}"
+        );
+    }
+}
+
+/// A released extracted face stays listed in its body's extraction cache, so
+/// re-extraction returns the same ids, but it is refused everywhere it is
+/// named, a sub-shape selection included. The selection refusal is the one a
+/// cache-membership lookup alone would miss.
+#[test]
+fn a_released_sub_shape_is_refused_in_selections_and_re_extraction_stays_stable() {
+    let mut kernel = OcctKernel::new();
+    let b = mint_box(&mut kernel, 0.01);
+    let faces = kernel.extract_faces(b).expect("extract_faces on the box");
+    let released = kernel.release(faces[0]);
+    assert!(
+        released.is_ok(),
+        "releasing the face {:?}: {released:?}",
+        faces[0]
+    );
+
+    assert_eq!(
+        kernel
+            .extract_faces(b)
+            .expect("re-extraction on the live box"),
+        faces,
+        "re-extraction returns the same ids after a child is released"
+    );
+    let area = kernel.query(&GeometryQuery::SurfaceArea(faces[0]));
+    assert!(
+        matches!(area, Err(QueryError::InvalidHandle(id)) if id == faces[0]),
+        "a query of the released face is refused; got {area:?}"
+    );
+    let owner = kernel.query(&GeometryQuery::OwnerBody(faces[0]));
+    assert!(
+        matches!(owner, Err(QueryError::QueryFailed(_))),
+        "the released face has no recorded owner; got {owner:?}"
+    );
+    let shell_open_at = |face: GeometryHandleId| GeometryOp::Shell {
+        target: b,
+        thickness: Value::length(0.001),
+        faces_to_remove: vec![],
+        open_face_handles: vec![face],
+    };
+    let shelled = kernel.execute(&shell_open_at(faces[0]));
+    assert!(
+        matches!(shelled, Err(GeometryError::InvalidReference(id)) if id == faces[0]),
+        "naming the released face in a selection is refused; got {shelled:?}"
+    );
+
+    let control = kernel.execute(&shell_open_at(faces[1]));
+    assert!(
+        control.is_ok(),
+        "the same Shell naming a live face succeeds; got {control:?}"
     );
 }

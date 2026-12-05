@@ -129,6 +129,11 @@ impl GeometryKernel for RecordingKernel {
         self.record("reset");
     }
 
+    fn release(&mut self, handle: GeometryHandleId) -> Result<(), GeometryError> {
+        self.record("release");
+        Err(Self::echoed("release", &handle))
+    }
+
     fn query(&self, query: &GeometryQuery) -> Result<Value, QueryError> {
         self.record("query");
         Ok(Value::String(format!("query {query:?}")))
@@ -422,6 +427,7 @@ fn call_every_method(k: &mut dyn GeometryKernel) -> Vec<(&'static str, String)> 
     ));
     k.reset();
     calls.push(("reset", "()".to_string()));
+    calls.push(("release", format!("{:?}", k.release(handle))));
     calls.push(("query", format!("{:?}", k.query(&query))));
     calls.push((
         "query_many",

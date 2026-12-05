@@ -94,6 +94,14 @@ impl GeometryKernel for SingleKernelHolder {
         }
     }
 
+    /// The `None` arm answers as the trait default does, per this impl's INVARIANT.
+    fn release(&mut self, handle: GeometryHandleId) -> Result<(), GeometryError> {
+        match self.kernel.as_mut() {
+            Some(k) => k.release(handle),
+            None => Err(reify_ir::unsupported_release::<Self>()),
+        }
+    }
+
     fn query(&self, query: &GeometryQuery) -> Result<Value, QueryError> {
         match self.kernel.as_ref() {
             Some(k) => k.query(query),

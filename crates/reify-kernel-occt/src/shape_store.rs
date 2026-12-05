@@ -263,7 +263,8 @@ impl ShapeStore {
     }
 
     /// The 0-based positions of `selection` in `parent`'s canonical `kind`
-    /// enumeration, in selection order; `None` selects every sub-shape.
+    /// enumeration, in selection order; `None` selects every sub-shape. A
+    /// selected id that is not resident (released) is `InvalidReference`.
     ///
     /// [`Self::sub_shapes`], the `get_edges`/`get_faces` getters and the
     /// `OcctShape` edge/face maps share one `TopExp::MapShapes` order, so a
@@ -292,6 +293,7 @@ impl ShapeStore {
         selection
             .iter()
             .map(|h| {
+                self.repr_of(*h)?;
                 index_of.get(h).copied().ok_or_else(|| {
                     GeometryError::OperationFailed(format!(
                         "{label}: {} {h:?} does not belong to solid {parent:?}",
@@ -326,6 +328,35 @@ impl ShapeStore {
         extracted_faces.clear();
         extracted_vertices.clear();
         parent_handle.clear();
+    }
+
+    /// Free the one shape `id` names; `InvalidReference` if it is not resident.
+    ///
+    /// Safe with shared sub-shapes: each `OcctShape` owns its `TopoDS_Shape`
+    /// by value and OCCT reference-counts the `TShape`s shapes share, so a
+    /// shape built from or extracted from this one stays valid. `id`'s own
+    /// extraction caches go with it. A released child stays listed in its
+    /// parent's cache, so re-extraction keeps returning the same ids, and
+    /// [`Self::indices_of`] refuses it.
+    pub(crate) fn release(&mut self, id: GeometryHandleId) -> Result<(), GeometryError> {
+        // Exhaustive (no `..`), as in `clear`: a new field is a compile error
+        // here until it is classified for per-id release.
+        let Self {
+            entries,
+            extracted_edges,
+            extracted_faces,
+            extracted_vertices,
+            parent_handle,
+            next_id: _,
+        } = self;
+        entries
+            .remove(&id.0)
+            .ok_or(GeometryError::InvalidReference(id))?;
+        extracted_edges.remove(&id.0);
+        extracted_faces.remove(&id.0);
+        extracted_vertices.remove(&id.0);
+        parent_handle.remove(&id.0);
+        Ok(())
     }
 
     /// Inject a null `UniquePtr<OcctShape>` stored as `repr` at `id`, bumping
