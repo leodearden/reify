@@ -157,11 +157,15 @@ fn nodes_on_plane(nodes: &[[f64; 3]], axis: usize, value: f64, tol: f64) -> Vec<
     on_plane
 }
 
-/// Build Dirichlet BCs to fix all 3 DOFs on the [`nodes_on_plane`]
-/// `nodes[n][axis] == value` (within `tol`).
-///
-/// Used starting step-3 to clamp the cantilever's `x=0` face.
-fn dirichlet_fix_face(nodes: &[[f64; 3]], axis: usize, value: f64, tol: f64) -> Vec<DirichletBc> {
+/// Clamp BC: fix all 3 DOFs of every [`nodes_on_plane`]
+/// `nodes[n][axis] == value` (within `tol`). The refusing counterpart of the
+/// harness's `dirichlet_fix_face`, which returns no BC for an empty plane.
+fn dirichlet_clamp_plane(
+    nodes: &[[f64; 3]],
+    axis: usize,
+    value: f64,
+    tol: f64,
+) -> Vec<DirichletBc> {
     nodes_on_plane(nodes, axis, value, tol)
         .into_iter()
         .flat_map(|node| {
@@ -171,14 +175,6 @@ fn dirichlet_fix_face(nodes: &[[f64; 3]], axis: usize, value: f64, tol: f64) -> 
             })
         })
         .collect()
-}
-
-/// Indices of every node on the free-end face `x = l` (within `tol`), via
-/// [`nodes_on_plane`].
-///
-/// Used starting step-3 to identify the cantilever's loaded/measured end face.
-fn end_face_nodes(nodes: &[[f64; 3]], l: f64, tol: f64) -> Vec<usize> {
-    nodes_on_plane(nodes, 0, l, tol)
 }
 
 // ─── step-1/2: pure, no-FEA convergence-study helpers ──────────────────────
@@ -399,7 +395,7 @@ type LoadsFn = Box<dyn Fn(&[[f64; 3]]) -> Vec<(usize, f64)>>;
 /// [`refine_marked_elements`] calls): node indices are NOT preserved across
 /// a refine. `bcs_fn`/`loads_fn` are therefore closures over the CURRENT
 /// node *positions*, re-evaluated fresh on every `solve_and_estimate` call —
-/// mirroring [`dirichlet_fix_face`]/[`distributed_tip_load`]'s own
+/// mirroring [`dirichlet_clamp_plane`]/[`distributed_tip_load`]'s own
 /// position-based (not index-based) contract.
 struct FeaAdaptiveProblem {
     /// Current volume mesh (`P1` tets). Replaced wholesale by `refine`.
@@ -547,9 +543,9 @@ fn cantilever_box_problem() -> FeaAdaptiveProblem {
         dummy_surface(),
         mat,
         MeshingOptions::default(),
-        Box::new(move |ns: &[[f64; 3]]| dirichlet_fix_face(ns, 0, 0.0, tol_x)),
+        Box::new(move |ns: &[[f64; 3]]| dirichlet_clamp_plane(ns, 0, 0.0, tol_x)),
         Box::new(move |ns: &[[f64; 3]]| {
-            let end = end_face_nodes(ns, 2.0, tol_x);
+            let end = nodes_on_plane(ns, 0, 2.0, tol_x);
             distributed_tip_load(&end, 1.0)
         }),
     )
@@ -829,9 +825,9 @@ fn refine_test_box_problem() -> FeaAdaptiveProblem {
         surface,
         material,
         options,
-        Box::new(move |ns: &[[f64; 3]]| dirichlet_fix_face(ns, 0, 0.0, tol_x)),
+        Box::new(move |ns: &[[f64; 3]]| dirichlet_clamp_plane(ns, 0, 0.0, tol_x)),
         Box::new(move |ns: &[[f64; 3]]| {
-            let end = end_face_nodes(ns, lx, tol_x);
+            let end = nodes_on_plane(ns, 0, lx, tol_x);
             distributed_tip_load(&end, 1.0)
         }),
     )
@@ -1103,9 +1099,9 @@ fn cantilever_gmsh_problem() -> FeaAdaptiveProblem {
         surface,
         material,
         options,
-        Box::new(move |ns: &[[f64; 3]]| dirichlet_fix_face(ns, 0, 0.0, tol_x)),
+        Box::new(move |ns: &[[f64; 3]]| dirichlet_clamp_plane(ns, 0, 0.0, tol_x)),
         Box::new(move |ns: &[[f64; 3]]| {
-            let end = end_face_nodes(ns, lx, tol_x);
+            let end = nodes_on_plane(ns, 0, lx, tol_x);
             distributed_tip_load(&end, 1.0)
         }),
     )
@@ -1484,7 +1480,7 @@ fn reentrant_corner_distance(c: [f64; 3]) -> f64 {
 /// doc part (a)): clamp the vertical leg's far end (`y = L_SHAPE_LEG_A`),
 /// distributed in-plane shear tip load at the horizontal leg's far end (`x =
 /// L_SHAPE_LEG_A`) — mirrors [`cantilever_gmsh_problem`]'s clamp/tip-load
-/// recipe verbatim ([`dirichlet_fix_face`] + [`end_face_nodes`] +
+/// recipe verbatim ([`dirichlet_clamp_plane`] + [`nodes_on_plane`] +
 /// [`distributed_tip_load`]), applied to the L's two leg ends instead of a
 /// single beam's two ends.
 ///
@@ -1528,9 +1524,9 @@ fn l_shaped_gmsh_problem() -> FeaAdaptiveProblem {
         surface,
         material,
         options,
-        Box::new(move |ns: &[[f64; 3]]| dirichlet_fix_face(ns, 1, leg_a, tol)),
+        Box::new(move |ns: &[[f64; 3]]| dirichlet_clamp_plane(ns, 1, leg_a, tol)),
         Box::new(move |ns: &[[f64; 3]]| {
-            let end = end_face_nodes(ns, leg_a, tol);
+            let end = nodes_on_plane(ns, 0, leg_a, tol);
             distributed_tip_load(&end, 1.0)
         }),
     )
@@ -1937,7 +1933,7 @@ fn nearest_node_index(nodes: &[[f64; 3]], target: [f64; 3]) -> usize {
 /// Symmetry-plane Dirichlet BC: fix ONLY the `axis` displacement component
 /// (leaving the other two free) for every [`nodes_on_plane`]
 /// `nodes[n][axis] == value` (within `tol`). The single-DOF counterpart of
-/// [`dirichlet_fix_face`]'s full 3-DOF clamp — needed for
+/// [`dirichlet_clamp_plane`]'s full 3-DOF clamp — needed for
 /// [`plate_with_hole_gmsh_problem`]'s two symmetry-cut planes (module doc
 /// part (b)), where only the normal displacement is zero (a roller), not the
 /// in-plane ones.
@@ -2153,7 +2149,7 @@ fn plate_with_hole_gmsh_problem() -> FeaAdaptiveProblem {
             bcs
         }),
         Box::new(move |ns: &[[f64; 3]]| {
-            let end = end_face_nodes(ns, PLATE_HALF_WIDTH, tol);
+            let end = nodes_on_plane(ns, 0, PLATE_HALF_WIDTH, tol);
             distributed_axial_load(&end, 0, f_total)
         }),
     )
