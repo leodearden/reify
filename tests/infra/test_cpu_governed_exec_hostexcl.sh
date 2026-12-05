@@ -439,18 +439,26 @@ echo SLICE_WEIGHT=$(cat /sys/fs/cgroup"$slice_rel"/cpu.weight 2>/dev/null || ech
         F_CRASH_C="$(cat "$WORK/fcrash.C" 2>/dev/null || true)"
         F_CRASH_G="$(cat "$WORK/fcrash.G" 2>/dev/null || true)"
 
-        # F1: the workload was governed (a scope under the private task
-        # slice, not the fail-open path) and its scope is bound to the owner.
-        assert "F1: governed scope under $D_TASK_SLICE carries BindsTo=$F_OWNER_STOP" \
-            bash -c '
-                rel=$(sed -n "s/^0:://p" "/proc/$1/cgroup")
-                scope="${rel##*/}"
-                echo "C=$1 cgroup=$rel"
-                case "$rel" in */"$2"/*.scope) ;; *) exit 1 ;; esac
-                binds=$(systemctl --user show "$scope" -p BindsTo --value)
-                echo "BindsTo=$binds"
-                [ "$binds" = "$3" ]
-            ' _ "$F_STOP_C" "$D_TASK_SLICE" "$F_OWNER_STOP"
+        # F1: each owner's workload was governed (a scope under the private
+        # task slice, not the fail-open path) and its scope is bound to that
+        # owner. A fail-open workload stays in its owner's own cgroup, whose
+        # KillMode=control-group teardown would green F2/F3 with no BindsTo=
+        # propagation at all, so both owners are checked.
+        f1_governed_and_bound() {
+            local row="$1" pid="$2" owner="$3"
+            assert "$row: governed scope under $D_TASK_SLICE carries BindsTo=$owner" \
+                bash -c '
+                    rel=$(sed -n "s/^0:://p" "/proc/$1/cgroup")
+                    scope="${rel##*/}"
+                    echo "C=$1 cgroup=$rel"
+                    case "$rel" in */"$2"/*.scope) ;; *) exit 1 ;; esac
+                    binds=$(systemctl --user show "$scope" -p BindsTo --value)
+                    echo "BindsTo=$binds"
+                    [ "$binds" = "$3" ]
+                ' _ "$pid" "$D_TASK_SLICE" "$owner"
+        }
+        f1_governed_and_bound F1a "$F_STOP_C" "$F_OWNER_STOP"
+        f1_governed_and_bound F1b "$F_CRASH_C" "$F_OWNER_CRASH"
 
         # F2 / F3 run only against live pids, so an empty or already-dead pid
         # can never read as "gone": the row asserts both were alive first.
