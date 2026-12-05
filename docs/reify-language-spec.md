@@ -3084,7 +3084,15 @@ where_guard     ::= 'where' expr                         (* per-declaration guar
 param_decl      ::= 'param' IDENT ':' type_expr ('=' expr)? where_guard?
 port_decl       ::= 'port' IDENT ':' dir? type_expr ('{' member* '}')? where_guard?
 sub_decl        ::= 'aux'? 'sub' IDENT ':' type_expr where_guard? ('{' member* '}')? ('at' expr)?
+                  | 'aux'? 'sub' IDENT '=' sub_constructor where_guard? ('at' expr)?   (* constructor form, §4.9 *)
                   | 'aux'? 'sub' IDENT '=' sub_derivation derived_body ('at' expr)?   (* v0.6 derived sub *)
+
+(* The constructor form takes named arguments only (`T(field: v)`, §4.9):
+   positional arguments are a parse error here, unlike the general call
+   'args' below. *)
+sub_constructor ::= (module_path '.')? TYPE_IDENT type_args? '(' named_args? ')'
+named_args      ::= named_arg (',' named_arg)* ','?
+named_arg       ::= IDENT ':' expr
 
 (* The derived alternative's 'at' tail is deliberate: an explicit 'at' on a
    derived sub PARSES, and is rejected at COMPILE time as
