@@ -1127,9 +1127,9 @@ fn per_joint_kind_dimension_vectors_are_distinct() {
 // ─── task 6096: the actuator-limit duality — one table, two halves ───────────
 //
 // `JointLimit` (prismatic) and `RevoluteJointLimit` (revolute) are the two
-// halves of the per-joint-kind actuator-limit duality: same trait, same param
-// NAMES, same canonical order, same positivity constraint — differing ONLY in
-// the declared dimension of `max_force`. That is the `spring_rate` precedent
+// halves of the per-joint-kind actuator-limit duality: same param NAMES, same
+// canonical order, same positivity constraint — differing ONLY in the declared
+// dimension of `max_force`. That is the `spring_rate` precedent
 // this task extends (`Prismatic.spring_rate : Option<TranslationalStiffness>`
 // vs `Revolute.spring_rate : Option<RotationalStiffness>`, kinematic.ri
 // 147/165).
@@ -1188,10 +1188,9 @@ fn revolute_limit_half() -> ActuatorLimitHalf {
 /// Shared param-shape body for one actuator-limit half.
 ///
 /// Asserts, for `half.struct_name`:
-///   (a) it refines EXACTLY `["ActuatorLimit"]` — the family marker (task
-///       6096). Tight equality, not `contains`, so an accidental extra
-///       refinement is caught. `JointLimit` previously refined NO trait; that
-///       contract changed deliberately when 6096 introduced the duality.
+///   (a) it refines NO trait. The duality is carried by the param shapes
+///       (b)-(e) and by the ctor-conformance wrong-kind pins in
+///       crates/reify-compiler/tests/harness_structure_declarations/struct_ctor_field_conformance_tests.rs.
 ///   (b) exactly 2 params, in canonical order `(joint, max_force)`;
 ///   (c) `joint : Real` — the entity-handle placeholder, IDENTICAL across the
 ///       halves (the per-kind variation is confined to `max_force`);
@@ -1210,14 +1209,13 @@ fn assert_actuator_limit_param_shape(half: ActuatorLimitHalf) {
     } = half;
     let template = find_structure(struct_name);
 
-    // (a) refines exactly the ActuatorLimit family marker.
+    // (a) refines no trait.
     assert_eq!(
         template.trait_bounds,
-        vec!["ActuatorLimit".to_string()],
-        "{struct_name} must refine exactly the ActuatorLimit marker trait \
-         (task 6096: the {kind} half of the per-joint-kind actuator-limit \
-         duality) — not a Shaper, not a BoundaryCondition, not a Profile; \
-         got trait_bounds: {:?}",
+        Vec::<String>::new(),
+        "{struct_name} (the {kind} actuator-limit half) is a plain value \
+         structure: not a Shaper, BoundaryCondition or Profile variant, and not \
+         a member of a trait family; got trait_bounds: {:?}",
         template.trait_bounds
     );
 
@@ -1442,15 +1440,9 @@ fn stdlib_compile_error_messages(source: &str) -> Vec<String> {
 ///
 /// Reading `.max_force` off a limit yields a value carrying that limit's
 /// declared dimension, so arithmetic against a matching-dimension literal
-/// unifies and arithmetic against any other family is REJECTED. This is
-/// arithmetic-site dimension unification — deliberately independent of
-/// ctor-ARG checking, which does not yet reject a cross-dimension scalar at a
-/// `Scalar<Q>` param slot.
-///
-/// Scope boundary: the wrong-kind-PAIRING diagnostic ("a Force-dimensioned
-/// `max_force` supplied to a RevoluteJointLimit ctor must error") is task
-/// #6240's (dep-gated on #5627) and is deliberately NOT asserted here — it
-/// would be a doomed RED today.
+/// unifies and arithmetic against any other family is REJECTED. This test pins
+/// that field-READ signal; the ctor-ARG wrong-kind pairing is pinned in
+/// crates/reify-compiler/tests/harness_structure_declarations/struct_ctor_field_conformance_tests.rs.
 ///
 /// The prismatic rows are the CONTROL: they prove the linear half kept its
 /// `Scalar<Force>` spelling and that the two halves reject each other
@@ -1604,8 +1596,7 @@ fn revolute_tots_half() -> TotsShaperHalf {
 ///
 /// Asserts, for `half.struct_name`:
 ///   (a) it refines EXACTLY `["Shaper"]` — the shaper half of the duality
-///       needs no new marker (contrast the limit half, which gained
-///       `trait ActuatorLimit`);
+///       needs no new marker;
 ///   (b) exactly 7 params, in canonical order;
 ///   (c) the four SHARED cells — `modes : List<Mode>` (cross-module: Mode from
 ///       std.modal.analysis), `vibration_tolerance : Real` (a genuinely
@@ -1645,8 +1636,7 @@ fn assert_tots_shaper_param_shape(half: TotsShaperHalf) {
     let template = find_structure(struct_name);
 
     // (a) refines exactly the Shaper marker trait — both halves of the
-    //     duality share it, so no per-kind marker exists (contrast the limit
-    //     half, which gained `trait ActuatorLimit`).
+    //     duality share it, so no per-kind marker exists.
     assert_eq!(
         template.trait_bounds,
         vec!["Shaper".to_string()],
@@ -1984,8 +1974,7 @@ fn tots_shaper_constrains_design_param_invariants() {
 ///   - `acceleration_limit : Rate<AngularVelocity>`    (rad·s⁻², vs m·s⁻²)
 ///
 /// It refines the PRE-EXISTING `Shaper` marker — the shaper half of the
-/// duality needs no new marker (contrast the limit half, which gains
-/// `trait ActuatorLimit`).
+/// duality needs no new marker.
 #[test]
 fn revolute_tots_shaper_struct_has_correct_param_shape() {
     assert_tots_shaper_param_shape(revolute_tots_half());
