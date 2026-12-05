@@ -170,10 +170,10 @@ def decoded_param_row_id(structure_slug, param):
 
 
 # The rows a measured residual holds above 0: row id -> (baseline, lowered_by).
-# modal_ops.rs spells `damping` and `boundary_conditions` 3 times each as
+# modal_ops.rs spells `damping` and `boundary_conditions` 2 times each as
 # ModalResult keys it writes. The row counts them rather than exempting the
 # file, so a ModalOptions read added there still reds it.
-MODAL_RESULT_KEY_WRITES = (3, "ζ #8693: the ModalResult builder takes modal_ops.rs's key writes")
+MODAL_RESULT_KEY_WRITES = (2, "ζ #8693: the ModalResult builder takes modal_ops.rs's key writes")
 DECODED_PARAM_RESIDUALS = {
     decoded_param_row_id("modal-options", "damping"): MODAL_RESULT_KEY_WRITES,
     decoded_param_row_id("modal-options", "boundary_conditions"): MODAL_RESULT_KEY_WRITES,
@@ -212,7 +212,7 @@ def rows(root):
                 construct=REGISTRY_FREE_LITERAL,
                 view=rcr.View.STARTS_IN_CODE,
                 paths=scan_set(root, (RUST_SOURCES,), EXCLUSIONS),
-                baseline=18, target=0,
+                baseline=16, target=0,
                 lowered_by="ε #8690, ζ₀ #9287, ζ #8693, τ #9291 (R5 M5)"),
         rcr.Row(row_id="registry-free-placeholder",
                 construct=REGISTRY_FREE_LITERAL,
@@ -255,8 +255,10 @@ def rows(root):
                 construct=INLINE_FAILED,
                 view=rcr.View.CODE,
                 paths=STDLIB_INPUTS_CONSUMERS,
-                baseline=8, target=8,
-                lowered_by="hold: non-decode outcomes, S16 trampoline factoring"),
+                baseline=9, target=9,
+                lowered_by="hold: non-decode outcomes, S16 trampoline factoring; "
+                           "ζ₀ #9287 raised it by modal_failure, modal_ops.rs's "
+                           "single modal non-decode Failed point"),
         rcr.Row(row_id="inline-failed-shell-extract",
                 construct=INLINE_FAILED,
                 view=rcr.View.CODE,

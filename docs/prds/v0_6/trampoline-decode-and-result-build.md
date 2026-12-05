@@ -186,6 +186,15 @@ impl InputDecodeError { pub(crate) fn into_failed(self, target: &str) -> Compute
   - No decoder re-checks the other declared ranges: `max_dofs > 0`, `target_accuracy` and `shell_threshold` in (0, 1), and `shell_branch_prune_ratio > 0`. Ticket `tkt_0RXJ9G4KGNPW5NZJMQYN5G1M6W` owns declaring the `threads` constraint in the `.ri` and writing down when a decoder re-checks a declared range, which #7080 needs for `max_iter` and `cg_tolerance`.
   - A hand-built partial options value now fails naming its first absent param.
 
+**[Amended by ζ₀ #9287, 2026-12-02]** The landed shape of the modal family's error paths, for ζ #8693 and τ #9288 to build on.
+
+- **`Completed` carries no Error.** `ComputeOutcome::completed(result, diagnostics)` and `ComputeOutcome::completed_with_warm_state(result, diagnostics, new_warm_state, cost_per_byte)` in reify-compute-contract share one private debug-assert that no diagnostic is `Severity::Error`. Every modal success path (free vibration, mechanism, transient, `displacement_at`) builds through them, and no `ComputeOutcome::Completed {` literal remains in `modal_ops.rs` production code. The release-mode conversion at `call_compute_fn_guarded` is still τ #9288's.
+- **One non-decode `Failed` point for the modal family.** `modal_ops::modal_failure(diagnostics)` builds every modal non-decode `Failed` and debug-asserts that at least one diagnostic is an Error. It is the one literal that raised the `inline-failed` hold from 8 to 9. Decode failures still become `Failed` only in `into_failed`.
+- **Eigensolve refusals route on `ModalSolveFault`.** `ModalCoreResult` carries the solver's fault, and `run_modal_analysis` fails the solve on any fault other than `None` (`E_ModalNoModesComputed`, `E_ShiftAtEigenvalue`), never on the severity of a diagnostic. The core still emits both diagnostics unchanged.
+- **A failed modal solve donates no warm state.** Its `Failed` carries every diagnostic gathered before the failure (BC and damping notes, the `W_ModalRigidBodyMode` companion, mechanism warnings), and `run_compute_dispatch` keeps the prior warm state. The engine writes the failed cell no value: it is absent from `EvalResult.values` (reads as `Undef`) with `Freshness::Failed`, and a downstream `transient_response` is still dispatched on it, as Undef.
+- **Transient input policy.** An Undef `modal_result` keeps the `E_TransientModalResultMissing` guard, now `Failed`, with wording that no longer guesses an upstream failure. A defined `modal_result` without usable modes (a non-structure, an absent `modes`, an empty or non-list `modes`) is `ComputeInputMalformed` through `into_failed`, naming `ModalResult[.modes]`; an Undef `modes` is the quiet `Unresolved`. `displacement_at`'s lenient modes read stays until ζ #8693's typed `ModalResult` decode.
+- **`degenerate_modal_result` and `degenerate_displacement_history` are deleted**, which lowered `registry-free-literal` to 16 and `MODAL_RESULT_KEY_WRITES` to 2.
+
 ### C3: the builder
 
 ```rust

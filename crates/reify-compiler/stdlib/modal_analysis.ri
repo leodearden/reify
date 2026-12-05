@@ -256,9 +256,10 @@ structure def RayleighDamping : DampingDescriptor {
 // compiler cannot catch it. A `MaterialDamping` solve over such a material is
 // an eval-time ERROR that names the offending material and the fix
 // (`E_ModalDampingMaterialNotDamped`, produced by `run_modal_analysis` in
-// crates/reify-eval/src/modal_ops.rs), returning an empty modal result rather
-// than modes carrying `damping_ratio = 0` — a silent zero would be
-// indistinguishable from a genuinely undamped model (PRD §C6, INV-SF-2/SF-6).
+// crates/reify-eval/src/modal_ops.rs), failing the solve (the result cell is
+// Undef) rather than returning modes carrying `damping_ratio = 0` — a silent
+// zero would be indistinguishable from a genuinely undamped model (PRD §C6,
+// INV-SF-2/SF-6).
 //
 // ANGULAR-RATE CROSS-REFERENCE. `extra`'s coefficients are consumed against the
 // SAME ω = 2π·f as `RayleighDamping`'s own — see the ANGULAR-RATE TRAP note on
@@ -1126,8 +1127,8 @@ pub fn mode_frequency(
 // Returns a `DisplacementTimeHistory` (declared above) carrying the per-mode
 // modal-coordinate series; query a physical location/direction with
 // `displacement_at` below. An empty
-// `forcing.sources` yields a degenerate empty history plus an
-// `E_TransientForcingMissing` Error from the trampoline (ForcingTimeHistory's
+// `forcing.sources` fails with an `E_TransientForcingMissing` Error from the
+// trampoline, so the result cell is Undef (ForcingTimeHistory's
 // `sources.count > 0` ctor constraint catches the common case at construction).
 //
 // Placeholder body: dispatch replaces the body once the trampoline is

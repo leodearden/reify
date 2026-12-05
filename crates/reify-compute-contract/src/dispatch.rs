@@ -8,7 +8,7 @@
 //!
 //! See `docs/prds/v0_3/compute-node-contract.md` §4 and §8-γ for the full spec.
 
-use reify_core::Diagnostic;
+use reify_core::{Diagnostic, Severity};
 use reify_ir::{OpaqueState, Value};
 
 use crate::CancellationHandle;
@@ -72,7 +72,9 @@ pub enum ComputeOutcome {
         /// Optional cost estimate in abstract units per byte of output.
         /// Intended for cache-eviction heuristics; `None` means "unknown".
         cost_per_byte: Option<f64>,
-        /// Non-fatal diagnostics generated during computation.
+        /// Non-fatal diagnostics generated during computation.  Never a
+        /// `Severity::Error`, debug-asserted by [`ComputeOutcome::completed`]:
+        /// an Error means the outcome is [`ComputeOutcome::Failed`].
         diagnostics: Vec<Diagnostic>,
         /// Typed structured-detail overlays (R3b-1/#4802).  Empty on all
         /// targets except FEA-elastic-static (where Unconstrained carries the
@@ -94,6 +96,53 @@ pub enum ComputeOutcome {
         /// ProblemElements on the hard-Failed outcome).
         structured_detail: Vec<StructuredComputeDetail>,
     },
+}
+
+impl ComputeOutcome {
+    /// A [`ComputeOutcome::Completed`] that donates no warm state and no cost.
+    pub fn completed(result: Value, diagnostics: Vec<Diagnostic>) -> Self {
+        debug_assert_completed_diagnostics_carry_no_error(&diagnostics);
+        Self::Completed {
+            result,
+            new_warm_state: None,
+            cost_per_byte: None,
+            diagnostics,
+            structured_detail: Vec::new(),
+        }
+    }
+
+    /// A [`ComputeOutcome::Completed`] that donates `new_warm_state` for the
+    /// next invocation.
+    pub fn completed_with_warm_state(
+        result: Value,
+        diagnostics: Vec<Diagnostic>,
+        new_warm_state: OpaqueState,
+        cost_per_byte: Option<f64>,
+    ) -> Self {
+        debug_assert_completed_diagnostics_carry_no_error(&diagnostics);
+        Self::Completed {
+            result,
+            new_warm_state: Some(new_warm_state),
+            cost_per_byte,
+            diagnostics,
+            structured_detail: Vec::new(),
+        }
+    }
+}
+
+fn debug_assert_completed_diagnostics_carry_no_error(diagnostics: &[Diagnostic]) {
+    if cfg!(debug_assertions) {
+        let errors: Vec<&str> = diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "a Completed outcome carries no Severity::Error diagnostic: an Error means \
+             the outcome is ComputeOutcome::Failed; offending Error messages: {errors:?}"
+        );
+    }
 }
 
 /// Error returned by `Engine::run_compute_dispatch` when a dispatch does not
@@ -127,4 +176,83 @@ pub enum DispatchError {
     /// synthesised diagnostic); the second carries any typed structured-detail
     /// overlay (R3b-1/#4802).  The lowering site owns `mark_failed`.
     Failed(Vec<Diagnostic>, Vec<StructuredComputeDetail>),
+}
+
+#[cfg(test)]
+mod tests {
+    use reify_core::{Diagnostic, Severity};
+    use reify_ir::{OpaqueState, Value};
+
+    use super::ComputeOutcome;
+
+    #[test]
+    fn completed_passes_result_and_diagnostics_through_and_donates_nothing() {
+        let outcome = ComputeOutcome::completed(
+            Value::Real(1.5),
+            vec![Diagnostic::warning("W_Probe: advisory")],
+        );
+        let ComputeOutcome::Completed {
+            result,
+            new_warm_state,
+            cost_per_byte,
+            diagnostics,
+            structured_detail,
+        } = outcome
+        else {
+            panic!("expected Completed, got {outcome:?}");
+        };
+        assert_eq!(result, Value::Real(1.5));
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].severity, Severity::Warning);
+        assert_eq!(diagnostics[0].message, "W_Probe: advisory");
+        assert!(new_warm_state.is_none());
+        assert_eq!(cost_per_byte, None);
+        assert!(structured_detail.is_empty());
+    }
+
+    #[test]
+    fn completed_with_warm_state_donates_the_state_and_its_cost() {
+        let outcome = ComputeOutcome::completed_with_warm_state(
+            Value::Real(1.5),
+            vec![],
+            OpaqueState::new(7_u32, 4),
+            Some(0.25),
+        );
+        let ComputeOutcome::Completed {
+            result,
+            new_warm_state,
+            cost_per_byte,
+            diagnostics,
+            structured_detail,
+        } = outcome
+        else {
+            panic!("expected Completed, got {outcome:?}");
+        };
+        assert_eq!(result, Value::Real(1.5));
+        assert!(diagnostics.is_empty());
+        let state = new_warm_state.expect("the warm state is donated");
+        assert_eq!(state.downcast_ref::<u32>(), Some(&7));
+        assert_eq!(cost_per_byte, Some(0.25));
+        assert!(structured_detail.is_empty());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Severity::Error")]
+    fn completed_refuses_an_error_diagnostic() {
+        let _ =
+            ComputeOutcome::completed(Value::Undef, vec![Diagnostic::error("E_Probe: failure")]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Severity::Error")]
+    fn completed_with_warm_state_refuses_an_error_diagnostic() {
+        let _ = ComputeOutcome::completed_with_warm_state(
+            Value::Undef,
+            vec![Diagnostic::error("E_Probe: failure")],
+            OpaqueState::new(7_u32, 4),
+            None,
+        );
+    }
 }

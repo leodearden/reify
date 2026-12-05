@@ -664,8 +664,8 @@ pub fn register_compute_fns(engine: &mut crate::Engine) {
     // The mechanism-modal trampoline (κ-modal-bridge, task #4271) lives in
     // `crate::modal_ops` alongside the free-vibration and transient trampolines:
     // it reuses `solve_eigen_dense` + `eigenvalue_to_frequency_hz` (the same
-    // generalized-eigensolve primitives) and the `degenerate_modal_result` /
-    // `placeholder_part` helpers co-located there.
+    // generalized-eigensolve primitives) and the `placeholder_part` helper
+    // co-located there.
     engine.register_compute_fn(
         "modal::mechanism_modal",
         crate::modal_ops::solve_mechanism_modal_trampoline as crate::ComputeFn,

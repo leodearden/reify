@@ -232,11 +232,11 @@ pub enum DensitySource {
 ///
 /// This is the **single canonical definition** of the density rung-walk.
 /// Both `body_mass_props` (via [`resolve_density`]) and modal FEA (via
-/// `extract_density_or_degenerate`) delegate here so the ladder is defined in
+/// `require_mass_density`) delegate here so the ladder is defined in
 /// exactly one place; callers differ only in how they handle the `None` tail:
 ///
 /// * [`resolve_density`] maps `None → (DEFAULT_DENSITY_KG_M3, DefaultWater)`.
-/// * `modal_ops::extract_density_or_degenerate` maps `None → E_ModalNoMassMatrix`
+/// * `modal_ops::require_mass_density` maps `None → E_ModalNoMassMatrix`
 ///   (eigenfrequencies scale with √(1/ρ); a silent ρ=1000 would yield
 ///   plausible-but-wrong physics).
 ///

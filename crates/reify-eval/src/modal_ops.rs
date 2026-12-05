@@ -222,12 +222,16 @@ pub(crate) struct ModalCoreResult {
     /// Frobenius norm `‖K‖_F` of the full assembled stiffness matrix —
     /// the companion `ModalResult.stiffness_matrix_norm` diagnostic (PRD §4.1).
     pub(crate) stiffness_matrix_norm: f64,
-    /// Non-fatal diagnostics surfaced by the solve: `W_ModalRigidBodyMode` (a
+    /// Diagnostics surfaced by the solve: `W_ModalRigidBodyMode` (a
     /// near-zero / rigid-body mode → possible under-constraint) and
     /// `W_ModalConvergence` (fewer modes converged than requested). Message-
     /// based (`code: None`) per design_decision #6; the trampoline forwards
-    /// these into the `ComputeOutcome` (step 14).
+    /// these into the `ComputeOutcome` (step 14). When `fault` is not
+    /// [`ModalSolveFault::None`] they also carry the refusal's `Error`.
     pub(crate) diagnostics: Vec<Diagnostic>,
+    /// Why the eigensolve returned nothing, when it refused; the trampoline
+    /// fails the solve on any fault other than [`ModalSolveFault::None`].
+    fault: ModalSolveFault,
 }
 
 /// The assembled, BC- and `n_modes`-independent product of the modal solve: the
@@ -646,6 +650,7 @@ pub(crate) fn eigensolve_modal(
         mass_matrix_norm,
         stiffness_matrix_norm,
         diagnostics,
+        fault,
     }
 }
 
@@ -1163,11 +1168,32 @@ fn solve_generalized_eigen(
 }
 
 // ---------------------------------------------------------------------------
+// Modal-family failure
+// ---------------------------------------------------------------------------
+
+/// The modal family's one non-decode failure: a [`ComputeOutcome::Failed`]
+/// carrying `diagnostics`, at least one of which is an `Error`, so a loud modal
+/// failure can never be built quiet. Decode failures go through
+/// [`InputDecodeError::into_failed`] instead.
+fn modal_failure(diagnostics: Vec<Diagnostic>) -> ComputeOutcome {
+    debug_assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.severity == reify_core::Severity::Error),
+        "a modal failure carries at least one Severity::Error diagnostic; got {diagnostics:?}"
+    );
+    ComputeOutcome::Failed {
+        diagnostics,
+        structured_detail: vec![],
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Trampoline density guard (E_ModalNoMassMatrix)
 // ---------------------------------------------------------------------------
 
 /// Extract the material's mass density (kg/m³) for the consistent mass matrix,
-/// or short-circuit to a degenerate result.
+/// or fail the solve.
 ///
 /// The trampoline's first guard. The consistent mass matrix is
 /// `M = ∫ ρ NᵀN dV` — it cannot be assembled without a positive mass density,
@@ -1177,10 +1203,9 @@ fn solve_generalized_eigen(
 ///
 /// Returns `Ok(density)` for a positive `density` scalar (expected dimension
 /// `MASS_DENSITY`; read in SI = kg/m³). Otherwise returns `Err(outcome)`, where
-/// `outcome` is a [`ComputeOutcome::Completed`] carrying an `E_ModalNoMassMatrix`
-/// `Error` diagnostic and a degenerate empty-modes `ModalResult` — the
-/// trampoline forwards this verbatim (step 14). Message-based diagnostic
-/// (`code: None`) per design_decision #6.
+/// `outcome` is a [`ComputeOutcome::Failed`] carrying an `E_ModalNoMassMatrix`
+/// `Error` diagnostic — the trampoline forwards this verbatim (step 14).
+/// Message-based diagnostic (`code: None`) per design_decision #6.
 ///
 /// The dimension tag is intentionally NOT asserted here (the guard predicate is
 /// "missing or ≤ 0", mirroring buckling's permissive `Scalar { si_value, .. }`
@@ -1195,7 +1220,7 @@ fn solve_generalized_eigen(
 /// until the step-14 trampoline consumes it; until then only the step-11 unit
 /// test calls it.
 #[allow(clippy::result_large_err)]
-fn extract_density_or_degenerate(material: &Value) -> Result<f64, ComputeOutcome> {
+fn require_mass_density(material: &Value) -> Result<f64, ComputeOutcome> {
     // Marshal the material density into Option<f64>, keeping the existing
     // Scalar-only + positivity predicate (modal's own "no usable density" guard;
     // `> 0.0` also rejects NaN). Then delegate to the shared rung-walk so the
@@ -1215,23 +1240,16 @@ fn extract_density_or_degenerate(material: &Value) -> Result<f64, ComputeOutcome
     }
 }
 
-/// Build the degenerate short-circuit outcome for a missing / non-positive mass
-/// density: an `E_ModalNoMassMatrix` `Error` diagnostic plus an empty-modes
-/// `ModalResult` (no eigenproblem was solved).
+/// Build the failed outcome for a missing / non-positive mass density: an
+/// `E_ModalNoMassMatrix` `Error` diagnostic (no eigenproblem was solved).
 fn no_mass_matrix_outcome() -> ComputeOutcome {
     let diagnostic = Diagnostic::error(
         "E_ModalNoMassMatrix: the material carries no positive mass density \
          (`density` missing or ≤ 0), so the consistent mass matrix M cannot be \
          assembled and the free-vibration eigenproblem Kφ = λMφ is undefined; \
-         returning an empty modal result.",
+         the modal solve fails.",
     );
-    ComputeOutcome::Completed {
-        result: degenerate_modal_result(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
-    }
+    modal_failure(vec![diagnostic])
 }
 
 /// The runtime type name of a material value, for a diagnostic's subject.
@@ -1246,17 +1264,16 @@ fn material_type_name(val: &Value) -> &str {
     }
 }
 
-/// Build the degenerate short-circuit outcome for a `MaterialDamping` solve over
-/// a material that does not conform to `trait Damped` (task #6878, PRD leaf β
-/// §C6): an `E_ModalDampingMaterialNotDamped` `Error` diagnostic plus an
-/// empty-modes `ModalResult`.
+/// Build the failed outcome for a `MaterialDamping` solve over a material that
+/// does not conform to `trait Damped` (task #6878, PRD leaf β §C6): an
+/// `E_ModalDampingMaterialNotDamped` `Error` diagnostic.
 ///
 /// Fourth member of this file's eval-time-precondition-failure family, copying
-/// [`no_mass_matrix_outcome`]'s shape exactly (message-prefix code, degenerate
-/// result value, `new_warm_state: None`, `cost_per_byte: None`, empty
-/// `structured_detail`, short-circuit return placed before the expensive work).
+/// [`no_mass_matrix_outcome`]'s shape exactly (message-prefix code, a
+/// [`modal_failure`] outcome, short-circuit return placed before the expensive
+/// work).
 ///
-/// THE EMPTY RESULT IS THE POINT, not a side effect. B8's normative wording is
+/// THE FAILURE IS THE POINT, not a side effect. B8's normative wording is
 /// "eval error naming the material; NOT `damping_ratio = 0`". Returning valid
 /// frequencies alongside the Error would still put a literal `damping_ratio = 0`
 /// on the author's result surface — the exact artifact the signal forbids — and a
@@ -1278,17 +1295,11 @@ fn material_not_damped_outcome(material_type_name: &str) -> ComputeOutcome {
          crates/reify-compiler/stdlib/materials_fea.ri; (2) use one of the \
          conforming stdlib presets, which already declare a `loss_factor`; or \
          (3) switch the descriptor to `RayleighDamping(alpha, beta)` or \
-         `NoDamping()`, neither of which needs one. An EMPTY modal result is \
-         returned rather than modes carrying `damping_ratio = 0`, because a \
-         silent zero would be indistinguishable from a genuinely undamped model."
+         `NoDamping()`, neither of which needs one. The solve fails rather \
+         than returning modes with `damping_ratio = 0`, because a silent zero \
+         would be indistinguishable from a genuinely undamped model."
     ));
-    ComputeOutcome::Completed {
-        result: degenerate_modal_result(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
-    }
+    modal_failure(vec![diagnostic])
 }
 
 /// Returns the topology `Value` to embed in a ModalResult.
@@ -1309,39 +1320,13 @@ fn build_modal_topology_value() -> Value {
 /// field emits this value until `.part` converges on the analysed body's
 /// `GeometryHandleRef` join key; that convergence is owned by #7097.
 /// `StructureTypeId(u32::MAX)` is the registry-free sentinel, mirroring the
-/// other degenerate builders in this file.
+/// result builders in this file.
 fn placeholder_part() -> Value {
     Value::StructureInstance(Box::new(StructureInstanceData {
         type_id: StructureTypeId(u32::MAX),
         type_name: "Part".to_string(),
         version: 1,
         fields: PersistentMap::default(),
-    }))
-}
-
-/// Build a degenerate `ModalResult` `Value::StructureInstance`: an empty `modes`
-/// list and zeroed matrix norms — the result returned when the modal solve is
-/// short-circuited (no mass matrix). Shaped to the α structure-def (6 fields,
-/// `modal_analysis.ri`); the trait-typed `damping` field is left `Value::Undef`
-/// (the tet-result convention for unpopulated fields, cf. buckling's
-/// `pre_stress`), and `StructureTypeId(u32::MAX)` is the registry-free sentinel.
-fn degenerate_modal_result() -> Value {
-    let fields: PersistentMap<String, Value> = [
-        ("part".to_string(), placeholder_part()),
-        ("modes".to_string(), Value::List(Vec::new())),
-        ("boundary_conditions".to_string(), Value::List(Vec::new())),
-        ("damping".to_string(), Value::Undef),
-        ("mass_matrix_norm".to_string(), Value::Real(0.0)),
-        ("stiffness_matrix_norm".to_string(), Value::Real(0.0)),
-        ("topology".to_string(), Value::Undef),
-    ]
-    .into_iter()
-    .collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "ModalResult".to_string(),
-        version: 1,
-        fields,
     }))
 }
 
@@ -1452,9 +1437,10 @@ impl ModalTrampolineRun {
 /// from `phi_full` (length `3·n_nodes`) into `n_nodes` per-node `Vector3`,
 /// `(0,0,0)` at every Dirichlet-constrained node.
 ///
-/// A material with no positive `density` short-circuits to a degenerate
-/// empty-modes result plus an `E_ModalNoMassMatrix` Error (the
-/// [`extract_density_or_degenerate`] guard) — no mesh / eigensolve runs.
+/// A material with no positive `density` fails the solve with an
+/// `E_ModalNoMassMatrix` Error (the [`require_mass_density`] guard) — no mesh /
+/// eigensolve runs. An eigensolve the solver refuses ([`ModalSolveFault`]) fails
+/// the solve too, and donates no warm state.
 // G-allow: modal::free_vibration ComputeFn entry point (task #4066, done) — reached only via the fn-pointer registered in compute_targets::register_compute_fns (mod.rs:140), which the orphan audit cannot trace. Wired + tested in this file.
 pub(crate) fn run_modal_analysis(
     value_inputs: &[Value],
@@ -1476,9 +1462,9 @@ pub(crate) fn run_modal_analysis(
     }
 
     // ── (1) density guard — no M without a positive density (short-circuit) ──
-    // The guard's degenerate outcome already carries new_warm_state = None, so a
-    // missing density neither reuses nor donates a cache (reused_assembly = false).
-    let density = match extract_density_or_degenerate(&value_inputs[0]) {
+    // The guard's outcome is Failed, so a missing density neither reuses nor
+    // donates a cache (reused_assembly = false).
+    let density = match require_mass_density(&value_inputs[0]) {
         Ok(d) => d,
         Err(outcome) => {
             return ModalTrampolineRun {
@@ -1648,6 +1634,27 @@ pub(crate) fn run_modal_analysis(
         &eigen_opts,
     );
 
+    // BC-realization notes FIRST, then the damping plan's, then the solve's own:
+    // an author reading a `W_ModalRigidBodyMode` warning wants the realization
+    // that produced it above the warning, not below. The damping notes sit
+    // between them because they describe the same INPUT-interpretation stage as
+    // the BC realization (what the trampoline made of the options you wrote),
+    // whereas `core.diagnostics` reports what the SOLVE then found. Ordering is
+    // deterministic by construction — all three are plain appends, none depends
+    // on iteration order.
+    let mut diagnostics = bc_diagnostics;
+    diagnostics.extend(damping_diagnostics);
+    diagnostics.extend(core.diagnostics);
+
+    // A refused eigensolve returned no modes: the solve fails, carrying every
+    // note gathered above beside the refusal's Error, and donates nothing.
+    if core.fault != ModalSolveFault::None {
+        return ModalTrampolineRun {
+            outcome: modal_failure(diagnostics),
+            reused_assembly,
+        };
+    }
+
     // ── (6) modes list: one Mode StructureInstance per returned mode ─────────
     // phi_full and frequencies are pushed in lockstep by solve_modal_core; assert
     // the invariant in debug builds so a future upstream change trips loudly.
@@ -1754,7 +1761,7 @@ pub(crate) fn run_modal_analysis(
     }));
 
     // ── (8) donate the assembled (K, M) as warm state (task κ) ───────────────
-    // `run_compute_dispatch` donates `new_warm_state` to the Compute node on a
+    // `run_compute_dispatch` donates the warm state to the Compute node on a
     // Completed outcome (and restores the prior on Cancelled/Failed). `key` is a
     // `Copy` ModalCacheKey, so reusing it from the (5) match guard is fine.
     // `cost_per_byte` is the reciprocal of the cache's estimated byte size — a
@@ -1770,25 +1777,8 @@ pub(crate) fn run_modal_analysis(
     } else {
         None
     };
-    let new_warm_state = Some(state);
-    // BC-realization notes FIRST, then the damping plan's, then the solve's own:
-    // an author reading a `W_ModalRigidBodyMode` warning wants the realization
-    // that produced it above the warning, not below. The damping notes sit
-    // between them because they describe the same INPUT-interpretation stage as
-    // the BC realization (what the trampoline made of the options you wrote),
-    // whereas `core.diagnostics` reports what the SOLVE then found. Ordering is
-    // deterministic by construction — all three are plain appends, none depends
-    // on iteration order.
-    let mut diagnostics = bc_diagnostics;
-    diagnostics.extend(damping_diagnostics);
-    diagnostics.extend(core.diagnostics);
-    let outcome = ComputeOutcome::Completed {
-        result,
-        new_warm_state,
-        cost_per_byte,
-        diagnostics,
-        structured_detail: vec![],
-    };
+    let outcome =
+        ComputeOutcome::completed_with_warm_state(result, diagnostics, state, cost_per_byte);
     ModalTrampolineRun {
         outcome,
         reused_assembly,
@@ -1959,8 +1949,8 @@ fn assemble_mechanism_km(
                     "E_MechanismModalNoMass: body at list index {i}{body_id_tag} has \
                      an unresolvable mass (no MassProperties solid). The lumped \
                      generalized-coordinate eigenproblem Kφ = λMφ requires a known \
-                     scalar mass for every spanning-tree body — returning an empty \
-                     modal result.",
+                     scalar mass for every spanning-tree body — the modal solve \
+                     fails.",
                 )));
                 return (None, diagnostics);
             }
@@ -1972,21 +1962,20 @@ fn assemble_mechanism_km(
                     "E_MechanismModalNoMass: body at list index {i}{body_id_tag} has \
                      a MassProperties solid but MassProperties::from_value could not \
                      extract its scalar mass. The lumped generalized-coordinate \
-                     eigenproblem Kφ = λMφ is undefined — returning an empty \
-                     modal result.",
+                     eigenproblem Kφ = λMφ is undefined — the modal solve fails.",
                 )));
                 return (None, diagnostics);
             }
         };
         // Guard: a zero or negative diagonal mass makes Kφ=λMφ singular.
-        // Route to the degenerate result rather than letting inf/NaN propagate
-        // from solve_eigen_dense into the returned frequencies.
+        // Fail the solve rather than letting inf/NaN propagate from
+        // solve_eigen_dense into the returned frequencies.
         if mass <= 0.0 {
             diagnostics.push(Diagnostic::error(format!(
                 "E_MechanismModalNoMass: body at list index {i}{body_id_tag} has \
                  non-positive mass ({mass} kg). The lumped generalized-coordinate \
                  model requires mass > 0 to form a positive-definite M matrix — \
-                 returning an empty modal result.",
+                 the modal solve fails.",
             )));
             return (None, diagnostics);
         }
@@ -2183,9 +2172,8 @@ const MECHANISM_MODAL_ANALYSIS: &str = "mechanism_modal_analysis";
 /// rigid joints).  First-mode λ₀ = k/m (closed-form exact for diagonal
 /// system) → f = √λ₀/(2π) Hz via [`eigenvalue_to_frequency_hz`].
 ///
-/// Returns a degenerate empty-modes `ModalResult` with an `Error` diagnostic
-/// when the mechanism has no spanning-tree bodies or a body mass is
-/// unresolvable.
+/// Fails with an `Error` diagnostic when the mechanism has no spanning-tree
+/// bodies or a body mass is unresolvable.
 ///
 /// **`ModalOptions.n_modes` is respected**: the returned modes list is
 /// truncated to `n_modes` when `n_modes < n_physical_modes`.
@@ -2204,8 +2192,7 @@ const MECHANISM_MODAL_ANALYSIS: &str = "mechanism_modal_analysis";
 /// uncoupled frequencies for true coupled multi-body modes.
 ///
 /// Closed-chain mechanisms (any non-empty `loop_closures` list) are not
-/// supported and return the degenerate result. Only open-chain mechanisms are
-/// handled.
+/// supported and fail the solve. Only open-chain mechanisms are handled.
 fn run_mechanism_modal(
     value_inputs: &[Value],
     _prior_warm_state: Option<&OpaqueState>,
@@ -2232,15 +2219,9 @@ fn run_mechanism_modal(
                 "E_MechanismModalClosedChain: closed-chain mechanisms (non-empty \
                  loop_closures) are not supported by the lumped generalized-coordinate \
                  modal model. Only open-chain mechanisms (spanning-tree topologies) are \
-                 handled — returning an empty modal result.",
+                 handled — the modal solve fails.",
             );
-            return ComputeOutcome::Completed {
-                result: degenerate_modal_result(),
-                new_warm_state: None,
-                cost_per_byte: None,
-                diagnostics: vec![diag],
-                structured_detail: vec![],
-            };
+            return modal_failure(vec![diag]);
         }
     }
 
@@ -2257,16 +2238,10 @@ fn run_mechanism_modal(
                     "E_MechanismModalNoMass: the mechanism has no spanning-tree bodies \
                      or a body's mass is unresolvable or non-positive; the lumped \
                      generalized-coordinate eigenproblem Kφ = λMφ is undefined — \
-                     returning an empty modal result.",
+                     the modal solve fails.",
                 ));
             }
-            return ComputeOutcome::Completed {
-                result: degenerate_modal_result(),
-                new_warm_state: None,
-                cost_per_byte: None,
-                diagnostics,
-                structured_detail: vec![],
-            };
+            return modal_failure(diagnostics);
         }
     };
     // Norms of the PHYSICAL lumped M and K, taken before the step-(2) anchor
@@ -2397,9 +2372,9 @@ fn run_mechanism_modal(
     // silence.
     //
     // Placement: after assembly succeeded and before the modes are shaped.  A
-    // degenerate mechanism (closed chain, unresolvable mass) early-returns above
-    // with its own `E_MechanismModal*` Error and has no modes to damp, so the
-    // Error is the louder and correct signal there.
+    // mechanism that cannot be solved (closed chain, unresolvable mass) fails
+    // above with its own `E_MechanismModal*` Error and has no modes to damp, so
+    // the Error is the louder and correct signal there.
     let raw_options = value_inputs.get(1).unwrap_or(&Value::Undef);
     let options = match MechanismModalOptions::decode(raw_options) {
         Ok(options) => options,
@@ -2498,13 +2473,7 @@ fn run_mechanism_modal(
         mass_matrix_norm,
         stiffness_matrix_norm,
     );
-    ComputeOutcome::Completed {
-        result,
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics,
-        structured_detail: vec![],
-    }
+    ComputeOutcome::completed(result, diagnostics)
 }
 
 // G-allow: modal::mechanism_modal ComputeFn entry point (task #4271, done) — reached
@@ -2524,37 +2493,12 @@ pub fn solve_mechanism_modal_trampoline(
 // Trampolines (modal::transient_response, modal::displacement_at) — task ι
 // ---------------------------------------------------------------------------
 
-/// Build a degenerate `DisplacementTimeHistory` `Value::StructureInstance`: an
-/// empty `t_samples` list and empty `mode_coords`, echoing a degenerate (empty)
-/// `ModalResult`. This is the result returned when the transient solve is
-/// short-circuited (the step-14 empty-forcing guard) and by the step-10 stub
-/// before the full mode-superposition solve lands (step-12). Shaped to the ι
-/// structure-def (4 fields, `modal_analysis.ri`); `StructureTypeId(u32::MAX)` is
-/// the registry-free sentinel, mirroring [`degenerate_modal_result`].
-fn degenerate_displacement_history() -> Value {
-    let fields: PersistentMap<String, Value> = [
-        ("part".to_string(), placeholder_part()),
-        ("modal_result".to_string(), degenerate_modal_result()),
-        ("t_samples".to_string(), Value::List(Vec::new())),
-        ("mode_coords".to_string(), Value::List(Vec::new())),
-    ]
-    .into_iter()
-    .collect();
-    Value::StructureInstance(Box::new(StructureInstanceData {
-        type_id: StructureTypeId(u32::MAX),
-        type_name: "DisplacementTimeHistory".to_string(),
-        version: 1,
-        fields,
-    }))
-}
-
-/// Build the degenerate short-circuit outcome for a `ForcingTimeHistory` that
-/// carries no usable sources (`sources` empty or absent): an
-/// `E_TransientForcingMissing` `Error` diagnostic plus a degenerate (empty
-/// `t_samples` / `mode_coords`) `DisplacementTimeHistory` — no transient was
-/// integrated. The transient twin of [`no_mass_matrix_outcome`]; message-based
-/// diagnostic (`code: None`) per design_decision #6, and no warm state is
-/// donated (ι owns fn+dispatch; caching is λ's job).
+/// Build the failed outcome for a `ForcingTimeHistory` that carries no usable
+/// sources (`sources` empty or absent): an `E_TransientForcingMissing` `Error`
+/// diagnostic — no transient was integrated. The transient twin of
+/// [`no_mass_matrix_outcome`]; message-based diagnostic (`code: None`) per
+/// design_decision #6, and no warm state is donated (ι owns fn+dispatch;
+/// caching is λ's job).
 ///
 /// The `ForcingTimeHistory` ctor's `sources.count > 0` constraint
 /// (`modal_analysis.ri`) catches the common case at construction, so an e2e
@@ -2564,46 +2508,60 @@ fn forcing_missing_outcome() -> ComputeOutcome {
     let diagnostic = Diagnostic::error(
         "E_TransientForcingMissing: the forcing time-history carries no sources \
          (`sources` empty or absent), so there is no load to project onto the \
-         modes and the mode-superposition transient is undefined; returning an \
-         empty displacement history.",
+         modes and the mode-superposition transient is undefined.",
     );
-    ComputeOutcome::Completed {
-        result: degenerate_displacement_history(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
-    }
+    modal_failure(vec![diagnostic])
 }
 
-/// Build the degenerate short-circuit outcome for a `modal_result` input that
-/// carries no usable modes (`modal_result` absent / `Value::Undef`, or a
-/// `ModalResult` struct whose `modes` list is empty / absent): an
-/// `E_TransientModalResultMissing` `Error` diagnostic plus a degenerate (empty
-/// `t_samples` / `mode_coords`) `DisplacementTimeHistory` — no transient was
-/// integrated. Mirrors [`forcing_missing_outcome`]; message-based diagnostic
-/// (`code: None`) per design_decision #6, and no warm state is donated.
+/// Build the failed outcome for an Undef `modal_result` input (absent inputs
+/// read as Undef): an `E_TransientModalResultMissing` `Error` diagnostic — no
+/// transient was integrated. Mirrors [`forcing_missing_outcome`]; message-based
+/// diagnostic (`code: None`) per design_decision #6, and no warm state is
+/// donated.
 ///
-/// This guard closes the third silent-failure path in `run_transient_response`:
-/// without it, the per-mode loop runs zero times and the trampoline returns a
-/// structurally-valid but all-zero result that masks an upstream failed
-/// `modal::free_vibration` node. Placed before the empty-forcing guard so that
-/// a failed modal-analysis node (the root cause) is surfaced first.
+/// An Undef input has no modes to superpose: without this guard the per-mode
+/// loop would run zero times into a structurally valid but all-zero result.
+/// Placed before the empty-forcing guard so the missing input is surfaced
+/// first. A defined `modal_result` without modes is malformed input instead,
+/// refused by [`decode_modal_result_modes`].
 fn modal_result_missing_outcome() -> ComputeOutcome {
     let diagnostic = Diagnostic::error(
-        "E_TransientModalResultMissing: the modal result carries no modes \
-         (`modal_result` absent/Undef or its `modes` list empty), so there are \
-         no mode shapes to project the forcing onto and the mode-superposition \
-         transient is undefined; returning an empty displacement history. This \
-         typically indicates the upstream modal analysis (modal::free_vibration) \
-         failed or was not yet evaluated.",
+        "E_TransientModalResultMissing: the `modal_result` input is Undef, so \
+         there are no modes to superpose and the mode-superposition transient \
+         is undefined.",
     );
-    ComputeOutcome::Completed {
-        result: degenerate_displacement_history(),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: vec![diagnostic],
-        structured_detail: vec![],
+    modal_failure(vec![diagnostic])
+}
+
+/// The stdlib structure [`decode_modal_result_modes`] decodes, named in its
+/// decode diagnostics.
+const MODAL_RESULT: &str = "ModalResult";
+
+/// The modes a transient superposes over: `ModalResult.modes`, a non-empty
+/// list. A non-structure, an absent `modes`, or a `modes` that is not a
+/// non-empty list is malformed input; an Undef `modes` is unresolved.
+fn decode_modal_result_modes(modal_result: &Value) -> Result<&[Value], InputDecodeError> {
+    const MODES: &str = "modes";
+    let data = structure_fields(modal_result, MODAL_RESULT)?;
+    match required_value(data, MODAL_RESULT, MODES)? {
+        Value::List(modes) if !modes.is_empty() => Ok(modes),
+        Value::Undef => Err(InputDecodeError::new(
+            MODAL_RESULT,
+            Some(MODES),
+            DecodeFailure::Unresolved,
+        )),
+        Value::List(_) => Err(InputDecodeError::wrong_shape(
+            MODAL_RESULT,
+            Some(MODES),
+            "at least one Mode",
+            "an empty list".to_string(),
+        )),
+        other => Err(InputDecodeError::wrong_shape(
+            MODAL_RESULT,
+            Some(MODES),
+            "a list of Mode",
+            format!("{other:?}"),
+        )),
     }
 }
 
@@ -2645,14 +2603,12 @@ fn read_mode_shape(mode: &Value) -> Result<Vec<[f64; 3]>, InputDecodeError> {
     }
 }
 
-/// Per-mode node shapes Φᵢ of a `ModalResult` (one `Vec<[f64; 3]>` per mode).
+/// Per-mode node shapes Φᵢ of a `ModalResult`'s `modes` (one `Vec<[f64; 3]>`
+/// per mode).
 /// Shared by [`solve_transient_response_trampoline`] (forcing projection) and
 /// [`displacement_at_trampoline`] (reconstruction) — both form Φᵢ[node]·dir.
-fn extract_mode_shapes(modal_result: &Value) -> Result<Vec<Vec<[f64; 3]>>, InputDecodeError> {
-    modal_result_modes(modal_result)
-        .iter()
-        .map(read_mode_shape)
-        .collect()
+fn extract_mode_shapes(modes: &[Value]) -> Result<Vec<Vec<[f64; 3]>>, InputDecodeError> {
+    modes.iter().map(read_mode_shape).collect()
 }
 
 /// One `Mode`'s `(frequency_hz, damping_ratio)`: `frequency : Frequency` and
@@ -2998,8 +2954,9 @@ fn read_time_window(value_inputs: &[Value]) -> Result<(f64, f64, f64), InputDeco
 /// setup was reused; the public trampoline takes only `.outcome`.
 ///
 /// Cache behaviour (mirrors `run_modal_analysis` / task κ):
-/// - Empty-forcing guard and degenerate-grid guard short-circuit WITHOUT
-///   donating a cache (those paths cannot form a valid `TransientCache`).
+/// - The input guards (Undef modal result, malformed modes, empty forcing,
+///   degenerate grid) fail WITHOUT donating a cache (those paths cannot form a
+///   valid `TransientCache`).
 /// - A cold call (no prior, or a key MISS) builds the grid + prepared
 ///   integrators fresh and donates them.
 /// - A warm hit (key HIT) reuses the cached `grid + prepared` and re-runs
@@ -3041,19 +2998,25 @@ pub(crate) fn run_transient_response(
         Err(err) => return TransientTrampolineRun::decode_failed(err),
     };
 
-    // ── (1) missing-modal-result guard ───────────────────────────────────────
-    // modal_result is the primary positional input: Undef / non-ModalResult /
-    // ModalResult with empty modes all yield &[] from modal_result_modes, which
-    // would silently produce a zero-displacement history by summing over zero
-    // modes. Fire this guard first (even when forcing is also empty) so the
-    // diagnostic points at the root cause — the upstream modal solve — rather
-    // than the secondary empty-forcing symptom. Mirrors forcing_missing_outcome.
-    if modal_result_modes(&modal_result).is_empty() {
+    // ── (1) Undef-modal-result guard ─────────────────────────────────────────
+    // modal_result is the primary positional input, and an Undef one has no
+    // modes to superpose. Fire this guard first (even when forcing is also
+    // empty) so the diagnostic points at the missing input rather than the
+    // secondary empty-forcing symptom. Mirrors forcing_missing_outcome.
+    if matches!(modal_result, Value::Undef) {
         return TransientTrampolineRun {
             outcome: modal_result_missing_outcome(),
             reused_setup: false,
         };
     }
+
+    // ── (1b) the modes to superpose: a non-empty list, else malformed ────────
+    // A defined ModalResult with no modes would otherwise sum over zero modes
+    // into a silent all-zero history.
+    let modes = match decode_modal_result_modes(&modal_result) {
+        Ok(modes) => modes,
+        Err(err) => return TransientTrampolineRun::decode_failed(err),
+    };
 
     // ── (2) empty-forcing guard (no cache — mirrors density guard) ────────────
     let sources = extract_forcing_sources(&forcing);
@@ -3069,8 +3032,7 @@ pub(crate) fn run_transient_response(
     // forcing projection, not the cached coefficients; the echoed modal_result
     // supplies them, so a key match over (freq, zeta, dt, t_range) fully certifies
     // the cached payload — mode shapes are explicitly excluded from the key).
-    let modes = modal_result_modes(&modal_result);
-    let shapes = match extract_mode_shapes(&modal_result) {
+    let shapes = match extract_mode_shapes(modes) {
         Ok(shapes) => shapes,
         Err(err) => return TransientTrampolineRun::decode_failed(err),
     };
@@ -3101,17 +3063,10 @@ pub(crate) fn run_transient_response(
                     "E_TransientTimeGridDegenerate: the transient time parameters are \
                      degenerate (t_start = {t_start}, t_end = {t_end}, dt = {dt}); a \
                      uniform time grid requires dt > 0 and t_end ≥ t_start, so no \
-                     timesteps were generated and an empty displacement history is \
-                     returned.",
+                     timesteps were generated.",
                 ));
                 return TransientTrampolineRun {
-                    outcome: ComputeOutcome::Completed {
-                        result: degenerate_displacement_history(),
-                        new_warm_state: None,
-                        cost_per_byte: None,
-                        diagnostics: vec![diagnostic],
-                        structured_detail: vec![],
-                    },
+                    outcome: modal_failure(vec![diagnostic]),
                     reused_setup: false,
                 };
             }
@@ -3234,13 +3189,8 @@ pub(crate) fn run_transient_response(
     } else {
         None
     };
-    let outcome = ComputeOutcome::Completed {
-        result,
-        new_warm_state: Some(state),
-        cost_per_byte,
-        diagnostics: Vec::new(),
-        structured_detail: vec![],
-    };
+    let outcome =
+        ComputeOutcome::completed_with_warm_state(result, Vec::new(), state, cost_per_byte);
     TransientTrampolineRun {
         outcome,
         reused_setup,
@@ -3329,7 +3279,7 @@ fn reconstruct_displacement_at(
     // field a `Selector` location resolves against. Borrowed off the history.
     let modal_result = field_ref(history, "modal_result");
     let shapes = match modal_result {
-        Some(mr) => extract_mode_shapes(mr)?,
+        Some(mr) => extract_mode_shapes(modal_result_modes(mr))?,
         None => Vec::new(),
     };
     let mode0_shape: &[[f64; 3]] = shapes.first().map(Vec::as_slice).unwrap_or(&[]);
@@ -3368,23 +3318,20 @@ fn reconstruct_displacement_at(
     Ok(reconstruct_series(&coeffs, &mode_coords))
 }
 
-/// Wrap a reconstructed displacement series in a `ComputeOutcome::Completed`
+/// Wrap a reconstructed displacement series in a Completed [`ComputeOutcome`]
 /// carrying a `Value::List` of LENGTH-dimensioned `Value::Scalar`s in SI metres
 /// (PRD §5.2) — the non-struct result shape unique to `displacement_at`, and the
 /// runtime counterpart of the `-> List<Length>` declaration at
 /// `stdlib/modal_analysis.ri` (#6094). No warm state / diagnostics (ι donates
 /// neither).
 fn displacement_series_outcome(series: Vec<f64>) -> ComputeOutcome {
-    ComputeOutcome::Completed {
-        result: Value::List(crate::compute_targets::scalar_list(
+    ComputeOutcome::completed(
+        Value::List(crate::compute_targets::scalar_list(
             &series,
             DimensionVector::LENGTH,
         )),
-        new_warm_state: None,
-        cost_per_byte: None,
-        diagnostics: Vec::new(),
-        structured_detail: vec![],
-    }
+        Vec::new(),
+    )
 }
 
 /// Read the per-material hysteretic loss factor η off a material value.
@@ -3505,7 +3452,7 @@ struct ModalDampingPlan {
 /// inherits the rejection rather than having to remember it.
 ///
 /// `clippy::result_large_err` is allowed for the same reason its sibling guard
-/// [`extract_density_or_degenerate`] allows it, and deliberately by the same
+/// [`require_mass_density`] allows it, and deliberately by the same
 /// mechanism so the two read alike: the `Err` carries a [`ComputeOutcome`] that
 /// [`run_modal_analysis`] returns BY VALUE and consumes immediately (the whole
 /// compute contract traffics in by-value `ComputeOutcome`), so boxing this
@@ -4389,8 +4336,8 @@ mod tests {
         ModalCoreResult, ModalDampingPlan, ModalMesh, ModalTrampolineRun, TransientCache,
         assemble_mechanism_km,
         assemble_modal_km, build_beam_mesh, build_dirichlet_bcs,
-        degenerate_displacement_history, degenerate_modal_result, displacement_at_trampoline,
-        eigensolve_modal, extract_density_or_degenerate,
+        displacement_at_trampoline,
+        eigensolve_modal, require_mass_density,
         extract_loss_factor, face_company, face_realization,
         frobenius_norm,
         modal_convergence_warning,
@@ -4783,6 +4730,28 @@ mod tests {
             None,
             &CancellationHandle::new(),
         )
+    }
+
+    /// An eigensolve the solver refuses fails the solve. With no supports the
+    /// beam keeps its rigid-body null space, so `K_free` is singular and the
+    /// solver takes the dense route, which is unaffordable above
+    /// [`DENSE_FALLBACK_MAX_DIM`]: no modes are computed, and the outcome is a
+    /// `Failed` carrying the rigid-body warning beside the refusal's Error.
+    #[test]
+    fn free_vibration_without_supports_above_the_dense_ceiling_fails() {
+        assert!(
+            3 * build_beam_mesh(0.5, 0.05, 0.05).nodes.len() > DENSE_FALLBACK_MAX_DIM,
+            "premise: the fixture beam's free DOF count must exceed the dense-fallback ceiling"
+        );
+        let diagnostics = assert_failed_with_error(
+            run_free_vibration_with_supports(vec![]),
+            "E_ModalNoModesComputed",
+        );
+        assert!(
+            diagnostics.iter().any(|d| d.severity == Severity::Warning
+                && d.message.starts_with("W_ModalRigidBodyMode")),
+            "the refusal keeps its W_ModalRigidBodyMode companion; got {diagnostics:?}"
+        );
     }
 
     /// A support kind the solver does not know is refused naming it and the
@@ -6835,49 +6804,36 @@ mod tests {
         beta: 0.0,
     };
 
-    /// Assert the density-guard short-circuit: the returned outcome is a
-    /// `Completed` carrying (a) an `Error` diagnostic whose message starts
-    /// `"E_ModalNoMassMatrix"` and (b) a degenerate `ModalResult` whose `modes`
-    /// list is empty (no eigenproblem was solved). No panic on any path.
-    fn assert_no_mass_degenerate(outcome: ComputeOutcome) {
-        let ComputeOutcome::Completed {
-            result,
-            diagnostics,
-            ..
-        } = outcome
-        else {
-            panic!("expected a Completed degenerate outcome, got a non-Completed variant");
+    /// Assert that `outcome` is a `Failed` carrying an `Error` diagnostic whose
+    /// message starts with `mnemonic`, and return its diagnostics for any
+    /// further message checks. A failed outcome has no result to inspect.
+    fn assert_failed_with_error(outcome: ComputeOutcome, mnemonic: &str) -> Vec<Diagnostic> {
+        let ComputeOutcome::Failed { diagnostics, .. } = outcome else {
+            panic!("expected a Failed outcome carrying {mnemonic}, got {outcome:?}");
         };
-
-        // (a) an Error diagnostic identifies the no-mass-matrix condition.
-        let has_err = diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error && d.message.starts_with("E_ModalNoMassMatrix"));
         assert!(
-            has_err,
-            "expected an Error starting \"E_ModalNoMassMatrix\"; got {diagnostics:?}",
+            diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.message.starts_with(mnemonic)),
+            "expected an Error starting {mnemonic:?}; got {diagnostics:?}",
         );
+        diagnostics
+    }
 
-        // (b) the result is a degenerate ModalResult with an empty modes list.
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!("expected a ModalResult StructureInstance, got {other:?}"),
-        };
-        assert_eq!(
-            data.type_name, "ModalResult",
-            "degenerate result must be a ModalResult, got {}",
-            data.type_name,
-        );
-        match data.fields.get("modes") {
-            Some(Value::List(modes)) => assert!(
-                modes.is_empty(),
-                "degenerate ModalResult.modes must be empty; got {} modes",
-                modes.len(),
-            ),
-            other => {
-                panic!("expected ModalResult.modes to be an (empty) Value::List, got {other:?}")
-            }
-        }
+    /// Assert the density guard's failure: the outcome is a `Failed` carrying an
+    /// `Error` diagnostic whose message starts `"E_ModalNoMassMatrix"`. No panic
+    /// on any path.
+    fn assert_no_mass_failure(outcome: ComputeOutcome) {
+        assert_failed_with_error(outcome, "E_ModalNoMassMatrix");
+    }
+
+    /// The modal family's one non-decode failure point refuses to build a
+    /// failure that carries no `Error`, so a loud modal failure cannot go quiet.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Severity::Error")]
+    fn modal_failure_refuses_a_failure_without_an_error() {
+        let _ = super::modal_failure(vec![Diagnostic::warning("W_Probe: advisory")]);
     }
 
     /// step-11 (RED → GREEN in step-12): no-mass-matrix density guard at the
@@ -6885,36 +6841,36 @@ mod tests {
     ///
     /// The consistent mass matrix `M` cannot be assembled without a positive
     /// mass density, and `Kφ = λMφ` is meaningless with no `M`. So the
-    /// trampoline's density-extraction entry must short-circuit — emit an
-    /// `E_ModalNoMassMatrix` Error and a degenerate empty-modes `ModalResult` —
-    /// when the material carries no usable `density` (missing or ≤ 0), rather
+    /// trampoline's density-extraction entry must fail the solve with an
+    /// `E_ModalNoMassMatrix` Error when the material carries no usable
+    /// `density` (missing or ≤ 0), rather
     /// than panicking or assembling/eigensolving. A positive density passes the
     /// guard and yields `Ok(density)` (PRD diagnostics; design_decision #6:
     /// message-based, `code: None`).
     ///
-    /// RED: `extract_density_or_degenerate` is absent until step 12.
+    /// RED: `require_mass_density` is absent until step 12.
     #[test]
     fn trampoline_density_guard_flags_missing_or_nonpositive_density() {
-        // (a) missing `density` field → degenerate + E_ModalNoMassMatrix.
-        match extract_density_or_degenerate(&material_with_density(None)) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+        // (a) missing `density` field → Failed with E_ModalNoMassMatrix.
+        match require_mass_density(&material_with_density(None)) {
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("missing density must short-circuit; got Ok({d})"),
         }
 
-        // (b) zero density → degenerate (≤ 0 fails the guard).
-        match extract_density_or_degenerate(&material_with_density(Some(0.0))) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+        // (b) zero density → Failed (≤ 0 fails the guard).
+        match require_mass_density(&material_with_density(Some(0.0))) {
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("zero density must short-circuit; got Ok({d})"),
         }
 
-        // (c) negative density → degenerate.
-        match extract_density_or_degenerate(&material_with_density(Some(-1.0))) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+        // (c) negative density → Failed.
+        match require_mass_density(&material_with_density(Some(-1.0))) {
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("negative density must short-circuit; got Ok({d})"),
         }
 
         // (d) positive density → Ok(density), no short-circuit.
-        match extract_density_or_degenerate(&material_with_density(Some(7850.0))) {
+        match require_mass_density(&material_with_density(Some(7850.0))) {
             Ok(got) => assert!(
                 (got - 7850.0).abs() < 1e-9,
                 "positive density must pass through unchanged; got {got}",
@@ -8844,7 +8800,7 @@ mod tests {
         /// Solve with an arbitrary material value and damping descriptor.
         /// `damping: None` omits the field entirely — the `Absent` case, which
         /// is a distinct classification from an explicit `NoDamping()`.
-        fn solve(material: Value, damping: Option<Value>) -> (Vec<Value>, Vec<Diagnostic>) {
+        fn solve(material: Value, damping: Option<Value>) -> ComputeOutcome {
             let mut option_fields = vec![
                 ("n_modes".to_string(), Value::Int(3)),
                 (
@@ -8866,20 +8822,24 @@ mod tests {
                 length_scalar(0.1),
                 modal_options(option_fields),
             ];
-            let outcome = solve_modal_analysis_trampoline(
+            solve_modal_analysis_trampoline(
                 &value_inputs,
                 &[],
                 &Value::Undef,
                 None,
                 &CancellationHandle::new(),
-            );
+            )
+        }
+
+        /// The modes list and diagnostics of an accepted (Completed) solve.
+        fn completed_modes(outcome: ComputeOutcome) -> (Vec<Value>, Vec<Diagnostic>) {
             let ComputeOutcome::Completed {
                 result,
                 diagnostics,
                 ..
             } = outcome
             else {
-                panic!("expected a Completed outcome");
+                panic!("expected a Completed outcome, got {outcome:?}");
             };
             let Value::StructureInstance(data) = &result else {
                 panic!("expected a ModalResult StructureInstance, got {result:?}")
@@ -8891,11 +8851,15 @@ mod tests {
         }
 
         // ── THE REJECTION. A material with a density (so the more fundamental
-        // E_ModalNoMassMatrix guard passes) but NO loss_factor. ──────────────
+        // E_ModalNoMassMatrix guard passes) but NO loss_factor. The solve
+        // FAILS: no modes carrying ζ = 0 reach the author's result surface. ──
         {
-            let (modes, diagnostics) = solve(
-                material_with_density(Some(STEEL_DENSITY)),
-                Some(struct_instance("MaterialDamping", vec![])),
+            let diagnostics = assert_failed_with_error(
+                solve(
+                    material_with_density(Some(STEEL_DENSITY)),
+                    Some(struct_instance("MaterialDamping", vec![])),
+                ),
+                CODE,
             );
 
             let errors: Vec<&Diagnostic> = diagnostics
@@ -8930,27 +8894,17 @@ mod tests {
                      `{needle}`; got: {message}"
                 );
             }
-            // DEGENERATE RESULT, not modes carrying ζ = 0. B8's normative
-            // wording is "eval error naming the material; NOT damping_ratio = 0".
-            assert!(
-                modes.is_empty(),
-                "the rejection must return the DEGENERATE empty-modes result — a \
-                 consumer reading ModalResult without inspecting diagnostics \
-                 would otherwise be back in the silent-zero shape (PRD §C6); got \
-                 {} modes",
-                modes.len()
-            );
         }
 
         // ── THE BOUNDARY: η = 0.0 is a CONFORMER and must be ACCEPTED. ───────
         {
-            let (modes, diagnostics) = solve(
+            let (modes, diagnostics) = completed_modes(solve(
                 damped_material(0.0),
                 Some(struct_instance(
                     "MaterialDamping",
                     vec![("extra".to_string(), rayleigh_damping(0.0, 1e-4))],
                 )),
-            );
+            ));
             assert!(
                 !diagnostics.iter().any(|d| d.message.contains(CODE)),
                 "a material declaring `loss_factor = 0.0` CONFORMS to `Damped` — \
@@ -8994,7 +8948,8 @@ mod tests {
             ("RayleighDamping", Some(rayleigh_damping(0.0, 1e-4))),
             ("absent", None),
         ] {
-            let (modes, diagnostics) = solve(material_with_density(Some(STEEL_DENSITY)), damping);
+            let (modes, diagnostics) =
+                completed_modes(solve(material_with_density(Some(STEEL_DENSITY)), damping));
             assert!(
                 !diagnostics.iter().any(|d| d.message.contains(CODE)),
                 "{label}: a material with no loss_factor is perfectly valid under \
@@ -10203,18 +10158,9 @@ mod tests {
     /// (bypassing the `.ri` ctor's `sources.count > 0` constraint, which would
     /// otherwise reject it at construction). Even with a well-formed 2-mode
     /// ModalResult and a valid (non-empty) time grid, an empty forcing carries no
-    /// load to project, so the trampoline must short-circuit to a *flagged*
-    /// degenerate result rather than silently integrate a zero forcing.
-    ///
-    /// Assert the returned `Completed` outcome carries:
-    ///   - an `Error`-severity diagnostic whose message contains
-    ///     `"E_TransientForcingMissing"`, and
-    ///   - a degenerate `DisplacementTimeHistory` with empty `t_samples` and
-    ///     empty `mode_coords` (no transient was integrated).
-    ///
-    /// RED: step-12 integrates the zero forcing over the valid grid and returns a
-    /// non-empty, un-flagged history (n_times `t_samples`, n_modes `mode_coords`),
-    /// so both the diagnostic and the emptiness assertions fail.
+    /// load to project, so the trampoline must FAIL with an `Error`-severity
+    /// `E_TransientForcingMissing` diagnostic rather than silently integrate a
+    /// zero forcing.
     #[test]
     fn transient_response_empty_forcing_emits_forcing_missing() {
         // A well-formed 2-mode ModalResult — only the forcing is degenerate, so the
@@ -10250,47 +10196,7 @@ mod tests {
             None,
             &CancellationHandle::new(),
         );
-        let ComputeOutcome::Completed {
-            result,
-            diagnostics,
-            ..
-        } = outcome
-        else {
-            panic!("expected a Completed outcome");
-        };
-
-        // (a) an Error diagnostic identifies the missing-forcing condition.
-        let has_err = diagnostics.iter().any(|d| {
-            d.severity == Severity::Error && d.message.contains("E_TransientForcingMissing")
-        });
-        assert!(
-            has_err,
-            "expected an Error containing \"E_TransientForcingMissing\"; got {diagnostics:?}",
-        );
-
-        // (b) the result is a degenerate DisplacementTimeHistory: empty t_samples
-        //     and empty mode_coords (no transient was integrated).
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!("expected a DisplacementTimeHistory StructureInstance; got {other:?}"),
-        };
-        assert_eq!(data.type_name, "DisplacementTimeHistory");
-        match data.fields.get("t_samples") {
-            Some(Value::List(ts)) => assert!(
-                ts.is_empty(),
-                "degenerate t_samples must be empty; got {} samples",
-                ts.len(),
-            ),
-            other => panic!("t_samples must be a Value::List; got {other:?}"),
-        }
-        match data.fields.get("mode_coords") {
-            Some(Value::List(mc)) => assert!(
-                mc.is_empty(),
-                "degenerate mode_coords must be empty; got {} modes",
-                mc.len(),
-            ),
-            other => panic!("mode_coords must be a Value::List; got {other:?}"),
-        }
+        assert_failed_with_error(outcome, "E_TransientForcingMissing");
     }
 
     /// Amendment (reviewer suggestion 3): a degenerate transient time grid
@@ -10298,10 +10204,9 @@ mod tests {
     ///
     /// With a well-formed 2-mode ModalResult and a non-empty forcing (so the
     /// empty-forcing guard does not fire first), a malformed `(t_start, t_end,
-    /// dt)` must short-circuit to a *flagged* degenerate history: an `Error`
-    /// diagnostic containing `"E_TransientTimeGridDegenerate"` plus an empty
-    /// `DisplacementTimeHistory` — so swapped endpoints / `dt = 0` are observable
-    /// rather than silently masked as an empty result.
+    /// dt)` must FAIL the solve with an `Error` diagnostic starting
+    /// `"E_TransientTimeGridDegenerate"` — so swapped endpoints / `dt = 0` are
+    /// observable rather than silently masked as an empty result.
     #[test]
     fn transient_response_degenerate_grid_is_flagged() {
         let mode0 = mode_struct(40.0, 0.01, &[0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0]);
@@ -10331,149 +10236,119 @@ mod tests {
                 None,
                 &CancellationHandle::new(),
             );
-            let ComputeOutcome::Completed {
-                result,
-                diagnostics,
-                ..
-            } = outcome
-            else {
-                panic!("expected a Completed outcome");
-            };
-            assert!(
-                diagnostics.iter().any(|d| {
-                    d.severity == Severity::Error
-                        && d.message.contains("E_TransientTimeGridDegenerate")
-                }),
-                "degenerate grid ({t_start}, {t_end}, {dt}) must emit an Error \
-                 containing \"E_TransientTimeGridDegenerate\"; got {diagnostics:?}",
-            );
-            let data = match &result {
-                Value::StructureInstance(d) => d,
-                other => panic!("expected a DisplacementTimeHistory; got {other:?}"),
-            };
-            match data.fields.get("t_samples") {
-                Some(Value::List(ts)) => {
-                    assert!(ts.is_empty(), "degenerate grid must yield empty t_samples")
-                }
-                other => panic!("t_samples must be a Value::List; got {other:?}"),
-            }
+            assert_failed_with_error(outcome, "E_TransientTimeGridDegenerate");
         }
     }
 
-    /// Task 4131: a missing / degenerate `modal_result` input — either `Value::Undef`
-    /// (upstream modal analysis failed) or a well-formed `ModalResult` struct with an
-    /// empty `modes` list — is FLAGGED, not silent.
+    /// Task 4131: an Undef `modal_result` input is FLAGGED, not silent.
     ///
-    /// With a valid non-empty forcing and a valid non-empty time grid (so neither the
-    /// empty-forcing nor the degenerate-grid guard can fire), a degenerate
-    /// `modal_result` must short-circuit to a *flagged* degenerate history: an `Error`
-    /// diagnostic containing `"E_TransientModalResultMissing"` plus an empty
-    /// `DisplacementTimeHistory` — so a silently zero-displacement result is never
-    /// fabricated by summing over zero modes.
-    ///
-    /// Both degenerate shapes route through the same
-    /// `modal_result_modes(&modal_result).is_empty()` branch.
-    ///
-    /// RED: the current trampoline loops over zero modes and returns an un-flagged
-    /// empty history with NO diagnostic, so assertion (a) fails.
+    /// With a valid non-empty forcing and a valid non-empty time grid (so neither
+    /// the empty-forcing nor the degenerate-grid guard can fire), an Undef
+    /// `modal_result` must FAIL the solve with an `E_TransientModalResultMissing`
+    /// Error — so a silently zero-displacement result is never fabricated by
+    /// summing over zero modes.
     #[test]
     fn transient_response_missing_modal_result_emits_modal_result_missing() {
-        // Non-empty forcing — the empty-forcing guard must NOT fire.
-        let forcing = forcing_history(vec![step_force("tip", [0.0, 0.0, 1.0], 10.0, 0.0)]);
-        // Valid non-empty grid — the degenerate-grid guard must NOT fire.
+        let value_inputs = vec![
+            Value::Undef,
+            forcing_history(vec![step_force("tip", [0.0, 0.0, 1.0], 10.0, 0.0)]),
+            time_scalar(0.0),
+            time_scalar(0.1),
+            time_scalar(0.005),
+        ];
+        let outcome = solve_transient_response_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        );
+        assert_failed_with_error(outcome, "E_TransientModalResultMissing");
+    }
+
+    /// Run the transient trampoline on `modal_result` with a valid forcing and
+    /// a valid non-empty time grid, so neither the empty-forcing nor the
+    /// degenerate-grid guard can fire.
+    fn run_transient_with_valid_forcing_and_grid(modal_result: Value) -> ComputeOutcome {
         let (t_start, t_end, dt) = (0.0_f64, 0.1_f64, 0.005_f64);
         assert!(
             uniform_time_grid(t_start, t_end, dt).len() > 1,
-            "fixture grid must be non-empty so neither the empty-forcing nor the \
-             degenerate-grid guard masks the missing-modal-result guard",
+            "fixture grid must be non-empty so the degenerate-grid guard cannot fire",
         );
+        let value_inputs = vec![
+            modal_result,
+            forcing_history(vec![step_force("tip", [0.0, 0.0, 1.0], 10.0, 0.0)]),
+            time_scalar(t_start),
+            time_scalar(t_end),
+            time_scalar(dt),
+        ];
+        solve_transient_response_trampoline(
+            &value_inputs,
+            &[],
+            &Value::Undef,
+            None,
+            &CancellationHandle::new(),
+        )
+    }
 
-        // Four degenerate modal_result shapes: Undef (upstream node errored),
-        // a well-formed ModalResult with an empty `modes` list, a ModalResult
-        // whose `modes` field is absent, and a non-ModalResult struct. All four
-        // route through the same `modal_result_modes(&modal_result).is_empty()`
-        // branch and must emit the same E_TransientModalResultMissing diagnostic.
-        let modal_result_no_modes_field = struct_instance(
-            "ModalResult",
-            vec![("part".to_string(), Value::String(String::new()))],
-        );
-        let non_modal_result_struct = struct_instance(
-            "SomeOtherStruct",
-            vec![("modes".to_string(), Value::List(vec![]))],
-        );
-        for (label, modal_result) in [
-            ("Value::Undef", Value::Undef),
+    /// A defined `modal_result` with no modes to superpose is malformed input,
+    /// never an empty or all-zero history: an empty `modes` list, an absent
+    /// `modes` field, a `modes` that is not a list, and a non-structure value
+    /// each fail with exactly one `ComputeInputMalformed` Error naming the path
+    /// and the decoder arm's own reason.
+    #[test]
+    fn transient_response_refuses_a_modal_result_without_modes_as_malformed() {
+        use crate::compute_targets::stdlib_inputs::test_support::assert_one_coded_error;
+        for (modal_result, path, reason) in [
             (
-                "modal_result_with_modes(vec![])",
                 modal_result_with_modes(vec![]),
+                "ModalResult.modes",
+                "expected at least one Mode",
             ),
             (
-                "ModalResult without modes field",
-                modal_result_no_modes_field,
+                struct_instance(
+                    "ModalResult",
+                    vec![("part".to_string(), Value::String(String::new()))],
+                ),
+                "ModalResult.modes",
+                "missing",
             ),
-            ("non-ModalResult struct", non_modal_result_struct),
+            (
+                struct_instance("ModalResult", vec![("modes".to_string(), Value::Real(1.0))]),
+                "ModalResult.modes",
+                "expected a list of Mode",
+            ),
+            (Value::Real(1.0), "ModalResult", "expected a structure"),
         ] {
-            let value_inputs = vec![
-                modal_result,
-                forcing.clone(),
-                time_scalar(t_start),
-                time_scalar(t_end),
-                time_scalar(dt),
-            ];
-            let outcome = solve_transient_response_trampoline(
-                &value_inputs,
-                &[],
-                &Value::Undef,
-                None,
-                &CancellationHandle::new(),
+            let outcome = run_transient_with_valid_forcing_and_grid(modal_result);
+            let diagnostic = assert_one_coded_error(
+                &outcome,
+                reify_core::DiagnosticCode::ComputeInputMalformed,
+                path,
             );
-            let ComputeOutcome::Completed {
-                result,
-                diagnostics,
-                ..
-            } = outcome
-            else {
-                panic!("[{label}] expected a Completed outcome");
-            };
-
-            // (a) an Error diagnostic identifies the missing-modal-result condition.
-            let has_err = diagnostics.iter().any(|d| {
-                d.severity == Severity::Error && d.message.contains("E_TransientModalResultMissing")
-            });
             assert!(
-                has_err,
-                "[{label}] expected an Error containing \"E_TransientModalResultMissing\"; \
-                 got {diagnostics:?}",
+                diagnostic.message.contains(reason),
+                "the message must give the reason {reason:?}: {:?}",
+                diagnostic.message
             );
+        }
+    }
 
-            // (b) the result is a degenerate DisplacementTimeHistory: empty t_samples
-            //     and empty mode_coords (no transient was integrated).
-            let data = match &result {
-                Value::StructureInstance(d) => d,
-                other => panic!(
-                    "[{label}] expected a DisplacementTimeHistory StructureInstance; \
-                     got {other:?}"
-                ),
-            };
-            assert_eq!(data.type_name, "DisplacementTimeHistory");
-            match data.fields.get("t_samples") {
-                Some(Value::List(ts)) => assert!(
-                    ts.is_empty(),
-                    "[{label}] degenerate t_samples must be empty; got {} samples",
-                    ts.len(),
-                ),
-                other => panic!("[{label}] t_samples must be a Value::List; got {other:?}"),
+    /// An Undef `modes` is unresolved, not malformed: the solve fails quietly,
+    /// Undef in, Undef out.
+    #[test]
+    fn transient_response_fails_an_unresolved_modes_quietly() {
+        let modal_result =
+            struct_instance("ModalResult", vec![("modes".to_string(), Value::Undef)]);
+        match run_transient_with_valid_forcing_and_grid(modal_result) {
+            ComputeOutcome::Failed {
+                diagnostics,
+                structured_detail,
+            } => {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+                assert!(structured_detail.is_empty());
             }
-            match data.fields.get("mode_coords") {
-                Some(Value::List(mc)) => assert!(
-                    mc.is_empty(),
-                    "[{label}] degenerate mode_coords must be empty; got {} modes",
-                    mc.len(),
-                ),
-                other => {
-                    panic!("[{label}] mode_coords must be a Value::List; got {other:?}")
-                }
-            }
+            other => panic!("an Undef ModalResult.modes must fail quietly, got {other:?}"),
         }
     }
 
@@ -11266,14 +11141,9 @@ mod tests {
             damped_material(-0.5),
             damped_material(f64::NAN),
         ] {
-            let outcome = run_free_vibration_damped(material, material_damping());
-            let ComputeOutcome::Completed { diagnostics, .. } = &outcome else {
-                panic!("the not-damped rejection Completes degenerate, got {outcome:?}");
-            };
-            assert!(
-                diagnostics.iter().any(|d| d.severity == Severity::Error
-                    && d.message.contains("E_ModalDampingMaterialNotDamped")),
-                "{diagnostics:?}"
+            assert_failed_with_error(
+                run_free_vibration_damped(material, material_damping()),
+                "E_ModalDampingMaterialNotDamped",
             );
         }
     }
@@ -11625,9 +11495,9 @@ mod tests {
         // ── shared positive-density material ────────────────────────────────
         let material = material_with_density(Some(7850.0));
 
-        // (1) Modal path: extract_density_or_degenerate reads the density
+        // (1) Modal path: require_mass_density reads the density
         //     directly from the material Value.
-        let modal_rho = match extract_density_or_degenerate(&material) {
+        let modal_rho = match require_mass_density(&material) {
             Ok(rho) => rho,
             Err(_) => panic!("positive density must pass the modal guard"),
         };
@@ -11674,8 +11544,8 @@ mod tests {
 
         // (4) Modal STRICT tail: missing density → E_ModalNoMassMatrix, never water.
         let missing_material = material_with_density(None);
-        match extract_density_or_degenerate(&missing_material) {
-            Err(outcome) => assert_no_mass_degenerate(outcome),
+        match require_mass_density(&missing_material) {
+            Err(outcome) => assert_no_mass_failure(outcome),
             Ok(d) => panic!("missing density must short-circuit; got Ok({d})"),
         }
 
@@ -11706,7 +11576,7 @@ mod tests {
     #[test]
     fn echo_part_field_is_part_instance() {
         // placeholder_part() must return a zero-field opaque Part StructureInstance.
-        // The two non-degenerate runtime paths (run_modal_analysis, run_transient_response)
+        // The runtime result builders (run_modal_analysis, run_transient_response)
         // call placeholder_part() directly, so a regression there would also break
         // this assertion via the shared helper — no separate integration test needed.
         let part_val = placeholder_part();
@@ -11723,54 +11593,6 @@ mod tests {
                 );
             }
             other => panic!("placeholder_part() must be StructureInstance; got {other:?}"),
-        }
-
-        // degenerate_modal_result().fields["part"] must be a Part StructureInstance.
-        let modal_result = degenerate_modal_result();
-        match &modal_result {
-            Value::StructureInstance(si) => {
-                let part = si
-                    .fields
-                    .get("part")
-                    .expect("degenerate_modal_result must have a 'part' field");
-                match part {
-                    Value::StructureInstance(p) => {
-                        assert_eq!(p.type_name, "Part");
-                        assert!(p.fields.is_empty());
-                    }
-                    other => {
-                        panic!(
-                            "degenerate_modal_result.part must be Part StructureInstance; got {other:?}"
-                        )
-                    }
-                }
-            }
-            other => panic!("degenerate_modal_result() must be StructureInstance; got {other:?}"),
-        }
-
-        // degenerate_displacement_history().fields["part"] must also be Part.
-        let dth = degenerate_displacement_history();
-        match &dth {
-            Value::StructureInstance(si) => {
-                let part = si
-                    .fields
-                    .get("part")
-                    .expect("degenerate_displacement_history must have a 'part' field");
-                match part {
-                    Value::StructureInstance(p) => {
-                        assert_eq!(p.type_name, "Part");
-                        assert!(p.fields.is_empty());
-                    }
-                    other => {
-                        panic!(
-                            "degenerate_displacement_history.part must be Part StructureInstance; got {other:?}"
-                        )
-                    }
-                }
-            }
-            other => {
-                panic!("degenerate_displacement_history() must be StructureInstance; got {other:?}")
-            }
         }
     }
 
@@ -12103,19 +11925,11 @@ mod tests {
             &CancellationHandle::new(),
         );
 
-        let ComputeOutcome::Completed { diagnostics, .. } = outcome else {
-            panic!("expected Completed outcome");
-        };
-
-        // Must emit at least one Error diagnostic.
+        let diagnostics = assert_failed_with_error(outcome, "E_MechanismModalNoMass");
         let error_diags: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.severity == reify_core::Severity::Error)
             .collect();
-        assert!(
-            !error_diags.is_empty(),
-            "must emit ≥1 Error diagnostic; got {diagnostics:?}",
-        );
 
         // The error message must contain the body list index (0) and the id (42).
         let combined: String = error_diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>().join(" ");
@@ -12129,15 +11943,15 @@ mod tests {
         );
     }
 
-    /// Degenerate path: `solve_mechanism_modal_trampoline` returns a Completed
-    /// outcome with an empty modes list and at least one Error-severity diagnostic
-    /// when the mechanism has no spanning-tree bodies.
+    /// `solve_mechanism_modal_trampoline` fails with the generic
+    /// `E_MechanismModalNoMass` Error when the mechanism has no spanning-tree
+    /// bodies.
     ///
     /// This pins the `E_MechanismModalNoMass` error path added in step-6 so that
-    /// a regression that, e.g., stops emitting the Error diagnostic or returns a
-    /// non-empty modes list on an empty-body mechanism is caught immediately.
+    /// a regression that, e.g., stops emitting the Error diagnostic or completes
+    /// an empty-body mechanism is caught immediately.
     #[test]
-    fn mechanism_modal_degenerate_empty_bodies_returns_error_diagnostic() {
+    fn mechanism_modal_with_no_bodies_fails_with_an_error() {
         use std::collections::BTreeMap;
 
         // Mechanism with an empty bodies list → assemble_mechanism_km returns None.
@@ -12171,41 +11985,12 @@ mod tests {
             &CancellationHandle::new(),
         );
 
-        let ComputeOutcome::Completed { result, diagnostics, .. } = outcome else {
-            panic!("degenerate path must return Completed; got non-Completed outcome");
-        };
-
-        // Must emit at least one Error diagnostic.
-        assert!(
-            diagnostics.iter().any(|d| d.severity == reify_core::Severity::Error),
-            "degenerate path must emit ≥1 Error diagnostic; got {diagnostics:?}",
-        );
-
-        // Result must be a ModalResult StructureInstance with an empty modes list.
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!(
-                "degenerate result must be a ModalResult StructureInstance; got {other:?}"
-            ),
-        };
-        assert_eq!(
-            data.type_name, "ModalResult",
-            "degenerate result type_name must be ModalResult; got {:?}",
-            data.type_name
-        );
-        let modes = match data.fields.get("modes") {
-            Some(Value::List(m)) => m,
-            other => panic!("modes field must be a List; got {other:?}"),
-        };
-        assert!(
-            modes.is_empty(),
-            "degenerate path must return an empty modes list; got {modes:?}",
-        );
+        assert_failed_with_error(outcome, "E_MechanismModalNoMass");
     }
 
-    /// Degenerate path: `solve_mechanism_modal_trampoline` returns a Completed
-    /// outcome with an empty modes list and a distinct `E_MechanismModalClosedChain`
-    /// Error diagnostic when the mechanism has non-empty `loop_closures`.
+    /// `solve_mechanism_modal_trampoline` fails with a distinct
+    /// `E_MechanismModalClosedChain` Error when the mechanism has non-empty
+    /// `loop_closures`.
     ///
     /// Pins the amendment from the code review (suggestion 2): the closed-chain
     /// error must be distinguishable from the "no spanning-tree bodies / no mass"
@@ -12242,39 +12027,13 @@ mod tests {
             &CancellationHandle::new(),
         );
 
-        let ComputeOutcome::Completed { result, diagnostics, .. } = outcome else {
-            panic!("closed-chain path must return Completed; got non-Completed outcome");
-        };
-
         // Must emit exactly the closed-chain error, not the no-mass error.
-        assert!(
-            diagnostics.iter().any(|d| {
-                d.severity == reify_core::Severity::Error
-                    && d.message.contains("E_MechanismModalClosedChain")
-            }),
-            "closed-chain must emit E_MechanismModalClosedChain Error diagnostic; \
-             got {diagnostics:?}",
-        );
+        let diagnostics = assert_failed_with_error(outcome, "E_MechanismModalClosedChain");
         assert!(
             !diagnostics.iter().any(|d| d.message.contains("E_MechanismModalNoMass")),
             "closed-chain must NOT emit E_MechanismModalNoMass (wrong attribution); \
              got {diagnostics:?}",
         );
-
-        // Result must still be a degenerate ModalResult with an empty modes list.
-        let data = match &result {
-            Value::StructureInstance(d) => d,
-            other => panic!(
-                "closed-chain degenerate result must be ModalResult StructureInstance; \
-                 got {other:?}"
-            ),
-        };
-        assert_eq!(data.type_name, "ModalResult");
-        let modes = match data.fields.get("modes") {
-            Some(Value::List(m)) => m,
-            other => panic!("modes field must be a List; got {other:?}"),
-        };
-        assert!(modes.is_empty(), "degenerate result must have empty modes; got {modes:?}");
     }
 
     // ── Mechanism-modal first-mode frequency tests (task 4271 steps 5–6) ────
