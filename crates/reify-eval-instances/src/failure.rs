@@ -72,7 +72,8 @@ pub enum Unbuilt {
     UserFunction,
     /// `undetermined`, `constrained` or `partially_determined` (#10661).
     StateTest,
-    /// A selector, or a node typed geometry, feature or selector (#10611).
+    /// A selector, or a node typed geometry, feature or selector, a
+    /// parameter read into its instance's value included (#10611).
     SelectorOrGeometry,
     /// A purpose's reflective query on its subject, or the reflective list
     /// of cells the old engine expands one to (#10657).
