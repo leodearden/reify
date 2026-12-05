@@ -713,10 +713,10 @@ fn debug_response(
 /// The chat store's turn id is forwarded to the sidecar, which echoes it on every
 /// claude-* event of the turn.
 ///
-/// All outbound messages from the sidecar are emitted as Tauri events:
-/// - `claude-ready`, `claude-text-delta`, `claude-thinking-delta`
-/// - `claude-tool-call`, `claude-tool-result`
-/// - `claude-done`, `claude-error`
+/// Every outbound sidecar message reaches the frontend as a `claude-*` Tauri
+/// event; `reify_gui::claude_bridge::outbound_to_event` is the single mapping
+/// from message to event name. An unexpected sidecar exit emits
+/// `claude-sidecar-crashed` (`claude_bridge::on_sidecar_exit`).
 ///
 /// Tool calls (including any `reify_` prefixed names) are forwarded to the
 /// frontend as `claude-tool-call` events only; there is no in-process engine-
@@ -822,7 +822,6 @@ async fn claude_permission_decision(
     reify_gui::claude_bridge::claude_permission_decision_impl(&state.sidecar, decision).await
 }
 
-/// Return the current kernel availability status.
 #[tauri::command]
 fn read_view_sidecar(
     ri_path: String,
@@ -838,6 +837,8 @@ fn write_view_sidecar(
     reify_gui::commands::write_view_sidecar_impl(&ri_path, &state)
 }
 
+/// Return whether the geometry kernel (OCCT) is linked into this build, with
+/// the user-facing message when it is not.
 #[tauri::command]
 fn get_kernel_status() -> reify_gui::kernel_status::KernelStatus {
     reify_gui::kernel_status::current_kernel_status()
@@ -855,8 +856,7 @@ fn get_unit_ladders() -> Vec<reify_gui::display_units::DimensionLadder> {
 ///
 /// Reads `AppState::pending_solve_cancel`, calls `.cancel()` on the handle if
 /// present, and clears the slot.  Returns `Ok(())` in both the "cancelled" and
-/// "no-op" cases.  The engine-side wiring that publishes the handle is a
-/// follow-on task.
+/// "no-op" cases.
 #[tauri::command]
 fn cancel_solve(state: tauri::State<'_, AppState>) -> Result<(), String> {
     reify_gui::commands::cancel_solve_impl(&state)
