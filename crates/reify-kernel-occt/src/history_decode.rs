@@ -1,9 +1,9 @@
 //! One decoder per op-history type: [`decode_boolean_history`],
 //! [`decode_local_feature_history`], [`decode_sweep_history`] and
-//! [`decode_loft_history`]. Each decoder names its type's FFI readers and
-//! assembles its records. The six record buffers every type carries are decoded
-//! by one [`RecordBufferReaders::read`], and the read order is held once, by
-//! [`read_then_take`].
+//! [`decode_loft_history`]. Each decoder reads its type's one FFI records
+//! struct and moves its fields into the `reify_ir` records. The six record
+//! lists every type carries are converted by one [`RecordLists`] conversion,
+//! and the read order is held once, by [`read_then_take`].
 //!
 //! ## Read order (defensive convention)
 //!
@@ -26,23 +26,26 @@ pub(crate) fn decode_boolean_history(
     history: cxx::UniquePtr<ffi::BooleanOpHistory>,
 ) -> (cxx::UniquePtr<ffi::OcctShape>, BooleanOpHistoryRecords) {
     read_then_take(history, ffi::boolean_op_history_take_result_shape, |h| {
-        let buffers = RecordBufferReaders {
-            face_modified: ffi::boolean_op_history_face_modified,
-            face_generated: ffi::boolean_op_history_face_generated,
-            face_deleted: ffi::boolean_op_history_face_deleted,
-            edge_modified: ffi::boolean_op_history_edge_modified,
-            edge_generated: ffi::boolean_op_history_edge_generated,
-            edge_deleted: ffi::boolean_op_history_edge_deleted,
-        }
-        .read(h);
+        let ffi::FfiBooleanOpHistoryRecords {
+            lists,
+            silent_drop_count,
+        } = ffi::boolean_op_history_records(h);
+        let RecordLists {
+            face_modified,
+            face_generated,
+            face_deleted,
+            edge_modified,
+            edge_generated,
+            edge_deleted,
+        } = lists.into();
         BooleanOpHistoryRecords {
-            face_modified: buffers.face_modified,
-            face_generated: buffers.face_generated,
-            face_deleted: buffers.face_deleted,
-            edge_modified: buffers.edge_modified,
-            edge_generated: buffers.edge_generated,
-            edge_deleted: buffers.edge_deleted,
-            silent_drop_count: ffi::boolean_op_history_silent_drop_count(h),
+            face_modified,
+            face_generated,
+            face_deleted,
+            edge_modified,
+            edge_generated,
+            edge_deleted,
+            silent_drop_count,
         }
     })
 }
@@ -55,86 +58,98 @@ pub(crate) fn decode_local_feature_history(
         history,
         ffi::local_feature_op_history_take_result_shape,
         |h| {
-            let buffers = RecordBufferReaders {
-                face_modified: ffi::local_feature_op_history_face_modified,
-                face_generated: ffi::local_feature_op_history_face_generated,
-                face_deleted: ffi::local_feature_op_history_face_deleted,
-                edge_modified: ffi::local_feature_op_history_edge_modified,
-                edge_generated: ffi::local_feature_op_history_edge_generated,
-                edge_deleted: ffi::local_feature_op_history_edge_deleted,
-            }
-            .read(h);
+            let ffi::FfiLocalFeatureOpHistoryRecords {
+                lists,
+                silent_drop_count,
+            } = ffi::local_feature_op_history_records(h);
+            let RecordLists {
+                face_modified,
+                face_generated,
+                face_deleted,
+                edge_modified,
+                edge_generated,
+                edge_deleted,
+            } = lists.into();
             LocalFeatureOpHistoryRecords {
-                face_modified: buffers.face_modified,
-                face_generated: buffers.face_generated,
-                face_deleted: buffers.face_deleted,
-                edge_modified: buffers.edge_modified,
-                edge_generated: buffers.edge_generated,
-                edge_deleted: buffers.edge_deleted,
-                silent_drop_count: ffi::local_feature_op_history_silent_drop_count(h),
+                face_modified,
+                face_generated,
+                face_deleted,
+                edge_modified,
+                edge_generated,
+                edge_deleted,
+                silent_drop_count,
             }
         },
     )
 }
 
-/// Decode an extrude/revolve/sweep history — the six record buffers, both
+/// Decode an extrude/revolve/sweep history — the six record lists, both
 /// cap-face lists and the three diagnostic counters — and take its result
 /// shape.
 pub(crate) fn decode_sweep_history(
     history: cxx::UniquePtr<ffi::SweepOpHistory>,
 ) -> (cxx::UniquePtr<ffi::OcctShape>, SweepOpHistoryRecords) {
     read_then_take(history, ffi::sweep_op_history_take_result_shape, |h| {
-        let buffers = RecordBufferReaders {
-            face_modified: ffi::sweep_op_history_face_modified,
-            face_generated: ffi::sweep_op_history_face_generated,
-            face_deleted: ffi::sweep_op_history_face_deleted,
-            edge_modified: ffi::sweep_op_history_edge_modified,
-            edge_generated: ffi::sweep_op_history_edge_generated,
-            edge_deleted: ffi::sweep_op_history_edge_deleted,
-        }
-        .read(h);
+        let ffi::FfiSweepOpHistoryRecords {
+            lists,
+            start_cap_face_indices,
+            end_cap_face_indices,
+            unsynthesized_profile_edge_count,
+            duplicate_parent_subshape_index_count,
+            silent_drop_count,
+        } = ffi::sweep_op_history_records(h);
+        let RecordLists {
+            face_modified,
+            face_generated,
+            face_deleted,
+            edge_modified,
+            edge_generated,
+            edge_deleted,
+        } = lists.into();
         SweepOpHistoryRecords {
-            face_modified: buffers.face_modified,
-            face_generated: buffers.face_generated,
-            face_deleted: buffers.face_deleted,
-            edge_modified: buffers.edge_modified,
-            edge_generated: buffers.edge_generated,
-            edge_deleted: buffers.edge_deleted,
-            start_cap_face_indices: ffi::sweep_op_history_start_cap_face_indices(h),
-            end_cap_face_indices: ffi::sweep_op_history_end_cap_face_indices(h),
-            unsynthesized_profile_edge_count:
-                ffi::sweep_op_history_unsynthesized_profile_edge_count(h),
-            duplicate_parent_subshape_index_count:
-                ffi::sweep_op_history_duplicate_parent_subshape_index_count(h),
-            silent_drop_count: ffi::sweep_op_history_silent_drop_count(h),
+            face_modified,
+            face_generated,
+            face_deleted,
+            edge_modified,
+            edge_generated,
+            edge_deleted,
+            start_cap_face_indices,
+            end_cap_face_indices,
+            unsynthesized_profile_edge_count,
+            duplicate_parent_subshape_index_count,
+            silent_drop_count,
         }
     })
 }
 
-/// Decode a loft history — the six record buffers and both cap-face lists;
+/// Decode a loft history — the six record lists and both cap-face lists;
 /// loft has no diagnostic counters — and take its result shape.
 pub(crate) fn decode_loft_history(
     history: cxx::UniquePtr<ffi::LoftOpHistory>,
 ) -> (cxx::UniquePtr<ffi::OcctShape>, LoftOpHistoryRecords) {
     read_then_take(history, ffi::loft_op_history_take_result_shape, |h| {
-        let buffers = RecordBufferReaders {
-            face_modified: ffi::loft_op_history_face_modified,
-            face_generated: ffi::loft_op_history_face_generated,
-            face_deleted: ffi::loft_op_history_face_deleted,
-            edge_modified: ffi::loft_op_history_edge_modified,
-            edge_generated: ffi::loft_op_history_edge_generated,
-            edge_deleted: ffi::loft_op_history_edge_deleted,
-        }
-        .read(h);
+        let ffi::FfiLoftOpHistoryRecords {
+            lists,
+            start_cap_face_indices,
+            end_cap_face_indices,
+        } = ffi::loft_op_history_records(h);
+        let RecordLists {
+            face_modified,
+            face_generated,
+            face_deleted,
+            edge_modified,
+            edge_generated,
+            edge_deleted,
+        } = lists.into();
         LoftOpHistoryRecords {
-            face_modified: buffers.face_modified,
-            face_generated: buffers.face_generated,
-            face_deleted: buffers.face_deleted,
-            edge_modified: buffers.edge_modified,
-            edge_generated: buffers.edge_generated,
-            edge_deleted: buffers.edge_deleted,
-            start_cap_face_indices: ffi::loft_op_history_start_cap_face_indices(h),
-            end_cap_face_indices: ffi::loft_op_history_end_cap_face_indices(h),
+            face_modified,
+            face_generated,
+            face_deleted,
+            edge_modified,
+            edge_generated,
+            edge_deleted,
+            start_cap_face_indices,
+            end_cap_face_indices,
         }
     })
 }
@@ -154,8 +169,8 @@ where
     (result_shape, records)
 }
 
-/// The six record buffers every op-history type carries, decoded.
-struct RecordBuffers {
+/// The six record lists every op-history type carries, as `reify_ir` records.
+struct RecordLists {
     face_modified: Vec<HistoryRecord>,
     face_generated: Vec<HistoryRecord>,
     face_deleted: Vec<DeletedRecord>,
@@ -164,57 +179,55 @@ struct RecordBuffers {
     edge_deleted: Vec<DeletedRecord>,
 }
 
-/// One op-history type's readers for its six record buffers. Each decoder
-/// builds its type's table inline, so a type's readers are named only inside
-/// its decoder.
-struct RecordBufferReaders<H> {
-    face_modified: fn(&H) -> Vec<u32>,
-    face_generated: fn(&H) -> Vec<u32>,
-    face_deleted: fn(&H) -> Vec<u32>,
-    edge_modified: fn(&H) -> Vec<u32>,
-    edge_generated: fn(&H) -> Vec<u32>,
-    edge_deleted: fn(&H) -> Vec<u32>,
-}
-
-impl<H> RecordBufferReaders<H> {
-    /// Read and decode all six buffers: `*_modified` and `*_generated` as
-    /// [`HistoryRecord`] triples, `*_deleted` as [`DeletedRecord`] pairs.
-    fn read(&self, history: &H) -> RecordBuffers {
-        RecordBuffers {
-            face_modified: decode_history_records((self.face_modified)(history)),
-            face_generated: decode_history_records((self.face_generated)(history)),
-            face_deleted: decode_deleted_records((self.face_deleted)(history)),
-            edge_modified: decode_history_records((self.edge_modified)(history)),
-            edge_generated: decode_history_records((self.edge_generated)(history)),
-            edge_deleted: decode_deleted_records((self.edge_deleted)(history)),
+impl From<ffi::FfiRecordLists> for RecordLists {
+    fn from(lists: ffi::FfiRecordLists) -> Self {
+        let ffi::FfiRecordLists {
+            face_modified,
+            face_generated,
+            face_deleted,
+            edge_modified,
+            edge_generated,
+            edge_deleted,
+        } = lists;
+        RecordLists {
+            face_modified: ir_records(face_modified),
+            face_generated: ir_records(face_generated),
+            face_deleted: ir_records(face_deleted),
+            edge_modified: ir_records(edge_modified),
+            edge_generated: ir_records(edge_generated),
+            edge_deleted: ir_records(edge_deleted),
         }
     }
 }
 
-/// Decode a flat `Vec<u32>` of `(parent_index, parent_subshape_index,
-/// result_subshape_index)` triples — as emitted by the C++ wrapper —
-/// into typed `HistoryRecord`s.
-///
-/// Trailing partial groups (length not a multiple of 3) are discarded
-/// via `chunks_exact`; the wrapper guarantees full triples, so this is
-/// a defense-in-depth no-op rather than a permitted code path.
-fn decode_history_records(flat: Vec<u32>) -> Vec<HistoryRecord> {
-    flat.chunks_exact(3)
-        .map(|c| HistoryRecord {
-            parent_index: c[0] as u8,
-            parent_subshape_index: c[1],
-            result_subshape_index: c[2],
-        })
-        .collect()
+fn ir_records<F, R: From<F>>(records: Vec<F>) -> Vec<R> {
+    records.into_iter().map(R::from).collect()
 }
 
-/// Decode a flat `Vec<u32>` of `(parent_index, parent_subshape_index)`
-/// pairs into typed `DeletedRecord`s.  Mirrors `decode_history_records`.
-fn decode_deleted_records(flat: Vec<u32>) -> Vec<DeletedRecord> {
-    flat.chunks_exact(2)
-        .map(|c| DeletedRecord {
-            parent_index: c[0] as u8,
-            parent_subshape_index: c[1],
-        })
-        .collect()
+impl From<ffi::FfiHistoryRecord> for HistoryRecord {
+    fn from(record: ffi::FfiHistoryRecord) -> Self {
+        let ffi::FfiHistoryRecord {
+            parent_index,
+            parent_subshape_index,
+            result_subshape_index,
+        } = record;
+        HistoryRecord {
+            parent_index,
+            parent_subshape_index,
+            result_subshape_index,
+        }
+    }
+}
+
+impl From<ffi::FfiDeletedRecord> for DeletedRecord {
+    fn from(record: ffi::FfiDeletedRecord) -> Self {
+        let ffi::FfiDeletedRecord {
+            parent_index,
+            parent_subshape_index,
+        } = record;
+        DeletedRecord {
+            parent_index,
+            parent_subshape_index,
+        }
+    }
 }

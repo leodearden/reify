@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -1490,10 +1491,10 @@ void emit_records_for_child(
     const Handle(BRepTools_History)& unify_history,
     const TopoDS_Shape& child,
     const TopTools_IndexedMapOfShape& result_map,
-    uint32_t parent_index,
+    uint8_t parent_index,
     uint32_t parent_idx_0,
     std::set<uint32_t>& seen_for_this_parent_sub,
-    std::vector<uint32_t>& out_records,
+    std::vector<FfiHistoryRecord>& out_records,
     uint32_t& out_drop_count) {
     TopTools_ListOfShape survivors;
     bool removed = false;
@@ -1513,9 +1514,11 @@ void emit_records_for_child(
         if (!seen_for_this_parent_sub.insert(result_idx_0).second) {
             continue;
         }
-        out_records.push_back(parent_index);
-        out_records.push_back(parent_idx_0);
-        out_records.push_back(result_idx_0);
+        FfiHistoryRecord record;
+        record.parent_index = parent_index;
+        record.parent_subshape_index = parent_idx_0;
+        record.result_subshape_index = result_idx_0;
+        out_records.push_back(record);
     }
 }
 
@@ -1524,8 +1527,8 @@ void emit_records_for_child(
 /// For each child reported by Modified or Generated, look up its
 /// 0-based index in `result_map` (skipping unmapped children — they
 /// can occur when BRepAlgoAPI reports an internal sub-shape that the
-/// result `face_map`/`edge_map` doesn't expose). Push flat tuples into
-/// the corresponding output buffers.
+/// result `face_map`/`edge_map` doesn't expose). Push records into the
+/// corresponding output lists.
 ///
 /// Accepts the common base class `BRepAlgoAPI_BooleanOperation&` so the
 /// same helper works for Fuse, Cut, and Common (all three derive from it
@@ -1542,10 +1545,10 @@ void emit_history_for_parent(
     const TopTools_IndexedMapOfShape& parent_map,
     const TopTools_IndexedMapOfShape& result_map,
     const Handle(BRepTools_History)& unify_history,
-    uint32_t parent_index,
-    std::vector<uint32_t>& out_modified,
-    std::vector<uint32_t>& out_generated,
-    std::vector<uint32_t>& out_deleted,
+    uint8_t parent_index,
+    std::vector<FfiHistoryRecord>& out_modified,
+    std::vector<FfiHistoryRecord>& out_generated,
+    std::vector<FfiDeletedRecord>& out_deleted,
     uint32_t& out_drop_count) {
     const Standard_Integer n = parent_map.Extent();
     for (Standard_Integer i = 1; i <= n; ++i) {
@@ -1574,24 +1577,40 @@ void emit_history_for_parent(
                 seen_generated, out_generated, out_drop_count);
         }
 
-        // Deleted: parent sub-shape has no result analogue. Emit only
-        // (parent_index, parent_subshape_index_0); no result index.
+        // Deleted: parent sub-shape has no result analogue, so its record
+        // carries no result index.
         if (op.IsDeleted(parent_sub)) {
-            out_deleted.push_back(parent_index);
-            out_deleted.push_back(parent_idx_0);
+            FfiDeletedRecord record;
+            record.parent_index = parent_index;
+            record.parent_subshape_index = parent_idx_0;
+            out_deleted.push_back(record);
         }
     }
 }
 
-/// Copy a `std::vector<uint32_t>` into a fresh `rust::Vec<uint32_t>` for
-/// the FFI boundary (cxx doesn't expose `std::vector` directly to Rust).
-rust::Vec<uint32_t> to_rust_vec(const std::vector<uint32_t>& src) {
-    rust::Vec<uint32_t> out;
+/// Copy a `std::vector<T>` into a fresh `rust::Vec<T>` for the FFI boundary
+/// (cxx doesn't expose `std::vector` directly to Rust).
+template <typename T>
+rust::Vec<T> to_rust_vec(const std::vector<T>& src) {
+    rust::Vec<T> out;
     out.reserve(src.size());
-    for (uint32_t v : src) {
+    for (const T& v : src) {
         out.push_back(v);
     }
     return out;
+}
+
+/// The six record lists of any op-history struct, which all name them alike.
+template <typename History>
+FfiRecordLists record_lists_of(const History& history) {
+    FfiRecordLists lists;
+    lists.face_modified = to_rust_vec(history.face_modified);
+    lists.face_generated = to_rust_vec(history.face_generated);
+    lists.face_deleted = to_rust_vec(history.face_deleted);
+    lists.edge_modified = to_rust_vec(history.edge_modified);
+    lists.edge_generated = to_rust_vec(history.edge_generated);
+    lists.edge_deleted = to_rust_vec(history.edge_deleted);
+    return lists;
 }
 
 /// Shared body: run `emit_history_for_parent` for both operands / both
@@ -1702,32 +1721,11 @@ std::unique_ptr<OcctShape> boolean_op_history_take_result_shape(BooleanOpHistory
     return std::move(history.result);
 }
 
-rust::Vec<uint32_t> boolean_op_history_face_modified(const BooleanOpHistory& history) {
-    return to_rust_vec(history.face_modified);
-}
-
-rust::Vec<uint32_t> boolean_op_history_face_generated(const BooleanOpHistory& history) {
-    return to_rust_vec(history.face_generated);
-}
-
-rust::Vec<uint32_t> boolean_op_history_face_deleted(const BooleanOpHistory& history) {
-    return to_rust_vec(history.face_deleted);
-}
-
-rust::Vec<uint32_t> boolean_op_history_edge_modified(const BooleanOpHistory& history) {
-    return to_rust_vec(history.edge_modified);
-}
-
-rust::Vec<uint32_t> boolean_op_history_edge_generated(const BooleanOpHistory& history) {
-    return to_rust_vec(history.edge_generated);
-}
-
-rust::Vec<uint32_t> boolean_op_history_edge_deleted(const BooleanOpHistory& history) {
-    return to_rust_vec(history.edge_deleted);
-}
-
-uint32_t boolean_op_history_silent_drop_count(const BooleanOpHistory& history) {
-    return history.silent_drop_count;
+FfiBooleanOpHistoryRecords boolean_op_history_records(const BooleanOpHistory& history) {
+    FfiBooleanOpHistoryRecords records;
+    records.lists = record_lists_of(history);
+    records.silent_drop_count = history.silent_drop_count;
+    return records;
 }
 
 // --- BRepPrimAPI sweep history (v0.2 persistent-naming-v2, task 2573) ---
@@ -1755,8 +1753,8 @@ void emit_sweep_modified_deleted_for_parent(
     SweepAlgo& algo,
     const TopTools_IndexedMapOfShape& parent_map,
     const TopTools_IndexedMapOfShape& result_map,
-    std::vector<uint32_t>& out_modified,
-    std::vector<uint32_t>& out_deleted,
+    std::vector<FfiHistoryRecord>& out_modified,
+    std::vector<FfiDeletedRecord>& out_deleted,
     uint32_t& out_drop_count) {
     const Standard_Integer n = parent_map.Extent();
     for (Standard_Integer i = 1; i <= n; ++i) {
@@ -1772,15 +1770,19 @@ void emit_sweep_modified_deleted_for_parent(
                 ++out_drop_count;
                 continue;
             }
-            out_modified.push_back(0u);                                          // parent_index always 0 for sweeps
-            out_modified.push_back(parent_idx_0);
-            out_modified.push_back(static_cast<uint32_t>(one_based - 1));
+            FfiHistoryRecord record;
+            record.parent_index = 0;  // always 0 for sweeps
+            record.parent_subshape_index = parent_idx_0;
+            record.result_subshape_index = static_cast<uint32_t>(one_based - 1);
+            out_modified.push_back(record);
         }
 
         // Deleted: parent sub-shape has no result analogue.
         if (algo.IsDeleted(parent_sub)) {
-            out_deleted.push_back(0u);
-            out_deleted.push_back(parent_idx_0);
+            FfiDeletedRecord record;
+            record.parent_index = 0;
+            record.parent_subshape_index = parent_idx_0;
+            out_deleted.push_back(record);
         }
     }
 }
@@ -1803,7 +1805,7 @@ void emit_sweep_generated_cross_type(
     const TopTools_IndexedMapOfShape& parent_map,
     const TopTools_IndexedMapOfShape& result_map,
     TopAbs_ShapeEnum child_shape_type,
-    std::vector<uint32_t>& out_generated,
+    std::vector<FfiHistoryRecord>& out_generated,
     uint32_t& out_drop_count) {
     const Standard_Integer n = parent_map.Extent();
     for (Standard_Integer i = 1; i <= n; ++i) {
@@ -1823,9 +1825,11 @@ void emit_sweep_generated_cross_type(
                 ++out_drop_count;
                 continue;
             }
-            out_generated.push_back(0u);
-            out_generated.push_back(parent_idx_0);
-            out_generated.push_back(static_cast<uint32_t>(one_based - 1));
+            FfiHistoryRecord record;
+            record.parent_index = 0;
+            record.parent_subshape_index = parent_idx_0;
+            record.result_subshape_index = static_cast<uint32_t>(one_based - 1);
+            out_generated.push_back(record);
         }
     }
 }
@@ -1888,72 +1892,37 @@ static double compute_axial_coord(const gp_Pnt& point, const gp_Ax1& axis) {
     return gp_Vec(axis.Location(), point).Dot(gp_Vec(axis.Direction()));
 }
 
-/// Stable-sort `face_generated` triples by `parent_subshape_index` (field [1]),
-/// then walk the sorted records and drop any whose `parent_subshape_index`
-/// equals the immediately preceding record's, incrementing `out_duplicate_count`
-/// for each dropped record.
+/// Stable-sort `face_generated` records by `parent_subshape_index`, then drop
+/// every record whose `parent_subshape_index` equals the preceding kept
+/// record's, incrementing `out_duplicate_count` for each dropped record.
 ///
 /// Preserves the `local_index = parent_subshape_index` invariant on surviving
-/// records (drop-duplicates rather than warn-and-keep or throw). In `#ifndef
-/// NDEBUG` builds asserts the post-dedup vector is strictly increasing in
-/// `parent_subshape_index`.
+/// records (drop-duplicates rather than warn-and-keep or throw; the first
+/// record under the stable sort wins). In `#ifndef NDEBUG` builds asserts the
+/// post-dedup records are strictly increasing in `parent_subshape_index`.
 ///
 /// Also used by the FFI fixture `revolve_synthesis_post_sort_for_test` for
-/// unit-testing the dedup logic on synthetic flat input.
+/// unit-testing the dedup logic on synthetic input.
 static void revolve_synthesis_post_sort_and_dedup(
-    std::vector<uint32_t>& face_generated,
+    std::vector<FfiHistoryRecord>& face_generated,
     uint32_t& out_duplicate_count) {
+    const auto by_parent_subshape = [](const FfiHistoryRecord& a, const FfiHistoryRecord& b) {
+        return a.parent_subshape_index < b.parent_subshape_index;
+    };
+    const auto same_parent_subshape = [](const FfiHistoryRecord& a, const FfiHistoryRecord& b) {
+        return a.parent_subshape_index == b.parent_subshape_index;
+    };
+    std::stable_sort(face_generated.begin(), face_generated.end(), by_parent_subshape);
+    const auto kept_end =
+        std::unique(face_generated.begin(), face_generated.end(), same_parent_subshape);
+    out_duplicate_count += static_cast<uint32_t>(face_generated.end() - kept_end);
+    face_generated.erase(kept_end, face_generated.end());
 
-    const std::size_t n_recs = face_generated.size() / 3;
-    if (n_recs < 2) return;
-
-    // (1) Stable-sort by parent_subshape_index (element at offset +1 per triple).
-    std::vector<std::size_t> order(n_recs);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(),
-        [&](std::size_t a, std::size_t b) {
-            return face_generated[a * 3 + 1] < face_generated[b * 3 + 1];
-        });
-    std::vector<uint32_t> sorted;
-    sorted.reserve(face_generated.size());
-    for (std::size_t idx : order) {
-        sorted.push_back(face_generated[idx * 3 + 0]);
-        sorted.push_back(face_generated[idx * 3 + 1]);
-        sorted.push_back(face_generated[idx * 3 + 2]);
-    }
-
-    // (2) In-place dedup: compact sorted[], dropping records whose
-    //     parent_subshape_index equals the preceding kept record.
-    //     Gate on write_idx > 0 so prev_parent is only read after being set,
-    //     which remains correct if record 0 is ever skipped by future
-    //     filtering (unlike rec_idx > 0, which would compare against the
-    //     uninitialized-sentinel 0 for position 1 after position 0 is skipped).
-    const std::size_t n_sorted = sorted.size();
-    std::size_t write_idx = 0;
-    uint32_t prev_parent = 0; // value irrelevant; only read when write_idx > 0
-    for (std::size_t i = 0; i < n_sorted; i += 3) {
-        uint32_t cur_parent = sorted[i + 1];
-        if (write_idx > 0 && cur_parent == prev_parent) {
-            ++out_duplicate_count;
-        } else {
-            // Safe: write_idx <= i/3, so destination never aliases unread src.
-            sorted[write_idx * 3 + 0] = sorted[i + 0];
-            sorted[write_idx * 3 + 1] = sorted[i + 1];
-            sorted[write_idx * 3 + 2] = sorted[i + 2];
-            prev_parent = cur_parent;
-            ++write_idx;
-        }
-    }
-    sorted.resize(write_idx * 3);
-
-    // (3) Debug-only: assert strictly increasing parent_subshape_index.
 #ifndef NDEBUG
-    for (std::size_t k = 1; k < write_idx; ++k) {
-        assert(sorted[k * 3 + 1] > sorted[(k - 1) * 3 + 1]);
+    for (std::size_t k = 1; k < face_generated.size(); ++k) {
+        assert(by_parent_subshape(face_generated[k - 1], face_generated[k]));
     }
 #endif
-
-    face_generated = std::move(sorted);
 }
 
 /// Synthesize `face_generated` records for purely-radial profile edges
@@ -1973,9 +1942,9 @@ static void revolve_synthesis_post_sort_and_dedup(
 ///   2. The face centroid's axial coordinate equals the edge midpoint's
 ///      axial coordinate within POS_TOL (m).
 ///
-/// After appending synthesized records the combined face_generated vector
-/// is stable-sorted in groups of 3 by parent_subshape_index so synthesized
-/// records interleave with OCCT-reported ones in profile-edge order.
+/// After appending synthesized records the combined face_generated records
+/// are stable-sorted by parent_subshape_index so synthesized records
+/// interleave with OCCT-reported ones in profile-edge order.
 /// This preserves the `local_index = parent_subshape_index` invariant that
 /// `populate_revolve_attributes` (crates/reify-eval) relies on.
 ///
@@ -2018,16 +1987,13 @@ static void synthesize_full_revolution_radial_face_records(
 
     gp_Vec axis_dir(axis.Direction());
 
-    // Collect parent_subshape_indices already covered by OCCT's Generated().
+    // Collect the parent edges OCCT's Generated() already covers, and the
+    // result faces already matched (generated records + cap lists).
     std::set<uint32_t> tracked_parent_edges;
-    for (std::size_t k = 1; k < history.face_generated.size(); k += 3) {
-        tracked_parent_edges.insert(history.face_generated[k]);
-    }
-
-    // Collect result face indices already matched (generated + cap lists).
     std::set<uint32_t> tracked_result_faces;
-    for (std::size_t k = 2; k < history.face_generated.size(); k += 3) {
-        tracked_result_faces.insert(history.face_generated[k]);
+    for (const FfiHistoryRecord& rec : history.face_generated) {
+        tracked_parent_edges.insert(rec.parent_subshape_index);
+        tracked_result_faces.insert(rec.result_subshape_index);
     }
     // Caps are empty for full revolution, but include them for robustness.
     for (uint32_t idx : history.start_cap_face_indices) {
@@ -2133,9 +2099,11 @@ static void synthesize_full_revolution_radial_face_records(
             }
 
             // Match found — emit synthesized record and stop searching.
-            history.face_generated.push_back(0u);
-            history.face_generated.push_back(edge_idx_0);
-            history.face_generated.push_back(face_idx_0);
+            FfiHistoryRecord record;
+            record.parent_index = 0;
+            record.parent_subshape_index = edge_idx_0;
+            record.result_subshape_index = face_idx_0;
+            history.face_generated.push_back(record);
             tracked_result_faces.insert(face_idx_0);
             matched = true;
             break;
@@ -2460,48 +2428,16 @@ std::unique_ptr<OcctShape> sweep_op_history_take_result_shape(SweepOpHistory& hi
     return std::move(history.result);
 }
 
-rust::Vec<uint32_t> sweep_op_history_face_modified(const SweepOpHistory& history) {
-    return to_rust_vec(history.face_modified);
-}
-
-rust::Vec<uint32_t> sweep_op_history_face_generated(const SweepOpHistory& history) {
-    return to_rust_vec(history.face_generated);
-}
-
-rust::Vec<uint32_t> sweep_op_history_face_deleted(const SweepOpHistory& history) {
-    return to_rust_vec(history.face_deleted);
-}
-
-rust::Vec<uint32_t> sweep_op_history_edge_modified(const SweepOpHistory& history) {
-    return to_rust_vec(history.edge_modified);
-}
-
-rust::Vec<uint32_t> sweep_op_history_edge_generated(const SweepOpHistory& history) {
-    return to_rust_vec(history.edge_generated);
-}
-
-rust::Vec<uint32_t> sweep_op_history_edge_deleted(const SweepOpHistory& history) {
-    return to_rust_vec(history.edge_deleted);
-}
-
-rust::Vec<uint32_t> sweep_op_history_start_cap_face_indices(const SweepOpHistory& history) {
-    return to_rust_vec(history.start_cap_face_indices);
-}
-
-rust::Vec<uint32_t> sweep_op_history_end_cap_face_indices(const SweepOpHistory& history) {
-    return to_rust_vec(history.end_cap_face_indices);
-}
-
-uint32_t sweep_op_history_unsynthesized_profile_edge_count(const SweepOpHistory& history) {
-    return history.unsynthesized_profile_edge_count;
-}
-
-uint32_t sweep_op_history_duplicate_parent_subshape_index_count(const SweepOpHistory& history) {
-    return history.duplicate_parent_subshape_index_count;
-}
-
-uint32_t sweep_op_history_silent_drop_count(const SweepOpHistory& history) {
-    return history.silent_drop_count;
+FfiSweepOpHistoryRecords sweep_op_history_records(const SweepOpHistory& history) {
+    FfiSweepOpHistoryRecords records;
+    records.lists = record_lists_of(history);
+    records.start_cap_face_indices = to_rust_vec(history.start_cap_face_indices);
+    records.end_cap_face_indices = to_rust_vec(history.end_cap_face_indices);
+    records.unsynthesized_profile_edge_count = history.unsynthesized_profile_edge_count;
+    records.duplicate_parent_subshape_index_count =
+        history.duplicate_parent_subshape_index_count;
+    records.silent_drop_count = history.silent_drop_count;
+    return records;
 }
 
 // --- BRepOffsetAPI_ThruSections loft history (task 2619, step-6) ---
@@ -2547,9 +2483,10 @@ std::unique_ptr<LoftOpHistory> make_loft_with_history(
         // in canonical TopExp `MapShapes(section, TopAbs_EDGE, _)` order;
         // for each edge call `loft.GeneratedFace(edge)` to recover
         // the lateral side face in the result; look up the result face's
-        // 0-based index in `result_face_map` and emit a flat triple
-        // `(parent_index = i, parent_subshape_index = edge_idx_in_section,
-        //  result_subshape_index = result_face_idx)`.
+        // 0-based index in `result_face_map` and emit a record
+        // `{parent_index = i, parent_subshape_index = edge_idx_in_section,
+        //  result_subshape_index = result_face_idx}`. A record whose section
+        // index does not fit `parent_index` (a `uint8_t`) throws.
         //
         // CANNOT REUSE `emit_sweep_generated_cross_type` because that
         // helper hard-codes `parent_index = 0` (single-parent contract);
@@ -2569,9 +2506,18 @@ std::unique_ptr<LoftOpHistory> make_loft_with_history(
                 if (one_based < 1) {
                     continue;
                 }
-                history->face_generated.push_back(static_cast<uint32_t>(i));
-                history->face_generated.push_back(static_cast<uint32_t>(e - 1));
-                history->face_generated.push_back(static_cast<uint32_t>(one_based - 1));
+                if (i > std::numeric_limits<uint8_t>::max()) {
+                    throw std::runtime_error(
+                        "make_loft_with_history: section " + std::to_string(i) + " of " +
+                        std::to_string(n_sections) +
+                        " generated a face, but a record's parent_index holds at most " +
+                        std::to_string(std::numeric_limits<uint8_t>::max()));
+                }
+                FfiHistoryRecord record;
+                record.parent_index = static_cast<uint8_t>(i);
+                record.parent_subshape_index = static_cast<uint32_t>(e - 1);
+                record.result_subshape_index = static_cast<uint32_t>(one_based - 1);
+                history->face_generated.push_back(record);
             }
         }
 
@@ -2593,45 +2539,30 @@ std::unique_ptr<OcctShape> loft_op_history_take_result_shape(LoftOpHistory& hist
     return std::move(history.result);
 }
 
-rust::Vec<uint32_t> loft_op_history_face_modified(const LoftOpHistory& history) {
-    return to_rust_vec(history.face_modified);
-}
-
-rust::Vec<uint32_t> loft_op_history_face_generated(const LoftOpHistory& history) {
-    return to_rust_vec(history.face_generated);
-}
-
-rust::Vec<uint32_t> loft_op_history_face_deleted(const LoftOpHistory& history) {
-    return to_rust_vec(history.face_deleted);
-}
-
-rust::Vec<uint32_t> loft_op_history_edge_modified(const LoftOpHistory& history) {
-    return to_rust_vec(history.edge_modified);
-}
-
-rust::Vec<uint32_t> loft_op_history_edge_generated(const LoftOpHistory& history) {
-    return to_rust_vec(history.edge_generated);
-}
-
-rust::Vec<uint32_t> loft_op_history_edge_deleted(const LoftOpHistory& history) {
-    return to_rust_vec(history.edge_deleted);
-}
-
-rust::Vec<uint32_t> loft_op_history_start_cap_face_indices(const LoftOpHistory& history) {
-    return to_rust_vec(history.start_cap_face_indices);
-}
-
-rust::Vec<uint32_t> loft_op_history_end_cap_face_indices(const LoftOpHistory& history) {
-    return to_rust_vec(history.end_cap_face_indices);
+FfiLoftOpHistoryRecords loft_op_history_records(const LoftOpHistory& history) {
+    FfiLoftOpHistoryRecords records;
+    records.lists = record_lists_of(history);
+    records.start_cap_face_indices = to_rust_vec(history.start_cap_face_indices);
+    records.end_cap_face_indices = to_rust_vec(history.end_cap_face_indices);
+    return records;
 }
 
 RevolveSynthesisPostSortResult revolve_synthesis_post_sort_for_test(
     rust::Slice<const uint32_t> input) {
-    std::vector<uint32_t> buf(input.begin(), input.end());
+    std::vector<FfiHistoryRecord> records;
+    for (std::size_t k = 0; k + 3 <= input.size(); k += 3) {
+        FfiHistoryRecord record;
+        record.parent_index = static_cast<uint8_t>(input[k]);
+        record.parent_subshape_index = input[k + 1];
+        record.result_subshape_index = input[k + 2];
+        records.push_back(record);
+    }
     RevolveSynthesisPostSortResult result;
-    revolve_synthesis_post_sort_and_dedup(buf, result.duplicate_count);
-    for (uint32_t v : buf) {
-        result.output.push_back(v);
+    revolve_synthesis_post_sort_and_dedup(records, result.duplicate_count);
+    for (const FfiHistoryRecord& record : records) {
+        result.output.push_back(record.parent_index);
+        result.output.push_back(record.parent_subshape_index);
+        result.output.push_back(record.result_subshape_index);
     }
     return result;
 }
@@ -2928,26 +2859,12 @@ std::unique_ptr<OcctShape> local_feature_op_history_take_result_shape(
     return std::move(history.result);
 }
 
-rust::Vec<uint32_t> local_feature_op_history_face_modified(const LocalFeatureOpHistory& history) {
-    return to_rust_vec(history.face_modified);
-}
-rust::Vec<uint32_t> local_feature_op_history_face_generated(const LocalFeatureOpHistory& history) {
-    return to_rust_vec(history.face_generated);
-}
-rust::Vec<uint32_t> local_feature_op_history_face_deleted(const LocalFeatureOpHistory& history) {
-    return to_rust_vec(history.face_deleted);
-}
-rust::Vec<uint32_t> local_feature_op_history_edge_modified(const LocalFeatureOpHistory& history) {
-    return to_rust_vec(history.edge_modified);
-}
-rust::Vec<uint32_t> local_feature_op_history_edge_generated(const LocalFeatureOpHistory& history) {
-    return to_rust_vec(history.edge_generated);
-}
-rust::Vec<uint32_t> local_feature_op_history_edge_deleted(const LocalFeatureOpHistory& history) {
-    return to_rust_vec(history.edge_deleted);
-}
-uint32_t local_feature_op_history_silent_drop_count(const LocalFeatureOpHistory& history) {
-    return history.silent_drop_count;
+FfiLocalFeatureOpHistoryRecords local_feature_op_history_records(
+    const LocalFeatureOpHistory& history) {
+    FfiLocalFeatureOpHistoryRecords records;
+    records.lists = record_lists_of(history);
+    records.silent_drop_count = history.silent_drop_count;
+    return records;
 }
 
 // --- Transforms ---
