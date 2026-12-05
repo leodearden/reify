@@ -1429,7 +1429,7 @@ fn production_registry_resolves_a_multi_model_bool_component_identically_every_t
 ///
 /// Two independent sub-problems:
 /// 1. Dimensional: thickness > 2mm AND thickness < 20mm (handled by DimensionalSolver)
-/// 2. Geometric: distance(point, origin) == 10mm (handled by SolveSpaceSolver)
+/// 2. Geometric: distance(point3(x, y, 0mm), origin) == 15mm (handled by SolveSpaceSolver)
 ///
 /// The registry decomposes them, dispatches each to the appropriate solver,
 /// and merges the results.

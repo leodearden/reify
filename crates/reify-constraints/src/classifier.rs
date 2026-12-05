@@ -40,13 +40,13 @@ impl DomainFlags {
 /// Whether a call routes its constraint to the geometric solver. Entries are the
 /// compiler's emitted `std::<name>`:
 /// - `std::distance`, the arity-2 query, is the one a compile-clean `constraint` reaches;
-/// - the relation names follow the compiler's `RELATION_FN_NAMES` (held by
-///   classifier_tests' relation-vocabulary test), although the compiler refuses a
+/// - every name in the compiler's `RELATION_FN_NAMES` is present (held by
+///   `relation_vocabulary_classifies_geometric`), although the compiler refuses a
 ///   relation in `constraint` position.
 ///
 /// `std::angle` is deliberately absent: SolveSpace's angle pattern needs segment
-/// operands, while the compiler's `angle` takes Directions (held by the
-/// compiled-angle test).
+/// operands, while the compiler's `angle` takes Directions (held by
+/// `compiled_angle_query_does_not_classify_geometric`).
 fn is_geometry_qualified_name(qualified_name: &str) -> bool {
     matches!(
         qualified_name,

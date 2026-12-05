@@ -86,24 +86,24 @@ fn classify_compiled_inline_distance_as_geometric() {
     );
 }
 
-/// A conditional with a numeric condition, a geometric then-branch and a
-/// logical else-branch carries all three domain flags, so it is CrossDomain.
+/// A conditional whose only geometric call sits in its then-branch, with a
+/// numeric condition and a numeric else-branch, is Geometric. It would be
+/// Dimensional if the walk missed the call inside the branch.
 #[test]
-fn classify_conditional_with_mixed_branches() {
+fn classify_conditional_with_geometric_branch_as_geometric() {
     let expr = compiled_constraint(
         r#"structure def P {
     param ratio : Real = 0.7
-    param flag : Bool = true
     let x : Length = auto
-    constraint if ratio > 0.5 then distance(point3(x, 0mm, 0mm), point3(0mm, 0mm, 0mm)) == 10mm else flag == true
+    constraint if ratio > 0.5 then distance(point3(x, 0mm, 0mm), point3(0mm, 0mm, 0mm)) == 10mm else x > 1mm
 }"#,
         "P",
     );
 
     assert_eq!(
         ConstraintClassifier::classify(&expr),
-        ConstraintDomain::CrossDomain,
-        "Conditional with numeric condition, geometric then, and logical else should be CrossDomain"
+        ConstraintDomain::Geometric,
+        "the geometric call in the then-branch must route the conditional Geometric: {expr:?}"
     );
 }
 
