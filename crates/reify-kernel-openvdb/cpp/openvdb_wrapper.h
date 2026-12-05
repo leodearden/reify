@@ -145,8 +145,8 @@ std::array<double, 3> grid_voxel_sizes(const OpenVdbGridHandle& h);
 rust::String grid_units(const OpenVdbGridHandle& h);
 /// Read the grid's name from its cached `MetaMap` entry. Pure read of an
 /// already-materialised string — no lazy initialisation, no tree walk.
-/// Safe to call from `&self` callers under the `Sync` audit list at
-/// `src/kernel_real.rs:220-260`.
+/// Safe to call from `&self` callers under the `unsafe impl Sync`
+/// maintenance contract in `src/kernel_real.rs`.
 rust::String grid_name(const OpenVdbGridHandle& h);
 
 // ---------------------------------------------------------------------------

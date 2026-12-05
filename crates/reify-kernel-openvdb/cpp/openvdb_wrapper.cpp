@@ -413,8 +413,9 @@ rust::String grid_units(const OpenVdbGridHandle& h) {
 rust::String grid_name(const OpenVdbGridHandle& h) {
     // `Grid::getName()` returns the cached `MetaMap`-backed string by const
     // reference — pure read, no lazy init, no internal mutation. Safe to
-    // call from `&self` on the Rust side under the Sync contract (see
-    // src/kernel_real.rs:220-260's audited `&self` accessor list).
+    // call from `&self` on the Rust side under the Sync contract (see the
+    // audited `&self` accessor list in the `unsafe impl Sync` maintenance
+    // contract of src/kernel_real.rs).
     return rust::String(h.grid->getName());
 }
 
@@ -437,8 +438,8 @@ void write_vdb_grid_ffi(
     // the `&self` contract of the Rust `OpenVdbKernel::write_vdb_grid`
     // entry point: the registered handle's FloatGrid is NEVER mutated by
     // a write call, so the function is sound to call concurrently from
-    // threads holding `&OpenVdbKernel` (the `Sync` maintenance contract
-    // in `src/kernel_real.rs:220-260` lists `write_vdb_grid` under the
+    // threads holding `&OpenVdbKernel` (the `unsafe impl Sync` maintenance
+    // contract in `src/kernel_real.rs` lists `write_vdb_grid` under the
     // audited `&self` methods).
     //
     // `FloatGrid::deepCopy()` returns a new `FloatGrid::Ptr` whose tree

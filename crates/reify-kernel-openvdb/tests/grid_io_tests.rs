@@ -351,7 +351,8 @@ fn vdb_round_trip_data_layout_skipped_without_cfg() {
 // ---------------------------------------------------------------------------
 // `&self` no-mutation invariant for `write_vdb_grid`.
 //
-// `OpenVdbKernel` declares `unsafe impl Sync` (see kernel_real.rs:220-260).
+// `OpenVdbKernel` declares `unsafe impl Sync` (see its maintenance contract
+// in kernel_real.rs).
 // Sync soundness requires that every `&self` method is genuinely read-only
 // against the shared FloatGrid tree — otherwise concurrent threads holding
 // `&OpenVdbKernel` could observe a mid-mutation grid.
@@ -435,7 +436,7 @@ fn write_vdb_grid_does_not_mutate_registered_handle_grid_name() {
     assert_eq!(
         post_write_name, original_name,
         "write_vdb_grid must not mutate the registered handle's grid name \
-         (Sync soundness contract — see kernel_real.rs:220-260); \
+         (Sync soundness contract — see `unsafe impl Sync` in kernel_real.rs); \
          original={original_name:?}, post_write={post_write_name:?}"
     );
 }
