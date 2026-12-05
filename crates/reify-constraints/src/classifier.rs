@@ -64,6 +64,7 @@ fn is_geometry_qualified_name(qualified_name: &str) -> bool {
                 | "std::perpendicular"
                 | "std::antiparallel"
                 | "std::on"
+                | "std::fasten"
         )
 }
 
