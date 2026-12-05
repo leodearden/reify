@@ -2253,6 +2253,88 @@ mod cli {
         );
     }
 
+    /// How the operator spells a `--pattern` list (order, padding, repeats)
+    /// does not change which detectors run: two spellings of one run set give
+    /// the same findings from the real binary. Each detector in the list fires
+    /// on the fixture (P5 on the phantom-done task, PTODO on the untracked
+    /// marker), so a spelling that drops or repeats either one shows.
+    #[test]
+    fn pattern_spelling_does_not_change_the_run_set() {
+        let repo = tempfile::tempdir().expect("create repo tempdir");
+        let aux = tempfile::tempdir().expect("create aux tempdir");
+
+        std::fs::write(repo.path().join("untracked.rs"), "// TODO: wire this\n")
+            .expect("write untracked.rs");
+        git_init_commit_all(repo.path());
+
+        let tasks = vec![task_fixture(
+            "3242",
+            "done",
+            Some("merged"),
+            Some("deadbeef"),
+        )];
+        let tasks_file = write_tasks_json(aux.path(), &tasks);
+        let runs_db = write_empty_runs_db(aux.path());
+
+        let bin = test_package::bin_exe("reify-audit");
+        let run = |pattern: &str| {
+            let out = Command::new(&bin)
+                .args([
+                    "--no-jcodemunch",
+                    "--pattern",
+                    pattern,
+                    "--tasks-file",
+                    tasks_file.to_str().unwrap(),
+                    "--runs-db",
+                    runs_db.to_str().unwrap(),
+                    "--project-root",
+                    repo.path().to_str().unwrap(),
+                ])
+                .output()
+                .unwrap_or_else(|e| panic!("invoke reify-audit --pattern {pattern:?}: {e}"));
+            assert_ne!(
+                out.status.code(),
+                Some(125),
+                "--pattern {pattern:?} must be accepted; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let findings = parse_findings_from_stderr(&String::from_utf8_lossy(&out.stderr));
+            // A sorted Vec, not a set, so a detector dispatched twice shows.
+            let mut triples: Vec<(String, String, String)> = findings
+                .iter()
+                .map(|f| {
+                    let field = |name: &str| f[name].as_str().unwrap_or_default().to_string();
+                    (field("pattern"), field("severity"), field("subject_key"))
+                })
+                .collect();
+            triples.sort();
+            (out.status.code(), triples)
+        };
+
+        let (canonical_code, canonical) = run("PTODO,P5");
+        let (respelled_code, respelled) = run(" P5 , PTODO,P5,PTODO");
+
+        for (pattern, subject_key) in [("P5PhantomDone", "3242"), ("PTodo", "untracked.rs")] {
+            assert!(
+                canonical
+                    .iter()
+                    .any(|(found_pattern, severity, found_key)| {
+                        found_pattern == pattern && severity == "High" && found_key == subject_key
+                    }),
+                "the canonical run must find {pattern}/High/{subject_key}, or the \
+                 comparison does not pin that detector; got: {canonical:?}"
+            );
+        }
+        assert_eq!(
+            respelled_code, canonical_code,
+            "respelling the run set must not change the exit code"
+        );
+        assert_eq!(
+            respelled, canonical,
+            "respelling the run set must not change the findings"
+        );
+    }
+
     /// `--pattern P1,BOGUS` must exit 125 with a clear error naming `BOGUS`
     /// and listing the known tokens.
     #[test]
