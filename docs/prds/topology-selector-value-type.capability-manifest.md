@@ -55,7 +55,7 @@ set result (canonical-ordered, dedup'd).
 |---|---|---|
 | composition over `Value::Selector` + K1 kind closure | `producer:α` (the value + kind); new combinator code | PASS |
 | `E_SELECTOR_KIND_MISMATCH` diagnostic code | `DiagnosticCode` enum extensible + production-emitted via `Diagnostic` — precedent `TopologyTagStale` @ `crates/reify-types/src/diagnostics.rs` | PASS (new code, established mechanism) |
-| Named-leaf interim resolution | `grep:crates/reify-eval/src/topology_selectors.rs` `resolve_leaf` (its `LeafQuery::Named` arm; re-pointed 2026-12-05 by #9334, since at the header's 45472174cf pin this row cited resolve_unique_by_tag, which was later inlined into that arm); full name→handle is the **soft seam** to persistent-naming-v2 (D8 / G4) — non-blocking, interim `W_TOPOLOGY_TAG_STALE` | PASS (interim path exists) |
+| Named-leaf interim resolution | `grep:crates/reify-eval/src/topology_selectors.rs` `resolve_leaf` (its `LeafQuery::Named` arm; re-pointed 2026-12-05 by #9334: at the header's 45472174cf pin this row cited resolve_unique_by_tag, which #4827 later deleted; its unique-match successor is `resolve_unique_by_attribute` in crates/reify-eval/src/topology_attribute_resolver.rs); full name→handle is the **soft seam** to persistent-naming-v2 (D8 / G4) — non-blocking, interim `W_TOPOLOGY_TAG_STALE` | PASS (interim path exists) |
 
 ## ε — boundary-test integration gate (G5 H)  (**leaf**)
 

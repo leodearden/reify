@@ -86,7 +86,7 @@ Evidence vocabulary: `grep:<file> <symbol>` (present on main) · `run:` (a comma
 |---|---|---|
 | the stdlib attribution module exists | `producer:task-7491` (upstream, in flight on `task/7491`: `scripts/reify_path_attribution.py`, `attribute`, `PathAttribution`, stdlib-only, `/usr/bin/python3`-importable per its commit `7a519f2cf9`) — drift noted 2026-10-20 (retro-critic R14): #7491 and θ #8662 are done and on main | PASS (producer landed) |
 | the closure θ lifts exists in one heredoc | `grep:scripts/occt-scope-lib.sh _REIFY_COMPILE_CLOSURE_PY=$(cat <<'PYEOF'` | PASS |
-| the bash ladder θ deletes exists (6 arms) | `grep:scripts/affected-crates-lib.sh _file_to_crate()`, `_is_global()`, `_is_crate_manifest()`, `_is_noncrate()` | PASS <!-- pcite:allow — pre-#8662 state, `_is_crate_manifest` deleted by θ; successor is scripts/reify_path_attribution.py --> |
+| the bash ladder θ deletes exists (6 arms) | `grep:scripts/affected-crates-lib.sh _file_to_crate()`, `_is_global()`, `_is_crate_manifest()`, `_is_noncrate()` | PASS <!-- pcite:allow — pre-#8662 state: θ deleted this whole bash ladder; successor is scripts/reify_path_attribution.py --> |
 | a module invoked from a sourced lib is NOT auto-registered as verify-pipeline | `grep:scripts/verify-pipeline-paths.txt NON-source-derivable` (only `source` lines and `add()`/`add_tool()` `*.sh` paths are derived). The row is S18's (ruling R2); θ's own diff touches `affected-crates-lib.sh`, so θ itself takes the full gate | PASS |
 | per-path forking is too slow | #7491 commit `be5edd1239`: 73 s per-path vs 3.9 s fork-free over 4,725 paths | PASS |
 
