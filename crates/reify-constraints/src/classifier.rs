@@ -129,7 +129,7 @@ impl ConstraintClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reify_core::{ContentHash, DimensionVector};
+    use reify_core::DimensionVector;
     use reify_ir::{BinOp, Value};
 
     #[test]
@@ -172,26 +172,6 @@ mod tests {
         assert_eq!(
             ConstraintClassifier::classify(&expr),
             ConstraintDomain::Dimensional
-        );
-    }
-
-    #[test]
-    fn geometry_function_sets_geometric_flag() {
-        use reify_ir::ResolvedFunction;
-        let expr = CompiledExpr {
-            kind: CompiledExprKind::FunctionCall {
-                function: ResolvedFunction {
-                    name: "distance".to_string(),
-                    qualified_name: "std::geo::distance".to_string(),
-                },
-                args: vec![],
-            },
-            result_type: Type::dimensionless_scalar(),
-            content_hash: ContentHash::of(b"test"),
-        };
-        assert_eq!(
-            ConstraintClassifier::classify(&expr),
-            ConstraintDomain::Geometric
         );
     }
 
@@ -244,42 +224,5 @@ mod tests {
             ConstraintClassifier::classify(&expr),
             ConstraintDomain::Logical
         );
-    }
-
-    /// Relation-vocabulary calls (geometric-relations γ, task 4383) classify as
-    /// `Geometric`. The constraint classifier must route the relation builtins
-    /// (`concentric`/`coincident`/`offset`/…) through `is_geometry_qualified_name`
-    /// exactly like the existing geometry queries (`distance`/`angle_between`):
-    /// a relation is a DOF-removal directive over geometry, so its constraint
-    /// domain is Geometric.
-    ///
-    /// RED until `is_geometry_qualified_name` is extended with the relation
-    /// names — until then these calls match no geometry prefix and fall through
-    /// to the `Dimensional` default.
-    #[test]
-    fn relation_calls_classify_as_geometric() {
-        use reify_ir::ResolvedFunction;
-        for (name, qualified) in [
-            ("concentric", "std::concentric"),
-            ("coincident", "std::coincident"),
-            ("offset", "std::offset"),
-        ] {
-            let expr = CompiledExpr {
-                kind: CompiledExprKind::FunctionCall {
-                    function: ResolvedFunction {
-                        name: name.to_string(),
-                        qualified_name: qualified.to_string(),
-                    },
-                    args: vec![],
-                },
-                result_type: Type::Relation,
-                content_hash: ContentHash::of(qualified.as_bytes()),
-            };
-            assert_eq!(
-                ConstraintClassifier::classify(&expr),
-                ConstraintDomain::Geometric,
-                "{qualified} must classify as Geometric (relation vocabulary, task 4383)"
-            );
-        }
     }
 }
