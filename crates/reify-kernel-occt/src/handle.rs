@@ -173,13 +173,18 @@ impl OcctKernelHandle {
 
 /// Run `f` where tokio's blocking primitives are allowed and return its value:
 /// inline when no tokio runtime is current, otherwise on a scoped helper
-/// `std::thread`, because those primitives panic on an async worker. `None`
-/// only if `f` panicked on the helper thread.
-fn off_async_worker<R: Send>(f: impl FnOnce() -> R + Send) -> Option<R> {
+/// `std::thread`, because those primitives panic on an async worker. A panic
+/// in `f` propagates to the caller on either path.
+fn off_async_worker<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if tokio::runtime::Handle::try_current().is_err() {
-        return Some(f());
+        return f();
     }
-    std::thread::scope(|scope| scope.spawn(f).join().ok())
+    std::thread::scope(|scope| {
+        scope
+            .spawn(f)
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 impl Drop for OcctKernelHandle {
@@ -536,8 +541,7 @@ impl OcctKernelHandle {
     /// contexts (via `off_async_worker`). Unlike [`Self::reset`], a dead kernel
     /// thread is an error: the caller must learn the shape was not released.
     pub fn release(&self, handle: GeometryHandleId) -> Result<(), GeometryError> {
-        off_async_worker(|| self.call(move |kernel| kernel.release(handle)))
-            .unwrap_or(Err(ChannelDied))?
+        off_async_worker(|| self.call(move |kernel| kernel.release(handle)))?
     }
 
     // --- Async companion methods ---

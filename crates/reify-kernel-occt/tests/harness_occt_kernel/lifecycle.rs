@@ -1,5 +1,6 @@
 //! `OcctKernel` state lifecycle: the warm-start trait no-op, `reset`, the
-//! resident shape count, and the vertex-extraction cache.
+//! resident shape count, the vertex-extraction cache, and the per-shape
+//! `release`.
 
 #![cfg(has_occt)]
 
@@ -491,6 +492,21 @@ fn a_released_handle_is_refused_everywhere_and_a_second_release_is_an_error() {
     assert!(
         later.0 > b.0.max(s.0),
         "id minting continues past every earlier id: minted {later:?} after {b:?} and {s:?}"
+    );
+}
+
+/// A handle freed by `reset` is no longer resident, so releasing it
+/// afterwards is an error like any other non-resident release.
+#[test]
+fn releasing_a_handle_freed_by_reset_is_an_error() {
+    let mut kernel = OcctKernel::new();
+    let b = mint_box(&mut kernel, 0.01);
+    kernel.reset();
+
+    let released = kernel.release(b);
+    assert!(
+        matches!(released, Err(GeometryError::InvalidReference(id)) if id == b),
+        "releasing a handle reset already freed is an error; got {released:?}"
     );
 }
 
