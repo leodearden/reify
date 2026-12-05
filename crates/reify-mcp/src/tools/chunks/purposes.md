@@ -34,7 +34,7 @@ These three are the only reflective members. Members such as `.sub_entities`, `.
 
 The standard library defines exactly two purposes:
 
-- `design_review` — checks all parameters are at least constrained
-- `simulation_ready` — checks geometry and material are fully determined
+- `design_review` — every param must be constrained (a solver variable); a param with a concrete value fails it
+- `simulation_ready` — every geometric param must be determined; if any material param is constrained, every material param must also be determined
 
-`manufacturing_ready`, as in the Syntax example above, is not part of the standard library. It is an example purpose a user writes; a runnable copy is the `m5_purpose` example in the examples directory of the repository.
+`manufacturing_ready`, as in the Syntax example above, is not part of the standard library. It is a purpose a user writes; `examples/m5_purpose.ri` declares a simpler `manufacturing_ready` (every param determined).
