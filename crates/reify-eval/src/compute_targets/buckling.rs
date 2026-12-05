@@ -14,7 +14,7 @@
 //!
 //! For a pin-pin column: P_cr = π²·E·I / L²
 //! The smoke test uses L=0.8m, cross-section 20×20mm, Steel AISI 1045
-//! (E=205 GPa). The P1-tet mesh at nx=ny=8,nz=160 yields ~9.2% error.
+//! (E=205 GPa). The P1-tet mesh at nx=ny=8,nz=160 yields ~9.3% error.
 //!
 //! # Cache-hit contract (§3 + Final-gate)
 //!
@@ -97,7 +97,7 @@ use reify_solver_elastic::{
 
 mod column;
 
-use self::column::ColumnMesh;
+use self::column::{ColumnEnd, ColumnMesh};
 use super::stdlib_inputs::{
     BucklingMode, BucklingOptions, DecodeFailure, DecodeStdlibInput, DecodedLoads,
     InputDecodeError, LoadPath, LoadSpec, decode_loads, read_positional,
@@ -173,7 +173,7 @@ pub fn solve_buckling_trampoline(
     //
     // Mesh density:
     //   P1: nx=ny=8 — mirrors euler_column_pin_pin.rs (nx=ny=8, nz=160 for the
-    //       20×20×800 mm smoke column), giving the validated 9.2%-error result.
+    //       20×20×800 mm smoke column), giving the validated 9.3%-error result.
     //   P2: nx=ny=2 — coarsen cross-section to nx=2 per DD-3; P2 quadratic
     //       elements resolve bending curvature without fine discretization.
     //       The validated fixed_guided P2 fixture reaches 0.06% at nx=ny=2,nz=32
@@ -218,14 +218,14 @@ pub fn solve_buckling_trampoline(
     //   n_p1 entries of nodes_p2.
     let kernel_result;
     let nodes_p2_storage: Vec<[f64; 3]>; // populated only in P2 branch; uninit in P1 path
-    let active_nodes: &[[f64; 3]]; // borrows nodes (P1) or nodes_p2_storage (P2)
+    let active_nodes: &[[f64; 3]]; // borrows column.nodes() (P1) or nodes_p2_storage (P2)
 
     match element_order {
         ElementOrder::P1 => {
             // ── P1: lateral clamp on both end faces + one axial anchor ───────
             let mut bcs: Vec<DirichletBc> = Vec::new();
-            for k_face in [0usize, nz] {
-                for n in column.end_face_nodes(k_face) {
+            for end in [ColumnEnd::Bottom, ColumnEnd::Top] {
+                for n in column.end_face_nodes(end) {
                     bcs.push(DirichletBc {
                         dof: 3 * n,
                         value: 0.0,
@@ -236,7 +236,7 @@ pub fn solve_buckling_trampoline(
                     }); // u_y
                 }
             }
-            let anchor = 0; // column node (0, 0, 0)
+            let anchor = column.origin_node();
             bcs.push(DirichletBc {
                 dof: 3 * anchor + 2,
                 value: 0.0,
@@ -246,15 +246,22 @@ pub fn solve_buckling_trampoline(
             let f = column.end_load(total_load);
 
             kernel_result =
-                solve_buckling_kernel(&column.nodes, &column.tets, &mat, &bcs, &f, &[], opts);
-            active_nodes = &column.nodes; // borrow directly — no clone needed (P1 active mesh == column.nodes)
+                solve_buckling_kernel(column.nodes(), column.tets(), &mat, &bcs, &f, &[], opts);
+            active_nodes = column.nodes(); // borrow directly — no clone needed (P1 active mesh == column.nodes())
         }
 
         ElementOrder::P2 => {
             // ── P2: promote P1 mesh to 10-node quadratic tets ────────────────
-            let (promoted, tets_p2) = promote_tets_to_p2(&column.nodes, &column.tets);
+            let (promoted, tets_p2) = promote_tets_to_p2(column.nodes(), column.tets());
             nodes_p2_storage = promoted; // move into outer-scope slot; active_nodes borrows it below
             let n_nodes_p2 = nodes_p2_storage.len();
+            // The axial anchor, the end load and the DD-5 pre-stress slice all
+            // address the P1 corners by their column ids.
+            debug_assert_eq!(
+                &nodes_p2_storage[..column.nodes().len()],
+                column.nodes(),
+                "promote_tets_to_p2 must keep the P1 corners first, unchanged"
+            );
 
             // ── P2: BCs by COORDINATE over nodes_p2_storage (catches corner +
             //   midpoints on both end faces — DD-4).
@@ -273,8 +280,11 @@ pub fn solve_buckling_trampoline(
                     }); // u_y
                 }
             }
-            // Axial anchor at node 0 (= P1 corner (0,0,0), preserved in P2 mesh).
-            bcs.push(DirichletBc { dof: 2, value: 0.0 }); // u_z at node 0
+            // Axial anchor at the column origin (a P1 corner, id preserved in P2 mesh).
+            bcs.push(DirichletBc {
+                dof: 3 * column.origin_node() + 2,
+                value: 0.0,
+            }); // u_z at the origin node
 
             // ── P2: load on top-face CORNER nodes only ───────────────────────
             // The corner mesh's traction shares, zero-extended over the midside
@@ -313,9 +323,9 @@ pub fn solve_buckling_trampoline(
 
     // ── (10a) Resample pre_stress displacement + stress onto Regular3D grid ─────
     //
-    // For P1: resampling uses (nodes, tets) — unchanged.
-    // For P2 (DD-5): reuse the P1 corner mesh (nodes, tets) with corner-subset
-    //   displacement pre_stress_displacement[..3*n_p1]. Corners are the first
+    // For P1: resampling uses (column.nodes(), column.tets()) — unchanged.
+    // For P2 (DD-5): reuse the P1 corner mesh (column.nodes(), column.tets())
+    //   with corner-subset displacement pre_stress_displacement[..3*n_p1]. Corners are the first
     //   n_p1 entries of nodes_p2 (promote_tets_to_p2 preserves corner indices).
     //   Per-element stress count == n_tets (promotion keeps tet count).
     //
@@ -328,21 +338,21 @@ pub fn solve_buckling_trampoline(
 
     // Corner-subset displacement: for P1 this is the full array; for P2 we take
     // the first 3*n_p1 entries (the corner-node displacements).
-    let n_corner_nodes = column.nodes.len();
+    let n_corner_nodes = column.nodes().len();
     let ps_disp_corner = &kernel_result.pre_stress_displacement[..3 * n_corner_nodes];
 
     // Recover nodal stress from per-element tensors (volume-weighted average).
-    // Uses the P1 corner (nodes, tets) for both P1 and P2 (DD-5).
+    // Uses the P1 corner (column.nodes(), column.tets()) for both P1 and P2 (DD-5).
     let ps_stress_elements: Vec<StressElement> = column
-        .tets
+        .tets()
         .iter()
         .enumerate()
         .map(|(e, tet)| {
             let phys4 = [
-                column.nodes[tet[0]],
-                column.nodes[tet[1]],
-                column.nodes[tet[2]],
-                column.nodes[tet[3]],
+                column.nodes()[tet[0]],
+                column.nodes()[tet[1]],
+                column.nodes()[tet[2]],
+                column.nodes()[tet[3]],
             ];
             StressElement {
                 connectivity: tet.as_slice(),
@@ -362,8 +372,8 @@ pub fn solve_buckling_trampoline(
     // This halves the O(grid·elems) point-location cost vs. two separate calls —
     // important for buckling (~13k grid points × 61k tets).
     let mut sampled = resample_multi_nodal_to_grid(
-        &column.nodes,
-        &column.tets,
+        column.nodes(),
+        column.tets(),
         &[
             (ps_disp_corner, 3, "displacement"),
             (&ps_nodal_stress_flat, 9, "stress"),

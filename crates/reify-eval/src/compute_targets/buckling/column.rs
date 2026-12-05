@@ -1,4 +1,4 @@
-//! The structured pin-pin column mesh solver::buckling solves and its axial end load.
+//! The structured column mesh solver::buckling solves and its axial end load.
 
 use reify_solver_elastic::apply_patch_resultant;
 
@@ -12,13 +12,22 @@ const TET_SPLITS: [[usize; 4]; 6] = [
     [0, 5, 1, 6],
 ];
 
+/// One of the two cross-section faces that close the column along Z.
+#[derive(Clone, Copy)]
+pub(super) enum ColumnEnd {
+    /// The `z = 0` face.
+    Bottom,
+    /// The `z = lz` face.
+    Top,
+}
+
 /// A structured P1 tet mesh of the box `[0, lx] × [0, ly] × [0, lz]`, with the
 /// column axis along Z.
 pub(super) struct ColumnMesh {
-    pub(super) nodes: Vec<[f64; 3]>,
-    pub(super) tets: Vec<[usize; 4]>,
+    nodes: Vec<[f64; 3]>,
+    tets: Vec<[usize; 4]>,
     /// Element counts `[nx, ny, nz]` along X, Y, Z.
-    pub(super) counts: [usize; 3],
+    counts: [usize; 3],
 }
 
 impl ColumnMesh {
@@ -31,7 +40,7 @@ impl ColumnMesh {
         let nx1 = nx + 1;
         let ny1 = ny + 1;
         let nz1 = nz + 1;
-        let node_id = |i: usize, j: usize, k: usize| -> usize { k * nx1 * ny1 + j * nx1 + i };
+        let node_id = |i: usize, j: usize, k: usize| Self::node_index(counts, i, j, k);
         let node_xyz = |i: usize, j: usize, k: usize| -> [f64; 3] {
             [
                 i as f64 * lx / nx as f64,
@@ -82,38 +91,52 @@ impl ColumnMesh {
         }
     }
 
-    fn node_id(&self, i: usize, j: usize, k: usize) -> usize {
-        let [nx, ny, _] = self.counts;
+    /// The one linearisation of grid position `(i, j, k)` into a node id, for a
+    /// mesh of `[nx, ny, _]` cells: `i` fastest, then `j`, then `k`.
+    fn node_index([nx, ny, _]: [usize; 3], i: usize, j: usize, k: usize) -> usize {
         k * (nx + 1) * (ny + 1) + j * (nx + 1) + i
     }
 
-    /// Node ids of the cross-section layer `k` (`0..=nz`), `j` outer and `i` inner.
-    pub(super) fn end_face_nodes(&self, k: usize) -> Vec<usize> {
-        let [nx, ny, _] = self.counts;
+    pub(super) fn nodes(&self) -> &[[f64; 3]] {
+        &self.nodes
+    }
+
+    pub(super) fn tets(&self) -> &[[usize; 4]] {
+        &self.tets
+    }
+
+    /// The id of the node at the box corner `(0, 0, 0)`.
+    pub(super) fn origin_node(&self) -> usize {
+        Self::node_index(self.counts, 0, 0, 0)
+    }
+
+    /// Node ids of one end face, `j` outer and `i` inner.
+    pub(super) fn end_face_nodes(&self, end: ColumnEnd) -> Vec<usize> {
+        let [nx, ny, nz] = self.counts;
+        let k = match end {
+            ColumnEnd::Bottom => 0,
+            ColumnEnd::Top => nz,
+        };
         let mut layer = Vec::with_capacity((nx + 1) * (ny + 1));
         for j in 0..=ny {
             for i in 0..=nx {
-                layer.push(self.node_id(i, j, k));
+                layer.push(Self::node_index(self.counts, i, j, k));
             }
         }
         layer
     }
 
     /// The load vector (`3 * nodes.len()` entries) of a compressive axial
-    /// resultant `total_load` acting on the `z = lz` face.
-    ///
-    /// The total acts as the uniform traction over that face's free faces,
-    /// assembled as the consistent P1 nodal load, so the resultant and its line
-    /// of action are exact (task #7861, following #7448). This replaces the
-    /// equal per-node split, which over-weights the rim nodes.
+    /// resultant `total_load` on the top end face: the uniform traction of that
+    /// total over the face, as the consistent P1 nodal load, so the resultant
+    /// and its line of action are exact.
     pub(super) fn end_load(&self, total_load: f64) -> Vec<f64> {
-        let [_, _, nz] = self.counts;
         let mut f = vec![0.0; 3 * self.nodes.len()];
         apply_patch_resultant(
             &mut f,
             &self.nodes,
             &self.tets,
-            &self.end_face_nodes(nz),
+            &self.end_face_nodes(ColumnEnd::Top),
             [0.0, 0.0, -total_load],
         );
         f
@@ -140,7 +163,7 @@ mod tests {
             let mesh = ColumnMesh::new(EXTENT, counts);
             let f = mesh.end_load(TOTAL);
 
-            assert_eq!(f.len(), 3 * mesh.nodes.len(), "counts {counts:?}");
+            assert_eq!(f.len(), 3 * mesh.nodes().len(), "counts {counts:?}");
 
             let on_boundary = |coord: f64, extent: f64| coord < tol || coord > extent - tol;
             let share = |n: usize| -f[3 * n + 2];
@@ -148,7 +171,7 @@ mod tests {
                 |actual: f64, expected: f64| ((actual - expected) / expected).abs();
 
             let mut total_axial = 0.0;
-            for (n, &[x, y, z]) in mesh.nodes.iter().enumerate() {
+            for (n, &[x, y, z]) in mesh.nodes().iter().enumerate() {
                 assert_eq!(f[3 * n], 0.0, "counts {counts:?}: f_x at node {n}");
                 assert_eq!(f[3 * n + 1], 0.0, "counts {counts:?}: f_y at node {n}");
                 total_axial += f[3 * n + 2];
@@ -180,5 +203,46 @@ mod tests {
                 -TOTAL
             );
         }
+    }
+
+    /// Each end face is exactly the set of nodes on its plane, once each.
+    #[test]
+    fn end_faces_are_the_nodes_on_their_plane() {
+        const EXTENT: [f64; 3] = [0.02, 0.03, 0.01];
+        let lz = EXTENT[2];
+        let tol = 1e-9 * lz;
+
+        for counts in [[8, 8, 2], [2, 2, 2], [3, 2, 5]] {
+            let [nx, ny, _] = counts;
+            let mesh = ColumnMesh::new(EXTENT, counts);
+
+            for (end, plane_z) in [(ColumnEnd::Bottom, 0.0), (ColumnEnd::Top, lz)] {
+                let mut face = mesh.end_face_nodes(end);
+                assert_eq!(face.len(), (nx + 1) * (ny + 1), "counts {counts:?}");
+                face.sort_unstable();
+                face.dedup();
+                assert_eq!(
+                    face.len(),
+                    (nx + 1) * (ny + 1),
+                    "counts {counts:?}: duplicates"
+                );
+
+                let on_plane: Vec<usize> = mesh
+                    .nodes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, xyz)| (xyz[2] - plane_z).abs() < tol)
+                    .map(|(n, _)| n)
+                    .collect();
+                assert_eq!(face, on_plane, "counts {counts:?}: face at z = {plane_z}");
+            }
+        }
+    }
+
+    /// The origin node sits at the box corner `(0, 0, 0)`.
+    #[test]
+    fn origin_node_is_the_box_corner() {
+        let mesh = ColumnMesh::new([0.02, 0.03, 0.01], [3, 2, 5]);
+        assert_eq!(mesh.nodes()[mesh.origin_node()], [0.0, 0.0, 0.0]);
     }
 }
