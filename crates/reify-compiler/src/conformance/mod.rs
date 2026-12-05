@@ -4733,9 +4733,10 @@ mod tests {
 
     /// A minimal declared-enum table for the two erasure-symmetry probes below.
     ///
-    /// Only `EnumDef::name` is load-bearing here — [`base_enum_name`]'s
-    /// membership test is what distinguishes an applied ENUM from an applied
-    /// generic STRUCTURE (`Coupling<T>`), and it reads nothing else.
+    /// Only `EnumDef::name` is load-bearing here —
+    /// [`crate::type_compat::base_enum_name`]'s membership test is what
+    /// distinguishes an applied ENUM from an applied generic STRUCTURE
+    /// (`Coupling<T>`), and it reads nothing else.
     fn enum_table(names: &[&str]) -> Vec<reify_ir::EnumDef> {
         names
             .iter()
@@ -4768,9 +4769,10 @@ mod tests {
     /// before `Type::Enum(_)` was promoted, and the first cut of family 4 made
     /// it a spurious `ArgTypeMismatch` because `enum_payload_compatible` matches
     /// only a bare `Type::Enum` on the supplied side. Routing both sides through
-    /// [`base_enum_name`] restored the acceptance symmetrically. `Severity` here
-    /// is `Error` (this entry point is the fn-call path), which is exactly why
-    /// the false positive mattered: it failed the compile rather than warning.
+    /// [`crate::type_compat::base_enum_name`] restored the acceptance
+    /// symmetrically. `Severity` here is `Error` (this entry point is the
+    /// fn-call path), which is exactly why the false positive mattered: it
+    /// failed the compile rather than warning.
     #[test]
     fn enum_param_accepts_applied_enum_arg_of_same_base() {
         let template_registry: HashMap<String, &TopologyTemplate> = HashMap::new();
@@ -4861,9 +4863,9 @@ mod tests {
         );
     }
 
-    /// Fence on [`base_enum_name`]'s `enum_defs` membership test at THIS arm: an
-    /// applied generic STRUCTURE (`Coupling<T>`) is spelled `Type::Applied` too,
-    /// and must NOT be treated as an enum.
+    /// Fence on [`crate::type_compat::base_enum_name`]'s `enum_defs` membership
+    /// test at THIS arm: an applied generic STRUCTURE (`Coupling<T>`) is spelled
+    /// `Type::Applied` too, and must NOT be treated as an enum.
     ///
     /// With "Coupling" absent from the enum table both sides resolve to `None`,
     /// so the leaf falls through to `general_leaf_param_family_is_validated`,

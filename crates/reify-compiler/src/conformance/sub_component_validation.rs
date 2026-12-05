@@ -19,14 +19,15 @@ use crate::types::{CompiledModule, TopologyTemplate};
 
 /// Validate that every `sub` declaration in every local template names a
 /// structure its module can see, pushing
-/// [`SubComponentDecl::unknown_structure_diagnostic`] for each that does not.
+/// [`crate::types::SubComponentDecl::unknown_structure_diagnostic`] for each
+/// that does not.
 ///
 /// # Semantics
 ///
 /// - Iterates **all** sub_components unconditionally (scalar `= Foo(...)`,
 ///   collection `List<T>`, keyed, and specialization-scope forms), mirroring
 ///   eval's unconditional loop, and checks each sub's
-///   [`SubComponentDecl::element_structure_name`].
+///   [`crate::types::SubComponentDecl::element_structure_name`].
 /// - The diagnostic is the one eval-time graph build reports too (same code,
 ///   same text), so users see the same error whether check or eval catches
 ///   it; at compile time its span label points at the offending sub in
