@@ -978,7 +978,7 @@ mod tests {
     // --- task 6388: uniform same-file declaration-name resolution ---
 
     /// The snippet table and `occurrences` are SHARED, not mirrored — see
-    /// `crate::decl_oracle::test_fixtures`.
+    /// `crate::test_fixtures`.
     use crate::test_fixtures::{NAMED_DECL_SNIPPETS, occurrences};
 
     /// Convert an LSP range back to the `[start, end)` byte range it covers.
