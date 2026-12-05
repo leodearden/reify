@@ -208,14 +208,14 @@ fn solve_unrecognized_pattern_falls_through() {
 }
 
 /// solve() must return SolveResult::NoProgress when a point coordinate is a
-/// non-auto cell (here the param `fy`) absent from current_values.
+/// non-auto cell (here the param `fy`), even though its value is in current_values.
 ///
 /// Because extract_coord only accepts auto params and literals, a ValueRef that
 /// is not in auto_params causes recognize_pattern to return None, which means
 /// solve() returns NoProgress with "unrecognized geometric constraint pattern".
 /// This exercises the NoProgress return path in solve() at the constraint-loop level.
 #[test]
-fn solve_returns_no_progress_for_missing_non_auto_value() {
+fn solve_returns_no_progress_for_non_auto_coordinate() {
     let solver = SolveSpaceSolver;
     let problem = compiled_resolution_problem(
         r#"structure def P {
@@ -244,7 +244,7 @@ fn solve_returns_no_progress_for_missing_non_auto_value() {
             );
         }
         other => panic!(
-            "expected NoProgress for constraint with non-auto missing value, got {:?}",
+            "expected NoProgress for constraint with a non-auto coordinate, got {:?}",
             other
         ),
     }
