@@ -46,9 +46,11 @@ occt = { max-threads = 24 }
 # THREE TIERS of ceiling live in this file (task 6485):
 #   - default (here): 1200s = 120s x 10. Everything with no more specific
 #     override.
-#   - gate-resident: 1800s = 120s x 15, on the one block that DOES run on the
-#     merge gate — representation_within_assertion (LPT tier 50). It must stay
-#     strictly under the 3600s pass-level wall.
+#   - gate-resident: 1800s = 120s x 15, on the blocks that DO run on the merge
+#     gate. Members: GATE_RESIDENT_FILTERS in
+#     tests/infra/test_nextest_slow_priority.sh (Assertion K). Each carries an
+#     LPT priority and must be REACHABLE by DA6's rule (the wall minus the
+#     ceiling exceeds the start offset), not merely under the wall.
 #   - heavy: 2160s = 120s x 18, on every member of
 #     REIFY_HEAVY_NEXTEST_FILTER (scripts/heavy-test-filter-lib.sh). Was 43200s
 #     (12h) until task 7552, which measured the heavy set for the first time and
@@ -269,10 +271,11 @@ test-threads = "num-cpus"
 filter = 'package(reify-kernel-occt) | package(reify-kernel-conformance) | package(reify-eval) | package(reify-cli) | package(reify-config)'
 test-group = 'occt'
 
-# LPT (Longest-Processing-Time-first) scheduling for the 5 heaviest test binaries.
-# These dominate the branch-scope --include-infra makespan: a >180s straggler in
-# tensegrity_t0a plus four other heavy-compute binaries collectively push the
-# tail past the 1800s orchestrator wall (esc-4536-63, task #4627).
+# LPT (Longest-Processing-Time-first) scheduling for the heaviest test binaries
+# and test sets, listed by tier below. The tiers were introduced because a >180s
+# straggler in tensegrity_t0a plus four other heavy-compute binaries pushed the
+# branch-scope --include-infra makespan past the 1800s orchestrator wall
+# (esc-4536-63, task #4627).
 #
 # nextest schedules higher-priority tests first (signed-8-bit range -100..100,
 # default 0).  Starting the heaviest binary at t=0 lets it overlap the rest of
@@ -281,7 +284,9 @@ test-group = 'occt'
 # tensegrity_t0a: top tier (priority = 100) — the >180s straggler that defines
 #   the critical path; must start FIRST, before everything else.
 # fea_diagnostics_e2e (reify-eval-fea-tests), representation_within_assertion
-# (reify-eval), analytical_validation, determinism (reify-solver-elastic):
+# (reify-eval), analytical_validation, determinism (reify-solver-elastic), and
+# the reduce gate shards (reify-eval-core's eval_core, test-scoped; their block
+# sits below with the other eval_core override):
 # secondary tier (priority = 50) — still schedule early but yield the first
 #   slot to the straggler.
 #
@@ -291,8 +296,9 @@ test-group = 'occt'
 # docs/notes/eval-slow-tail-profile-2026-09.md §5.
 #
 # Drift guard: tests/infra/test_nextest_slow_priority.sh asserts that each
-# filter resolves to a real crates/<pkg>/tests/<bin>.rs on disk so a typo or
-# file rename becomes a CI failure rather than a silent no-op.
+# filter resolves to a real crates/<pkg>/tests/<bin>.rs, or for a directory-form
+# binary crates/<pkg>/tests/<bin>/main.rs, on disk so a typo or file rename
+# becomes a CI failure rather than a silent no-op.
 #
 # Coexistence: these priority overrides compose with the occt test-group cap
 # above — reify-eval binaries are in both; priority controls ORDER (straggler
@@ -430,6 +436,17 @@ slow-timeout = { period = "120s", terminate-after = 18 }
 [[profile.default.overrides]]
 filter = 'package(reify-eval-core) & binary(eval_core) & test(/^store_validity_wider::/)'
 slow-timeout = { period = "120s", terminate-after = 18 }
+
+# The reduce gate shards: TEST-scoped, same eval_core binary. Unlike the wider
+# store-validity walk these RUN ON THE GATE, so they are gate-resident: the
+# 1800s ceiling (120s x 15) plus LPT tier 50, which is what makes that ceiling
+# reachable by DA6's rule in docs/prds/offline-deep-test-lane.md. Raised from the
+# 1200s default for the remote-laptop verify host (task 11244). The evidence, and
+# what to do if a shard nears the ceiling, are in DA6.
+[[profile.default.overrides]]
+filter = 'package(reify-eval-core) & binary(eval_core) & test(/^sequences::reduce::tests::every_candidate_of_gate_shard_/)'
+priority = 50
+slow-timeout = { period = "120s", terminate-after = 15 }
 
 # solve_elastic_static_body_e2e (reify-eval): NO override. It inherits
 # [profile.default]'s 1200s ceiling (task 9910). Task 7339's 1800s

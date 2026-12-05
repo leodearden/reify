@@ -46,10 +46,11 @@
 #      to the lib fails immediately with no edit to this file. J-gen pins the same
 #      ceilings through gen-nextest-config.sh; J-neg is its non-vacuity self-check.
 #   K. TOTAL CLASSIFICATION — every slow-timeout override in the file classifies
-#      as exactly one of heavy (=> HEAVY_CEILING_SECONDS) or gate-resident (=> 1800s, under the
-#      3600s gate wall), and the two classes PARTITION the file. A block matching
-#      neither RED-lights until a human classifies it; a deleted allowlisted block
-#      fails too. The gate-resident allowlist lives in THIS FILE, deliberately not
+#      as exactly one of heavy (=> HEAVY_CEILING_SECONDS) or gate-resident (=> 1800s,
+#      an in-range positive LPT priority, REACHABLE under the gate wall by
+#      DA6's rule, and any test() clause resolving to real code), and the two
+#      classes PARTITION the file. A block matching neither RED-lights until a
+#      human classifies it; a deleted allowlisted block fails too. The gate-resident allowlist lives in THIS FILE, deliberately not
 #      in the config, so an override cannot be self-classified in the same edit
 #      that adds it.
 #   L. REACHABILITY — every role that actually runs heavy members either REACHES
@@ -224,6 +225,7 @@ P_DET="$(_priority_for reify-solver-elastic determinism)"
 
 # ---------------------------------------------------------------------------
 # Assertion A: priority override present for each of the 5 slow binaries
+# (Gate-resident members' priority presence is checked in Assertion K.)
 # ---------------------------------------------------------------------------
 echo ""
 echo "--- Assertion A: priority override present for each slow binary ---"
@@ -314,12 +316,19 @@ assert "crates/reify-solver-elastic/tests/analytical_validation.rs exists on dis
 assert "crates/reify-solver-elastic/tests/determinism.rs exists on disk (filter not dangling)" \
     test -f "$REPO_ROOT/crates/reify-solver-elastic/tests/determinism.rs"
 
+# The reduce gate shards' binary is DIRECTORY-form (tests/<bin>/main.rs). Their
+# filter's test() clause is resolved against the source in Assertion K, which
+# derives it from GATE_RESIDENT_FILTERS rather than restating it here.
+assert "crates/reify-eval-core/tests/eval_core/main.rs exists on disk (directory-form binary; filter not dangling)" \
+    test -f "$REPO_ROOT/crates/reify-eval-core/tests/eval_core/main.rs"
+
 # ---------------------------------------------------------------------------
 # Assertion D2: drift-guard extension (step-3) — all priority values are
 # numeric integers in nextest's documented signed-8-bit range (-100..100).
 # nextest 0.9.136 hard-rejects out-of-range values at parse time (e.g. 9999
 # fails); the assertion ensures a future edit doesn't accidentally write a
 # value that nextest silently truncates or rejects at runtime.
+# (Gate-resident members' priority range is checked in Assertion K.)
 # ---------------------------------------------------------------------------
 echo ""
 echo "--- Assertion D2: priority values are integers in nextest's -100..100 range ---"
@@ -598,12 +607,17 @@ rm -f "$_CO_CFG"
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
-# _slow_timeout_blocks_for_file <file> — ONE parse, two views (see the two
-# wrappers below). Emits one `<ceiling-seconds><TAB><filter-value>` line per
-# TOML table that carries BOTH a `filter` and a `slow-timeout` key. Ceiling is
-# period-seconds * terminate-after. Tables with a filter but no slow-timeout
-# (the occt test-group routing block) are correctly omitted: they set a
-# different SETTING and this guard is about ceilings.
+# _slow_timeout_blocks_for_file <file> — ONE parse, three views (the wrappers
+# below). Emits one `<ceiling-seconds><TAB><filter-value><TAB><priority>` line
+# per TOML table that carries BOTH a `filter` and a `slow-timeout` key. Ceiling
+# is period-seconds * terminate-after. Priority is the `priority` key's raw value
+# (trailing comment stripped), EMPTY when the table has none. Tables with a
+# filter but no slow-timeout (the occt test-group routing block) are correctly
+# omitted: they set a different SETTING and this guard is about ceilings.
+#
+# Priority is the LAST column so an empty one survives bash `read`: tab is IFS
+# whitespace, so an empty MIDDLE column would collapse into its neighbours and
+# shift every field after it.
 #
 # BLOCK-BUFFERED AND QUOTE-AGNOSTIC, deliberately. The first form of this parse
 # walked line-by-line and only saw a block whose `slow-timeout` line came AFTER
@@ -635,9 +649,9 @@ _slow_timeout_blocks_for_file() {
                     match(tseg, /[0-9]+$/)
                     term = substr(tseg, RSTART, RLENGTH) + 0
                 }
-                printf "%d\t%s\n", period * term, fil
+                printf "%d\t%s\t%s\n", period * term, fil, pri
             }
-            fil = ""; sto = ""
+            fil = ""; sto = ""; pri = ""
         }
         /^\[/ { emit() }
         $0 ~ "^[[:space:]]*filter[[:space:]]*=" {
@@ -657,6 +671,13 @@ _slow_timeout_blocks_for_file() {
             }
         }
         $0 ~ "^[[:space:]]*slow-timeout[[:space:]]*=" { sto = $0 }
+        $0 ~ "^[[:space:]]*priority[[:space:]]*=" {
+            p = $0
+            sub(/^[[:space:]]*priority[[:space:]]*=[[:space:]]*/, "", p)
+            sub(/[[:space:]]*(#.*)?$/, "", p)
+            gsub(/[[:space:]]+/, " ", p)
+            pri = p
+        }
         END { emit() }
     ' "$file"
 }
@@ -675,9 +696,24 @@ _slow_timeout_blocks_for_file() {
 # Usage: _slow_ceiling_for_filter <file> <filter-value>
 # ---------------------------------------------------------------------------
 _slow_ceiling_for_filter() {
-    local file="$1" want="$2" ceil fil
-    while IFS="$(printf '\t')" read -r ceil fil; do
+    local file="$1" want="$2" ceil fil pri
+    while IFS="$(printf '\t')" read -r ceil fil pri; do
         [ "$fil" = "$want" ] && { printf '%s' "$ceil"; return 0; }
+    done < <(_slow_timeout_blocks_for_file "$file")
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# _priority_for_filter <file> <filter-value> — the `priority` of the same
+# filter-keyed block, from the same parse; empty when the block has none. Keyed
+# on the whole filter for the reason above: the store_validity_wider and
+# reduce-shard blocks share `package(reify-eval-core) & binary(eval_core)`, so
+# _priority_for_file cannot tell them apart.
+# ---------------------------------------------------------------------------
+_priority_for_filter() {
+    local file="$1" want="$2" ceil fil pri
+    while IFS="$(printf '\t')" read -r ceil fil pri; do
+        [ "$fil" = "$want" ] && { printf '%s' "$pri"; return 0; }
     done < <(_slow_timeout_blocks_for_file "$file")
     return 0
 }
@@ -704,6 +740,12 @@ HEAVY_CEILING_SECONDS=2160
 
 # The START-OFFSET BUDGET: worst-case seconds from the `cargo nextest run`
 # invocation to a heavy test's PROCESS start (task 7552 amendment).
+#
+# TWO CONSUMERS: Assertion L's heavy-running roles, and Assertion K's
+# gate-resident tier (task 11244), which applies the same DA6 rule to the gate
+# wall. A gate-resident member must carry a positive LPT priority (K checks it),
+# so its offset is the build plus nextest's listing and a first-wave slot, which
+# DA6 infers, without measuring it, that this budget contains.
 #
 # WHY IT EXISTS. verify.sh's `timeout` clock starts at PASS start and wraps what
 # its own comment calls "one combined build+execution nextest pass per profile";
@@ -885,7 +927,16 @@ rm -rf "$_J_FIX"
 #   heavy          — its filter is one of the atoms parsed from
 #                    REIFY_HEAVY_NEXTEST_FILTER => ceiling must be HEAVY_CEILING_SECONDS.
 #   gate-resident  — its filter is in GATE_RESIDENT_FILTERS below => ceiling must
-#                    be 1800s, and strictly under the 3600s gate wall.
+#                    be GATE_RESIDENT_CEILING_SECONDS, REACHABLE under the gate
+#                    wall by DA6's rule (docs/prds/offline-deep-test-lane.md: the
+#                    wall must exceed the ceiling by more than
+#                    L_START_OFFSET_BUDGET_SECONDS, the same rule L applies), and
+#                    the block must carry a positive priority in nextest's range,
+#                    so it is scheduled ahead of the default-priority bulk.
+#
+# K is the one place the presence (A) and range (D2) of a gate-resident
+# member's priority are checked: A to I key on package+binary, which cannot
+# tell two blocks on one binary apart.
 #
 # A block matching NEITHER fails, telling the author to classify it.
 #
@@ -975,15 +1026,17 @@ _release_scoped_roles_for_file() {
 }
 
 # The gate-resident tier: overrides that DO still run on the merge gate, so the
-# pass-level wall really binds them and their ceiling must stay under it.
+# pass-level wall really binds them and their ceiling must be REACHABLE under it
+# by DA6's rule (docs/prds/offline-deep-test-lane.md), not merely smaller.
 GATE_RESIDENT_FILTERS=(
     'package(reify-eval) & binary(representation_within_assertion)'
+    'package(reify-eval-core) & binary(eval_core) & test(/^sequences::reduce::tests::every_candidate_of_gate_shard_/)'
 )
 GATE_RESIDENT_CEILING_SECONDS=1800
 
 # DERIVED, not a literal. This is the merge role's binding DEBUG wall — the same
 # number Assertion L reads for the background role — and the gate-resident tier
-# exists precisely to stay under it. Hardcoding 3600 here would mean lowering
+# exists precisely to be reachable under it. Hardcoding 3600 here would mean lowering
 # verify.sh's debug default (to 20m, say) silently left the gate-resident
 # 1800s ceiling unreachable on the BLOCKING gate with nothing going red: the
 # zero-attribution shape, reintroduced where it matters most. Assertion H's own
@@ -998,7 +1051,7 @@ GATE_WALL_SECONDS="$(_debug_wall_secs_for_file "$VERIFY_SH")"
 # be visible to one and not the other, which is how K came to fail OPEN.
 # ---------------------------------------------------------------------------
 _slow_timeout_filters_for_file() {
-    _slow_timeout_blocks_for_file "$1" | cut -f2-
+    _slow_timeout_blocks_for_file "$1" | cut -f2
 }
 
 # _in_list <needle> [item...] — exact string membership.
@@ -1024,10 +1077,82 @@ _binary_has_no_slow_override() {
 
 _binary_slow_override_reject() { ! _binary_has_no_slow_override "$1" "$2"; }
 
+# _gate_resident_reachable <ceiling> — DA6's rule against the gate wall, in the
+# form _role_class uses for heavy members: the wall exceeds the ceiling by more
+# than the start-offset budget. Reads GATE_WALL_SECONDS dynamically, so
+# _with_gate_wall below can judge a file under a different wall.
+_gate_resident_reachable() {
+    [ "$(( ${GATE_WALL_SECONDS:-0} - ${1:-0} ))" -gt "$L_START_OFFSET_BUDGET_SECONDS" ]
+}
+
+# _gate_resident_priority_ok <priority> — present and in nextest's range (D2's
+# check), and positive, so the block is scheduled ahead of the default-priority
+# bulk and its start offset stays inside the budget (DA6). Positive, because
+# nextest's default is 0: `priority = 0` is the unprioritised shape spelled out.
+_gate_resident_priority_ok() {
+    _check_priority_range gate-resident "${1:-}" && [ "$1" -gt 0 ]
+}
+
+# _test_clause_resolves <filter> — true iff the filter's `test(/^<path>/)`
+# clause names real code, so nextest is not silently matching zero tests. Each
+# module segment of <path> must be declared in the file the previous segment
+# resolved to: `mod <seg>;` (then <seg>.rs or <seg>/mod.rs) or an inline
+# `mod <seg> {`. The file the last module lands in must DEFINE a test whose name
+# starts with the final segment, as a `fn` or a macro arm (`<n> => <name>`, the
+# shape of reduce.rs's gate_shards!). A filter without a test() clause passes;
+# one whose clause is not a plain `::` path fails closed. Not proved: that the
+# definition sits inside the inline module's braces.
+# _test_clause_path <filter> — the `::` path inside the filter's
+# `test(/^<path>/)` clause, or nothing if it has no clause of that plain shape.
+_test_clause_path() {
+    sed -nE 's#.*test\(/\^([A-Za-z0-9_:]+)/\).*#\1#p' <<<"$1"
+}
+
+_test_clause_resolves() {
+    local filter="$1" path pkg bin dir file seg mods prefix
+    local vis='(pub(\([^)]*\))?[[:space:]]+)?'
+    local -a segs=()
+    [[ "$filter" == *'test('* ]] || return 0
+    path="$(_test_clause_path "$filter")"
+    pkg="$(sed -nE 's#.*package\(([A-Za-z0-9_-]+)\).*#\1#p' <<<"$filter")"
+    bin="$(sed -nE 's#.*binary\(([A-Za-z0-9_-]+)\).*#\1#p' <<<"$filter")"
+    [ -n "$path" ] && [ -n "$pkg" ] && [ -n "$bin" ] || return 1
+    dir="$REPO_ROOT/crates/$pkg/tests"
+    if [ -f "$dir/$bin/main.rs" ]; then
+        file="$dir/$bin/main.rs"; dir="$dir/$bin"
+    elif [ -f "$dir/$bin.rs" ]; then
+        file="$dir/$bin.rs"
+    else
+        return 1
+    fi
+    case "$path" in
+        *::)  mods="${path%::}";  prefix="" ;;
+        *::*) mods="${path%::*}"; prefix="${path##*::}" ;;
+        *)    mods="";            prefix="$path" ;;
+    esac
+    IFS=: read -r -a segs <<<"${mods//::/:}"
+    for seg in ${segs+"${segs[@]}"}; do
+        if grep -qE "^[[:space:]]*${vis}mod[[:space:]]+${seg}[[:space:]]*;" "$file"; then
+            if [ -f "$dir/$seg.rs" ]; then file="$dir/$seg.rs"
+            elif [ -f "$dir/$seg/mod.rs" ]; then file="$dir/$seg/mod.rs"
+            else return 1
+            fi
+        elif ! grep -qE "^[[:space:]]*${vis}mod[[:space:]]+${seg}[[:space:]]*\{" "$file"; then
+            return 1
+        fi
+        dir="$dir/$seg"
+    done
+    [ -n "$prefix" ] || return 0
+    grep -qE "^[[:space:]]*([0-9]+[[:space:]]*=>|(pub[[:space:]]+)?(async[[:space:]]+)?fn)[[:space:]]+${prefix}" "$file"
+}
+
+_test_clause_rejects() { ! _test_clause_resolves "$1"; }
+
 # ---------------------------------------------------------------------------
 # _classify_overrides_ok <file> — returns 0 iff EVERY slow-timeout override in
-# <file> classifies as heavy or gate-resident at its class's required ceiling,
-# AND every GATE_RESIDENT_FILTERS entry is actually present (so deleting an
+# <file> classifies as heavy or gate-resident at its class's required ceiling
+# (a gate-resident one also reachable and carrying a positive priority), AND
+# every GATE_RESIDENT_FILTERS entry is actually present (so deleting an
 # allowlisted block fails too, not just adding an unclassified one).
 # The boolean form exists so the non-vacuity self-check below can point the very
 # same checker at deliberately-broken fixtures.
@@ -1042,7 +1167,8 @@ _classify_overrides_ok() {
             [ "${got:-}" = "$HEAVY_CEILING_SECONDS" ] || return 1
         elif _in_list "$f" ${GATE_RESIDENT_FILTERS+"${GATE_RESIDENT_FILTERS[@]}"}; then
             [ "${got:-}" = "$GATE_RESIDENT_CEILING_SECONDS" ] || return 1
-            [ "$GATE_WALL_SECONDS" -gt "${got:-0}" ] || return 1
+            _gate_resident_reachable "${got:-0}" || return 1
+            _gate_resident_priority_ok "$(_priority_for_filter "$file" "$f")" || return 1
         else
             return 1
         fi
@@ -1056,13 +1182,23 @@ _classify_overrides_ok() {
 
 _classify_overrides_reject() { ! _classify_overrides_ok "$1"; }
 
+# _with_gate_wall <secs> <command> [args...] — runs any command with the gate
+# wall REPLACED for the duration of the call, by the same dynamic-scoping shadow
+# as _with_residuals below. Lets a fixture judge the real config under a tighter
+# wall without seeding a verify.sh copy.
+_with_gate_wall() {
+    local GATE_WALL_SECONDS="$1"
+    shift
+    "$@"
+}
+
 echo ""
 echo "--- Assertion K (task 6485): every slow-timeout override classifies as heavy or gate-resident ---"
 
-# The gate-resident bound has two operands and BOTH must come from a file. This
-# is the one for the wall; the ceiling operand is read from .config/nextest.toml
-# per block below.
-assert "K: gate wall extracted from scripts/verify.sh (non-empty seconds, got '${GATE_WALL_SECONDS:-<none>}') — the gate-resident bound compares two file-derived numbers, not one number against a literal" \
+# The gate-resident bound's wall and ceiling must BOTH come from a file. This is
+# the wall; the ceiling is read from .config/nextest.toml per block below. The
+# third operand, the start-offset budget, is the measured exception L documents.
+assert "K: gate wall extracted from scripts/verify.sh (non-empty seconds, got '${GATE_WALL_SECONDS:-<none>}') — the gate-resident bound's wall and ceiling are file-derived numbers, not literals" \
     test -n "${GATE_WALL_SECONDS:-}"
 
 _K_SEEN=()
@@ -1073,10 +1209,15 @@ while IFS= read -r _f; do
         assert "K: [${_f}] classified HEAVY — ceiling is ${HEAVY_CEILING_SECONDS}s (got '${_kgot:-<none>}')" \
             test "${_kgot:-}" = "$HEAVY_CEILING_SECONDS"
     elif _in_list "$_f" ${GATE_RESIDENT_FILTERS+"${GATE_RESIDENT_FILTERS[@]}"}; then
+        _kpri="$(_priority_for_filter "$NEXTEST_TOML" "$_f")"
         assert "K: [${_f}] classified GATE-RESIDENT — ceiling is ${GATE_RESIDENT_CEILING_SECONDS}s (got '${_kgot:-<none>}')" \
             test "${_kgot:-}" = "$GATE_RESIDENT_CEILING_SECONDS"
-        assert "K: [${_f}] gate-resident ceiling stays under the ${GATE_WALL_SECONDS}s gate wall that binds it" \
-            test "$GATE_WALL_SECONDS" -gt "${_kgot:-0}"
+        assert "K: [${_f}] gate-resident ceiling (${_kgot:-?}s) is REACHABLE — the ${GATE_WALL_SECONDS}s gate wall exceeds it by more than the ${L_START_OFFSET_BUDGET_SECONDS}s start-offset budget (DA6's rule), so nextest kills a hung test BY NAME before the wall fires" \
+            _gate_resident_reachable "${_kgot:-0}"
+        assert "K: [${_f}] gate-resident block carries a positive LPT priority in nextest's -100..100 range (got '${_kpri:-<none>}'), so it starts ahead of the default-priority bulk and its start offset stays inside the budget (DA6)" \
+            _gate_resident_priority_ok "${_kpri:-}"
+        assert "K: [${_f}] filter's test() clause, if any, resolves to real code: each module of its path is declared, and the file the path lands in defines a test (fn or macro arm) named with its final segment, so the block is not a silent no-op" \
+            _test_clause_resolves "$_f"
     else
         assert "K: [${_f}] is UNCLASSIFIED — add it to the heavy filterset (scripts/heavy-test-filter-lib.sh) or, if it really does still run on the merge gate, to GATE_RESIDENT_FILTERS in this test. Classify it deliberately; do not widen the guard." \
             false
@@ -1864,6 +2005,77 @@ filter = 'package(reify-eval) & binary(solve_elastic_static_body_e2e) & test(/^n
 slow-timeout = { period = "120s", terminate-after = 15 }
 RETIRED_TEST_SCOPED
 
+# _seed_gr_priority <out> [<value>] — copies .config/nextest.toml to <out> with
+# the _GR_FIRST block's `priority` line rewritten to `priority = <value>`, or
+# dropped when no value is given. Same filter-keyed block buffering as (iii).
+_seed_gr_priority() {
+    local drop=0
+    [ "$#" -ge 2 ] || drop=1
+    awk -v want="$_GR_FIRST" -v q="'" -v drop="$drop" -v value="${2:-}" '
+        function flush(   i) {
+            for (i = 1; i <= n; i++) {
+                if (hit && b[i] ~ /^[[:space:]]*priority[[:space:]]*=/) {
+                    if (!drop) print "priority = " value
+                } else print b[i]
+            }
+            n = 0; hit = 0
+        }
+        /^\[\[/ { flush() }
+        { b[++n] = $0 }
+        $0 ~ "^[[:space:]]*filter[[:space:]]*=" {
+            if (match($0, q "[^" q "]*" q)) {
+                val = substr($0, RSTART + 1, RLENGTH - 2)
+                if (val == want) hit = 1
+            }
+        }
+        END { flush() }
+    ' "$NEXTEST_TOML" > "$1"
+}
+
+# (xiv) a gate-resident block with its `priority` line dropped: the block would
+#       then start wherever nextest's default order put it, so its start offset
+#       is no longer the first-wave offset the budget covers (task 11244).
+_seed_gr_priority "$_KL_FIX/gr-no-priority.toml"
+
+# (xvi) the same block with its priority rewritten to a value that is IN
+#       nextest's range but not positive: 0 is nextest's default, so it is
+#       (xiv)'s unprioritised shape spelled out, and a negative value schedules
+#       the block behind the bulk. Only K's positivity conjunct catches these,
+#       since D2's range check accepts both.
+for _xvi in 0 -50; do
+    _seed_gr_priority "$_KL_FIX/gr-priority-${_xvi}.toml" "$_xvi"
+done
+
+# _seeded_priority_in_range <file> <want> — the seeded block's priority reads
+# back as <want> through K's own parse AND passes D2's range check, so a
+# rejection of that file is attributable to the sign alone.
+_seeded_priority_in_range() {
+    local got
+    got="$(_priority_for_filter "$1" "$_GR_FIRST")"
+    [ "$got" = "$2" ] && _check_priority_range seeded "$got"
+}
+
+# (xvii) the first test()-scoped gate-resident filter with its test() path
+#        drifted, as the shards' name or module would drift: a typo'd name
+#        prefix, and the shards moved out of `mod tests`. Each must fail to
+#        resolve, so K's resolution assertion is not vacuous.
+_GR_TEST_SCOPED=""
+for _g in ${GATE_RESIDENT_FILTERS+"${GATE_RESIDENT_FILTERS[@]}"}; do
+    if [[ "$_g" == *'test(/^'*'::'* ]]; then _GR_TEST_SCOPED="$_g"; break; fi
+done
+_GR_TEST_PATH="$(_test_clause_path "$_GR_TEST_SCOPED")"
+_GR_TEST_NAME="${_GR_TEST_PATH##*::}"
+_GR_TEST_MOD="${_GR_TEST_PATH%::*}"
+_GR_TYPO_NAME="${_GR_TEST_SCOPED/"::${_GR_TEST_NAME}/"/"::x${_GR_TEST_NAME}/"}"
+_GR_MOVED_MOD="${_GR_TEST_SCOPED/"/^${_GR_TEST_MOD}::"/"/^${_GR_TEST_MOD}_moved::"}"
+
+# (xv) the REAL config judged under a gate wall of exactly the gate-resident
+#      ceiling plus the start-offset budget: above the ceiling, so the superseded
+#      bare wall-over-ceiling rule accepts it, but not by MORE than the budget,
+#      so DA6's rule must reject it. K's analogue of L's (vi-b). Derived from the
+#      two constants so it stays at exactly that boundary whatever either becomes.
+_XV_GATE_WALL=$(( GATE_RESIDENT_CEILING_SECONDS + L_START_OFFSET_BUDGET_SECONDS ))
+
 assert "K-neg (i): classifier REJECTS an EXTRA override belonging to neither class (a new override must be classified, not absorbed)" \
     _classify_overrides_reject "$_KL_FIX/extra.toml"
 
@@ -1977,6 +2189,37 @@ assert "K-neg (xiii) fixture is non-vacuous — the test-scoped re-add seed real
 
 assert "K-neg (xiii): the no-override check REJECTS a re-added test-scoped solve_elastic_static_body_e2e block" \
     _binary_slow_override_reject "$_KL_FIX/retired-test-scoped.toml" solve_elastic_static_body_e2e
+
+assert "K-neg (xiv) fixture is non-vacuous — the dropped-priority seed really changed .config/nextest.toml" \
+    _files_differ "$NEXTEST_TOML" "$_KL_FIX/gr-no-priority.toml"
+
+assert "K-neg (xiv): classifier REJECTS a gate-resident block [${_GR_FIRST}] with its priority line dropped (an unprioritised gate-resident member's start offset is unbounded)" \
+    _classify_overrides_reject "$_KL_FIX/gr-no-priority.toml"
+
+for _xvi in 0 -50; do
+    _xvi_file="$_KL_FIX/gr-priority-${_xvi}.toml"
+    assert "K-neg (xvi) fixture is non-vacuous — the priority = ${_xvi} seed really changed .config/nextest.toml" \
+        _files_differ "$NEXTEST_TOML" "$_xvi_file"
+    assert "K-neg (xvi) witness: the seeded priority reads back as ${_xvi} through K's parse and is IN nextest's range, so only the positivity conjunct can reject it" \
+        _seeded_priority_in_range "$_xvi_file" "$_xvi"
+    assert "K-neg (xvi): classifier REJECTS a gate-resident block [${_GR_FIRST}] at priority = ${_xvi} (0 is nextest's default, the unprioritised shape spelled out; a negative value runs behind the bulk)" \
+        _classify_overrides_reject "$_xvi_file"
+done
+
+assert "K-neg (xvii) setup: a test()-scoped gate-resident filter was found and both drifted copies differ from it (got '${_GR_TEST_SCOPED:-<none>}')" \
+    bash -c '[ -n "$1" ] && [ "$1" != "$2" ] && [ "$1" != "$3" ]' _ "$_GR_TEST_SCOPED" "$_GR_TYPO_NAME" "$_GR_MOVED_MOD"
+
+assert "K-neg (xvii) control: the real test()-scoped gate-resident filter resolves" \
+    _test_clause_resolves "$_GR_TEST_SCOPED"
+
+assert "K-neg (xvii): a typo'd test-name prefix does NOT resolve [${_GR_TYPO_NAME}]" \
+    _test_clause_rejects "$_GR_TYPO_NAME"
+
+assert "K-neg (xvii): the tests moved to another module do NOT resolve [${_GR_MOVED_MOD}]" \
+    _test_clause_rejects "$_GR_MOVED_MOD"
+
+assert "K-neg (xv): classifier REJECTS the real .config/nextest.toml under a ${_XV_GATE_WALL}s gate wall — above the ${GATE_RESIDENT_CEILING_SECONDS}s gate-resident ceiling, so the superseded bare wall-over-ceiling rule accepts it, but not by more than the ${L_START_OFFSET_BUDGET_SECONDS}s start-offset budget" \
+    _with_gate_wall "$_XV_GATE_WALL" _classify_overrides_reject "$NEXTEST_TOML"
 
 # Positive controls: the SAME checkers accept the real files, so the rejections
 # above are attributable to the seeded drift and not to checkers that reject
