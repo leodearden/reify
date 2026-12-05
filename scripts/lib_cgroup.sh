@@ -8,6 +8,8 @@
 #   cgroup_role_slice <role>        echo systemd slice name for task|merge role
 #   cgroup_governance_supported     return 0 if cgroup governance is available
 #   cgroup_set_slice_weight <slice> <weight>  best-effort set slice cpu.weight
+#   cgroup_self_path                echo this process's cgroup-v2 path (0:: line)
+#   cgroup_owning_service <path>    echo the user service owning <path>, or nothing
 #
 # Knobs:
 #   REIFY_CPU_GOVERN_DISABLE           set to 1 for total bypass (break-glass)
@@ -17,6 +19,8 @@
 #   REIFY_CPU_GOVERN_SLICE_MERGE       merge role slice (default df-reify-governed-merge.slice)
 #   REIFY_CPU_GOVERN_CONTROLLERS_PATH  override for delegation detection (test seam;
 #                                      mirrors REIFY_COMPILE_GATE_PROC_PATH pattern)
+#   REIFY_CPU_GOVERN_PROC_CGROUP_PATH  override for /proc/self/cgroup read by
+#                                      cgroup_self_path (test seam; same pattern)
 
 # Source guard — prevent double-sourcing (mirrors lib_portable.sh / lib_test_semaphore.sh).
 if [ "${_REIFY_LIB_CGROUP_SH_SOURCED:-}" = "1" ]; then
@@ -98,6 +102,41 @@ cgroup_role_slice() {
 }
 
 # ---------------------------------------------------------------------------
+# cgroup_self_path
+#   Echo the cgroup-v2 path of the calling process: the text after `0::` on
+#   the unified line of REIFY_CPU_GOVERN_PROC_CGROUP_PATH (default
+#   /proc/self/cgroup). Echoes nothing if there is no such line or the file is
+#   unreadable. Always returns 0.
+# ---------------------------------------------------------------------------
+cgroup_self_path() {
+    sed -n '/^0::/{s/^0:://p;q}' \
+        "${REIFY_CPU_GOVERN_PROC_CGROUP_PATH:-/proc/self/cgroup}" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# cgroup_owning_service <cgroup-path>
+#   Echo the user service that owns <cgroup-path>, by systemd's own rule
+#   (cg_path_get_user_unit): below the `user@<uid>.service` component, skip
+#   `*.slice` components and take the first unit, echoing it only if it is a
+#   `*.service`. A unit contains no units, so a `*.service` deeper than that
+#   is a name inside the unit's delegated subtree, never an owner. Echoes
+#   nothing when the path has no user manager reached through slices alone (a
+#   system unit, an ssh session scope) or its first unit is not a service (a
+#   df-verify scope, an app.slice terminal scope, init.scope).
+#   Emptiness is the only signal: always returns 0, so `$(...)` captures are
+#   safe under `set -euo pipefail`.
+# ---------------------------------------------------------------------------
+cgroup_owning_service() {
+    local slices='(/[^/]+\.slice)*'
+    local first_unit_is_service="^${slices}/user@[0-9]+\.service${slices}/[^/]+\.service(/|\$)"
+    if [[ "$1" =~ $first_unit_is_service ]]; then
+        local through_owner="${BASH_REMATCH[0]%/}"
+        echo "${through_owner##*/}"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # cgroup_governance_supported
 #   Return 0 if cgroup-v2 cpu.weight governance is available on this host.
 #   Return non-zero (1) if any prerequisite is missing or DISABLE is set.
@@ -138,7 +177,7 @@ cgroup_governance_supported() {
         # its own cgroup.controllers listing what is delegated to it.
         # Path: /sys/fs/cgroup/<user-manager-cgroup>/cgroup.controllers
         local _user_cgroup _walk
-        _user_cgroup="$(grep '^0::' /proc/self/cgroup 2>/dev/null | sed 's|^0::||')"
+        _user_cgroup="$(cgroup_self_path)"
         if [ -z "$_user_cgroup" ]; then
             return 1
         fi

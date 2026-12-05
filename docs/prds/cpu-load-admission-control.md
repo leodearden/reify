@@ -248,8 +248,8 @@ cpu-admit.sh requeue    # exit-75-on-timeout mode (verify test phase)
   (task 9998). The naming rule lives in dark-factory `docs/cgroup-slice-topology.md`;
   the defaults live in `scripts/lib_cgroup.sh::cgroup_role_slice`. This is placement,
   not activation: `cpu_governance` stays off. Sharing `df-reify.slice` does not by
-  itself place governed scopes inside `orchestrator-reify.service`'s kill group. The
-  contract text above is unchanged.)*
+  itself place governed scopes inside `orchestrator-reify.service`'s kill group. C-G5
+  covers lifetime. The contract text above is unchanged.)*
 - **C-G3 (merge-favored).** Default weights mirror the landed jobserver merge:task
   ≈ 3:1 baseline (`task_baseline = max(1, nproc//4)`): `W_task=100` (cgroup default),
   `W_merge=300`. Tunable in `dark-factory-orchestrator.yaml`.
@@ -268,6 +268,18 @@ cpu-admit.sh requeue    # exit-75-on-timeout mode (verify test phase)
   shim is the *only* real backpressure left on this degrade path, and it covers cargo
   heavy-subcommands only, and only on hosts where the shim dir precedes the real
   `cargo` on `PATH` — other spawned work on a non-cgroup host gets `nice` alone.
+- **C-G5 (lifetime follows the owning service).** A governed scope is bound with
+  systemd `BindsTo=` to the user service its caller runs in: the first unit below
+  `user@<uid>.service` in the caller's own cgroup, slices skipped, when that unit is
+  a `*.service` (systemd's own `cg_path_get_user_unit` rule; a `*.service` name
+  deeper than that lies inside the unit's delegated subtree and is not a unit)
+  (`scripts/lib_cgroup.sh::cgroup_owning_service`). Stopping, restarting or crashing
+  that service stops the scope and every process in it, separate-session build and
+  test children included. A caller with no owning user service (a df-verify scope, an
+  ssh session, an interactive terminal) gets an untied scope. If systemd refuses the
+  tie because the owner is already stopping, the wrapper fails open per C-G4: `CMD`
+  then stays inside the owner's own cgroup and is never placed untied. *(Added
+  2026-12-05, task 5908: stage 1 of the esc-5908-2 split; closes prerequisite (b).)*
 
 ### 4.3 `scripts/agent-bin/cargo` — the agent ad-hoc PSI shim
 
