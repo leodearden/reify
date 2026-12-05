@@ -487,7 +487,7 @@ fn member_bodies(decl: &Declaration) -> Vec<&[MemberDecl]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decl_oracle::test_fixtures::occurrences;
+    use crate::test_fixtures::occurrences;
     use crate::convert::offset_to_position;
     use tower_lsp::lsp_types::Url;
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::decl_oracle::test_fixtures::{occurrences, span_of};
+use crate::test_fixtures::{occurrences, span_of};
 use crate::references::walk::entity_members;
 use reify_core::ModulePath;
 

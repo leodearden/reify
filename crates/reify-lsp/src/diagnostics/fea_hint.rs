@@ -320,7 +320,7 @@ fn constraint_depends_on_unregistered_optimized_compute(
 mod tests {
     use super::*;
     use crate::convert::span_to_range;
-    use crate::decl_oracle::test_fixtures::{FEA_BEARING_SRC, FEA_WITH_AUTO_PARAM_SRC, test_uri};
+    use crate::test_fixtures::{FEA_BEARING_SRC, FEA_WITH_AUTO_PARAM_SRC, test_uri};
     use crate::diagnostics::document_compile::compile_document;
     use reify_compiler::cfg::CfgSet;
     use reify_constraints::SimpleConstraintChecker;

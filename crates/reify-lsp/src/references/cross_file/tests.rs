@@ -1,5 +1,5 @@
 use super::*;
-use crate::decl_oracle::test_fixtures::{NAMED_DECL_SNIPPETS, occurrences, parse_one_clean, span_of};
+use crate::test_fixtures::{NAMED_DECL_SNIPPETS, occurrences, parse_one_clean, span_of};
 use crate::convert::offset_to_position;
 use crate::references::test_support::apply_edits;
 use reify_ast::MemberDecl;

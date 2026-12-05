@@ -471,7 +471,7 @@ pub(super) fn for_each_direct_subexpr(expr: &Expr, visit: &mut dyn FnMut(&Expr))
 #[cfg(test)]
 mod port_guard_tests {
     use crate::convert::offset_to_position;
-    use crate::decl_oracle::test_fixtures::{occurrences, span_of};
+    use crate::test_fixtures::{occurrences, span_of};
     use crate::references::{RefSymbolKind, collect_references};
     use reify_core::ModulePath;
 

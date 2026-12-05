@@ -254,7 +254,7 @@ pub fn name_token_span(source: &str, member_span: SourceSpan, name: &str) -> Sou
 
 #[cfg(test)]
 mod tests {
-    use super::test_fixtures::{NAMED_DECL_SNIPPETS, parse_one_clean};
+    use crate::test_fixtures::{NAMED_DECL_SNIPPETS, parse_one_clean};
     use super::*;
     use reify_core::ModulePath;
 

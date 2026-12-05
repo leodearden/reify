@@ -1221,7 +1221,7 @@ fn version_stamped_workspace_edit(
 mod tests {
     use super::test_support::RecordingSink;
     use super::*;
-    use crate::decl_oracle::test_fixtures::test_uri;
+    use crate::test_fixtures::test_uri;
     use tower_lsp::LspService;
 
     /// Create a test LspService with NoOpSink (reduces boilerplate across tests).
