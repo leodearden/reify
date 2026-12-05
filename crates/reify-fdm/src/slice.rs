@@ -162,8 +162,7 @@ const RUN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// consulted once before spawning: an already-cancelled request returns
 /// [`SliceRunOutcome::Cancelled`] without spawning. When `cancel_poll()`
 /// becomes true mid-run the run is cancelled with a bounded
-/// SIGTERM→`grace`→SIGKILL escalation that reaps the child (no orphan/zombie) —
-/// see [`cancel_child`].
+/// SIGTERM→`grace`→SIGKILL escalation that reaps the child (no orphan/zombie).
 ///
 /// `cancel_poll` is a plain `Fn() -> bool` closure rather than a
 /// `reify_eval::CancellationHandle` so this crate stays free of the reverse
