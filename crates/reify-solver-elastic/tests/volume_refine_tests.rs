@@ -6,10 +6,10 @@
 //! `reify-solver-elastic` crate has no build.rs that propagates `has_gmsh`).
 
 use reify_kernel_gmsh::MeshingOptions;
-use reify_solver_elastic::refine_marked_elements;
+use reify_solver_elastic::{refine_marked_elements, tet_mean_edge_lengths};
 use reify_solver_elastic::volume_refine::{RefineError, refine_with_size_field};
 use reify_ir::{ElementOrderTag, Mesh, VolumeConnectivity, VolumeMesh};
-use reify_test_support::mesh_fixtures::unit_cube_mesh;
+use reify_test_support::mesh_fixtures::{prismatic_box_mesh, unit_cube_mesh};
 
 // ---------------------------------------------------------------------------
 // Test fixture helpers
@@ -826,8 +826,9 @@ fn mid_span_size_reduction_refines_the_mid_span_band() {
 }
 
 // ---- geometry helpers ----
-/// Mean over the band's tets of each tet's own mean edge length, paired with
-/// the band's tet count so a caller can reject a vacuous band before dividing.
+/// Mean over the band's tets of each tet's own mean edge length
+/// ([`tet_mean_edge_lengths`]), paired with the band's tet count so a caller
+/// can reject a vacuous band before dividing.
 ///
 /// Same statistic as `SplitStats` in
 /// `reify-kernel-gmsh/tests/refine_volume_tests.rs` — a per-tet mean edge is
@@ -835,41 +836,20 @@ fn mid_span_size_reduction_refines_the_mid_span_band() {
 /// generalised from a single split point to an arbitrary centroid-x band so
 /// both end bands can be pooled.
 fn mean_tet_edge_where(vm: &VolumeMesh, keep: impl Fn(f64) -> bool) -> (usize, f64) {
-    let tet_indices = vm.tet_indices().expect("fixture is tet-only");
-    let n = tet_indices.len() / 4;
-    let mut total = 0.0_f64;
-    let mut count = 0usize;
-    for e in 0..n {
-        if !keep(tet_centroid_x(vm, e)) {
-            continue;
-        }
-        let base = e * 4;
-        let verts: Vec<[f64; 3]> = (0..4)
-            .map(|k| {
-                let vi = tet_indices[base + k] as usize;
-                [
-                    vm.vertices[vi * 3] as f64,
-                    vm.vertices[vi * 3 + 1] as f64,
-                    vm.vertices[vi * 3 + 2] as f64,
-                ]
-            })
-            .collect();
-        let mut tet_edge_total = 0.0_f64;
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                let dx = verts[i][0] - verts[j][0];
-                let dy = verts[i][1] - verts[j][1];
-                let dz = verts[i][2] - verts[j][2];
-                tet_edge_total += (dx * dx + dy * dy + dz * dz).sqrt();
-            }
-        }
-        total += tet_edge_total / 6.0;
-        count += 1;
-    }
-    let mean = if count == 0 { 0.0 } else { total / count as f64 };
-    (count, mean)
+    let (nodes, conns) = nodes_conns(vm);
+    let band: Vec<f64> = tet_mean_edge_lengths(&nodes, &conns)
+        .into_iter()
+        .enumerate()
+        .filter(|&(e, _)| keep(tet_centroid_x(vm, e)))
+        .map(|(_, size)| size)
+        .collect();
+    let mean = if band.is_empty() {
+        0.0
+    } else {
+        band.iter().sum::<f64>() / band.len() as f64
+    };
+    (band.len(), mean)
 }
-
 
 fn tet_centroid_x(vm: &VolumeMesh, elem_idx: usize) -> f64 {
     let base = elem_idx * 4;
@@ -934,18 +914,6 @@ fn solver_elastic_reexports_the_gmsh_types_its_public_refine_signature_requires(
 // step-9/10: the extracted boundary must be a USABLE refine surface
 // ---------------------------------------------------------------------------
 
-/// Characteristic edge length of a tet of volume `v`: `(6*v)^(1/3)`.
-///
-/// `6*v` undoes the canonical `V = |det J| / 6`, recovering a length on the
-/// same scale as the mesh's actual element sizes. This is the definition
-/// `aposteriori_validation.rs`'s `characteristic_size_from_volume` uses; the
-/// SAME definition must be used everywhere `current_sizes` is derived, or the
-/// per-element sizes handed to `refine_marked_elements` stop being comparable
-/// across a refine.
-fn characteristic_size_from_volume(v: f64) -> f64 {
-    (6.0 * v).cbrt()
-}
-
 /// `(coords, tets)` of a P1 [`VolumeMesh`], widened to `f64`.
 fn nodes_conns(vm: &VolumeMesh) -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
     let coords: Vec<[f64; 3]> = vm
@@ -960,20 +928,6 @@ fn nodes_conns(vm: &VolumeMesh) -> (Vec<[f64; 3]>, Vec<[usize; 4]>) {
         .map(|c| [c[0] as usize, c[1] as usize, c[2] as usize, c[3] as usize])
         .collect();
     (coords, conns)
-}
-
-/// Unsigned volume of the P1 tet `conn` over `nodes`.
-fn tet_volume(nodes: &[[f64; 3]], conn: &[usize; 4]) -> f64 {
-    let p = [nodes[conn[0]], nodes[conn[1]], nodes[conn[2]], nodes[conn[3]]];
-    let u = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
-    let v = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
-    let w = [p[3][0] - p[0][0], p[3][1] - p[0][1], p[3][2] - p[0][2]];
-    let cross = [
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-    ];
-    (w[0] * cross[0] + w[1] * cross[1] + w[2] * cross[2]).abs() / 6.0
 }
 
 /// **The load-bearing contract of task 4909.**
@@ -1041,10 +995,7 @@ fn extracted_boundary_is_a_usable_refine_surface_for_the_mesh_it_came_from() {
 
     // (3) Mark a spatially-coherent half of the mesh (x < 0.5) and derive the
     // per-element characteristic sizes `refine_marked_elements` expects.
-    let current_sizes: Vec<f64> = conns
-        .iter()
-        .map(|c| characteristic_size_from_volume(tet_volume(&nodes, c)))
-        .collect();
+    let current_sizes = tet_mean_edge_lengths(&nodes, &conns);
     let marked: Vec<usize> = conns
         .iter()
         .enumerate()
@@ -1073,5 +1024,84 @@ fn extracted_boundary_is_a_usable_refine_surface_for_the_mesh_it_came_from() {
         n_after > n_before,
         "a mark-driven remesh through the extracted boundary must strictly \
          grow the element count: {n_before} -> {n_after}",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// task #7890: the per-element size convention behind `current_sizes`
+// ---------------------------------------------------------------------------
+
+/// A zero-mark refine must reproduce the input mesh density: with nothing
+/// marked, `refine_marked_elements` hands gmsh each element's current size
+/// unchanged, so the size proxy must measure the length gmsh's background size
+/// field targets — the mean tet edge, not `(6V)^(1/3)`, which under-reports it
+/// and makes every refine also refine the unmarked region.
+///
+/// Measured zero-mark ratio, refined tets / seed tets, on the
+/// `aposteriori_validation.rs` fixtures (task #7890, main 92a94f7545, libgmsh
+/// 4.15.2, single-threaded gmsh ⇒ bit-stable):
+///
+/// | size proxy   | plate | L-prism | cantilever box |
+/// |--------------|-------|---------|----------------|
+/// | `(6V)^(1/3)` | 1.500 | 1.508   | 1.773          |
+/// | mean edge    | 0.933 | 0.952   | 1.104          |
+///
+/// The cantilever box (`[0,2]x[0,1]x[0,1]` at 0.25) is used here because it
+/// grew most under the old proxy, so it discriminates widest. The 0.8..=1.2
+/// band is a measured property of these fixtures, not a universal law: a
+/// 1x1x1 box at 0.25 reads 1.361 even under mean edge. The MIN projection of
+/// element sizes onto vertices is deliberately unchanged (esc-7447-7).
+#[test]
+fn zero_mark_refine_keeps_the_tet_count_within_band_of_the_input() {
+    if !reify_kernel_gmsh::GMSH_AVAILABLE {
+        eprintln!("skipping: libgmsh not available in this build");
+        return;
+    }
+
+    let opts = MeshingOptions {
+        mesh_size: Some(0.25),
+        deterministic: true,
+        ..Default::default()
+    };
+    let surface = prismatic_box_mesh(2.0, 1.0, 1.0);
+
+    // Seed under a uniform 0.25 field over the Kuhn box spanning the surface.
+    let mut sizing = kuhn_6tet_unit_cube_vm();
+    for xyz in sizing.vertices.chunks_exact_mut(3) {
+        xyz[0] *= 2.0;
+    }
+    let n_sizing_verts = sizing.vertices.len() / 3;
+    let uniform_field = reify_kernel_gmsh::BackgroundSizeField::from_tet_mesh(
+        &sizing,
+        &vec![0.25_f64; n_sizing_verts],
+    )
+    .expect("a uniform field over the Kuhn box must be constructible");
+    let seed = reify_kernel_gmsh::refine_volume_with_size_field(
+        &surface,
+        &uniform_field,
+        &opts,
+        ElementOrderTag::P1,
+    )
+    .expect("seeding a volume from the box surface must succeed");
+
+    let (nodes, conns) = nodes_conns(&seed);
+    let sizes = tet_mean_edge_lengths(&nodes, &conns);
+    let refined = refine_marked_elements(&surface, &seed, &[], &sizes, &opts)
+        .expect("a zero-mark refine of the seed must succeed");
+
+    let n_seed = conns.len();
+    let n_refined = refined.tet_indices().expect("refined is tet-only").len() / 4;
+    assert!(n_seed > 0, "seed volume must have at least one tet");
+    let ratio = n_refined as f64 / n_seed as f64;
+    eprintln!(
+        "CALIBRATION zero-mark refine: seed {n_seed} tets -> refined \
+         {n_refined} tets, ratio {ratio:.3}"
+    );
+    assert!(
+        (0.8..=1.2).contains(&ratio),
+        "a zero-mark refine must keep the tet count within 0.8..=1.2 of the \
+         input: {n_seed} -> {n_refined} (ratio {ratio:.3}). A ratio well above \
+         1.2 means the per-element size proxy under-reports the edge length \
+         gmsh's size field targets.",
     );
 }

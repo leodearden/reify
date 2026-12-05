@@ -582,7 +582,7 @@ pub mod adaptive;
 pub use adaptive::{
     AdaptiveEstimate, AdaptiveProblem, BudgetReason, ConvergenceStatus, DORFLER_THETA, QoiEstimate,
     RefinementBudget, STALL_MIN_RELATIVE_DROP, dorfler_size_hints, is_stalled, mark_dorfler,
-    refine_marked_elements, run_adaptive_refinement,
+    refine_marked_elements, run_adaptive_refinement, tet_mean_edge_lengths,
 };
 // Task 3000: per-probe target_accuracy contract + lazy-refinement timing contract.
 pub use adaptive::{

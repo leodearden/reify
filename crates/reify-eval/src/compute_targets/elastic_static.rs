@@ -1206,14 +1206,8 @@ pub fn solve_elastic_static_trampoline(
     //     it is what makes the loop's per-iteration output bit-stable.
     //  3. `max_dofs` bounds whether a FURTHER refine happens, not how large a
     //     single remesh may grow the mesh — `run_adaptive_refinement` evaluates
-    //     it only after `solve_and_estimate` returns. A sliver element yields a
-    //     near-zero `(6V)^(1/3)` characteristic size that `dorfler_size_hints`
-    //     halves again, and the resulting mesh is fully solved before the cap
-    //     can fire. Clamping the per-element hints to a floor derived from the
-    //     mesh's own size distribution would fix this, but it changes the
-    //     meaning of the size field handed to gmsh and would need its own RED
-    //     test against a real sliver mesh; deliberately NOT done as a
-    //     drive-by amendment.
+    //     it only after `solve_and_estimate` returns, so whatever mesh one
+    //     remesh produces is fully solved before the cap can fire.
     //  4. Each refine is a FULL remesh from the extracted boundary surface,
     //     not an incremental subdivision — a property of the landed
     //     `reify-solver-elastic` primitive, surfaced to callers in the lane's
@@ -3854,40 +3848,6 @@ fn ambient_cg_cancel_poll() -> Option<impl FnMut(usize, f64) -> CgIterationContr
 
 // ── RealizedAdaptiveProblem (task 4909) ──────────────────────────────────────
 
-/// One characteristic size per element of `(coords, tets)`, in element order:
-/// `(6·V)^(1/3)` of each tet's [`tet_volume_p1`].
-///
-/// `6·V` undoes the canonical tet-volume formula `V = |det J| / 6`, recovering
-/// a length on the same scale as the mesh's actual element sizes.
-/// [`refine_marked_elements`]'s `current_sizes` argument wants a
-/// characteristic *size* per element, not a volume.
-///
-/// Within THIS crate it is the single definition of the convention: it is used
-/// BOTH to seed `current_sizes` at construction and to recompute it after every
-/// remesh (step-14). The same definition must be used both times or
-/// `current_sizes` stops being comparable across a refine, and the size field
-/// handed to gmsh silently changes meaning.
-///
-/// It is NOT, however, the single source workspace-wide — an independent copy of
-/// the same `(6*V)^(1/3)` scalar lives as `characteristic_size_from_volume` /
-/// `current_sizes_from_nodes_conns` in `reify-solver-elastic`'s
-/// `tests/aposteriori_validation.rs` harness (pinned there by its own
-/// `characteristic_size_from_volume_recovers_cube_root_edge_proxy_for_known_tet_volume`
-/// test), and nothing makes the two drift loudly. Hoisting one scalar
-/// `characteristic_size_from_volume` into `reify_solver_elastic::adaptive` next
-/// to `dorfler_size_hints` (which consumes the convention) and calling it from
-/// both sites is the real fix; it is deferred because `adaptive.rs` and that
-/// harness are outside this task's locked scope.
-fn characteristic_sizes_from_solver_mesh(coords: &[[f64; 3]], tets: &[[usize; 4]]) -> Vec<f64> {
-    tets.iter()
-        .map(|conn| {
-            let phys: [[f64; 3]; 4] =
-                [coords[conn[0]], coords[conn[1]], coords[conn[2]], coords[conn[3]]];
-            (6.0 * tet_volume_p1(&phys)).cbrt()
-        })
-        .collect()
-}
-
 /// The **gmsh-realized** [`AdaptiveProblem`]: a-posteriori refinement that
 /// genuinely CONSUMES the Dörfler-marked element set, by remeshing the
 /// realized volume under a mark-driven size field. Its [`IterateRecord`]
@@ -3963,8 +3923,9 @@ impl RealizedAdaptiveProblem {
     /// Seed a problem from an initial realized mesh and its extracted
     /// boundary.
     ///
-    /// `current_sizes` is computed fresh from each element's volume, so it is
-    /// correct from the very first solve — not just after the first `refine`.
+    /// `current_sizes` is computed fresh from each element's mean edge length
+    /// ([`reify_solver_elastic::tet_mean_edge_lengths`]), so it is correct from
+    /// the very first solve — not just after the first `refine`.
     ///
     /// `meshing_options.mesh_size` is deliberately left EXACTLY as the caller
     /// passed it, including `None` (reviewer_comprehensive amendment). An
@@ -4008,7 +3969,7 @@ impl RealizedAdaptiveProblem {
         body_force: [f64; 3],
     ) -> Option<Self> {
         let (coords, tets) = volume_mesh_to_solver_mesh(&volume_mesh)?;
-        let current_sizes = characteristic_sizes_from_solver_mesh(&coords, &tets);
+        let current_sizes = reify_solver_elastic::tet_mean_edge_lengths(&coords, &tets);
         meshing_options.deterministic = true;
         Some(Self {
             material,
@@ -4191,7 +4152,7 @@ impl AdaptiveProblem for RealizedAdaptiveProblem {
             ))
         })?;
 
-        self.current_sizes = characteristic_sizes_from_solver_mesh(&coords, &tets);
+        self.current_sizes = reify_solver_elastic::tet_mean_edge_lengths(&coords, &tets);
         self.volume_mesh = refined;
         self.iterates.note_refine();
         Ok(())
@@ -12811,6 +12772,49 @@ mod tests {
         );
     }
 
+    /// Task 7890: a zero-mark refine of the realized lane reproduces its
+    /// seed's density. An empty marked set feeds `current_sizes` back to gmsh
+    /// unchanged, so the tet count only holds if those sizes are the edge
+    /// length gmsh's size field targets — the library-side twin is
+    /// `reify-solver-elastic`'s
+    /// `zero_mark_refine_keeps_the_tet_count_within_band_of_the_input`.
+    ///
+    /// The seed puts four elements across the box's 0.1 m section: measured
+    /// ratio 1.031 (3562 -> 3672 tets), against 1.593 under the retired
+    /// `(6V)^(1/3)` proxy. At two across (`0.05`) the thin section alone reads
+    /// 1.55 under the mean edge, a residual owned by #7702.
+    #[test]
+    fn realized_adaptive_problem_zero_mark_refine_keeps_the_tet_count_within_band_of_the_seed() {
+        if !reify_solver_elastic::GMSH_AVAILABLE {
+            eprintln!("skipping: libgmsh not available in this build");
+            return;
+        }
+        let tet_count = |problem: &RealizedAdaptiveProblem| {
+            volume_mesh_to_solver_mesh(&problem.volume_mesh)
+                .expect("the problem's mesh is widenable")
+                .1
+                .len()
+        };
+
+        let mut problem = gmsh_realized_problem(0.025);
+        let n_seed = tet_count(&problem);
+        problem
+            .refine(&[])
+            .expect("an empty marked set must still remesh cleanly");
+        let n_refined = tet_count(&problem);
+
+        let ratio = n_refined as f64 / n_seed as f64;
+        eprintln!(
+            "CALIBRATION realized zero-mark refine: seed {n_seed} tets -> refined \
+             {n_refined} tets, ratio {ratio:.3}"
+        );
+        assert!(
+            (0.8..=1.2).contains(&ratio),
+            "a zero-mark refine must keep the tet count within 0.8..=1.2 of the \
+             seed: {n_seed} -> {n_refined} (ratio {ratio:.3})",
+        );
+    }
+
     /// Task 7448: on the realized arm's tip set, the tip load keeps its
     /// resultant and line of action (the tip-face centroid) across gmsh
     /// remeshes that grade the tip face one-sidedly, so adaptive iterations
@@ -12847,7 +12851,7 @@ mod tests {
                 &surface,
                 current,
                 &marked,
-                &characteristic_sizes_from_solver_mesh(&coords, &tets),
+                &reify_solver_elastic::tet_mean_edge_lengths(&coords, &tets),
                 &deterministic_meshing_options(SEED_SIZE),
             )
             .expect("a mark-driven gmsh remesh of the box must succeed");
