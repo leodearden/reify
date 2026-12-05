@@ -434,8 +434,8 @@ tasks:
     verdict: PASS
   - name: openvdb-cannot-serve-queries
     binding: existing-substrate — crates/reify-kernel-openvdb/src/kernel_real.rs::OpenVdbKernel::query
-      returns Err(QueryError::QueryFailed(VOXEL_BOOL_STUB_MSG)) for every query, so
-      the v1 answer is the mismatch refusal.
+      returns Err(QueryError::QueryFailed("unsupported query {kind} on openvdb kernel"))
+      for every query, so the v1 answer is the mismatch refusal.
     verdict: PASS
   - name: isosurface-body-is-openvdb-owned-under-build
     binding: 'existing-substrate — crates/reify-cli/src/main.rs::cmd_build calls Engine::ensure_openvdb_kernel
