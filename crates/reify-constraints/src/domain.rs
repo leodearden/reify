@@ -931,7 +931,7 @@ mod tests {
                     assert_finite_and_ordered(&format!("{label}: seed_box"), seed);
                 }
                 autos.push(AutoParam {
-                    id: ValueCellId::new("Part", &format!("{param_type:?}_{index}")),
+                    id: ValueCellId::new("Part", format!("{param_type:?}_{index}")),
                     ..auto(param_type.clone())
                 });
                 table_sides.push(sides(lo.clone(), hi.clone()));
