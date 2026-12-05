@@ -6385,6 +6385,67 @@ mod tests {
         assert_eq!(eval_ne(&mm_val(3.0), &mm_val(4.0)), Value::Bool(true));
     }
 
+    #[test]
+    fn eval_comparison_is_the_verdict_eval_expr_gives_each_comparison_op() {
+        let mass = Value::Scalar {
+            si_value: 1.0,
+            dimension: DimensionVector::MASS,
+        };
+        let operand_pairs = [
+            (mm_val(3.0), mm_val(4.0)),
+            (mm_val(4.0), mm_val(3.0)),
+            (mm_val(3.0), mm_val(3.0)),
+            (mm_val(10.0), mm_val(10.0005)),
+            (mm_val(1.0), mass),
+            (Value::Int(2), Value::Real(2.5)),
+            (
+                Value::enum_unit("Fit", "Loose"),
+                Value::enum_unit("Fit", "Tight"),
+            ),
+        ];
+        let comparison_ops = [
+            BinOp::Eq,
+            BinOp::Ne,
+            BinOp::Lt,
+            BinOp::Le,
+            BinOp::Gt,
+            BinOp::Ge,
+        ];
+        let values = ValueMap::new();
+        for (left, right) in &operand_pairs {
+            for op in comparison_ops {
+                let expr = CompiledExpr::binop(
+                    op,
+                    lit(left.clone(), left.infer_type()),
+                    lit(right.clone(), right.infer_type()),
+                    Type::Bool,
+                );
+                assert_eq!(
+                    eval_comparison(op, left, right),
+                    Some(eval_expr(&expr, &EvalContext::simple(&values))),
+                    "{left:?} {op:?} {right:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_comparison_has_no_verdict_for_a_non_comparison_op() {
+        for op in [
+            BinOp::Add,
+            BinOp::Mul,
+            BinOp::And,
+            BinOp::Or,
+            BinOp::Implies,
+        ] {
+            assert_eq!(
+                eval_comparison(op, &mm_val(3.0), &mm_val(3.0)),
+                None,
+                "{op:?}"
+            );
+        }
+    }
+
     // ── Enum eval tests ──────────────────────────────────
 
     fn enum_lit(type_name: &str, variant: &str) -> CompiledExpr {
