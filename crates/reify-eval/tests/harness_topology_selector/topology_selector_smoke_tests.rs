@@ -5,7 +5,7 @@
 //!
 //! * `all_topology_selectors_wiring.ri` — compile-time wiring for all 11 names
 //! * `block_inertia.ri` — `moment_of_inertia` on a steel box
-//! * `fillet_top_edges.ri` — `single`/`flat_map`/`adjacent_faces`/`shared_edges`/`faces_by_normal`/`fillet`
+//! * `fillet_top_edges.ri` — `top_edges` passed inline to the 3-arg `fillet`
 //!
 //! Coverage follows the four-level staircase from `field_source_kinds_smoke.rs`
 //! (parse → compile_with_stdlib → eval → constraints):
@@ -174,7 +174,7 @@ fn block_inertia_ri_parses_cleanly() {
 /// stdlib binding this test once waited on is wired in
 /// `crates/reify-compiler/src/geometry_modify.rs`
 /// (`"fillet" => match compiled_args.len() { 2 | 3 => ... }`, #3205), so the
-/// example's `fillet(b, top_edges, 1mm)` compiles with no Error diagnostics.
+/// example's `fillet(b, top_edges(b), 1mm)` compiles with no Error diagnostics.
 /// The bulk walker
 /// `crates/reify-compiler/tests/harness_compilation_surface/examples_smoke.rs`
 /// covers the

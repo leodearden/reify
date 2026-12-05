@@ -5,6 +5,7 @@
 
 mod answer_check;
 mod bookkeeping;
+mod children_limit;
 mod compile_step;
 mod corpus_tree;
 mod declared_roots;

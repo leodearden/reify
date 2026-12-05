@@ -62,9 +62,8 @@ enum_with_all! {
     ///   task's `get_changed_symbols` query failed, or `find_references` failed
     ///   for some of its symbols. Run-level form, subject `Subject::Run`: the run had no
     ///   usable jcodemunch seam from the start.
-    /// - `PDeadCodeUnexamined` / `PUntestedUnexamined` /
-    ///   `PLayerViolationUnexamined` — PDEAD / PUNTESTED / PLAYER examined
-    ///   nothing this run because its single jcodemunch query failed after a
+    /// - `PDeadCodeUnexamined` / `PUntestedUnexamined` — PDEAD / PUNTESTED
+    ///   examined nothing this run because its single jcodemunch query failed after a
     ///   successful handshake. A seam unavailable from the start of the run
     ///   records none of them: that construction layer is separate, and those
     ///   detectors then report zero findings with no such record.
@@ -138,16 +137,6 @@ enum_with_all! {
         /// run; its presence stops zero [`Pattern::PUntested`] findings reading
         /// as clean.
         PUntestedUnexamined,
-        /// P-layer-violation — an import that violates the project's layer rules,
-        /// as reported by `mcp__jcodemunch__get_layer_violations`.
-        /// See `docs/prds/reify-audit-p1-jcodemunch-substrate.md` §3.
-        PLayerViolation,
-        /// P-layer-violation-unexamined: PLAYER's one `get_layer_violations`
-        /// query failed after a successful handshake, so PLAYER examined nothing
-        /// this run. Always Low (exit-neutral), subject `Subject::Run`, at most one per
-        /// run; its presence stops zero [`Pattern::PLayerViolation`] findings
-        /// reading as clean.
-        PLayerViolationUnexamined,
         /// P5 — tests-assert-empty: a `done` task whose added test function BOTH
         /// (a) carries a placeholder/empty/not_yet/notyet/stub/todo/unimplemented
         /// marker in its fn name AND (b) asserts an empty/vacuous result
@@ -482,8 +471,6 @@ pub enum Kind {
     PDeadCodeUnexamined,
     PUntested,
     PUntestedUnexamined,
-    PLayerViolation,
-    PLayerViolationUnexamined,
     P5TestsAssertEmpty,
     P5LivePathStranded,
     P5LivePathUnexamined(UnexaminedScope),
@@ -531,7 +518,6 @@ impl Kind {
             | Kind::P5LivePathUnexamined(_)
             | Kind::PDeadCodeUnexamined
             | Kind::PUntestedUnexamined
-            | Kind::PLayerViolationUnexamined
             | Kind::Unexamined { .. } => true,
             Kind::P5PhantomDone
             | Kind::P2ConsumerStub
@@ -539,7 +525,6 @@ impl Kind {
             | Kind::P5MetadataFilesGitignored
             | Kind::PDeadCode
             | Kind::PUntested
-            | Kind::PLayerViolation
             | Kind::P5TestsAssertEmpty
             | Kind::P5LivePathStranded
             | Kind::PTodo(_)
@@ -569,8 +554,6 @@ impl Kind {
             Pattern::PDeadCodeUnexamined => vec![Kind::PDeadCodeUnexamined],
             Pattern::PUntested => vec![Kind::PUntested],
             Pattern::PUntestedUnexamined => vec![Kind::PUntestedUnexamined],
-            Pattern::PLayerViolation => vec![Kind::PLayerViolation],
-            Pattern::PLayerViolationUnexamined => vec![Kind::PLayerViolationUnexamined],
             Pattern::P5TestsAssertEmpty => vec![Kind::P5TestsAssertEmpty],
             Pattern::P5LivePathStranded => vec![Kind::P5LivePathStranded],
             Pattern::P5LivePathUnexamined => each(UnexaminedScope::ALL, Kind::P5LivePathUnexamined),
@@ -599,8 +582,6 @@ impl Kind {
             Kind::PDeadCodeUnexamined => Pattern::PDeadCodeUnexamined,
             Kind::PUntested => Pattern::PUntested,
             Kind::PUntestedUnexamined => Pattern::PUntestedUnexamined,
-            Kind::PLayerViolation => Pattern::PLayerViolation,
-            Kind::PLayerViolationUnexamined => Pattern::PLayerViolationUnexamined,
             Kind::P5TestsAssertEmpty => Pattern::P5TestsAssertEmpty,
             Kind::P5LivePathStranded => Pattern::P5LivePathStranded,
             Kind::P5LivePathUnexamined(_) => Pattern::P5LivePathUnexamined,
@@ -630,8 +611,6 @@ impl Kind {
             Kind::PDeadCodeUnexamined => "dead-code-unexamined",
             Kind::PUntested => "untested",
             Kind::PUntestedUnexamined => "untested-unexamined",
-            Kind::PLayerViolation => "layer-violation",
-            Kind::PLayerViolationUnexamined => "layer-violation-unexamined",
             Kind::P5TestsAssertEmpty => "tests-assert-empty",
             Kind::P5LivePathStranded => "live-path-stranded",
             Kind::P5LivePathUnexamined(_) => "live-path-unexamined",
@@ -663,10 +642,8 @@ impl Kind {
             },
             Kind::PDeadCodeUnexamined
             | Kind::PUntestedUnexamined
-            | Kind::PLayerViolationUnexamined
             | Kind::Unexamined { .. } => Run,
             Kind::PDeadCode | Kind::PUntested | Kind::PDsSentinel => Line,
-            Kind::PLayerViolation => Path,
             Kind::PTodo(kind) => match kind {
                 PtodoKind::Untracked
                 | PtodoKind::MalformedCite
@@ -725,14 +702,12 @@ impl Kind {
             | Kind::P5TestsAssertEmpty
             | Kind::P5LivePathStranded
             | Kind::PDeadCode
-            | Kind::PUntested
-            | Kind::PLayerViolation => Layout::Bare,
+            | Kind::PUntested => Layout::Bare,
             Kind::P1ProducerOrphan
             | Kind::P1TaskUnexamined(_)
             | Kind::P5LivePathUnexamined(_)
             | Kind::PDeadCodeUnexamined
             | Kind::PUntestedUnexamined
-            | Kind::PLayerViolationUnexamined
             | Kind::PDiag(_)
             | Kind::PDocCover(_)
             | Kind::PDeliveredCheckPath(_)
@@ -780,12 +755,11 @@ mod tests {
 
     /// The patterns whose own kinds record an unexamined detector, so no
     /// [`Kind::Unexamined`] row exists for them.
-    const UNEXAMINED_RECORD_PATTERNS: [Pattern; 5] = [
+    const UNEXAMINED_RECORD_PATTERNS: [Pattern; 4] = [
         Pattern::P1TaskUnexamined,
         Pattern::P5LivePathUnexamined,
         Pattern::PDeadCodeUnexamined,
         Pattern::PUntestedUnexamined,
-        Pattern::PLayerViolationUnexamined,
     ];
 
     /// [`table`]'s rows a detector emits: all but the dispatcher's
@@ -1103,13 +1077,6 @@ mod tests {
                 PREFIXED,
             ),
             (
-                Kind::PLayerViolationUnexamined,
-                P::PLayerViolationUnexamined,
-                "layer-violation-unexamined",
-                Run,
-                PREFIXED,
-            ),
-            (
                 Kind::P2ConsumerStub,
                 P::P2ConsumerStub,
                 "consumer-stub",
@@ -1156,13 +1123,6 @@ mod tests {
                 P::PUntested,
                 "untested",
                 Line,
-                Layout::Bare,
-            ),
-            (
-                Kind::PLayerViolation,
-                P::PLayerViolation,
-                "layer-violation",
-                Path,
                 Layout::Bare,
             ),
         ]
@@ -1244,7 +1204,7 @@ mod tests {
         for pattern in Pattern::ALL {
             assert!(covered.contains(pattern), "no Kind has pattern {pattern:?}");
         }
-        assert_eq!(Pattern::ALL.len(), 23);
+        assert_eq!(Pattern::ALL.len(), 21);
     }
 
     /// A summary numbers its line only when the finding is about a line.

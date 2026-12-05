@@ -2,7 +2,7 @@
 //!
 //! Tests for compiling `#name` and `#name(args)` pragmas at module and block level.
 
-use reify_core::Severity;
+use reify_core::{KernelId, Severity};
 use reify_test_support::{
     compile_source, compile_source_with_stdlib, errors_only, steel_elastic_source, warnings_only,
 };
@@ -2342,7 +2342,7 @@ fn kernel_pragma_absent_keeps_kernel_pragma_none() {
 }
 
 /// `#kernel(occt)` (the only valid v0.1 kernel ident) sets
-/// `kernel_pragma = Some("occt")`, emits no errors, and emits no warnings about
+/// `kernel_pragma = Some(KernelId::Occt)`, emits no errors, and emits no warnings about
 /// expected/ignored/unknown/deferred forms. Mirrors the structure of
 /// `solver_pragma_with_bare_ident_sets_name_and_empty_options`.
 #[test]
@@ -2355,8 +2355,8 @@ fn kernel_pragma_with_occt_sets_kernel_pragma() {
     );
     assert_eq!(
         module.kernel_pragma,
-        Some("occt".to_string()),
-        "expected kernel_pragma Some(\"occt\") for #kernel(occt), got {:?}",
+        Some(KernelId::Occt),
+        "expected kernel_pragma Some(KernelId::Occt) for #kernel(occt), got {:?}",
         module.kernel_pragma
     );
 
@@ -2379,65 +2379,69 @@ fn kernel_pragma_with_occt_sets_kernel_pragma() {
     );
 }
 
-/// `#kernel(<ident>)` for each of the v0.2 known kernel idents per PRD §10.8
-/// (`manifold`, `fidget`, `openvdb`) sets `kernel_pragma = Some(ident)`,
-/// emits no errors, and emits no `expected/ignored/unknown` warnings about
-/// `#kernel`. Locks the v0.2 expansion of the known-kernel allow-list beyond
-/// v0.1's occt-only acceptance.
-///
-/// Table-driven via a single `#[test]` to avoid byte-for-byte duplication
-/// across kernel idents — adding a 5th kernel is a one-line change to the
-/// `idents` array. Mirrors the shape of
-/// `kernel_pragma_with_occt_sets_kernel_pragma` (kept separate because occt
-/// also serves as the v0.1 acceptance fixture).
+/// `#kernel(<name>)` for every `KernelId` accepts exactly the pragma targets
+/// (`KernelId::is_pragma_target`): a target compiles clean and stores
+/// `kernel_pragma = Some(k)`; any other kernel gets the unknown-kernel error
+/// and stores `None`. Pins that the compiler derives its accepted set from the
+/// predicate, whose values `pragma_targets_are_kernel_id_all_minus_meshers`
+/// pins in reify-core.
 #[test]
-fn kernel_pragma_with_v02_known_idents_set_kernel_pragma() {
-    fn assert_v02_kernel_accepted(ident: &str) {
-        let source = format!("#kernel({ident})\nstructure S {{ param x : Real }}");
+fn kernel_pragma_accepts_exactly_the_kernel_id_pragma_targets() {
+    for k in KernelId::ALL {
+        let name = k.as_registry_name();
+        let source = format!("#kernel({name})\nstructure S {{ param x : Real }}");
         let module = compile_source(&source);
-        assert!(
-            errors_only(&module).is_empty(),
-            "[#kernel({ident})] unexpected errors: {:?}",
-            errors_only(&module)
-        );
-        assert_eq!(
-            module.kernel_pragma,
-            Some(ident.to_string()),
-            "[#kernel({ident})] expected kernel_pragma Some({ident:?}), got {:?}",
-            module.kernel_pragma
-        );
 
-        // Filter the diagnostic substring set used to spot bad-shape /
-        // unknown-ident warnings on `#kernel`. `deferred` was a v0.1-era
-        // wording (the production code no longer emits it on the happy
-        // path) — dropped from the filter so this set tracks current
-        // diagnostics only.
-        let bad_warns: Vec<_> = warnings_only(&module)
-            .into_iter()
-            .filter(|d| {
-                let m = d.message.to_lowercase();
-                m.contains("#kernel")
-                    && (m.contains("expected") || m.contains("ignored") || m.contains("unknown"))
-            })
-            .collect();
-        assert!(
-            bad_warns.is_empty(),
-            "[#kernel({ident})] expected no #kernel expected/ignored/unknown warnings, got: {bad_warns:?}",
-        );
-    }
-
-    for ident in ["manifold", "fidget", "openvdb"] {
-        assert_v02_kernel_accepted(ident);
+        if k.is_pragma_target() {
+            assert!(
+                errors_only(&module).is_empty(),
+                "[#kernel({name})] unexpected errors: {:?}",
+                errors_only(&module)
+            );
+            assert_eq!(
+                module.kernel_pragma,
+                Some(k),
+                "[#kernel({name})] expected kernel_pragma Some({k:?}), got {:?}",
+                module.kernel_pragma
+            );
+            let bad_warns: Vec<_> = warnings_only(&module)
+                .into_iter()
+                .filter(|d| {
+                    let m = d.message.to_lowercase();
+                    m.contains("#kernel")
+                        && (m.contains("expected")
+                            || m.contains("ignored")
+                            || m.contains("unknown"))
+                })
+                .collect();
+            assert!(
+                bad_warns.is_empty(),
+                "[#kernel({name})] expected no #kernel expected/ignored/unknown warnings, got: {bad_warns:?}",
+            );
+        } else {
+            let errors = errors_only(&module);
+            assert_eq!(
+                errors.len(),
+                1,
+                "[#kernel({name})] expected exactly 1 error, got: {errors:?}"
+            );
+            assert_eq!(
+                errors[0].message,
+                format!(
+                    "unknown kernel '{name}'; v0.2 supports {{fidget, manifold, occt, openvdb}}"
+                )
+            );
+            assert_eq!(
+                module.kernel_pragma, None,
+                "[#kernel({name})] a non-target kernel must store nothing"
+            );
+        }
     }
 }
 
 /// `#kernel(brep_xyz)` (an unknown kernel ident — not in the v0.2 known set
-/// `{fidget, manifold, occt, openvdb}` per PRD §10.8) emits exactly one
-/// error-level diagnostic with the literal v0.2 wording, and stores the
-/// user-declared name verbatim per the storage-reflects-declared design
-/// decision. Mirrors the storage assertion shape of
-/// `version_pragma_too_new_number_form_emits_error_with_supported_wording`,
-/// which is the analogous non-warning policy for `#version`.
+/// `{fidget, manifold, occt, openvdb}`) emits exactly one error-level
+/// diagnostic with the literal v0.2 wording; an unknown ident stores nothing.
 #[test]
 fn kernel_pragma_with_unknown_ident_emits_unknown_kernel_error() {
     let module = compile_source("#kernel(brep_xyz)\nstructure S { param x : Real }");
@@ -2459,13 +2463,33 @@ fn kernel_pragma_with_unknown_ident_emits_unknown_kernel_error() {
     // Severity is Error, not Warning — pin via errors_only above.
     assert_eq!(kernel_errors[0].severity, Severity::Error);
 
-    // Storage-reflects-declared: kernel_pragma stores the user-declared
-    // ident verbatim, even though validation produced an error. Same policy
-    // used for `declared_version` on too-new versions.
+    assert!(
+        module.kernel_pragma.is_none(),
+        "expected kernel_pragma None for #kernel(brep_xyz) (an unknown ident stores nothing), got {:?}",
+        module.kernel_pragma
+    );
+}
+
+/// `#kernel(gmsh)` names a registered kernel that is not a `#kernel(...)`
+/// target (a mesher), so it gets exactly the unknown-kernel error, worded
+/// byte-for-byte as for any other unknown ident.
+#[test]
+fn kernel_pragma_gmsh_is_rejected_with_the_byte_identical_unknown_kernel_error() {
+    let module = compile_source("#kernel(gmsh)\nstructure S { param x : Real }");
+
+    let errors = errors_only(&module);
     assert_eq!(
-        module.kernel_pragma,
-        Some("brep_xyz".to_string()),
-        "expected kernel_pragma Some(\"brep_xyz\") for #kernel(brep_xyz) (storage reflects declared), got {:?}",
+        errors.len(),
+        1,
+        "expected exactly 1 error for #kernel(gmsh), got: {errors:?}"
+    );
+    assert_eq!(
+        errors[0].message,
+        "unknown kernel 'gmsh'; v0.2 supports {fidget, manifold, occt, openvdb}"
+    );
+    assert!(
+        module.kernel_pragma.is_none(),
+        "expected kernel_pragma None for #kernel(gmsh), got {:?}",
         module.kernel_pragma
     );
 }
@@ -2592,8 +2616,8 @@ fn multiple_module_level_kernel_pragmas_first_wins() {
     );
     assert_eq!(
         module.kernel_pragma,
-        Some("occt".to_string()),
-        "expected kernel_pragma Some(\"occt\") for first-wins, got {:?}",
+        Some(KernelId::Occt),
+        "expected kernel_pragma Some(KernelId::Occt) for first-wins, got {:?}",
         module.kernel_pragma
     );
 

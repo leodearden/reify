@@ -424,7 +424,6 @@ mod tests {
         let params = vec![AutoParam {
             id: thickness_id.clone(),
             param_type: Type::length(),
-            bounds: Some((0.001, 0.1)),
             free: false,
         }];
 
@@ -481,13 +480,11 @@ mod tests {
             AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: false,
             },
             AutoParam {
                 id: angle_id.clone(),
                 param_type: Type::angle(),
-                bounds: Some((0.0, std::f64::consts::PI)),
                 free: false,
             },
         ];
@@ -715,13 +712,11 @@ mod tests {
             AutoParam {
                 id: ValueCellId::new("Bracket", "thickness"),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: false,
             },
             AutoParam {
                 id: ValueCellId::new("Bracket", "angle"),
                 param_type: Type::angle(),
-                bounds: Some((0.0, std::f64::consts::PI)),
                 free: false,
             },
         ];
@@ -781,13 +776,11 @@ mod tests {
             AutoParam {
                 id: thickness_id.clone(),
                 param_type: Type::length(),
-                bounds: Some((0.001, 0.1)),
                 free: false,
             },
             AutoParam {
                 id: angle_id.clone(),
                 param_type: Type::angle(),
-                bounds: Some((0.0, std::f64::consts::PI)),
                 free: false,
             },
         ];
@@ -861,7 +854,6 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: q_id.clone(),
             param_type: Type::dimensionless_scalar(),
-            bounds: Some((1.0, 100.0)),
             free: true,
         }];
 
@@ -1095,7 +1087,6 @@ mod tests {
         let auto_params = vec![AutoParam {
             id: q_id.clone(),
             param_type: Type::dimensionless_scalar(),
-            bounds: Some((1.0, 100.0)),
             free: true,
         }];
 

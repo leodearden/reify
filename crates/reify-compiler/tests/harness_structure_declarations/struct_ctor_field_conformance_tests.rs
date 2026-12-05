@@ -1434,15 +1434,14 @@ fn migrated_hydro_conformer_port_body_stays_clean() {
 // `point3(0m, 0m, 0m)` types as a real `Type::Point { n: 3, quantity: Scalar[m] }`
 // whose quantity slot MATCHES the param's `Length`, so the quantity rule is
 // consulted here and agrees. The two fixtures below are the CLEAN LEG of that
-// rule at the ctor seam, not a carve-out from it.
+// rule at the ctor seam, not a carve-out from it. (Premise changed at task 5344
+// `3c4ee5e9ac`; narrative in the *Point / Vector quantity-slot convention*
+// section of `crates/reify-core/src/ty.rs`.)
 //
-// This is NOT the placeholder tolerance. That still exists
-// (`is_numeric_scalar_leaf`, in `type_acceptance.rs`) and covers `Int`, ANY
-// `Type::Scalar { .. }` (dimension-blind) and `Type::ScalarParam(_)` — see
-// `bare_numeric_literal_at_point_param_stays_clean` and
-// `dimensioned_scalar_at_point_param_stays_clean` further down this file.
-// (Premise changed at task 5344 `3c4ee5e9ac`; narrative in the *Point / Vector
-// quantity-slot convention* section of `crates/reify-core/src/ty.rs`.)
+// A scalar at a Point slot is a different cell: it is rejected by the family
+// check whatever its dimension — see `point_rejects_scalar_args` in
+// acceptance_divergence_parity_tests.rs and the "Point ← a scalar of any kind"
+// section further down this file.
 //
 // Shape taken from examples/anisotropic_bar.ri and the five
 // examples/tensegrity_*.ri files.
@@ -1547,156 +1546,70 @@ fn list_of_point_param_given_matching_dimensioned_point3_calls_stays_clean() {
     );
 }
 
-const SRC_BARE_NUMERIC_AT_POINT_PARAM: &str = r#"module test.bare_numeric_at_point
+// ── (b) Point ← a scalar of any kind: rejected ─────────────────────────────
+//
+// A scalar is not a point, whatever its dimension: an `Int`, a `Scalar` of any
+// dimension (the point's own included), a scalar-returning call, and a
+// dimension-generic `Scalar<Q>` all fail the `Point` arm's family check before
+// any quantity is compared. The `let`-form legs (`5`, `5kg`, `abs(-5kg)`) are
+// pinned at every site by `point_rejects_scalar_args` in
+// acceptance_divergence_parity_tests.rs. The probes below add the two legs that
+// test does not reach, and pin the WHOLE-TYPE message ("has type"), which is
+// what separates the family rejection from the quantity-slot one ("has
+// quantity").
+
+const SRC_MATCHING_DIMENSION_SCALAR_SUB_AT_POINT_PARAM: &str = r#"module test.matching_scalar_sub_at_point
 structure def Anchor { param origin : Point3<Length> }
 structure def Root {
-    let a = Anchor(origin: 5)
+    sub a = Anchor(origin: 3mm)
 }
 "#;
 
-/// THE RESIDUAL that survived task 5344 — the only remaining justification for
-/// `is_numeric_scalar_leaf`'s `Point` branch, and until now pinned by
-/// nothing at all.
-///
-/// Spec §4.9 lists this cell as Known limitation #8121, but in prose only. This
-/// fixture makes it a measured, held fact.
-///
-/// **Why it is needed.** The branch's most VISIBLE input — every corpus
-/// `point3(…)` arg — went away at 5344, leaving the `Point` case looking dead.
-/// Without THIS fixture a reader could reasonably conclude 5344 killed it
-/// entirely, delete it, and watch every other test in both files stay green
-/// while `Anchor(origin: 5)` silently became a rejection against the whole corpus.
-/// This is the regression fence that makes that deletion visible.
-///
-/// It pins the `Int` leg ALONE. The branch's membership is wider — any
-/// `Type::Scalar { .. }`, dimensioned or not, plus `Type::ScalarParam(_)` — so
-/// do not read this fixture as the branch's whole surviving input set;
-/// `dimensioned_scalar_at_point_param_stays_clean` and
-/// `scalar_returning_call_at_point_param_stays_clean` pin the rest.
-///
-/// That "every other test stays green" is MEASURED, not assumed. Killing the
-/// `is_numeric_scalar_leaf(arg)` branch of `point_verdict` in
-/// `type_acceptance.rs` (replacing its `Accept` with `Reject`) fails exactly this
-/// fixture and the two siblings named above —
-/// `dimensioned_scalar_at_point_param_stays_clean` and
-/// `scalar_returning_call_at_point_param_stays_clean`, one per surviving leg —
-/// while every other test in this file, every in-module `conformance` probe, and
-/// the `no_example_emits_ctor_field_conformance_diagnostics` corpus gate all
-/// stay green, because no `.ri` example passes a scalar to a `Point` param
-/// today. That is precisely why the branch needs these fixtures rather than a
-/// comment.
-///
-/// **It is a RULING, not an oversight.** The tolerance is the deliberate
-/// `Type::Geometry`-class placeholder exclusion (GHR-γ): geometry constructors
-/// compile to a dimensionless-scalar placeholder and are excluded in the same
-/// way. Anyone tightening this arm must therefore treat this cell as a decision
-/// to be re-opened rather than a bug to be fixed — and must also account for
-/// the branch's other legs: any `Type::Scalar { .. }`, and `Type::ScalarParam(_)`,
-/// which stands for a dimension that is not yet resolved rather than one that is
-/// absent.
-///
-/// MEASURED at HEAD `2c449f5d6e`: CLEAN, zero compile errors.
-#[test]
-fn bare_numeric_literal_at_point_param_stays_clean() {
-    let module = compile_source_with_stdlib(SRC_BARE_NUMERIC_AT_POINT_PARAM);
-    // Non-vacuity guard — ESSENTIAL for a CLEAN fixture, which is otherwise
-    // indistinguishable from one that never compiled. The `Point3<Length>` param
-    // spelling is shown to resolve-and-reject by the cross-dimension fixture
-    // further down this file, which uses the identical `Anchor` declaration.
-    assert!(
-        non_ctor_conformance_errors(&module).is_empty(),
-        "fixture must compile cleanly apart from the ctor-conformance fault under \
-         test, got: {:?}",
-        non_ctor_conformance_errors(&module)
-    );
-    let diags = ctor_conformance_diags(&module);
-    assert!(
-        diags.is_empty(),
-        "a bare numeric literal at a Point3<Length> param must stay SILENT — this is the \
-         `is_numeric_scalar_leaf` Point branch's `Int` leg, and it is a deliberate \
-         GHR-γ placeholder exclusion, not an oversight. If this now fires, that branch has \
-         been narrowed or deleted: re-read the ruling in crates/reify-core/src/ty.rs and the \
-         arm's own comment in `point_verdict` (type_acceptance.rs) before retargeting, and check the branch's \
-         other legs (any Type::Scalar {{ .. }}, Type::ScalarParam(_)) at the same time. \
-         Got: {diags:#?}"
-    );
-}
-
-const SRC_DIMENSIONED_SCALAR_AT_POINT_PARAM: &str = r#"module test.dim_scalar_at_point
-structure def Anchor { param origin : Point3<Length> }
-structure def Root {
-    let a = Anchor(origin: 5kg)
-}
+const SRC_SCALAR_PARAM_AT_POINT_PARAM: &str = r#"module test.scalar_param_at_point
+structure def W { param origin : Point3<Length> }
+fn fwd<Q: Dimension>(x: Scalar<Q>) -> W { W(origin: x) }
 "#;
 
-const SRC_SCALAR_CALL_AT_POINT_PARAM: &str = r#"module test.scalar_call_at_point
-structure def Anchor { param origin : Point3<Length> }
-structure def Root {
-    let a = Anchor(origin: abs(-5kg))
-}
-"#;
-
-/// THE FULL SIZE of the `Point` arm's placeholder tolerance — the sibling of
-/// `bare_numeric_literal_at_point_param_stays_clean`, and the reason that test's
-/// cell must not be read as the branch's whole membership.
-///
-/// [`is_numeric_scalar_leaf`] matches `Int | Scalar { .. } | ScalarParam(_)`,
-/// and `Type::Scalar { .. }` is dimension-BLIND. So a scalar of the WRONG
-/// dimension at a `Point` slot — `Anchor(origin: 5kg)` against
-/// `Point3<Length>` — is silent too, even though the very same `5kg` at a
-/// `Scalar<Length>` slot is rejected (`g_i2_cross_dimension_arg_at_dimensioned_slot_errors`).
-/// That asymmetry is the actual bounded cost, and it is strictly larger than a
-/// bare literal.
-///
-/// Pinned so the membership claim in `is_numeric_scalar_leaf`'s doc cannot
-/// drift back to "a bare numeric literal and `ScalarParam` only": narrowing the
-/// shared predicate to `Int | ScalarParam` to make that claim true would fail
-/// THIS test — and would also break the `Matrix`/`Tensor` arm's rank-0 scalar
-/// accept, which wants a real dimensioned `Scalar` (Rules 2a/2b).
-#[test]
-fn dimensioned_scalar_at_point_param_stays_clean() {
-    let module = compile_source_with_stdlib(SRC_DIMENSIONED_SCALAR_AT_POINT_PARAM);
+/// Asserts `source` compiles cleanly apart from exactly one whole-type
+/// `ArgTypeMismatch` Error on `origin`, naming the arg as `arg_type` and the
+/// param as `Point3<Scalar[m]>`.
+fn assert_scalar_rejected_at_point_param(source: &str, arg_type: &str, label: &str) {
+    let module = compile_source_with_stdlib(source);
     assert!(
         non_ctor_conformance_errors(&module).is_empty(),
-        "fixture must compile cleanly apart from the ctor-conformance fault under \
+        "{label}: fixture must compile cleanly apart from the ctor-conformance fault under \
          test, got: {:?}",
         non_ctor_conformance_errors(&module)
     );
-    let diags = ctor_conformance_diags(&module);
+    let diags = assert_single_arg_type_mismatch_error_in(&module, "origin", label);
+    let message = &diags[0].message;
     assert!(
-        diags.is_empty(),
-        "a DIMENSIONED scalar at a Point3<Length> param is silent today — \
-         `is_numeric_scalar_leaf` matches any `Type::Scalar {{ .. }}` regardless of \
-         dimension. If this now fires, the Point arm's tolerance has been narrowed: that is a \
-         legitimate tightening, but re-read the ruling in crates/reify-core/src/ty.rs and \
-         check the Matrix/Tensor rank-0 accept, which shares the predicate. Got: {diags:#?}"
+        message.contains(&format!("has type '{arg_type}'"))
+            && message.contains("requires type 'Point3<Scalar[m]>'"),
+        "{label}: expected the whole-type form naming '{arg_type}' and \
+         'Point3<Scalar[m]>', got: {message:?}"
     );
 }
 
-/// A scalar-returning FUNCTION CALL reaches the same branch and is likewise
-/// silent — the measurement that keeps the `FunctionCall`-shaped narrowing an
-/// OPEN option rather than a closed one.
-///
-/// `abs(-5kg)` types as `Scalar[kg]`, so it lands on the placeholder leg exactly
-/// as the bare literal does, with a dimension that disagrees with the param's
-/// `Length`. Task 5344 moved `point3(…)` off this branch, but it did NOT empty
-/// the branch of `FunctionCall`-shaped inputs, so the standing follow-up
-/// ("tighten to a `FunctionCall`-shaped check") remains available and motivated.
+/// A scalar of the point's OWN dimension is still not a point, and the
+/// `sub =` binding form is judged like `let`.
 #[test]
-fn scalar_returning_call_at_point_param_stays_clean() {
-    let module = compile_source_with_stdlib(SRC_SCALAR_CALL_AT_POINT_PARAM);
-    assert!(
-        non_ctor_conformance_errors(&module).is_empty(),
-        "fixture must compile cleanly apart from the ctor-conformance fault under \
-         test, got: {:?}",
-        non_ctor_conformance_errors(&module)
+fn matching_dimension_scalar_in_sub_form_at_point_param_errors_arg_type_mismatch() {
+    assert_scalar_rejected_at_point_param(
+        SRC_MATCHING_DIMENSION_SCALAR_SUB_AT_POINT_PARAM,
+        "Scalar[m]",
+        "sub = Point3<Length> ← 3mm",
     );
-    let diags = ctor_conformance_diags(&module);
-    assert!(
-        diags.is_empty(),
-        "a scalar-returning FunctionCall at a Point3<Length> param is silent today. If this \
-         now fires, the FunctionCall-shaped narrowing has been taken — update the residual \
-         note on the Point arm in conformance/mod.rs. Got: {diags:#?}"
+}
+
+/// A dimension-generic `Scalar<Q>` is rejected before instantiation: unlike at
+/// a `Scalar` slot (D4-5), no binding of `Q` makes a scalar a point.
+#[test]
+fn scalar_param_arg_at_point_param_errors_arg_type_mismatch() {
+    assert_scalar_rejected_at_point_param(
+        SRC_SCALAR_PARAM_AT_POINT_PARAM,
+        "Scalar<Q>",
+        "Point3<Length> ← Scalar<Q>",
     );
 }
 
@@ -1707,12 +1620,8 @@ structure def Root {
 }
 "#;
 
-/// Value floor for the promoted `Point` family: a `String` is not point-shaped
-/// and is not the numeric placeholder, so it must be rejected.
-///
-/// This is the probe that fences the placeholder tolerance: it is narrow
-/// (`Int | Scalar` only), NOT `type_compat.rs::is_scalar_like_leaf`, which also
-/// admits `Bool`/`String`/`Enum`/`StructureRef`/`TraitObject`/`Geometry`.
+/// Value floor for the promoted `Point` family: a `String` is not point-shaped,
+/// so it is rejected like every other non-point arg.
 #[test]
 fn point_param_given_string_errors_arg_type_mismatch() {
     assert_single_arg_type_mismatch_error(
@@ -1764,9 +1673,9 @@ fn option_wrapped_point_param_given_string_errors() {
 //
 // A nested list literal is the idiomatic spelling of a Matrix3x3, but it
 // compiles to `List<List<Real>>` and `type_compatible` has no
-// `List<List<Real>>` → Matrix arm. Unlike the Point family this is NOT a
-// placeholder artifact — it is a genuinely missing coercion rule, so it cannot
-// be fixed by placeholder detection alone. Shape from the MassProperties ctor
+// `List<List<Real>>` → Matrix arm. This is NOT a placeholder artifact — it is
+// a genuinely missing coercion rule, so it cannot be fixed by placeholder
+// detection alone. Shape from the MassProperties ctor
 // in every examples/dynamics/*_idyn.ri.
 const SRC_FAMILY_MATRIX: &str = r#"module test.family_matrix
 structure def Body { param inertia : Matrix<3, 3, MomentOfInertia> }
@@ -1831,8 +1740,7 @@ structure def Root {
 /// silent on exactly the shape the accept was written to admit.
 ///
 /// `list_bottoms_out_numeric` closes it by peeling `List` recursively and
-/// requiring a numeric/tensor bottom — the same narrowness the `Point` arm's
-/// placeholder tolerance already had.
+/// requiring a numeric/tensor bottom.
 #[test]
 fn matrix_param_given_string_list_errors_arg_type_mismatch() {
     assert_single_arg_type_mismatch_error(
@@ -3790,8 +3698,9 @@ structure def Root {
 /// the fixture directly above, but reached through a `let` binding rather than a
 /// direct call at the arg position.
 ///
-/// This route is the reason the `Point` tolerance lives INSIDE `point_verdict`
-/// (`type_acceptance.rs`) rather than as an arg-side `CompiledExpr` skip: an arg-side skip sees a `FunctionCall`, so it
+/// This route is the reason the `Point` arm's type-level rule (the quantity
+/// check) lives INSIDE `point_verdict` (`type_acceptance.rs`) rather than as an
+/// arg-side `CompiledExpr` check: an arg-side check sees a `FunctionCall`, so it
 /// would MISS the resulting `ValueRef`, and only the type-level walker reaches
 /// it. That is a behavioural claim about a second entry point, and this fixture
 /// is what holds it — neither the direct-call fixture above nor the hand-built

@@ -37,6 +37,7 @@ mod cmd;
 mod constraint_report;
 mod dev;
 mod diagnostic_line;
+mod geometry_routing;
 mod help;
 mod module_capabilities;
 mod sigpipe;
@@ -93,15 +94,7 @@ fn main() -> ExitCode {
         Command::Doc => cmd::doc::cmd_doc(subcommand_args),
         Command::Lsp => cmd::lsp::cmd_lsp(),
         Command::Gui => cmd::gui::cmd_gui(subcommand_args),
-        Command::GuiDebug => {
-            // `gui-debug` is sugar for `gui --debug`: prepend the flag and
-            // route through the same code path as `cmd_gui` so the two entry
-            // points share argument parsing and binary-launch logic.
-            let mut forwarded: Vec<String> = Vec::with_capacity(subcommand_args.len() + 1);
-            forwarded.push("--debug".to_string());
-            forwarded.extend(subcommand_args.iter().cloned());
-            cmd::gui::cmd_gui(&forwarded)
-        }
+        Command::GuiDebug => cmd::gui::cmd_gui_debug(subcommand_args),
         Command::Explain => cmd::explain::cmd_explain(subcommand_args),
         Command::Fix => cmd::fix::cmd_fix(subcommand_args),
         Command::Dev => dev::cmd_dev(subcommand_args),
@@ -301,12 +294,10 @@ const EVAL_FAMILY_POSTURE: reify_eval::SolverPosture =
 /// This mirrors the GUI's `EngineSession::with_registered_kernel` solver so that
 /// CLI and GUI resolve auto-params identically.
 ///
-/// Both the geometry branch (`with_registered_kernel + build()`) and the plain
-/// branch (`Engine::new(None) + eval()`) share this setup; only the constructor
-/// and the terminal `build()`/`eval()` call differ.  Factoring the shared setup
-/// here keeps the posture, [`register_compute_trampolines`] and the
-/// persistent-cache attach together, so no caller can pair the cache with a
-/// different posture.
+/// [`geometry_routing::geometry_routed_front_end`] picks the constructor this
+/// function is handed. Keeping the posture, [`register_compute_trampolines`] and
+/// the persistent-cache attach together here means no caller can pair the cache
+/// with a different posture.
 ///
 /// Both the FEA/buckling/modal trampolines and the shell-extract trampoline are
 /// registered here via [`register_compute_trampolines`], mirroring the GUI's call

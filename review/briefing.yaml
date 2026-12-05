@@ -126,7 +126,7 @@ phase2_scanners:
       P1 producer-orphan (jcodemunch-diffed per done task), P2
       consumer-stub, P5 phantom-done, plus deterministic detectors:
       PTODO (TODO-citation invariant), PDSSENTINEL, PDIAG, PDOCCOVER,
-      PDCHECK, and the advisory jcodemunch trio PDEAD/PUNTESTED/PLAYER
+      PDCHECK, and the advisory jcodemunch pair PDEAD/PUNTESTED
       (Low/log-only until a live-corpus FP review justifies promotion —
       jcodemunch's Rust accuracy is unproven).
     triage: >
@@ -578,7 +578,7 @@ subprojects:
       - "P1/P2/P5 findings match the /audit skill's severity routing (High escalate, Medium file, Low log) and never flip task status"
 
     key_decisions:
-      - decision: "jcodemunch-backed detectors (PDEAD/PUNTESTED/PLAYER) ship at Low/log-only with no auto-filed tasks"
+      - decision: "jcodemunch-backed detectors (PDEAD/PUNTESTED/PLAYER) ship at Low/log-only with no auto-filed tasks (PLAYER retired by task 6116)"
         why: "jcodemunch is tuned for Python/JS/TS; Rust accuracy is unproven. Promote only after a live-corpus false-positive review."
       - decision: "PTODO ratchet is severity-blind and structural-only; liveness is split out (PRD §19 ruling, 2026-09-26)"
         why: "DB-present liveness must never regenerate the baseline; `env -u` is not 'DB-absent' on main."

@@ -63,6 +63,8 @@ mod comparison_operand_guard_tests;
 mod dimension_overflow_compile_tests;
 #[path = "harness_type_checking/direction_operator_table_tests.rs"]
 mod direction_operator_table_tests;
+#[path = "harness_type_checking/edge_class_selector_typing_tests.rs"]
+mod edge_class_selector_typing_tests;
 #[path = "harness_type_checking/expr_error_sentinel_tests.rs"]
 mod expr_error_sentinel_tests;
 #[path = "harness_type_checking/field_op_typing_tests.rs"]

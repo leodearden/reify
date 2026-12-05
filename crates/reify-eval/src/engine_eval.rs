@@ -1921,7 +1921,6 @@ fn build_auto_param_list(cells: &[&ValueCellDecl]) -> Vec<AutoParam> {
         .map(|cell| AutoParam {
             id: cell.id.clone(),
             param_type: cell.cell_type.clone(),
-            bounds: None,
             free: cell.kind.is_auto_free(),
         })
         .collect()
@@ -14588,7 +14587,6 @@ mod objective_auto_reach_tests {
             param_type: Type::Scalar {
                 dimension: DimensionVector::LENGTH,
             },
-            bounds: None,
             free: true,
         }
     }
@@ -14865,7 +14863,6 @@ mod objective_unconsumed_gate_tests {
             param_type: Type::Scalar {
                 dimension: DimensionVector::LENGTH,
             },
-            bounds: None,
             free: true,
         }
     }

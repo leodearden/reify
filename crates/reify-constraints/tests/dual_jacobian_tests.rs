@@ -34,7 +34,7 @@ fn scalar_ty(dim: DimensionVector) -> Type {
 }
 
 fn auto(name: &str, dim: DimensionVector) -> AutoParam {
-    AutoParam { id: cell(name), param_type: scalar_ty(dim), bounds: None, free: false }
+    AutoParam { id: cell(name), param_type: scalar_ty(dim), free: false }
 }
 
 fn aref(name: &str, dim: DimensionVector) -> CompiledExpr {

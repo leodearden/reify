@@ -25,7 +25,7 @@ use reify_audit::jcodemunch_client::RealJCodemunchOps;
 use reify_audit::kind::{Kind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeadSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding,
-    JCodemunchOps, LayerViolation, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject,
+    JCodemunchOps, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject,
     SymbolReference, TaskMetadata, UntestedSymbol, p1_producer_orphan,
 };
 use rusqlite::Connection;
@@ -1315,13 +1315,12 @@ mod tests {
         );
     }
 
-    /// Pins the new-detector API surface introduced by L-TRAIT: three new result
-    /// structs (DeadSymbol / UntestedSymbol / LayerViolation) and three new
-    /// Pattern variants (PDeadCode / PUntested / PLayerViolation). Renaming any
-    /// struct field or Pattern variant will fail this test at compile time —
-    /// exactly what downstream detector leaves (L-PDEAD / L-PUNTESTED / L-PLAYER)
-    /// need from a stable API. No serde round-trip or docstring assertions —
-    /// wire-shape decode is L-CLIENT's boundary test.
+    /// Pins the new-detector API surface introduced by L-TRAIT: the result
+    /// structs DeadSymbol / UntestedSymbol and the Pattern variants
+    /// PDeadCode / PUntested. Renaming any struct field or Pattern variant will
+    /// fail this test at compile time — exactly what downstream detector leaves
+    /// (L-PDEAD / L-PUNTESTED) need from a stable API. No serde round-trip or
+    /// docstring assertions — wire-shape decode is L-CLIENT's boundary test.
     #[test]
     fn new_detector_types_api_surface_pin() {
         let jc = MockJCodemunchOps::new();
@@ -1362,21 +1361,9 @@ mod tests {
             confidence: 0.8,
         };
 
-        // LayerViolation: destructure every field by name.
-        let LayerViolation {
-            from_file: _,
-            to_file: _,
-            rule: _,
-        } = LayerViolation {
-            from_file: "crates/gui/src/main.rs".to_string(),
-            to_file: "crates/kernel/src/solver.rs".to_string(),
-            rule: "gui-must-not-depend-on-kernel".to_string(),
-        };
-
         // Pattern: reference each new variant.
         let _: Pattern = Pattern::PDeadCode;
         let _: Pattern = Pattern::PUntested;
-        let _: Pattern = Pattern::PLayerViolation;
 
         // New mock methods: default-empty mock must return empty Vecs.
         let dead = jc.get_dead_code(0.5).expect("the mock answers get_dead_code");
@@ -1393,15 +1380,6 @@ mod tests {
             untested.is_empty(),
             "default mock get_untested_symbols must return empty Vec; got {:?}",
             untested
-        );
-
-        let violations = jc
-            .get_layer_violations()
-            .expect("the mock answers get_layer_violations");
-        assert!(
-            violations.is_empty(),
-            "default mock get_layer_violations must return empty Vec; got {:?}",
-            violations
         );
     }
 

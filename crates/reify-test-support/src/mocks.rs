@@ -26,14 +26,13 @@ pub fn empty_problem() -> ResolutionProblem {
 
 /// Standard single-param convenience for constraint-solving tests.
 ///
-/// Returns an `AutoParam` with `param_type = Type::length()`, `bounds = None`,
-/// `free = false`, and `id = cell_id`.  Callers that need a `Vec` can wrap with
+/// Returns an `AutoParam` with `param_type = Type::length()`, `free = false`,
+/// and `id = cell_id`.  Callers that need a `Vec` can wrap with
 /// `vec![single_auto_param(cell_id)]`.
 pub fn single_auto_param(cell_id: ValueCellId) -> AutoParam {
     AutoParam {
         id: cell_id,
         param_type: Type::length(),
-        bounds: None,
         free: false,
     }
 }
@@ -2504,7 +2503,6 @@ mod tests {
         let param = single_auto_param(cell_id.clone());
         assert_eq!(param.id, cell_id);
         assert_eq!(param.param_type, Type::length());
-        assert_eq!(param.bounds, None);
         assert!(!param.free);
     }
 

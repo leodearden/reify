@@ -98,7 +98,7 @@ The D3 `.ri`-fixture workflow applies to ι only (`procedural_prd_d3_verify_work
 | ι | `grammar-fixture` | grammar-fixture:tests/prd-gate/fixtures/s5_tensegrity_load_surface.ri — tree-sitter parse --quiet exit 0; reify check exit 0 at main (probe names) | PASS | manual: grammar gate evidence, committed with the PRD |
 | ι | `BT12-eval` | behavioural: reify eval on ι's committed fixture prints converged: true with per-node displacements | PASS | manual: BT12 is the enforcement |
 | η | `ri-surface-field` | producer:η | PASS | grep `enum RiSurface` present in `crates/reify-compute-contract/src` |
-| η | `lsp-hand-list-gone` | grep: const ALL_PRODUCTION_COMPUTE_TARGETS hand copy (18 of 19) at main | PASS | grep `const ALL_PRODUCTION_COMPUTE_TARGETS` absent in `crates/reify-lsp/src/diagnostics.rs` |
+| η | `lsp-hand-list-gone` | grep: const ALL_PRODUCTION_COMPUTE_TARGETS hand copy (18 of 19) at main | PASS | grep `const ALL_PRODUCTION_COMPUTE_TARGETS` absent in `crates/reify-lsp/src` |
 | η | `internal-result-register` | producer:η | PASS | grep `ENGINE_INTERNAL_RESULT_TYPES` present in `crates` |
 | η | `BT5-BT6` | behavioural: identity parity and register walk; seeded failures name the target / type | PASS | manual: BT5 and BT6 are the enforcement |
 | κ₁ | `workspace-member` | producer:κ₁ | PASS | grep `"crates/reify-analysis"` present in `Cargo.toml` |

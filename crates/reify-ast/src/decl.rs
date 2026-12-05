@@ -488,8 +488,8 @@ pub struct SubDecl {
     /// `is_none()` does not mean "opens no specialization scope".
     ///
     /// Both the grammar (task 3569) and the CST→AST lowering (task 3571) are
-    /// wired. `param_assignment` nodes inside the body are currently dropped
-    /// during lowering — their full round-trip is tracked by task 3573.
+    /// wired. `param_assignment` nodes are not members: they lower into
+    /// `spec_param_overrides` (task 3806) instead.
     pub body: Option<Vec<MemberDecl>>,
     /// Parameter overrides from the specialization-body (`specialization_body`
     /// grammar rule).  E.g. `sub b : Bearing { bore = auto }` →
@@ -1994,6 +1994,15 @@ pub struct ParseError {
 }
 
 impl ParseError {
+    /// The constructor every `ParseError` the parser emits is built through, so that a change
+    /// to what a parse error carries has one construction site to follow.
+    pub fn new(message: impl Into<String>, span: SourceSpan) -> Self {
+        Self {
+            message: message.into(),
+            span,
+        }
+    }
+
     /// Render as `line:col: message`, both 1-based, using the source text the span indexes.
     ///
     /// INV-SF-7 `parse-is-value-faithful` (docs/legibility/design-invariants.md), task #5392:

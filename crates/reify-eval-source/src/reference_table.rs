@@ -86,6 +86,9 @@ pub enum ReferenceRoot {
     Writer,
     /// A binder of the unit's own expression.
     Binder(ValueCellId),
+    /// The element a forall block ranges over, which the block's variable
+    /// names in its constraint's unit.
+    Element,
 }
 
 /// What a reference reads at the end of its steps.
@@ -160,6 +163,19 @@ pub(crate) struct Roots<'r> {
     pub(crate) text: Option<&'r ModuleName>,
     /// The type of each `let` of the braces the unit is written in.
     pub(crate) braces_lets: &'r BTreeMap<String, Type>,
+    /// What a forall block's variable names, in the unit of the block's
+    /// constraint.
+    pub(crate) element: Option<&'r ElementOf>,
+}
+
+/// What a forall block's variable names.
+#[derive(Debug, Clone)]
+pub(crate) enum ElementOf {
+    /// An element of the collection it ranges over, an instance of this
+    /// definition.
+    Instance(DefinitionName),
+    /// One of the values it ranges over, of this type.
+    Value(Type),
 }
 
 /// Where a unit's reads that it may not make are reported: the unit, in
@@ -310,6 +326,20 @@ fn walked<'w, 'd, T: Tables>(
             walk.outside = true;
             ReferenceRoot::Binder(id.clone())
         }
+        WrittenRoot::Element => {
+            let element = roots.element.unwrap_or_else(|| {
+                panic!(
+                    "a unit of `{}` reads a forall block's element only when it binds one",
+                    roots.instance.name().as_str()
+                )
+            });
+            walk.standing = match element {
+                ElementOf::Instance(definition) => Standing::Instance(definition.clone()),
+                ElementOf::Value(ty) => tables.value(roots.text, ty),
+            };
+            walk.outside = true;
+            ReferenceRoot::Element
+        }
     };
     for step in steps {
         walk.step(step);
@@ -340,10 +370,22 @@ struct Walk<'w, 'd, T> {
 }
 
 impl<T: Tables> Walk<'_, '_, T> {
+    /// Take `step`. A count step is the step to its collection's count
+    /// cell, which stands in for the step to the collection before it.
     fn step(&mut self, step: &SourceStep) {
         self.braces_at = None;
         let standing = std::mem::replace(&mut self.standing, Standing::Opaque);
         self.standing = match (standing, step) {
+            (_, SourceStep::Count) => {
+                let collection = match self.steps.pop() {
+                    Some(PathStep::Member(name)) => name,
+                    other => {
+                        panic!("a count step follows the step to its collection, not {other:?}")
+                    }
+                };
+                self.steps.push(PathStep::Count(collection));
+                Standing::Opaque
+            }
             (Standing::Instance(definition), SourceStep::Member(name)) => {
                 self.member(&definition, name)
             }
@@ -396,6 +438,7 @@ fn as_written(step: &SourceStep) -> PathStep {
                 .unwrap_or_else(|_| panic!("a path's written index is a literal >= 0: {index}")),
         )),
         SourceStep::Key(key) => PathStep::Element(PathElement::Key(PathKey::new(key.as_str()))),
+        SourceStep::Count => unreachable!("a count step is typed with the step before it"),
     }
 }
 

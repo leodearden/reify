@@ -86,9 +86,6 @@ The `scope` field carries exactly the flags used for the invocation. When flags 
 { "patterns": ["PUNTESTED"] }
 ```
 ```json
-{ "patterns": ["PLAYER"] }
-```
-```json
 { "patterns": ["PDSSENTINEL"] }
 ```
 ```json
@@ -101,7 +98,7 @@ The `scope` field carries exactly the flags used for the invocation. When flags 
 { "patterns": ["PDCHECK"] }
 ```
 
-> **Advisory P-\* patterns:** PDEAD, PUNTESTED, and PLAYER findings always carry `action_taken: "logged"` (Severity Low) — they are never escalated or auto-filed. See `references/severity-routing.md` for routing details.
+> **Advisory P-\* patterns:** PDEAD and PUNTESTED findings always carry `action_taken: "logged"` (Severity Low) — they are never escalated or auto-filed. See `references/severity-routing.md` for routing details.
 
 **Composed — `--task` + `--pattern`:**
 ```json

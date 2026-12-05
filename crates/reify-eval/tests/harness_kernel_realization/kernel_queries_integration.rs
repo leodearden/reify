@@ -60,7 +60,7 @@
 //! | `shared_edges`      | 1 edge per adjacent box pair    | `kernel_queries_adjacent_faces::adjacent_faces_and_shared_edges_compile_and_return_correct_semantics` |
 //! | `center_of_mass`    | centroid at origin for box      | `all_queries_walk_evals_top_level_helpers_to_non_undef` (this file)        |
 //! | `moment_of_inertia` | 3×3 MOMENT_OF_INERTIA tensor    | `kernel_queries_moment_of_inertia_smoke::moment_of_inertia_box_evals_to_analytic_tensor` |
-//! | `fillet` (3-arg)    | OUT OF SCOPE                    | deferred to task 3205                                                        |
+//! | `fillet` (3-arg)    | OUT OF SCOPE (not a §2 helper)  | `fillet_curated_edges_e2e::fillet_curated_edges_3205_e2e` (landed by #3205)  |
 
 use reify_constraints::SimpleConstraintChecker;
 use reify_core::identity::ValueCellId;

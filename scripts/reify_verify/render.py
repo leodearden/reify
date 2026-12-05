@@ -76,7 +76,7 @@ JSON_VERSION = 1
 
 def render_text(plan: Plan) -> tuple[str, ...]:
     return (
-        *_retry_marker(plan.retry_marker),
+        *retry_marker_lines(plan.retry_marker),
         *_header(plan),
         ENVIRONMENT_MARKER,
         *map(_env_text, plan.environment),
@@ -174,10 +174,9 @@ def render_command(command: Command) -> str:
             return f"{text} 2>&1" if command.stderr_to_stdout else text
         case NodeProject():
             return f"if test {command.guard_flag} {command.guard_path}; then {_subshell(command)}; fi"
-        case NodeLaneStart(projects=projects):
-            lane = " && ".join(render_command(project) for project in projects)
+        case NodeLaneStart():
             return (
-                f"{{ {LD_SCRUB}{lane} ; }} & {NODE_BG_PID}=$!; "
+                f"{{ {node_lane_command(command)} ; }} & {NODE_BG_PID}=$!; "
                 f"trap 'if kill \"${NODE_BG_PID}\" 2>/dev/null; then :; fi; _verify_cleanup' EXIT"
             )
         case NodeLaneJoin():
@@ -297,6 +296,11 @@ def _attempt_stamp(stamp: AttemptStamp) -> str:
     )
 
 
+def node_lane_command(start: NodeLaneStart) -> str:
+    """The text the node lane runs: the loader-path scrub, then each project, joined by ` && `."""
+    return LD_SCRUB + " && ".join(render_command(project) for project in start.projects)
+
+
 def _infra_leaf_loop(leaf: InfraLeafLoop) -> str:
     env = "".join(f"{name}={value} " for name, value in leaf.env)
     unset = "".join(f" -u {name}" for name in leaf.unset)
@@ -342,7 +346,8 @@ def render_env_line(line: EnvLine) -> str:
     raise TypeError(f"render_env_line: not an EnvLine: {line!r}")
 
 
-def _retry_marker(marker: RetryMarker | None) -> tuple[str, ...]:
+def retry_marker_lines(marker: RetryMarker | None) -> tuple[str, ...]:
+    """The failed_only retry's marker line, which the text plan and an executed run both print first."""
     if marker is None:
         return ()
     return (

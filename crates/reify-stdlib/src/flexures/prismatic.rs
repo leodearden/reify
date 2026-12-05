@@ -25,20 +25,16 @@ use super::common::{
     attach_compliance, cantilever_sigma_at, cantilever_theta_lim, declared_range, length_arg,
     make_compliance_record, make_flexure_joint, neutral, slender_beam, symmetric_angle_range,
     symmetric_length_range, yield_stress, youngs_modulus, InputFault, RangeKind,
+    SMALL_DEFLECTION_FRACTION,
 };
 
 /// Single-cantilever-blade PRB transverse stiffness coefficient (Howell §6.2).
 ///
 /// `k_trans = γ_pb · E · I / L³` with `γ_pb = 3.0`. Intentionally distinct
-/// from `beam::FIXED_FIXED_GAMMA = 12.0` (fixed-guided boundary condition, where
-/// both ends are oriented). The cantilever has one free end that both translates
-/// and rotates, yielding the smaller coefficient.
+/// from `common::FIXED_GUIDED_GAMMA` (fixed-guided boundary condition,
+/// where both ends are oriented). The cantilever has one free end that both
+/// translates and rotates, yielding the smaller coefficient.
 const PRISMATIC_BLADE_GAMMA: f64 = 3.0;
-
-/// Fallback cantilever transverse-displacement validity limit as a fraction of
-/// beam length. Used when the material carries no `yield_stress`. The PRB
-/// small-deflection model degrades past ~0.1·L for a cantilever.
-const SMALL_DEFLECTION_FRACTION: f64 = 0.1;
 
 /// Evaluate a prismatic-flexure constructor by name.
 ///

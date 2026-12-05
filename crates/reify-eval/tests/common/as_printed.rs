@@ -289,12 +289,12 @@ pub fn elastic_options(deterministic: bool) -> Value {
     )
 }
 
-/// A single `PointLoad { force: Real(force_n), direction: −Z }` inside a
+/// A single `PointLoad { force: force_n N, direction: −Z }` inside a
 /// `Value::List`, as expected by `solve_elastic_static_trampoline`'s
 /// `value_inputs[4]`.
 pub fn point_load_list(force_n: f64) -> Value {
     let fields: PersistentMap<String, Value> = [
-        ("force".to_string(), Value::Real(force_n)),
+        ("force".to_string(), scalar(force_n, DimensionVector::FORCE)),
         (
             "direction".to_string(),
             reify_test_support::values::direction_val(0.0, 0.0, -1.0),

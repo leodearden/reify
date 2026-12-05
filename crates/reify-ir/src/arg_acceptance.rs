@@ -718,10 +718,11 @@ pub fn accept_arg(value: &crate::value::Value, spec: &ArgSpec) -> Acceptance {
 /// [`accept_arg`], plus a bare `Real`/`Int` accepted as the legacy
 /// undimensioned spelling of a dimensioned reader position.
 ///
-/// TRANSITIONAL, and the ONE home of that rule. Its consumers are the FEA
-/// load readers (narrowed to [`accept_arg`] by γ3 #5802) and the dynamics
-/// mass / com / inertia / joint-compliance readers. A `Scalar` must still
-/// carry `spec.dimension`; a DIMENSIONLESS `Scalar` is a dimension, not bare.
+/// TRANSITIONAL, and the ONE home of that rule. Its consumers include the
+/// dynamics mass / com / inertia / joint-compliance readers and the
+/// `RayleighDamping` coefficients (reify-eval's `required_field_or_bare`);
+/// the FEA load readers no longer use it. A `Scalar` must still carry
+/// `spec.dimension`; a DIMENSIONLESS `Scalar` is a dimension, not bare.
 pub fn accept_arg_or_bare(value: &crate::value::Value, spec: &ArgSpec) -> Acceptance {
     match value {
         crate::value::Value::Real(r) => Acceptance::Accepted(*r),

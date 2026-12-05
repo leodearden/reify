@@ -523,6 +523,14 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
             const { &[direction_arg(1, "axis"), angle_arg(2, "tol")] }
         }
 
+        // ── Edge-class sugar (task 5202): NAME(solid[, tol]) ─────────────────
+        // The optional arg1 tol → ANGLE; the 1-arg form has no slot.
+        "top_edges" | "bottom_edges" | "vertical_edges" | "concave_edges" | "convex_edges"
+            if arg_count == 2 =>
+        {
+            const { &[angle_arg(1, "tol")] }
+        }
+
         // ── angle(a, b): the angle between two Directions (θ-b) ─────────────
         // Arity 3 is the relation verb `angle(x, y, metric)`, policed by
         // `relation_signatures`, and stays slot-free — hence the guard.
@@ -733,7 +741,7 @@ pub(crate) fn builtin_arg_slots(name: &str, arg_count: usize) -> &'static [Check
         // cannot drift out of step with the lowering the way a comment can.
         //
         // Honest limit, MEASURED rather than assumed: the guard is blind to the
-        // nine geometry TOPOLOGY SELECTORS and to `generate`, which emit no
+        // geometry TOPOLOGY SELECTORS and to `generate`, which emit no
         // arg-count diagnostic at all at any probed arity (see
         // `tests::ARITY_UNOBSERVABLE_SLOT_KEYS`). It therefore covers exactly
         // FINDING 2's subject — the geometry-lowering families task 5750 added —
@@ -4209,9 +4217,11 @@ mod tests {
     /// task 5750's subject, and the 26 arity-agnostic arms that motivated the
     /// finding — and NOT task 4493/3994's selector family, nor task #6082's two
     /// Euler builtins, nor direction-typing σ's `frame_at`. Nobody should read
-    /// the guard as broader than that. The nine selectors plus `generate` are
-    /// also the names least exposed to the hazard: none is overloaded today,
-    /// and a value-form overload is a producer-side notion.
+    /// the guard as broader than that. The selectors plus `generate` are also
+    /// the names least exposed to the hazard: none has a value-form overload
+    /// today, and a value-form overload is a producer-side notion. The task-5202
+    /// edge-class sugar's optional trailing `tol` is no exception: its arm is
+    /// guarded on `arg_count == 2`, so the slot cannot land on the solid.
     ///
     /// The two Euler builtins and `frame_at` are unobservable for a DIFFERENT
     /// reason worth stating, because it is not the selectors': they have no
@@ -4237,12 +4247,18 @@ mod tests {
         "edges_at_height",
         "extremal_by_bbox",
         "extremal_by_centroid",
+        // The task-5202 edge-class sugar: the same unobserved selector family.
+        "top_edges",
+        "bottom_edges",
+        "vertical_edges",
+        "concave_edges",
+        "convex_edges",
         // The task-3994 list combinator, the table's lone `Int` count slot.
         "generate",
         // The two Euler builtins (task #6082), the table's only
         // `ExpectedArg::Enum` slots. MEASURED, not assumed: the probe reports
         // {0..=14} for both — every arity accepted, i.e. no arity diagnostic at
-        // any of them — the same full-set signature as the nine selectors above
+        // any of them — the same full-set signature as the selectors above
         // and unlike a ledgered name such as `fillet` ({2, 3}).
         "orient_euler",
         "orient_to_euler",

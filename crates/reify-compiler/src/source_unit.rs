@@ -50,20 +50,42 @@ pub enum SourceUnitNames<'s> {
 pub struct SourceUnitSpec<'s> {
     pub names: SourceUnitNames<'s>,
     pub expected_type: Option<&'s Type>,
+    pub element: Option<ElementBinder<'s>>,
+}
+
+/// A forall block's variable, which names an element of the collection the
+/// block ranges over, or one of the values it ranges over.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct ElementBinder<'s> {
+    pub name: &'s str,
+    pub stands_at: ElementStanding<'s>,
+}
+
+/// What a forall block's variable stands at.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum ElementStanding<'s> {
+    /// An instance of the definition named so.
+    Instance(&'s str),
+    /// A value of this type.
+    Value(&'s Type),
 }
 
 /// The unit being compiled: how its names resolve, the table of the
 /// references it reads, and the members its paths found missing.
 pub(crate) struct SourceUnitRecorder<'u> {
     names: SourceUnitNames<'u>,
+    element: Option<ElementBinder<'u>>,
     references: RefCell<Vec<LocalReference>>,
     missing_members: RefCell<Vec<MissingMember>>,
 }
 
 impl<'u> SourceUnitRecorder<'u> {
-    fn new(names: SourceUnitNames<'u>) -> Self {
+    fn new(names: SourceUnitNames<'u>, element: Option<ElementBinder<'u>>) -> Self {
         SourceUnitRecorder {
             names,
+            element,
             references: RefCell::default(),
             missing_members: RefCell::default(),
         }
@@ -71,6 +93,10 @@ impl<'u> SourceUnitRecorder<'u> {
 
     pub(crate) fn names(&self) -> SourceUnitNames<'u> {
         self.names
+    }
+
+    pub(crate) fn element(&self) -> Option<ElementBinder<'u>> {
+        self.element
     }
 
     /// A read of the reference `(root, steps, read)`, typed `ty`. A reference
@@ -139,7 +165,7 @@ pub fn compile_source_unit(
     functions: &[CompiledFunction],
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CompiledSourceUnit {
-    let recorder = SourceUnitRecorder::new(spec.names);
+    let recorder = SourceUnitRecorder::new(spec.names, spec.element);
     let mut unit_scope = scope.clone();
     unit_scope.expr_mode = ExprMode::SourceUnit(&recorder);
     let tree = compile_expr_guarded_with_expected(

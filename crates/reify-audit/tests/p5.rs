@@ -18,7 +18,7 @@ mod common;
 mod p5 {
 
 use crate::common::schema::{seed_db, insert_event, insert_task_completed_event};
-use reify_audit::kind::{Kind, PtodoKind, UnexaminedScope};
+use reify_audit::kind::{Kind, PdiagKind, PtodoKind, UnexaminedScope};
 use reify_audit::{
     AuditContext, ChangedSymbol, DeclSuppression, DoneProvenance, EvidenceRef, Finding, GitCommit,
     GitMethod, MockGitOps, MockJCodemunchOps, Pattern, Severity, Subject, TaskMetadata,
@@ -114,8 +114,6 @@ mod tests {
             Pattern::PDeadCodeUnexamined,
             Pattern::PUntested,
             Pattern::PUntestedUnexamined,
-            Pattern::PLayerViolation,
-            Pattern::PLayerViolationUnexamined,
             Pattern::P5TestsAssertEmpty,
             Pattern::P5LivePathStranded,
             Pattern::P5LivePathUnexamined,
@@ -139,8 +137,6 @@ mod tests {
                 Pattern::PDeadCodeUnexamined => {}
                 Pattern::PUntested => {}
                 Pattern::PUntestedUnexamined => {}
-                Pattern::PLayerViolation => {}
-                Pattern::PLayerViolationUnexamined => {}
                 Pattern::P5TestsAssertEmpty => {}
                 Pattern::P5LivePathStranded => {}
                 Pattern::P5LivePathUnexamined => {}
@@ -204,10 +200,10 @@ mod tests {
             "// TODO: x",
         );
         let at_path = Finding::at_path(
-            Kind::PLayerViolation,
-            Severity::Low,
-            "crates/x",
-            "crates/x imports crates/y",
+            Kind::PDiag(PdiagKind::Ratchet),
+            Severity::High,
+            "crates/x/src/a.rs",
+            "crates/x/src/a.rs has 2 code-less Diagnostic::error/warning site(s)",
         );
         let for_task = Finding::for_task(Kind::P5PhantomDone, Severity::Medium, "7", "no provenance")
             .with_evidence(file("b.rs"));
@@ -260,15 +256,16 @@ mod tests {
         assert_eq!(
             read(&at_path),
             (
-                Pattern::PLayerViolation,
-                Kind::PLayerViolation,
-                Severity::Low,
-                Subject::Path("crates/x".to_string()),
-                "crates/x".to_string(),
-                "crates/x imports crates/y".to_string(),
-                vec![file("crates/x")],
+                Pattern::PDiag,
+                Kind::PDiag(PdiagKind::Ratchet),
+                Severity::High,
+                Subject::Path("crates/x/src/a.rs".to_string()),
+                "crates/x/src/a.rs".to_string(),
+                "crates/x/src/a.rs has 2 code-less Diagnostic::error/warning site(s)".to_string(),
+                vec![file("crates/x/src/a.rs")],
                 None,
-                "crates/x imports crates/y".to_string(),
+                "pdiag-ratchet: crates/x/src/a.rs has 2 code-less Diagnostic::error/warning site(s)"
+                    .to_string(),
             ),
         );
         assert_eq!(
@@ -3045,11 +3042,6 @@ mod tests {
             _min_confidence: f64,
         ) -> Result<Vec<reify_audit::UntestedSymbol>, reify_audit::JCodemunchCallFailed> {
             panic!("an inert seam was asked get_untested_symbols")
-        }
-        fn get_layer_violations(
-            &self,
-        ) -> Result<Vec<reify_audit::LayerViolation>, reify_audit::JCodemunchCallFailed> {
-            panic!("an inert seam was asked get_layer_violations")
         }
     }
 

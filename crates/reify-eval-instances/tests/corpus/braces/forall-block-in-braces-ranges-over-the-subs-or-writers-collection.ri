@@ -1,0 +1,14 @@
+structure def Vent { param w : Length = 2mm }
+structure def Bank {
+    sub vents : List<Vent>
+    constraint vents.count == 2
+}
+structure def Asm {
+    param min_w : Length = 1mm
+    sub ws : List<Vent>
+    constraint ws.count == 1
+    sub bank : Bank {
+        forall v in vents : constraint v.w > self.min_w
+        forall u in self.ws : constraint u.w > 5mm
+    }
+}

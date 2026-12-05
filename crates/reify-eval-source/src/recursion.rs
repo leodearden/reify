@@ -5,7 +5,7 @@
 //! Only that case is built. The existing compile's further checks of a
 //! guarded recursion (termination.rs: that its guard reads an `Int` or `Bool`
 //! parameter, and that the sub's arguments decrement it) are not, and
-//! collections are not edges here (ι, #10649).
+//! collections are not edges here.
 
 use std::collections::{HashMap, HashSet};
 

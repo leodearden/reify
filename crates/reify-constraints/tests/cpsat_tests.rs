@@ -32,19 +32,16 @@ fn boolean_sat_3_params() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: c_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -88,7 +85,6 @@ fn boolean_infeasible_contradiction() {
         auto_params: vec![AutoParam {
             id: a_id.clone(),
             param_type: Type::Bool,
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), constraint_expr)],
@@ -137,13 +133,11 @@ fn implication_if_a_then_b() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -185,13 +179,11 @@ fn implication_forced_a_true_implies_b_true() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -242,25 +234,21 @@ fn cardinality_at_most_2_of_4() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: c_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: d_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -337,7 +325,6 @@ fn enum_constraint_excludes_one_variant() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::Enum("Material".into()),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Part", 0), c1), (cnid("Part", 1), c2)],
@@ -399,13 +386,11 @@ fn integer_constraint_sum_equals_10() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((0.0, 10.0)),
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((0.0, 10.0)),
                 free: false,
             },
         ],
@@ -444,6 +429,21 @@ fn integer_constraint_sum_equals_10() {
 // step-13: all-different on 3 Int auto params
 // ---------------------------------------------------------------------------
 
+/// `lo <= Part.<member> <= hi` over an Int auto, written the way a model states
+/// a range: two constraints, numbered `first` and `first + 1`.
+fn int_range_rows(
+    member: &str,
+    lo: Value,
+    hi: Value,
+    first: u32,
+) -> Vec<(reify_core::ConstraintNodeId, reify_ir::CompiledExpr)> {
+    let member_ref = || value_ref_typed("Part", member, Type::Int);
+    vec![
+        (cnid("Part", first), ge(member_ref(), literal(lo))),
+        (cnid("Part", first + 1), le(member_ref(), literal(hi))),
+    ]
+}
+
 /// x, y, z in [1,3], all different → must be a permutation of {1,2,3}.
 #[test]
 fn all_different_3_ints() {
@@ -468,27 +468,30 @@ fn all_different_3_ints() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((1.0, 3.0)),
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((1.0, 3.0)),
                 free: false,
             },
             AutoParam {
                 id: z_id.clone(),
                 param_type: Type::Int,
-                bounds: Some((1.0, 3.0)),
                 free: false,
             },
         ],
-        constraints: vec![
-            (cnid("Part", 0), c1),
-            (cnid("Part", 1), c2),
-            (cnid("Part", 2), c3),
-        ],
+        constraints: [
+            vec![
+                (cnid("Part", 0), c1),
+                (cnid("Part", 1), c2),
+                (cnid("Part", 2), c3),
+            ],
+            int_range_rows("x", Value::Int(1), Value::Int(3), 3),
+            int_range_rows("y", Value::Int(1), Value::Int(3), 5),
+            int_range_rows("z", Value::Int(1), Value::Int(3), 7),
+        ]
+        .concat(),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
@@ -554,98 +557,51 @@ fn empty_problem_returns_solved_empty() {
 // step-19: integer overflow in build_variable_domain
 // ---------------------------------------------------------------------------
 
-/// Helper to create a minimal Int auto param problem with given bounds.
-fn make_int_problem_with_bounds(lo: f64, hi: f64) -> ResolutionProblem {
-    let x_id = vcid("Part", "x");
-    let x_ref = value_ref_typed("Part", "x", Type::Int);
-    // Trivial constraint: x >= 0 (just needs to be non-empty)
-    let constraint = ge(x_ref, literal(Value::Int(0)));
+/// An Int auto `Part.x` bounded by `x >= lo ∧ x <= hi`, the box written as the
+/// constraints a model states it with.
+fn make_int_problem_with_bounds(lo: Value, hi: Value) -> ResolutionProblem {
     ResolutionProblem {
         dependent_cells: Vec::new(),
         auto_params: vec![AutoParam {
-            id: x_id,
+            id: vcid("Part", "x"),
             param_type: Type::Int,
-            bounds: Some((lo, hi)),
             free: false,
         }],
-        constraints: vec![(cnid("Part", 0), constraint)],
+        constraints: int_range_rows("x", lo, hi, 0),
         current_values: ValueMap::new(),
         objective: None,
         functions: vec![].into(),
     }
 }
 
-/// Int auto param with bounds (NEG_INFINITY, INFINITY). Must NOT panic; must return NoProgress.
-#[test]
-fn int_domain_infinity_bounds_returns_error() {
-    let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(f64::NEG_INFINITY, f64::INFINITY);
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
-        }
-        other => panic!("expected NoProgress for infinite bounds, got {:?}", other),
-    }
-}
-
-/// Int auto param with bounds (-1e18, 1e18). Saturating cast gives near i64 extremes;
-/// hi_i - lo_i + 1 would overflow. Must NOT panic; must return NoProgress.
+/// Int auto param bounded by `x >= -1e18 ∧ x <= 1e18`: a span far past the
+/// enumeration budget. Must NOT panic; must return NoProgress.
 #[test]
 fn int_domain_large_finite_bounds_returns_error() {
     let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(-1e18, 1e18);
+    let problem = make_int_problem_with_bounds(
+        Value::Int(-1_000_000_000_000_000_000),
+        Value::Int(1_000_000_000_000_000_000),
+    );
     let result = solver.solve(&problem);
     match result {
         SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
+            assert!(reason.contains("too large"), "{reason}");
         }
         other => panic!("expected NoProgress for huge bounds, got {:?}", other),
     }
 }
 
-/// Int auto param with NaN lower bound. Must NOT panic; must return NoProgress.
-#[test]
-fn int_domain_nan_bound_returns_error() {
-    let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(f64::NAN, 10.0);
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
-        }
-        other => panic!("expected NoProgress for NaN bounds, got {:?}", other),
-    }
-}
-
-/// Int auto param with bounds (0, INFINITY). Only upper bound infinite.
-/// Must NOT panic; must return NoProgress.
-#[test]
-fn int_domain_positive_infinity_upper_returns_error() {
-    let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(0.0, f64::INFINITY);
-    let result = solver.solve(&problem);
-    match result {
-        SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
-        }
-        other => panic!(
-            "expected NoProgress for infinite upper bound, got {:?}",
-            other
-        ),
-    }
-}
-
-/// Int auto param with bounds (-1e19, 1e19) — values outside i64 range entirely.
-/// Must NOT panic; must return NoProgress.
+/// Int auto param bounded by `x >= -1e19 ∧ x <= 1e19` — sides outside the i64
+/// range entirely. Must NOT panic; must return NoProgress.
 #[test]
 fn int_domain_exceeds_i64_range_returns_error() {
     let solver = CpSatSolver;
-    let problem = make_int_problem_with_bounds(-1e19, 1e19);
+    let problem = make_int_problem_with_bounds(Value::Real(-1e19), Value::Real(1e19));
     let result = solver.solve(&problem);
     match result {
         SolveResult::NoProgress { reason } => {
-            assert!(!reason.is_empty(), "expected non-empty reason");
+            assert!(reason.contains("exceed i64 range"), "{reason}");
         }
         other => panic!(
             "expected NoProgress for out-of-range bounds, got {:?}",
@@ -686,13 +642,11 @@ fn registry_integration_logical_solver() {
             AutoParam {
                 id: a_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: b_id.clone(),
                 param_type: Type::Bool,
-                bounds: None,
                 free: false,
             },
         ],
@@ -709,5 +663,145 @@ fn registry_integration_logical_solver() {
             assert_eq!(values.get(&b_id), Some(&Value::Bool(true)));
         }
         other => panic!("expected Solved, got {:?}", other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #9267: an Int auto bounded only by constraints reads its range from the
+// domain table — the engine shape, with no explicit box.
+// ---------------------------------------------------------------------------
+
+/// One engine-shaped Int auto `Part.n` under `constraints`,
+/// numbered in order.
+fn engine_int_problem(constraints: Vec<reify_ir::CompiledExpr>) -> ResolutionProblem {
+    ResolutionProblem {
+        dependent_cells: Vec::new(),
+        auto_params: vec![AutoParam {
+            id: vcid("Part", "n"),
+            param_type: Type::Int,
+            free: false,
+        }],
+        constraints: constraints
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (cnid("Part", i as u32), c))
+            .collect(),
+        current_values: ValueMap::new(),
+        objective: None,
+        functions: vec![].into(),
+    }
+}
+
+fn n_ref() -> reify_ir::CompiledExpr {
+    value_ref_typed("Part", "n", Type::Int)
+}
+
+/// Every enumerated value of `Part.n`, in enumeration order, from a complete
+/// enumeration.
+fn enumerated_n(problem: &ResolutionProblem) -> Vec<i64> {
+    match CpSatSolver.solve_all(problem, 100) {
+        reify_constraints::SolveAllResult::Enumerated {
+            solutions,
+            complete: true,
+        } => solutions
+            .iter()
+            .map(|solution| match solution.get(&vcid("Part", "n")) {
+                Some(Value::Int(n)) => *n,
+                other => panic!("expected an Int for n, got {other:?}"),
+            })
+            .collect(),
+        other => panic!("expected a complete enumeration, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_int_auto_bounded_only_by_constraints_is_solved_and_enumerated() {
+    let problem = engine_int_problem(vec![
+        ge(n_ref(), literal(Value::Int(2))),
+        le(n_ref(), literal(Value::Int(6))),
+    ]);
+    match CpSatSolver.solve(&problem) {
+        SolveResult::Solved { values, .. } => match values.get(&vcid("Part", "n")) {
+            Some(Value::Int(n)) => assert!((2..=6).contains(n), "n = {n}"),
+            other => panic!("expected an Int for n, got {other:?}"),
+        },
+        other => panic!("expected Solved, got {other:?}"),
+    }
+    assert_eq!(enumerated_n(&problem), vec![2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn strict_constraints_exclude_their_own_value_from_the_int_range() {
+    let problem = engine_int_problem(vec![
+        gt(n_ref(), literal(Value::Int(1))),
+        lt(n_ref(), literal(Value::Int(7))),
+    ]);
+    assert_eq!(enumerated_n(&problem), vec![2, 3, 4, 5, 6]);
+}
+
+/// An Int auto's range must hold every feasible integer. `sqrt(n) < 3` holds at
+/// n = 0, the edge sqrt's domain sets, so 0 stays in the range: the `<=` twin
+/// is the control showing the evaluator accepts n = 0.
+#[test]
+fn a_domain_edge_of_a_strict_leaf_keeps_its_integer_in_the_int_range() {
+    let root = || reify_test_support::std_call("sqrt", vec![n_ref()], Type::dimensionless_scalar());
+    let bracket = |leaf| {
+        engine_int_problem(vec![
+            leaf,
+            le(n_ref(), literal(Value::Int(1))),
+            ge(n_ref(), literal(Value::Int(-5))),
+        ])
+    };
+    let strict = bracket(lt(root(), literal(Value::Int(3))));
+    assert_eq!(enumerated_n(&strict), vec![0, 1]);
+    match CpSatSolver.solve(&strict) {
+        SolveResult::Solved {
+            values,
+            unique: false,
+            ..
+        } => match values.get(&vcid("Part", "n")) {
+            Some(Value::Int(n)) => assert!((0..=1).contains(n), "n = {n}"),
+            other => panic!("expected an Int for n, got {other:?}"),
+        },
+        other => panic!("expected a non-unique Solved, got {other:?}"),
+    }
+
+    let control = bracket(le(root(), literal(Value::Int(3))));
+    assert_eq!(enumerated_n(&control), vec![0, 1]);
+}
+
+#[test]
+fn a_contradictory_int_bracket_is_refuted_before_any_search() {
+    let problem = engine_int_problem(vec![
+        ge(n_ref(), literal(Value::Int(5))),
+        le(n_ref(), literal(Value::Int(3))),
+    ]);
+    match CpSatSolver.solve(&problem) {
+        SolveResult::Infeasible { diagnostics } => assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == Some(DiagnosticCode::ConstraintRefuted)),
+            "{diagnostics:?}"
+        ),
+        other => panic!("expected a ConstraintRefuted Infeasible, got {other:?}"),
+    }
+    match CpSatSolver.solve_all(&problem, 100) {
+        reify_constraints::SolveAllResult::Enumerated {
+            solutions,
+            complete: true,
+        } => assert!(solutions.is_empty(), "{solutions:?}"),
+        other => panic!("expected a complete, empty enumeration, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_one_sided_int_auto_stays_non_enumerable() {
+    let problem = engine_int_problem(vec![ge(n_ref(), literal(Value::Int(2)))]);
+    match CpSatSolver.solve(&problem) {
+        SolveResult::NoProgress { reason } => assert!(
+            reason.contains("integer auto param Part.n has no bounds; cannot enumerate domain"),
+            "{reason}"
+        ),
+        other => panic!("expected NoProgress, got {other:?}"),
     }
 }

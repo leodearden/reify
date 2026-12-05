@@ -420,6 +420,80 @@ pub mod ffi {
         roots: Vec<u32>,
     }
 
+    /// One Modified or Generated correspondence, field for field `reify_ir::HistoryRecord`.
+    struct FfiHistoryRecord {
+        parent_index: u8,
+        parent_subshape_index: u32,
+        result_subshape_index: u32,
+    }
+
+    /// One Deleted parent sub-shape, field for field `reify_ir::DeletedRecord`.
+    struct FfiDeletedRecord {
+        parent_index: u8,
+        parent_subshape_index: u32,
+    }
+
+    /// The six record lists every op-history type carries, indexed in canonical
+    /// `TopExp::MapShapes` order.
+    struct FfiRecordLists {
+        face_modified: Vec<FfiHistoryRecord>,
+        face_generated: Vec<FfiHistoryRecord>,
+        face_deleted: Vec<FfiDeletedRecord>,
+        edge_modified: Vec<FfiHistoryRecord>,
+        edge_generated: Vec<FfiHistoryRecord>,
+        edge_deleted: Vec<FfiDeletedRecord>,
+    }
+
+    /// A `BRepAlgoAPI` boolean's records; `parent_index` 0 is the left operand, 1 the right.
+    struct FfiBooleanOpHistoryRecords {
+        lists: FfiRecordLists,
+        /// Count of Modified/Generated children that could not be found in the
+        /// result map and were silently skipped. Zero for a well-formed boolean.
+        silent_drop_count: u32,
+    }
+
+    /// A fillet/chamfer's records; `parent_index` is always 0 (single parent solid).
+    struct FfiLocalFeatureOpHistoryRecords {
+        lists: FfiRecordLists,
+        /// Count of Modified/Generated children silently dropped because they could
+        /// not be found in the result map. Zero for a well-formed fillet/chamfer.
+        silent_drop_count: u32,
+    }
+
+    /// An extrude/revolve/sweep's records; `parent_index` is always 0 (single parent profile).
+    struct FfiSweepOpHistoryRecords {
+        lists: FfiRecordLists,
+        /// 0-based result face_map indices of the FirstShape() (start) cap
+        /// faces — exactly one for a single-face profile, possibly more for
+        /// a compound profile, empty for a full-2π revolve.
+        start_cap_face_indices: Vec<u32>,
+        /// 0-based result face_map indices of the LastShape() (end) cap faces.
+        end_cap_face_indices: Vec<u32>,
+        /// Count of non-degenerate, untracked profile edges that did not produce a
+        /// face_generated record during the full-revolution synthesis post-pass.
+        /// Always 0 for prism ops and partial revolves; non-zero indicates a gap.
+        unsynthesized_profile_edge_count: u32,
+        /// Count of face_generated records dropped by the post-sort dedup pass
+        /// because their parent_subshape_index duplicated the preceding record.
+        /// Zero for a well-formed sweep.
+        duplicate_parent_subshape_index_count: u32,
+        /// Count of Modified/Generated children silently dropped because they could not
+        /// be found in the result face/edge map. Zero for a well-formed sweep.
+        silent_drop_count: u32,
+    }
+
+    /// A loft's records; `parent_index` is the section index, and `face_generated` maps
+    /// each section edge to the lateral face `ThruSections::GeneratedFace` reports.
+    struct FfiLoftOpHistoryRecords {
+        lists: FfiRecordLists,
+        /// 0-based result face_map indices of the FirstShape() (start) cap
+        /// faces. Populated only when constructed with `is_solid=true`.
+        start_cap_face_indices: Vec<u32>,
+        /// 0-based result face_map indices of the LastShape() (end) cap faces.
+        /// Populated only when constructed with `is_solid=true`.
+        end_cap_face_indices: Vec<u32>,
+    }
+
     unsafe extern "C++" {
         include!("occt_wrapper.h");
 
@@ -544,23 +618,8 @@ pub mod ffi {
             history: Pin<&mut BooleanOpHistory>,
         ) -> UniquePtr<OcctShape>;
 
-        /// Modified records for parent faces (flat groups of 3 u32:
-        /// `parent_index, parent_subshape_index, result_subshape_index`).
-        fn boolean_op_history_face_modified(history: &BooleanOpHistory) -> Vec<u32>;
-        /// Generated records for parent faces (flat groups of 3).
-        fn boolean_op_history_face_generated(history: &BooleanOpHistory) -> Vec<u32>;
-        /// Deleted records for parent faces (flat groups of 2 u32:
-        /// `parent_index, parent_subshape_index`).
-        fn boolean_op_history_face_deleted(history: &BooleanOpHistory) -> Vec<u32>;
-        /// Modified records for parent edges (flat groups of 3).
-        fn boolean_op_history_edge_modified(history: &BooleanOpHistory) -> Vec<u32>;
-        /// Generated records for parent edges (flat groups of 3).
-        fn boolean_op_history_edge_generated(history: &BooleanOpHistory) -> Vec<u32>;
-        /// Deleted records for parent edges (flat groups of 2).
-        fn boolean_op_history_edge_deleted(history: &BooleanOpHistory) -> Vec<u32>;
-        /// Count of Modified/Generated children that could not be found in the
-        /// result map and were silently skipped. Zero for a well-formed boolean.
-        fn boolean_op_history_silent_drop_count(history: &BooleanOpHistory) -> u32;
+        /// The boolean's records, deep-copied at the FFI boundary.
+        fn boolean_op_history_records(history: &BooleanOpHistory) -> FfiBooleanOpHistoryRecords;
 
         // --- BRepPrimAPI sweep history (v0.2 persistent-naming-v2, task 2573) ---
 
@@ -613,37 +672,8 @@ pub mod ffi {
             history: Pin<&mut SweepOpHistory>,
         ) -> UniquePtr<OcctShape>;
 
-        /// Modified records for parent faces (flat groups of 3 u32:
-        /// `parent_index, parent_subshape_index, result_subshape_index`).
-        /// `parent_index` is always 0 for sweep ops (single parent profile).
-        fn sweep_op_history_face_modified(history: &SweepOpHistory) -> Vec<u32>;
-        /// Generated records for parent faces (flat groups of 3).
-        fn sweep_op_history_face_generated(history: &SweepOpHistory) -> Vec<u32>;
-        /// Deleted records for parent faces (flat groups of 2).
-        fn sweep_op_history_face_deleted(history: &SweepOpHistory) -> Vec<u32>;
-        /// Modified records for parent edges (flat groups of 3).
-        fn sweep_op_history_edge_modified(history: &SweepOpHistory) -> Vec<u32>;
-        /// Generated records for parent edges (flat groups of 3).
-        fn sweep_op_history_edge_generated(history: &SweepOpHistory) -> Vec<u32>;
-        /// Deleted records for parent edges (flat groups of 2).
-        fn sweep_op_history_edge_deleted(history: &SweepOpHistory) -> Vec<u32>;
-        /// 0-based result face_map indices of the FirstShape() (start) cap
-        /// faces — exactly one for a single-face profile, possibly more for
-        /// a compound profile, empty for a full-2π revolve.
-        fn sweep_op_history_start_cap_face_indices(history: &SweepOpHistory) -> Vec<u32>;
-        /// 0-based result face_map indices of the LastShape() (end) cap faces.
-        fn sweep_op_history_end_cap_face_indices(history: &SweepOpHistory) -> Vec<u32>;
-        /// Count of non-degenerate, untracked profile edges that did not produce a
-        /// face_generated record during the full-revolution synthesis post-pass.
-        /// Always 0 for prism ops and partial revolves; non-zero indicates a gap.
-        fn sweep_op_history_unsynthesized_profile_edge_count(history: &SweepOpHistory) -> u32;
-        /// Count of face_generated records dropped by the post-sort dedup pass
-        /// because their parent_subshape_index duplicated the preceding record.
-        /// Zero for a well-formed sweep.
-        fn sweep_op_history_duplicate_parent_subshape_index_count(history: &SweepOpHistory) -> u32;
-        /// Count of Modified/Generated children silently dropped because they could not
-        /// be found in the result face/edge map. Zero for a well-formed sweep.
-        fn sweep_op_history_silent_drop_count(history: &SweepOpHistory) -> u32;
+        /// The sweep's records, deep-copied at the FFI boundary.
+        fn sweep_op_history_records(history: &SweepOpHistory) -> FfiSweepOpHistoryRecords;
 
         // --- BRepOffsetAPI_ThruSections loft history (task 2619, step-6) ---
 
@@ -667,34 +697,8 @@ pub mod ffi {
             history: Pin<&mut LoftOpHistory>,
         ) -> UniquePtr<OcctShape>;
 
-        /// Modified records for parent (section) faces (flat groups of 3 u32:
-        /// `parent_index, parent_subshape_index, result_subshape_index`).
-        /// `parent_index` is the section index 0..N-1. Expected to be empty
-        /// for `BRepOffsetAPI_ThruSections` (the algorithm generates a
-        /// fresh shape rather than transforming a parent), kept for layout
-        /// uniformity with `sweep_op_history_face_modified`.
-        fn loft_op_history_face_modified(history: &LoftOpHistory) -> Vec<u32>;
-        /// Generated records for parent (section) edges (flat groups of 3).
-        /// Each record corresponds to one section edge → one lateral
-        /// result face mapped via `BRepOffsetAPI_ThruSections::GeneratedFace(edge)`.
-        fn loft_op_history_face_generated(history: &LoftOpHistory) -> Vec<u32>;
-        /// Deleted records for parent (section) faces (flat groups of 2).
-        /// Expected to be empty; kept for layout uniformity.
-        fn loft_op_history_face_deleted(history: &LoftOpHistory) -> Vec<u32>;
-        /// Modified records for parent (section) edges. Expected to be empty.
-        fn loft_op_history_edge_modified(history: &LoftOpHistory) -> Vec<u32>;
-        /// Generated records for parent (section) edges. Expected to be empty
-        /// (loft surfaces in 5b only emit face-level Generated records via
-        /// `GeneratedFace`); kept for layout uniformity.
-        fn loft_op_history_edge_generated(history: &LoftOpHistory) -> Vec<u32>;
-        /// Deleted records for parent (section) edges. Expected to be empty.
-        fn loft_op_history_edge_deleted(history: &LoftOpHistory) -> Vec<u32>;
-        /// 0-based result face_map indices of the FirstShape() (start) cap
-        /// faces. Populated only when constructed with `is_solid=true`.
-        fn loft_op_history_start_cap_face_indices(history: &LoftOpHistory) -> Vec<u32>;
-        /// 0-based result face_map indices of the LastShape() (end) cap faces.
-        /// Populated only when constructed with `is_solid=true`.
-        fn loft_op_history_end_cap_face_indices(history: &LoftOpHistory) -> Vec<u32>;
+        /// The loft's records, deep-copied at the FFI boundary.
+        fn loft_op_history_records(history: &LoftOpHistory) -> FfiLoftOpHistoryRecords;
 
         /// Test fixture: run the post-sort/dedup pass on a synthetic flat
         /// `face_generated`-layout input. Returns the deduplicated triples and the
@@ -786,24 +790,10 @@ pub mod ffi {
             history: Pin<&mut LocalFeatureOpHistory>,
         ) -> UniquePtr<OcctShape>;
 
-        /// Modified records for parent faces (flat groups of 3 u32:
-        /// `parent_index, parent_subshape_index, result_subshape_index`).
-        /// `parent_index` is always 0 (single parent).
-        fn local_feature_op_history_face_modified(history: &LocalFeatureOpHistory) -> Vec<u32>;
-        /// Generated records for parent faces (flat groups of 3).
-        fn local_feature_op_history_face_generated(history: &LocalFeatureOpHistory) -> Vec<u32>;
-        /// Deleted records for parent faces (flat groups of 2 u32:
-        /// `parent_index, parent_subshape_index`).
-        fn local_feature_op_history_face_deleted(history: &LocalFeatureOpHistory) -> Vec<u32>;
-        /// Modified records for parent edges (flat groups of 3).
-        fn local_feature_op_history_edge_modified(history: &LocalFeatureOpHistory) -> Vec<u32>;
-        /// Generated records for parent edges (flat groups of 3).
-        fn local_feature_op_history_edge_generated(history: &LocalFeatureOpHistory) -> Vec<u32>;
-        /// Deleted records for parent edges (flat groups of 2).
-        fn local_feature_op_history_edge_deleted(history: &LocalFeatureOpHistory) -> Vec<u32>;
-        /// Count of Modified/Generated children silently dropped because they could
-        /// not be found in the result map. Zero for a well-formed fillet/chamfer.
-        fn local_feature_op_history_silent_drop_count(history: &LocalFeatureOpHistory) -> u32;
+        /// The fillet/chamfer's records, deep-copied at the FFI boundary.
+        fn local_feature_op_history_records(
+            history: &LocalFeatureOpHistory,
+        ) -> FfiLocalFeatureOpHistoryRecords;
 
         // --- Transforms ---
         fn translate_shape(

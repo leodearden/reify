@@ -1,8 +1,8 @@
 //! Tests for `crates/reify-compiler/stdlib/kinematic.ri` —
 //! `std.kinematic` module: DrivingJoint marker trait, joint-kind structures
 //! (Prismatic / Revolute / Cylindrical / Planar / Spherical), non-conforming
-//! joints (Coupling / Fixed), and top-level types (Mechanism / Snapshot /
-//! BodyId / SweepDim).
+//! joints (Coupling / Fixed), top-level types (Mechanism / Snapshot /
+//! BodyId / SweepDim), and the `world()` ground-frame sentinel (World).
 //!
 //! Observable signal for PRD KCC-ζ (task 3845): the structures, trait, and
 //! conformance declarations compile through the production stdlib path and
@@ -959,6 +959,39 @@ fn top_level_kinematic_types_exist_and_do_not_conform() {
             template.trait_bounds
         );
     }
+}
+
+// ─── World: the world() ground-frame sentinel (task 8885) ─────────────────────
+
+/// `World` is the nominal type of `world()`: an empty marker that conforms to
+/// `Joint`, so `Joint`-typed slots such as `body()`'s parent accept it, and
+/// NOT to `DrivingJoint`, because the ground frame has no motion variable to
+/// bind, sweep or dimension.
+#[test]
+fn world_is_an_empty_joint_marker_that_cannot_be_driven() {
+    let template = find_structure("World");
+    assert!(
+        param_cells(template).is_empty(),
+        "World should be an empty marker structure (no params); got: {:?}",
+        param_cells(template)
+            .iter()
+            .map(|p| &p.id.member)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        template.trait_bounds,
+        vec!["Joint".to_owned()],
+        "World should conform to Joint (so Joint-typed slots accept world()) and \
+         to nothing else; got trait_bounds: {:?}",
+        template.trait_bounds
+    );
+    let joint = find_trait("Joint");
+    assert!(
+        !joint.refinements.contains(&"DrivingJoint".to_owned()),
+        "Joint must not refine DrivingJoint, or World's Joint bound would make \
+         the ground frame drivable; got Joint refinements: {:?}",
+        joint.refinements
+    );
 }
 
 // ─── task #4605 ε: HasMotion / MotionValue / generic Coupling ─────────────────

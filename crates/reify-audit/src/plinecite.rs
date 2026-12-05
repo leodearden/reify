@@ -26,7 +26,7 @@
 //! Rationale, scope, measured surface and the normative grammar:
 //! `docs/prds/reify-audit-stale-line-cite-detector.md`.
 
-use crate::plinecite_baseline::{BASELINE_PATH, CiteRow, parse_baseline};
+use crate::plinecite_baseline::{BASELINE_PATH, CiteRow, REGENERATE_COMMAND, parse_baseline};
 use crate::ratchet_ledger::{Ledger, committed_rows};
 use crate::scan_util::{allow_marker_body, find_word_boundary_token, is_word_byte};
 use crate::kind::{Kind, PlineCiteKind};
@@ -271,8 +271,7 @@ fn stale_baseline_entry(row: &CiteRow) -> Keyed {
         row.to_string(),
         &format!(
             "listed in {BASELINE_PATH} but matches no live cite, so it absorbs \
-             nothing; delete the line, or regenerate with \
-             `cargo run -p reify-audit --bin plinecite-baseline-gen`"
+             nothing; delete the line, or regenerate with `{REGENERATE_COMMAND}`"
         ),
     )
 }

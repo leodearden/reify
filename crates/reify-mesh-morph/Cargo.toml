@@ -7,10 +7,11 @@ description = "Mesh morphing classifier and engine for Reify"
 build = "build.rs"
 
 [features]
-# Compiles `diagnostics::reset_for_test` and `diagnostics::seed_for_test` into
-# the artifact (not just the same-crate `#[cfg(test)]` context), so cross-crate
-# tests can reset and seed the process-global diagnostic counters. Activate
-# from a consumer's `[dev-dependencies]`.
+# Compiles `diagnostics::reset_for_test`, `diagnostics::seed_for_test` and the
+# shared `diagnostics::TEST_LOCK` into the artifact (not just the same-crate
+# `#[cfg(test)]` context), so cross-crate tests can serialize on, reset and seed
+# the process-global diagnostic counters. Activate from a consumer's
+# `[dev-dependencies]`.
 testing = []
 
 [build-dependencies]

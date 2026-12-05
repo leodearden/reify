@@ -55,7 +55,7 @@ fn weighted_fixture_source() -> &'static str {
 /// (`detect_robustness_floor_applied` post-pass in `pub fn eval`).  The solver-level floor
 /// behaviour (convergence to the floor value ≈ 1.02mm) is tested in
 /// `crates/reify-constraints/tests/robustness_floor.rs::money_objective_floor_holds_value_off_boundary`,
-/// which uses explicit bounds `[1mm, 1.5mm]` to prevent the Nelder-Mead fall-back.
+/// which uses box constraints `[1mm, 1.5mm]` to prevent the Nelder-Mead fall-back.
 ///
 /// **The `< 0.0015` assertion (task #5618)**: this doc comment used to explain why it was
 /// "intentionally omitted".  With default Length bounds `[1µm, 10m]` and seed at 10mm,
@@ -110,8 +110,8 @@ fn money_floor_resolves_off_boundary_and_emits_info() {
     // `thickness > 1mm`, so the seed was 10mm and the drift fallback returned it — is
     // exactly the defect #5618 fixed.  The seed and clamp boxes are now derived from
     // the constraints, so thickness converges to the floored bound 1mm + 2% = 1.02mm.
-    // The eval layer still has no way to inject `AutoParam.bounds` from `.ri`; it no
-    // longer needs one.
+    // No `.ri` surface states an auto's box apart from its constraints, and none
+    // is needed.
     assert!(
         thickness_si < 0.0015,
         "thickness should converge to the floored lower bound ≈ 1.02mm, not the \

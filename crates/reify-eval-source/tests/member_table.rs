@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use reify_core::{
-    DefinitionName, DiagnosticCode, DimensionVector, ModuleName, PathName, Severity, Type,
+    DefinitionName, DiagnosticCode, DimensionVector, ModuleName, PathKey, PathName, PathStep,
+    Severity, Type,
 };
 use reify_eval_source::{
-    ArgumentScope, DeclaredType, Guard, Member, MemberKind, MemberOrigin, MemberTable,
-    SourceOutput, compile_entry,
+    ArgumentScope, CollectionMember, DeclaredType, Guard, Member, MemberKind, MemberOrigin,
+    MemberTable, ReferenceRoot, SourceOutput, Visibility, compile_entry,
 };
 
 fn name(text: &str) -> PathName {
@@ -1196,6 +1197,493 @@ fn a_sub_recursing_with_no_guard_is_reported() {
         assert!(
             reported.iter().any(|message| message.contains(sub)),
             "the sub {sub} of the cycle A, B is reported: {reported:?}"
+        );
+    }
+}
+
+const COLLECTIONS: &str = r#"
+structure def Vent { param w : Length = 2mm }
+structure def Asm {
+    param n : Int = 2
+    sub vents : List<Vent>
+    constraint vents.count == n * 2
+    constraint 7 < vents.count
+    sub ducts : Keyed<Vent> { "a.b/c]" => { w = 3mm }  "a" => { w = 4mm } }
+    forall v in vents : constraint v.w > 5mm
+    forall i in 0..3 : constraint i < n
+}
+structure def Right {
+    param n : Int = 2
+    sub vents : List<Vent>
+    constraint n * 2 == vents.count
+}
+structure def Own {
+    param n : Int = 2
+    sub vents : List<Vent>
+    constraint self.vents.count == n
+}
+structure def Guarded {
+    param use_list : Bool = true
+    sub xs : List<Vent>
+    constraint xs.count == 2 where use_list
+}
+"#;
+
+fn definition<'o>(output: &'o SourceOutput, name: &str) -> &'o reify_eval_source::Definition {
+    output
+        .definitions
+        .get(&entry_definition(name))
+        .unwrap_or_else(|| panic!("`{name}` is not in the list"))
+}
+
+/// The members of `definition`'s table of kind `kind`, in order.
+fn of_kind(table: &MemberTable, kind: MemberKind) -> Vec<&Member> {
+    table.iter().filter(|m| m.kind == kind).collect()
+}
+
+/// The `(root, steps)` of each reference the unit of `member` reads.
+fn reads(
+    definition: &reify_eval_source::Definition,
+    member: &Member,
+) -> Vec<(ReferenceRoot, Vec<PathStep>)> {
+    let unit = member
+        .unit
+        .unwrap_or_else(|| panic!("the member has a unit: {member:#?}"));
+    definition
+        .units
+        .get(unit)
+        .references
+        .iter()
+        .map(|reference| (reference.root.clone(), reference.steps.clone()))
+        .collect()
+}
+
+fn count_of(collection: &str) -> Option<CollectionMember> {
+    Some(CollectionMember::Count {
+        collection: name(collection),
+    })
+}
+
+/// A count constraint (`xs.count == n`, decision D13 item 2) is the source of
+/// a list collection's count cell, not a constraint giving a verdict: its unit
+/// is the count side, an `Int`. A read of the count anywhere else is a step
+/// to the count cell.
+#[test]
+fn a_count_constraint_is_the_source_of_its_collections_count() {
+    let output = accepted(COLLECTIONS);
+    let asm = definition(&output, "Asm");
+
+    let [count] = of_kind(&asm.members, MemberKind::CountConstraint)[..] else {
+        panic!("`Asm` writes one count constraint: {:#?}", asm.members);
+    };
+    assert_eq!(count.name, None);
+    assert_eq!(count.collection, count_of("vents"));
+    assert_eq!(count.visibility, Visibility::Private);
+    assert_eq!(
+        reads(asm, count),
+        vec![(ReferenceRoot::Instance, vec![PathStep::Member(name("n"))])],
+        "the unit is the count side, `n * 2`"
+    );
+    let unit = asm.units.get(count.unit.expect("the count has a unit"));
+    assert_eq!(unit.tree.result_type, Type::Int);
+
+    let [read] = of_kind(&asm.members, MemberKind::Constraint)[..] else {
+        panic!("`Asm` writes one other constraint: {:#?}", asm.members);
+    };
+    assert_eq!(read.collection, None);
+    assert_eq!(
+        reads(asm, read),
+        vec![(
+            ReferenceRoot::Instance,
+            vec![PathStep::Count(name("vents"))]
+        )]
+    );
+
+    for (written, count_side) in [("Right", "n"), ("Own", "n")] {
+        let definition = definition(&output, written);
+        let [count] = of_kind(&definition.members, MemberKind::CountConstraint)[..] else {
+            panic!("`{written}` writes one count constraint: {definition:#?}");
+        };
+        assert_eq!(count.collection, count_of("vents"), "{written}");
+        assert_eq!(
+            reads(definition, count),
+            vec![(
+                ReferenceRoot::Instance,
+                vec![PathStep::Member(name(count_side))]
+            )],
+            "{written}"
+        );
+        assert!(
+            of_kind(&definition.members, MemberKind::Constraint).is_empty(),
+            "{written}"
+        );
+    }
+}
+
+/// A collection member says whether it is a list, or keyed with its entries:
+/// each entry's key, in source order, and the arguments its braces write.
+#[test]
+fn a_collection_member_says_list_or_keyed_with_its_entries() {
+    let output = accepted(COLLECTIONS);
+    let asm = &definition(&output, "Asm").members;
+    assert_eq!(
+        member(asm, "vents").collection,
+        Some(CollectionMember::List)
+    );
+
+    let Some(CollectionMember::Keyed(entries)) = &member(asm, "ducts").collection else {
+        panic!("`ducts` is keyed: {:#?}", member(asm, "ducts"));
+    };
+    let keys: Vec<&PathKey> = entries.iter().map(|entry| &entry.key).collect();
+    assert_eq!(keys, [&PathKey::new("a.b/c]"), &PathKey::new("a")]);
+    for entry in entries {
+        let [w] = entry.arguments.as_slice() else {
+            panic!("each entry writes one argument: {entry:#?}");
+        };
+        assert_eq!(w.parameter, name("w"));
+        assert_eq!(w.written, ArgumentScope::Braces);
+        assert_eq!(w.guard, None);
+        assert!(w.unit.is_some(), "{entry:#?}");
+    }
+
+    for member in asm.iter() {
+        let says = member.collection.is_some();
+        let should = matches!(
+            member.kind,
+            MemberKind::Collection | MemberKind::CountConstraint | MemberKind::ForallConstraint
+        );
+        assert_eq!(says, should, "{member:#?}");
+    }
+}
+
+/// A key written twice in one keyed sub is an error labelled at the repeat
+/// and at the first, and only the first entry of the key is lowered, so the
+/// collection never has two elements at one step.
+#[test]
+fn a_key_written_twice_is_reported_and_only_its_first_entry_lowered() {
+    let output = accepted(
+        r#"
+structure def Vent { param w : Length = 2mm }
+structure def Asm {
+    sub ducts : Keyed<Vent> { "a" => { w = 1mm  constraint w > 2mm }  "b" => { w = 3mm }  "a" => { w = 5mm } }
+}
+"#,
+    );
+    let repeats: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Some(DiagnosticCode::DuplicateMemberKey))
+        .collect();
+    let [repeat] = repeats.as_slice() else {
+        panic!(
+            "one repeated key is reported once: {:#?}",
+            output.diagnostics
+        );
+    };
+    assert_eq!(repeat.severity, Severity::Error);
+    assert_eq!(repeat.labels.len(), 2, "{repeat:#?}");
+    assert!(
+        repeat.labels[0].span.start > repeat.labels[1].span.start,
+        "the repeat is labelled before the first: {repeat:#?}"
+    );
+
+    let asm = definition(&output, "Asm");
+    let Some(CollectionMember::Keyed(entries)) = &member(&asm.members, "ducts").collection else {
+        panic!("`ducts` is keyed: {:#?}", member(&asm.members, "ducts"));
+    };
+    let keys: Vec<&PathKey> = entries.iter().map(|entry| &entry.key).collect();
+    assert_eq!(keys, [&PathKey::new("a"), &PathKey::new("b")]);
+    assert!(
+        entries[0].braces.is_some(),
+        "the first `a` is the one lowered: {entries:#?}"
+    );
+}
+
+/// A keyed entry's braces are lowered as a single sub's are: their
+/// assignments are the entry's arguments, their other members the entry's
+/// braces table, and their guards are numbered among that entry's own.
+#[test]
+fn a_keyed_entrys_braces_are_lowered_as_a_single_subs_are() {
+    let output = accepted(
+        r#"
+structure def Vent { param w : Length = 2mm  param wide : Bool = false }
+structure def Asm {
+    param base : Length = 1mm
+    sub ducts : Keyed<Vent> {
+        "a" => {
+            let twice = base * 2
+            w = twice where wide
+            constraint w > base where wide
+        }
+        "b" => { w = base }
+    }
+}
+"#,
+    );
+    assert!(
+        error_codes(&output).is_empty(),
+        "the braces report nothing: {:#?}",
+        output.diagnostics
+    );
+    let asm = definition(&output, "Asm");
+    let ducts = member(&asm.members, "ducts");
+    assert_eq!(ducts.braces, None, "a keyed sub's braces are its entries'");
+    let Some(CollectionMember::Keyed(entries)) = &ducts.collection else {
+        panic!("`ducts` is keyed: {ducts:#?}");
+    };
+    let [a, b] = entries.as_slice() else {
+        panic!("`ducts` writes two entries: {entries:#?}");
+    };
+
+    let [w] = a.arguments.as_slice() else {
+        panic!("the entry `a` writes one argument: {a:#?}");
+    };
+    assert_eq!(numbered(w.guard), Some((0, true)));
+    let assigned = asm.units.get(w.unit.expect("the assignment has a unit"));
+    let read: Vec<(ReferenceRoot, Vec<PathStep>)> = assigned
+        .references
+        .iter()
+        .map(|reference| (reference.root.clone(), reference.steps.clone()))
+        .collect();
+    assert_eq!(
+        read,
+        vec![(
+            ReferenceRoot::Instance,
+            vec![PathStep::Braces, PathStep::Member(name("twice"))]
+        )],
+        "the assignment reads the `let` of its own braces"
+    );
+
+    let braces = a.braces.as_ref().expect("an entry writes braces");
+    assert_eq!(
+        shape(braces),
+        vec![
+            (MemberKind::Cell, Some("twice")),
+            (MemberKind::Constraint, None)
+        ]
+    );
+    let twice = member(braces, "twice");
+    assert_eq!(twice.declared_type, DeclaredType::Value(Type::length()));
+    assert!(twice.unit.is_some(), "{twice:#?}");
+    let [constraint] = of_kind(braces, MemberKind::Constraint)[..] else {
+        panic!("the entry `a` writes one constraint: {braces:#?}");
+    };
+    assert!(constraint.unit.is_some(), "{constraint:#?}");
+    assert_eq!(
+        numbered(constraint.guard),
+        Some((1, true)),
+        "the entry's guards are one sequence in source order"
+    );
+
+    let [w] = b.arguments.as_slice() else {
+        panic!("the entry `b` writes one argument: {b:#?}");
+    };
+    assert_eq!(w.guard, None);
+    assert!(w.unit.is_some(), "{b:#?}");
+    assert_eq!(
+        b.braces.as_ref().map(MemberTable::len),
+        Some(0),
+        "braces of assignments alone hold no other member"
+    );
+}
+
+/// In a sub's braces a count constraint is a constraint like any other, and
+/// a collection is rejected with every other `sub`, so the writer's count
+/// rules do not read them. What a forall block there ranges over,
+/// tests/forall_range.rs says.
+#[test]
+fn in_braces_a_count_stays_a_constraint_and_a_collection_is_rejected() {
+    let output = accepted(
+        r#"
+structure def Vent { param w : Length = 2mm }
+structure def Rack {
+    sub vents : List<Vent>
+    constraint vents.count == 2
+}
+structure def Asm {
+    sub xs : List<Vent>
+    constraint xs.count == 1
+    sub r : Rack {
+        constraint xs.count == 3
+        sub more : List<Vent>
+        sub keyed : Keyed<Vent> { "a" => { w = 1mm } }
+    }
+}
+"#,
+    );
+    assert_eq!(
+        error_codes(&output),
+        vec![Some(DiagnosticCode::SpecializationForbiddenDecl); 2],
+        "the two subs in the braces, and no count rule: {:#?}",
+        output.diagnostics
+    );
+    let asm = table(&output, "Asm");
+    assert_eq!(of_kind(asm, MemberKind::CountConstraint).len(), 1);
+    let braces = member(asm, "r").braces.as_ref().expect("`r` writes braces");
+    assert_eq!(
+        shape(braces),
+        vec![
+            (MemberKind::Constraint, None),
+            (MemberKind::Collection, Some("more")),
+            (MemberKind::Collection, Some("keyed")),
+        ]
+    );
+    let [count, more, keyed] = braces.iter().collect::<Vec<_>>()[..] else {
+        panic!("the braces hold three members: {braces:#?}");
+    };
+    assert_eq!(count.collection, None);
+    assert!(count.unit.is_some(), "{count:#?}");
+    for rejected in [more, keyed] {
+        assert!(rejected.rejected, "{rejected:#?}");
+        assert_eq!(rejected.collection, None, "{rejected:#?}");
+    }
+}
+
+#[test]
+fn a_guarded_count_constraint_keeps_its_guard() {
+    let output = accepted(COLLECTIONS);
+    let guarded = definition(&output, "Guarded");
+    let [count] = of_kind(&guarded.members, MemberKind::CountConstraint)[..] else {
+        panic!("`Guarded` writes one count constraint: {guarded:#?}");
+    };
+    assert_eq!(count.collection, count_of("xs"));
+    assert_eq!(numbered(count.guard), Some((0, true)));
+}
+
+/// Each error of one of the three count rules (decision D13 item 2), with
+/// its message, in the order reported.
+fn count_errors(output: &SourceOutput) -> Vec<(DiagnosticCode, String)> {
+    let rules = [
+        DiagnosticCode::CollectionCountReadsOwnElements,
+        DiagnosticCode::CollectionCountHasNoSource,
+        DiagnosticCode::CollectionCountHasSeveralSources,
+    ];
+    output
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .filter_map(|d| Some((d.code?, d.message.clone())))
+        .filter(|(code, _)| rules.contains(code))
+        .collect()
+}
+
+/// A list collection's count is given by one count constraint, which does
+/// not read the collection's own elements.
+#[test]
+fn a_count_reading_its_own_elements_is_reported() {
+    let output = accepted(
+        "import std.si_units\n\
+         structure def Bolt { param rated_load : Force = 10kN }\n\
+         structure def Rack {\n    \
+             param load : Force = 35kN\n    \
+             sub bolts : List<Bolt>\n    \
+             constraint bolts.count == ceil(load / bolts[0].rated_load)\n\
+         }\n",
+    );
+    assert_eq!(
+        error_codes(&output),
+        vec![Some(DiagnosticCode::CollectionCountReadsOwnElements)],
+        "{:#?}",
+        output.diagnostics
+    );
+    assert_eq!(
+        count_errors(&output),
+        vec![(
+            DiagnosticCode::CollectionCountReadsOwnElements,
+            "the count of `bolts` reads its own elements; write `let proto = Bolt()` and read \
+             `proto.rated_load`"
+                .to_string()
+        )]
+    );
+    let rack = table(&output, "Rack");
+    assert_eq!(of_kind(rack, MemberKind::CountConstraint).len(), 1);
+}
+
+#[test]
+fn a_list_collection_with_no_count_is_reported_and_a_keyed_one_is_not() {
+    let output = accepted(
+        "structure def Vent { param w : Length = 2mm }\n\
+         structure def Asm {\n    \
+             sub xs : List<Vent>\n    \
+             sub ks : Keyed<Vent> { \"a\" => { w = 1mm } }\n\
+         }\n",
+    );
+    assert_eq!(
+        error_codes(&output),
+        vec![Some(DiagnosticCode::CollectionCountHasNoSource)],
+        "{:#?}",
+        output.diagnostics
+    );
+    assert_eq!(
+        count_errors(&output),
+        vec![(
+            DiagnosticCode::CollectionCountHasNoSource,
+            "nothing gives the count of `xs`; write `constraint self.xs.count == <n>`".to_string()
+        )]
+    );
+    assert_eq!(
+        member(table(&output, "Asm"), "xs").kind,
+        MemberKind::Collection
+    );
+}
+
+#[test]
+fn a_list_collection_with_several_counts_is_reported_once() {
+    let several = (
+        DiagnosticCode::CollectionCountHasSeveralSources,
+        "the count of `xs` is given by more than one count constraint; keep one".to_string(),
+    );
+    for counts in [
+        "constraint xs.count == 2  constraint xs.count == 3",
+        "constraint xs.count == 2 where on  constraint self.xs.count == 3 where !on  \
+         constraint 4 == xs.count",
+    ] {
+        let source = format!(
+            "structure def Vent {{ param w : Length = 2mm }}\n\
+             structure def Asm {{ param on : Bool = true  sub xs : List<Vent>  {counts} }}\n"
+        );
+        let output = accepted(&source);
+        assert_eq!(
+            error_codes(&output),
+            vec![Some(DiagnosticCode::CollectionCountHasSeveralSources)],
+            "{counts}: {:#?}",
+            output.diagnostics
+        );
+        assert_eq!(count_errors(&output), vec![several.clone()], "{counts}");
+        let asm = table(&output, "Asm");
+        assert!(
+            of_kind(asm, MemberKind::CountConstraint).len() >= 2,
+            "{counts}"
+        );
+    }
+}
+
+/// Two counts that read each other's elements, or a count that reads its
+/// own count, are cycles the core reports at run time, not compile errors.
+#[test]
+fn counts_reading_each_other_or_their_own_count_are_not_reported() {
+    for counts in [
+        "sub ys : List<Bolt>  constraint xs.count == ys[0].rated  \
+         constraint ys.count == xs[0].rated",
+        "constraint xs.count == xs.count + 1",
+    ] {
+        let source = format!(
+            "structure def Bolt {{ param rated : Int = 2 }}\n\
+             structure def Asm {{ sub xs : List<Bolt>  {counts} }}\n"
+        );
+        let output = accepted(&source);
+        assert_eq!(
+            error_codes(&output),
+            Vec::new(),
+            "{counts}: {:#?}",
+            output.diagnostics
+        );
+        let asm = table(&output, "Asm");
+        let count_constraints = of_kind(asm, MemberKind::CountConstraint);
+        assert!(
+            !count_constraints.is_empty()
+                && count_constraints.iter().all(|count| count.unit.is_some()),
+            "every count constraint has the unit the count rules read: {counts}: {asm:#?}"
         );
     }
 }

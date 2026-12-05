@@ -36,6 +36,7 @@ mod sequences;
 mod snapshots;
 mod store;
 mod store_validity;
+mod store_validity_wider;
 mod structure;
 mod t_model;
 mod toy;

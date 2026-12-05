@@ -5,20 +5,14 @@
 # Checks that each fixture file exists, is non-empty, parses as JSON, and
 # carries the correct wire-level signature.
 #
-# Two fixture shapes are possible:
-#
-#   MUNCH-encoded (get_changed_symbols, get_dead_code_v2, get_untested_symbols):
-#     The fixture is the JSON-RPC result object {"content":[{"type":"text","text":
-#     "#MUNCH/1 tool=<name> enc=gen1\n..."}],"isError":false}.  The check asserts
-#     the "content" key is present and content[0].text starts with
-#     "#MUNCH/1 tool=<name>".
-#
-#   Plain-JSON (get_layer_violations):
-#     The fixture is the tool's text response parsed as JSON — an object with a
-#     documented top-level key ("violations").  The check asserts that key exists.
+# Every fixture is MUNCH-encoded (get_changed_symbols, get_dead_code_v2,
+# get_untested_symbols): the JSON-RPC result object {"content":[{"type":"text",
+# "text":"#MUNCH/1 tool=<name> enc=gen1\n..."}],"isError":false}.  The check
+# asserts the "content" key is present and content[0].text starts with
+# "#MUNCH/1 tool=<name>".
 #
 # Does NOT assert array non-emptiness: a clean repo may legitimately yield
-# empty dead_symbols or violations; the contract these fixtures encode for
+# empty dead_symbols; the contract these fixtures encode for
 # L-CLIENT's decode boundary test is the real wire SHAPE, not cardinality.
 #
 # See also:
@@ -36,7 +30,6 @@ Usage: scripts/check-jcodemunch-fixtures.sh [-h|--help]
 
 Offline shape-validation for crates/reify-audit/tests/fixtures/jcodemunch/.
 MUNCH fixtures: checks content[0].text starts with "#MUNCH/1 tool=<name>".
-JSON fixtures:  checks documented top-level key is present.
 Exits 0 on success, 1 on first failure.
 USAGE
 }
@@ -96,22 +89,6 @@ check_munch_fixture() {
     echo "check-jcodemunch-fixtures: $name OK (MUNCH header='$expected_header')"
 }
 
-# check_json_fixture NAME TOP_LEVEL_KEY
-# Validates a plain-JSON fixture (tool text response with a documented top-level key).
-check_json_fixture() {
-    local name="$1"; local key="$2"; local path="$FIXTURE_DIR/$name"
-    echo "check-jcodemunch-fixtures: [$name] (JSON) ..."
-    _check_common "$name" || return 1
-
-    if ! jq -e --arg k "$key" 'has($k)' "$path" >/dev/null 2>&1; then
-        echo "FAIL [$name]: missing top-level key '$key' in $path" >&2
-        echo "  Top-level keys present: $(jq -r 'keys[]' "$path" 2>/dev/null | tr '\n' ' ')" >&2
-        return 1
-    fi
-
-    echo "check-jcodemunch-fixtures: $name OK (key='$key' present)"
-}
-
 # Fixture: get_changed_symbols → MUNCH-encoded result object
 check_munch_fixture "get_changed_symbols.json" "get_changed_symbols"
 
@@ -121,11 +98,4 @@ check_munch_fixture "get_dead_code_v2.json" "get_dead_code_v2"
 # Fixture: get_untested_symbols → MUNCH-encoded result object
 check_munch_fixture "get_untested_symbols.json" "get_untested_symbols"
 
-# Fixture: get_layer_violations → plain JSON with "violations" key (empty array; clean-repo capture)
-check_json_fixture "get_layer_violations.json" "violations"
-
-# Fixture: get_layer_violations_populated → synthetic hand-authored fixture with one violation record
-# Validates the populated decode path that the real wire capture could not exercise (clean repo).
-check_json_fixture "get_layer_violations_populated.json" "violations"
-
-echo "check-jcodemunch-fixtures: OK  all 5 fixtures present, valid JSON, correct shapes"
+echo "check-jcodemunch-fixtures: OK  all 3 fixtures present, valid JSON, correct shapes"

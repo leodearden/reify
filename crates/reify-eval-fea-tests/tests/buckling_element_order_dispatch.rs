@@ -71,6 +71,34 @@ fn make_scalar_length(si_value: f64) -> Value {
     }
 }
 
+/// One `PointLoad` of 1 N along −Z: the reference load λ scales, so λ reads
+/// as the critical load in newtons.
+fn unit_point_load_list() -> Value {
+    let fields: reify_ir::PersistentMap<String, Value> = [
+        (
+            "force".to_string(),
+            Value::Scalar {
+                si_value: 1.0,
+                dimension: DimensionVector::FORCE,
+            },
+        ),
+        (
+            "direction".to_string(),
+            reify_test_support::values::direction_val(0.0, 0.0, -1.0),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    Value::List(vec![Value::StructureInstance(Box::new(
+        reify_ir::StructureInstanceData {
+            type_id: reify_ir::StructureTypeId(u32::MAX),
+            type_name: "PointLoad".to_string(),
+            version: 1,
+            fields,
+        },
+    ))])
+}
+
 /// `BucklingOptions()` evaluated from the `.ri`, with `n_modes: 1`,
 /// `tol: 1e-4` and `max_iters: 500` for the tiny harness.
 ///
@@ -99,7 +127,7 @@ fn extract_field(result: &Value, field: &str) -> Option<Value> {
 /// Run the trampoline on the tiny geometry (lz=1mm, lx=ly=10mm) with the
 /// given BucklingOptions value.
 ///
-/// Empty loads list triggers the 1.0 N sentinel default in the trampoline.
+/// The loads list is one 1 N PointLoad.
 fn run_trampoline_with_opts(opts: Value) -> ComputeOutcome {
     let no_realization: &[RealizationReadHandle] = &[];
     let no_warm_state: Option<&OpaqueState> = None;
@@ -109,7 +137,7 @@ fn run_trampoline_with_opts(opts: Value) -> ComputeOutcome {
         make_scalar_length(0.001), // length (lz) = 1 mm  (compression axis)
         make_scalar_length(0.01),  // width  (lx) = 10 mm
         make_scalar_length(0.01),  // height (ly) = 10 mm
-        Value::List(vec![]),       // loads  — empty → default 1.0 N sentinel
+        unit_point_load_list(),    // loads  — one 1 N PointLoad
         Value::List(vec![]),       // supports — pin-pin (empty → trampoline default)
         opts,
     ];

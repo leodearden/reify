@@ -313,6 +313,9 @@ test_verify_compile_gate.sh pool
 test_verify_confirm_failed.sh pool
 test_verify_env_ambient_isolation.sh pool
 test_verify_events.sh pool
+test_verify_executor_contract.sh pool
+test_verify_executor_parity.sh pool
+test_verify_executor_parity_records.sh pool
 test_verify_failfast_order.sh pool
 test_verify_gate_exclude_heavy.sh pool
 test_verify_gui_feature_check.sh pool

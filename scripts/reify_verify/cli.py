@@ -9,20 +9,20 @@ missing or empty option value exits 64 where bash's ${2:?} exits 1.
 
 import os
 import re
+import signal
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reify_verify import bashcall, build, knobs, queries, render
-from reify_verify.diagnostics import ERROR
+from reify_verify import admission, bashcall, build, confirm, execute, knobs, queries, render
+from reify_verify.diagnostics import ERROR, emit
 from reify_verify.invocation import Action, Invocation, PlanFormat, Query, Scope
 from reify_verify.plan import Refused
 from reify_verify.policy import ProfileSelection, UnknownRoleError, parse_role
 
 EX_USAGE = 64
-EX_UNAVAILABLE = 69
-PRD = "docs/prds/v0_6/verify-structured-plan-and-role-table.md"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _ACTION_VALUES = frozenset(action.value for action in Action)
@@ -325,7 +325,10 @@ def _check_confirm_failed(action: Action | None, env: dict[str, str]) -> None:
 
 
 def main(argv: list[str]) -> int:
-    sys.stdout.reconfigure(write_through=True, encoding="utf-8")
+    """verify's exit status. Each stdout line reaches fd 1 as it is written, as bash's echo writes it, so
+    a merged capture keeps it in order with the lines children write to fd 2 straight after."""
+    started_at = time.time()
+    sys.stdout.reconfigure(line_buffering=True, write_through=True, encoding="utf-8")
     env = dict(os.environ)
     try:
         invocation = parse_invocation(argv, env)
@@ -335,10 +338,10 @@ def main(argv: list[str]) -> int:
     except CliError as err:
         _diagnose(err.lines)
         return err.exit_code
-    return _dispatch(invocation, env)
+    return _dispatch(invocation, env, started_at)
 
 
-def _dispatch(invocation: Invocation, env: dict[str, str]) -> int:
+def _dispatch(invocation: Invocation, env: dict[str, str], started_at: float) -> int:
     match REPORTS.get(invocation.query):
         case ActionReport(report=report):
             try:
@@ -351,27 +354,33 @@ def _dispatch(invocation: Invocation, env: dict[str, str]) -> int:
             return _emit(report(env))
         case TreeReport(report=report):
             return _emit(report(REPO_ROOT))
-    plan_format = invocation.plan_format
-    if plan_format is not None and not invocation.confirm_failed:
-        return _print_plan(invocation, plan_format, env)
-    action = invocation.action.value if invocation.action else ""
-    _diagnose(
-        (
-            f"{ERROR}scripts/verify.py does not run action "
-            f"'{action}' yet; scripts/verify.sh remains the gate "
-            f"until the S18 cutover ({PRD})",
-        )
-    )
-    return EX_UNAVAILABLE
+    if invocation.action in admission.GATES:
+        return _admit(invocation, env)
+    if invocation.confirm_failed:
+        return _confirm(invocation, env)
+    if invocation.plan_format is not None:
+        return _print_plan(invocation, invocation.plan_format, env)
+    return execute.run(invocation, env, REPO_ROOT, started_at)
+
+
+def _admit(invocation: Invocation, env: dict[str, str]) -> int:
+    """The gate runs whatever the plan format. ^C outside its cpu_admit call ends verify as it ends bash's
+    untrapped gate; during the call, admission forwards it to cpu_admit."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    status, diagnostics = admission.run(invocation, env, REPO_ROOT)
+    _diagnose(diagnostics)
+    return status
+
+
+def _confirm(invocation: Invocation, env: dict[str, str]) -> int:
+    """The confirm runner runs whatever the plan format, as bash dispatches it before planning,
+    and ^C ends it as it ends bash's untrapped confirm path."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    return confirm.run(invocation, env, REPO_ROOT)
 
 
 def _print_plan(invocation: Invocation, plan_format: PlanFormat, env: dict[str, str]) -> int:
-    try:
-        outcome = build.plan_invocation(invocation, env, REPO_ROOT)
-    except bashcall.BashCallError as err:
-        _diagnose((f"{ERROR}{err}",))
-        return 1
-    match outcome:
+    match build.plan_or_refused(invocation, env, REPO_ROOT):
         case Refused(lines=lines, exit_code=exit_code):
             _diagnose(lines)
             return exit_code
@@ -392,5 +401,4 @@ def _print(lines: tuple[str, ...]) -> None:
 
 
 def _diagnose(lines: tuple[str, ...]) -> None:
-    for line in lines:
-        os.write(2, f"{line}\n".encode("utf-8"))
+    emit(lines)

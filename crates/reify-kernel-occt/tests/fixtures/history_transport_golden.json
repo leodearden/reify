@@ -1,0 +1,1309 @@
+{
+  "boolean_common": {
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 7
+      }
+    ],
+    "edge_generated": [],
+    "edge_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6,
+        "result_subshape_index": 8
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7,
+        "result_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 9
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 10
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 11
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 6
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 10,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 9
+      }
+    ],
+    "face_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 1
+      }
+    ],
+    "face_generated": [],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 5
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 3
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "boolean_cut": {
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 7
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 8
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 9
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 10
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 11
+      }
+    ],
+    "edge_generated": [],
+    "edge_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 6
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10,
+        "result_subshape_index": 9
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 5
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 8
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 10
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 11
+      }
+    ],
+    "face_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 2
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 3
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 5
+      }
+    ],
+    "face_generated": [],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 2
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "boolean_fuse": {
+    "edge_deleted": [],
+    "edge_generated": [],
+    "edge_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10,
+        "result_subshape_index": 10
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 8
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 5
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 10,
+        "result_subshape_index": 10
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 8
+      }
+    ],
+    "face_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 0
+      }
+    ],
+    "face_generated": [],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 1,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 2
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "chamfer_all": {
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11
+      }
+    ],
+    "edge_generated": [],
+    "edge_modified": [],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 15
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 19
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6,
+        "result_subshape_index": 20
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7,
+        "result_subshape_index": 17
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 13
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 14
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10,
+        "result_subshape_index": 16
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 18
+      }
+    ],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 23
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 12
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 8
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 10
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "chamfer_asymmetric": {
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10
+      }
+    ],
+    "edge_generated": [],
+    "edge_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 11
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 15
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 4
+      }
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 2
+      }
+    ],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 5
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "chamfer_curated": {
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10
+      }
+    ],
+    "edge_generated": [],
+    "edge_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 11
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 15
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 4
+      }
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 2
+      }
+    ],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 5
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "extrude": {
+    "duplicate_parent_subshape_index_count": 0,
+    "edge_deleted": [],
+    "edge_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 7
+      }
+    ],
+    "edge_modified": [],
+    "end_cap_face_indices": [
+      5
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 3
+      }
+    ],
+    "face_modified": [],
+    "silent_drop_count": 0,
+    "start_cap_face_indices": [
+      4
+    ],
+    "unsynthesized_profile_edge_count": 0
+  },
+  "fillet_all": {
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11
+      }
+    ],
+    "edge_generated": [],
+    "edge_modified": [],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 15
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 19
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6,
+        "result_subshape_index": 20
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7,
+        "result_subshape_index": 17
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 13
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 14
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10,
+        "result_subshape_index": 16
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 18
+      }
+    ],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 23
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 12
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 8
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 10
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "fillet_curated": {
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 6
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 10
+      }
+    ],
+    "edge_generated": [],
+    "edge_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 8,
+        "result_subshape_index": 11
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 9,
+        "result_subshape_index": 15
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 11,
+        "result_subshape_index": 4
+      }
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 2
+      }
+    ],
+    "face_modified": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 4,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 5,
+        "result_subshape_index": 5
+      }
+    ],
+    "silent_drop_count": 0
+  },
+  "loft_closed": {
+    "edge_deleted": [],
+    "edge_generated": [],
+    "edge_modified": [],
+    "end_cap_face_indices": [
+      2
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      }
+    ],
+    "face_modified": [],
+    "start_cap_face_indices": [
+      1
+    ]
+  },
+  "loft_open": {
+    "edge_deleted": [],
+    "edge_generated": [],
+    "edge_modified": [],
+    "end_cap_face_indices": [
+      2
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      }
+    ],
+    "face_modified": [],
+    "start_cap_face_indices": [
+      1
+    ]
+  },
+  "revolve_full": {
+    "duplicate_parent_subshape_index_count": 0,
+    "edge_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2
+      }
+    ],
+    "edge_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 4
+      }
+    ],
+    "edge_modified": [],
+    "end_cap_face_indices": [],
+    "face_deleted": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0
+      }
+    ],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 3
+      }
+    ],
+    "face_modified": [],
+    "silent_drop_count": 0,
+    "start_cap_face_indices": [],
+    "unsynthesized_profile_edge_count": 0
+  },
+  "revolve_partial": {
+    "duplicate_parent_subshape_index_count": 0,
+    "edge_deleted": [],
+    "edge_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 7
+      }
+    ],
+    "edge_modified": [],
+    "end_cap_face_indices": [
+      5
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 0
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 3
+      }
+    ],
+    "face_modified": [],
+    "silent_drop_count": 0,
+    "start_cap_face_indices": [
+      4
+    ],
+    "unsynthesized_profile_edge_count": 0
+  },
+  "sweep": {
+    "duplicate_parent_subshape_index_count": 0,
+    "edge_deleted": [],
+    "edge_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 4
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 5
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 7
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 9
+      }
+    ],
+    "edge_modified": [],
+    "end_cap_face_indices": [
+      5
+    ],
+    "face_deleted": [],
+    "face_generated": [
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 0,
+        "result_subshape_index": 1
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 1,
+        "result_subshape_index": 2
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 2,
+        "result_subshape_index": 3
+      },
+      {
+        "parent_index": 0,
+        "parent_subshape_index": 3,
+        "result_subshape_index": 4
+      }
+    ],
+    "face_modified": [],
+    "silent_drop_count": 0,
+    "start_cap_face_indices": [
+      0
+    ],
+    "unsynthesized_profile_edge_count": 0
+  }
+}

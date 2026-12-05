@@ -6,12 +6,16 @@ mod arguments_verdict;
 mod cause;
 mod cell;
 mod cell_result;
+mod collection;
 mod constraint;
 mod content;
 mod core_seam;
 mod declarations;
 mod definition_table;
+mod elements;
 mod failure;
+mod forall_block;
+mod forall_values;
 mod guards;
 mod host;
 mod instance;
@@ -32,7 +36,7 @@ mod written_arguments;
 mod written_braces;
 
 pub use cause::Class;
-pub use failure::{InstanceFailure, Unbuilt};
+pub use failure::{CountFailure, InstanceFailure, Unbuilt};
 pub use host::{
     AnswerFailure, BodyRuns, DemandError, GroupCounts, Host, HostAnswer, Loaded, Settings,
     SummaryAnswer, Totals, VerdictAnswer,

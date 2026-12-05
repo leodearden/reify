@@ -82,13 +82,11 @@ fn solve_simple_point_distance_constraint() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -200,13 +198,11 @@ fn solve_angle_constraint() {
             AutoParam {
                 id: x2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -330,13 +326,11 @@ fn solve_parallel_constraint() {
             AutoParam {
                 id: x2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -442,25 +436,21 @@ fn solve_coincident_constraint() {
             AutoParam {
                 id: x1_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y1_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: x2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y2_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -536,13 +526,11 @@ fn solve_overconstrained_returns_infeasible() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -602,19 +590,16 @@ fn solve_underconstrained_solves_with_dof() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: z_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],
@@ -683,13 +668,11 @@ fn solve_never_panics_on_valid_input() {
                 AutoParam {
                     id: x_id,
                     param_type: Type::length(),
-                    bounds: None,
                     free: false,
                 },
                 AutoParam {
                     id: y_id,
                     param_type: Type::length(),
-                    bounds: None,
                     free: false,
                 },
             ],
@@ -746,7 +729,6 @@ fn solve_unrecognized_pattern_falls_through() {
         auto_params: vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Unknown", 0), constraint_expr)],
@@ -816,7 +798,6 @@ fn non_numeric_coord_returns_none() {
         auto_params: vec![AutoParam {
             id: x_id,
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Point", 0), constraint_expr)],
@@ -895,7 +876,6 @@ fn solve_returns_no_progress_for_missing_non_auto_value() {
         auto_params: vec![AutoParam {
             id: x_id.clone(),
             param_type: Type::length(),
-            bounds: None,
             free: false,
         }],
         constraints: vec![(cnid("Test", 0), constraint_expr)],
@@ -975,13 +955,11 @@ fn inconsistent_geometric_diagnostic_carries_constraint_unsatisfiable_code() {
             AutoParam {
                 id: x_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
             AutoParam {
                 id: y_id.clone(),
                 param_type: Type::length(),
-                bounds: None,
                 free: false,
             },
         ],

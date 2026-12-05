@@ -12,6 +12,8 @@
 mod handle;
 #[path = "harness_occt_kernel/handle_step_export.rs"]
 mod handle_step_export;
+#[path = "harness_occt_kernel/history_transport_golden.rs"]
+mod history_transport_golden;
 #[path = "harness_occt_kernel/input_validation.rs"]
 mod input_validation;
 #[path = "harness_occt_kernel/kernel_contract.rs"]

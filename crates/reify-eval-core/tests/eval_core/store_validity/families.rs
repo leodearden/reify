@@ -3,7 +3,7 @@
 
 use reify_eval_core::{Binding, Declaration, Input, InputKey, Kind, Limit, Ref, Step};
 
-use super::family::{Family, Varied};
+use super::family::{Family, Holds, Varied};
 use crate::toy;
 
 /// The problem of one int unknown tried at each of `values` in order,
@@ -110,6 +110,7 @@ pub fn a_constraint_over_a_call_s_child() -> Family {
             toy::member("nothing"),
         ],
         places: Vec::new(),
+        holds: Holds::ASolve,
     }
 }
 
@@ -148,6 +149,7 @@ pub fn limits_on_a_call_and_its_child_under_a_trial() -> Family {
         asked: vec![inner("solve")],
         never_asked: vec![inner("k"), inner("call"), inner("call").child(child_at(1))],
         places: Vec::new(),
+        holds: Holds::ASolve,
     }
 }
 
@@ -186,6 +188,7 @@ pub fn a_solve_over_a_call_s_child_at_two_depths() -> Family {
         asked: vec![below(shallow, "solve"), below(deep, "solve")],
         never_asked: vec![below(shallow, "k"), below(deep, "k"), below(deep, "c0")],
         places: vec![toy::below("root", shallow), toy::below("root", deep)],
+        holds: Holds::ASolveAtEachOfTwoPlaces,
     }
 }
 
@@ -233,6 +236,7 @@ pub fn a_constraint_over_a_child_an_independent_call_declared() -> Family {
         asked: vec![toy::member("solve"), toy::member("call")],
         never_asked: vec![toy::member("k"), toy::member("c0")],
         places: Vec::new(),
+        holds: Holds::ASolveNeverFiled,
     }
 }
 
@@ -320,6 +324,7 @@ pub fn sibling_instances_of_one_source() -> Family {
             toy::member("w2"),
         ],
         places: vec![toy::member("a1"), toy::member("a2")],
+        holds: Holds::ASolveAtEachOfTwoPlaces,
     }
 }
 
@@ -397,6 +402,7 @@ pub fn a_solve_over_plain_cells() -> Family {
         asked: vec![toy::member("solve")],
         never_asked: vec![toy::member("t"), toy::member("c0"), toy::member("b")],
         places: Vec::new(),
+        holds: Holds::ASolve,
     }
 }
 
@@ -448,6 +454,7 @@ pub fn cells_behind_a_guard() -> Family {
             toy::member("g").child(Step::index(0)),
         ],
         places: Vec::new(),
+        holds: Holds::NoSolve,
     }
 }
 
@@ -510,6 +517,7 @@ pub fn roots_of_one_source_binding_k() -> Family {
             toy::below("r1", &["c"]),
         ],
         places: vec![toy::at("r1"), toy::at("r2")],
+        holds: Holds::ASolveAtEachOfTwoPlaces,
     }
 }
 
@@ -605,6 +613,7 @@ pub fn slots_reading_their_arguments() -> Family {
             below_the_root(&["slot1", "c"]),
         ],
         places: Vec::new(),
+        holds: Holds::ASolve,
     }
 }
 
@@ -654,6 +663,7 @@ pub fn a_call_declaring_its_child_only_when_on() -> Family {
         ],
         never_asked: vec![toy::member("nothing")],
         places: Vec::new(),
+        holds: Holds::NoSolve,
     }
 }
 
@@ -705,5 +715,6 @@ pub fn a_grandchild_under_a_call_declaring_its_child_only_when_on() -> Family {
         ],
         never_asked: vec![toy::member("nothing")],
         places: Vec::new(),
+        holds: Holds::NoSolve,
     }
 }

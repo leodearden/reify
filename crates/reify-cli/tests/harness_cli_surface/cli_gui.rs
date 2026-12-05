@@ -2,13 +2,20 @@ use reify_test_support::{test_package, workspace_root::workspace_root};
 use serde_json::Value;
 use std::process::Command;
 
-// Test fixture for gui subcommand integration tests.
-// Uses the same pattern as cli_smoke.rs.
+/// `reify` with no display to reach: a regression that lets a test past
+/// argument validation launches the real `reify-gui`, which then fails GTK
+/// init and exits non-zero instead of opening a window and hanging the test.
+/// XDG_RUNTIME_DIR goes too, since without WAYLAND_DISPLAY a Wayland client
+/// still falls back to `$XDG_RUNTIME_DIR/wayland-0`.
 fn reify_cmd() -> Command {
     let mut cmd = Command::new(test_package::bin_exe("reify"));
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR");
     cmd
 }
 
@@ -115,169 +122,57 @@ fn gui_extension_validation_fires_before_existence_check() {
     );
 }
 
-#[test]
-fn gui_with_valid_ri_file_skips_launch_when_env_set() {
-    // Use the existing bracket.ri fixture
-    let fixture = test_package::manifest_dir().join("tests/fixtures/bracket.ri");
-    assert!(fixture.exists(), "fixture file should exist");
-
-    let output = reify_cmd()
-        .env("REIFY_GUI_SKIP_LAUNCH", "1")
-        .args(["gui", fixture.to_str().unwrap()])
+/// Runs `reify <leading...> <tmp>/missing.ri`. Passing argument validation
+/// would launch the real `reify-gui` built beside `reify`, so every gui test
+/// hands it a `.ri` path that does not exist and stops at the existence check.
+fn run_gui_on_missing_ri(leading: &[&str]) -> std::process::Output {
+    let tmp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let missing = tmp_dir.path().join("missing.ri");
+    reify_cmd()
+        .args(leading)
+        .arg(&missing)
         .output()
-        .expect("failed to execute reify binary");
+        .expect("failed to execute reify binary")
+}
 
+#[test]
+fn gui_debug_flag_is_accepted() {
+    let output = run_gui_on_missing_ri(&["gui", "--debug"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // The command should fail because the launch is skipped via env var,
-    // but the error should be about the gui binary not being launched --
-    // NOT about argument validation (file exists and has .ri extension).
+    assert!(!output.status.success(), "missing file must exit non-zero");
     assert!(
-        !output.status.success(),
-        "should exit non-zero when gui launch is skipped"
+        stderr.contains("does not exist"),
+        "--debug should be accepted and reach the existence check, got: {stderr}"
     );
     assert!(
-        stderr.contains("could not launch reify-gui"),
-        "error should be about gui binary not launched (not arg validation), got: {stderr}"
-    );
-    assert!(
-        stderr.contains("REIFY_GUI_SKIP_LAUNCH"),
-        "error should mention REIFY_GUI_SKIP_LAUNCH env var, got: {stderr}"
+        !stderr.contains("unknown flag"),
+        "--debug must not be rejected as an unknown flag, got: {stderr}"
     );
 }
 
 #[test]
-fn gui_default_mode_probe_indicates_debug_false() {
-    // `reify gui <fixture>` (no --debug) should emit `debug=false` on the
-    // dedicated probe channel (REIFY_GUI_DEBUG_PROBE=1), keeping the
-    // user-visible error message clean. The probe channel is a deliberate
-    // test seam — opt-in via env var, not part of the default error path.
-    let fixture = test_package::manifest_dir().join("tests/fixtures/bracket.ri");
-    assert!(fixture.exists(), "fixture file should exist");
-
-    let output = reify_cmd()
-        .env("REIFY_GUI_SKIP_LAUNCH", "1")
-        .env("REIFY_GUI_DEBUG_PROBE", "1")
-        .args(["gui", fixture.to_str().unwrap()])
-        .output()
-        .expect("failed to execute reify binary");
-
+fn gui_mcp_flag_is_accepted() {
+    let output = run_gui_on_missing_ri(&["gui", "--mcp"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "missing file must exit non-zero");
     assert!(
-        !output.status.success(),
-        "should exit non-zero when gui launch is skipped"
+        stderr.contains("does not exist"),
+        "--mcp should be accepted and reach the existence check, got: {stderr}"
     );
     assert!(
-        stderr.contains("REIFY_GUI_DEBUG_PROBE: debug=false"),
-        "probe channel should report debug=false, got: {stderr}"
+        !stderr.contains("unknown flag"),
+        "--mcp must not be rejected as an unknown flag, got: {stderr}"
     );
 }
 
 #[test]
-fn gui_debug_flag_probe_indicates_debug_true() {
-    // `reify gui --debug <fixture>` should parse the flag and propagate it via
-    // the probe channel as debug=true.
-    let fixture = test_package::manifest_dir().join("tests/fixtures/bracket.ri");
-    assert!(fixture.exists(), "fixture file should exist");
-
-    let output = reify_cmd()
-        .env("REIFY_GUI_SKIP_LAUNCH", "1")
-        .env("REIFY_GUI_DEBUG_PROBE", "1")
-        .args(["gui", "--debug", fixture.to_str().unwrap()])
-        .output()
-        .expect("failed to execute reify binary");
-
+fn gui_debug_subcommand_reaches_gui_validation() {
+    let output = run_gui_on_missing_ri(&["gui-debug"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "missing file must exit non-zero");
     assert!(
-        !output.status.success(),
-        "should exit non-zero when gui launch is skipped"
-    );
-    assert!(
-        stderr.contains("REIFY_GUI_DEBUG_PROBE: debug=true"),
-        "probe channel for --debug should report debug=true, got: {stderr}"
-    );
-}
-
-#[test]
-fn gui_debug_subcommand_routes_to_cmd_gui_with_debug_true() {
-    // `reify gui-debug <fixture>` should route through the same code path as
-    // `reify gui --debug <fixture>` and produce debug=true on the probe
-    // channel — this is the only end-to-end check that the gui-debug
-    // subcommand wiring forwards `--debug` to cmd_gui.
-    let fixture = test_package::manifest_dir().join("tests/fixtures/bracket.ri");
-    assert!(fixture.exists(), "fixture file should exist");
-
-    let output = reify_cmd()
-        .env("REIFY_GUI_SKIP_LAUNCH", "1")
-        .env("REIFY_GUI_DEBUG_PROBE", "1")
-        .args(["gui-debug", fixture.to_str().unwrap()])
-        .output()
-        .expect("failed to execute reify binary");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "should exit non-zero when gui launch is skipped"
-    );
-    assert!(
-        stderr.contains("REIFY_GUI_DEBUG_PROBE: debug=true"),
-        "gui-debug subcommand should produce debug=true on probe, got: {stderr}"
-    );
-}
-
-#[test]
-fn gui_mcp_flag_is_alias_for_debug() {
-    // `--mcp` is the alias spelling of `--debug` and should produce the same
-    // debug=true marker on the probe channel.
-    let fixture = test_package::manifest_dir().join("tests/fixtures/bracket.ri");
-    assert!(fixture.exists(), "fixture file should exist");
-
-    let output = reify_cmd()
-        .env("REIFY_GUI_SKIP_LAUNCH", "1")
-        .env("REIFY_GUI_DEBUG_PROBE", "1")
-        .args(["gui", "--mcp", fixture.to_str().unwrap()])
-        .output()
-        .expect("failed to execute reify binary");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "should exit non-zero when gui launch is skipped"
-    );
-    assert!(
-        stderr.contains("REIFY_GUI_DEBUG_PROBE: debug=true"),
-        "probe channel for --mcp should report debug=true (alias for --debug), got: {stderr}"
-    );
-}
-
-#[test]
-fn gui_skip_launch_default_error_message_does_not_leak_debug_state() {
-    // Without REIFY_GUI_DEBUG_PROBE, the SKIP_LAUNCH error must not contain
-    // the parsed debug flag — that's internal state and should stay off the
-    // user-visible error path. (The probe channel is the structured way to
-    // observe it from tests.)
-    let fixture = test_package::manifest_dir().join("tests/fixtures/bracket.ri");
-    assert!(fixture.exists(), "fixture file should exist");
-
-    let output = reify_cmd()
-        .env("REIFY_GUI_SKIP_LAUNCH", "1")
-        // Deliberately do NOT set REIFY_GUI_DEBUG_PROBE
-        .args(["gui", "--debug", fixture.to_str().unwrap()])
-        .output()
-        .expect("failed to execute reify binary");
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "should exit non-zero when gui launch is skipped"
-    );
-    assert!(
-        !stderr.contains("debug=true") && !stderr.contains("debug=false"),
-        "default SKIP_LAUNCH error must not leak debug-flag state, got: {stderr}"
-    );
-    assert!(
-        !stderr.contains("REIFY_GUI_DEBUG_PROBE"),
-        "probe-channel marker must not appear without the env var set, got: {stderr}"
+        stderr.contains("does not exist"),
+        "gui-debug should reach the gui existence check, got: {stderr}"
     );
 }
 
@@ -304,6 +199,24 @@ fn gui_unknown_flag_is_rejected() {
     assert!(
         stderr.to_lowercase().contains("unknown"),
         "error should describe the flag as unknown, got: {stderr}"
+    );
+}
+
+#[test]
+fn gui_debug_without_file_shows_gui_usage() {
+    let output = reify_cmd()
+        .arg("gui-debug")
+        .output()
+        .expect("failed to execute reify binary");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "reify gui-debug with no file should exit non-zero"
+    );
+    assert!(
+        stderr.contains("Usage: reify gui"),
+        "gui-debug should reach the gui argv grammar and show its usage, got: {stderr}"
     );
 }
 

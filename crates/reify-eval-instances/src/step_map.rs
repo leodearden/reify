@@ -5,13 +5,18 @@
 //! children by their word in space `fixed`; a definition's member table
 //! below `defs` in space `definition`, keyed by the definition's path text;
 //! an instance's constraint by its position `k` in space `constraint`; an
-//! instance's guard cell by its `k` in space `guard`; and what a sub's
+//! instance's guard cell by its `k` in space `guard`; what a sub's
 //! declarer wrote in its braces: a member by its name in space
 //! `braces-member`, a constraint by its position `k` among the braces'
 //! constraints in space `braces-constraint`, and a guard cell by its `k`
-//! among the braces' guards in space `braces-guard`. There is no `/braces`
-//! node: a typed `/braces` and the step after it are one core step, so the
-//! typed steps are mapped as a list.
+//! among the braces' guards in space `braces-guard`; an element of a
+//! collection, or of a forall block's constraint, in space `element`, a
+//! position as an index and a key as a name (a collection is a list or
+//! keyed, never both); and a list collection's count cell, by the
+//! collection's name, in space `count`, apart from the members, so a member
+//! and a count of one name never collide. There is no `/braces` node: a
+//! typed `/braces` and the step after it are one core step, so the typed
+//! steps are mapped as a list.
 //! So a typed `/defs[Name]` is two core steps, `fixed:defs` then
 //! `definition:Name`. A kind reads a core step back to a typed name here,
 //! never by matching its text.
@@ -22,7 +27,7 @@
 
 use std::str::FromStr;
 
-use reify_core::{DefinitionName, InstancePath, PathName, PathStep};
+use reify_core::{DefinitionName, InstancePath, PathElement, PathKey, PathName, PathStep};
 use reify_eval_core::{Root, Space, Step, StepKey};
 
 const MEMBER: Space = Space::Named("member");
@@ -33,6 +38,8 @@ const GUARD: Space = Space::Named("guard");
 const BRACES_MEMBER: Space = Space::Named("braces-member");
 const BRACES_CONSTRAINT: Space = Space::Named("braces-constraint");
 const BRACES_GUARD: Space = Space::Named("braces-guard");
+const ELEMENT: Space = Space::Named("element");
+const COUNT: Space = Space::Named("count");
 
 /// The fixed child holding the definition table, by the word a typed path
 /// prints for it.
@@ -166,6 +173,39 @@ pub(crate) fn braces_guard_index(step: &Step) -> Option<u64> {
     }
 }
 
+/// The element `element` of a collection, or of a forall block's
+/// constraint.
+pub(crate) fn element(element: &PathElement) -> Step {
+    let key = match element {
+        PathElement::Index(position) => StepKey::Index(*position),
+        PathElement::Key(key) => StepKey::Name(key.as_str().into()),
+    };
+    Step::new(ELEMENT, key)
+}
+
+/// The element `step` is the step of; none for a step of another space.
+pub(crate) fn element_of(step: &Step) -> Option<PathElement> {
+    match (step.space(), step.key()) {
+        (ELEMENT, StepKey::Index(position)) => Some(PathElement::Index(*position)),
+        (ELEMENT, StepKey::Name(key)) => Some(PathElement::Key(PathKey::new(&**key))),
+        _ => None,
+    }
+}
+
+/// The count cell of the list collection `collection`.
+pub(crate) fn count(collection: &PathName) -> Step {
+    Step::new(COUNT, StepKey::Name(collection.as_str().into()))
+}
+
+/// The collection the count cell `step` is the step of; none for a step of
+/// another space.
+pub(crate) fn count_name(step: &Step) -> Option<PathName> {
+    match (step.space(), step.key()) {
+        (COUNT, StepKey::Name(text)) => PathName::new(&**text).ok(),
+        _ => None,
+    }
+}
+
 /// The core root of the instance of `definition`.
 pub(crate) fn root(definition: &DefinitionName) -> Root {
     Root::named(definition_text(definition))
@@ -229,11 +269,11 @@ fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
         PathStep::Summary => Some(vec![summary()]),
         PathStep::Arguments => Some(vec![arguments()]),
         PathStep::Guard(k) => Some(vec![guard(*k)]),
-        PathStep::Element(_)
-        | PathStep::AsValue
+        PathStep::Element(e) => Some(vec![element(e)]),
+        PathStep::Count(collection) => Some(vec![count(collection)]),
+        PathStep::AsValue
         | PathStep::Braces
         | PathStep::Purpose(_)
-        | PathStep::Count(_)
         | PathStep::At(_)
         | PathStep::Auto(_)
         | PathStep::MadeList
@@ -246,12 +286,15 @@ fn step_steps(step: &PathStep) -> Option<Vec<Step>> {
 
 #[cfg(test)]
 mod tests {
-    use reify_core::{DefinitionName, InstancePath, ModuleName, PathElement, PathName, PathStep};
+    use reify_core::{
+        DefinitionName, InstancePath, ModuleName, PathElement, PathKey, PathName, PathStep,
+    };
 
     use super::{
         arguments, braces_constraint, braces_constraint_index, braces_guard, braces_guard_index,
-        braces_member, braces_member_name, constraint, constraint_index, core_steps, definition,
-        definition_name, defs, guard, guard_index, member, member_name, root, summary,
+        braces_member, braces_member_name, constraint, constraint_index, core_steps, count,
+        count_name, definition, definition_name, defs, element, element_of, guard, guard_index,
+        member, member_name, root, summary,
     };
 
     fn name(text: &str) -> PathName {
@@ -289,6 +332,37 @@ mod tests {
     }
 
     const POSITIONS: [u64; 3] = [0, 1, 7];
+
+    /// Elements by position and by key, keys that read like path text and
+    /// the empty key included.
+    fn elements() -> Vec<PathElement> {
+        let keys = ["intake", "a.b/c]", "", "0"]
+            .into_iter()
+            .map(|key| PathElement::Key(PathKey::new(key)));
+        POSITIONS
+            .into_iter()
+            .map(PathElement::Index)
+            .chain(keys)
+            .collect()
+    }
+
+    #[test]
+    fn an_element_step_reads_back_as_its_element() {
+        for e in elements() {
+            assert_eq!(element_of(&element(&e)), Some(e.clone()), "{e:?}");
+        }
+        assert_ne!(
+            element(&PathElement::Index(0)),
+            element(&PathElement::Key(PathKey::new("0")))
+        );
+    }
+
+    #[test]
+    fn a_count_step_reads_back_as_its_collection() {
+        for n in member_names() {
+            assert_eq!(count_name(&count(&n)), Some(n.clone()), "{n:?}");
+        }
+    }
 
     #[test]
     fn a_member_step_reads_back_as_its_name() {
@@ -381,6 +455,33 @@ mod tests {
             }
         }
         assert_ne!(summary(), arguments());
+        let mut others = vec![defs(), summary(), arguments()];
+        others.extend(member_names().iter().map(member));
+        others.extend(member_names().iter().map(braces_member));
+        others.extend(definitions().iter().map(definition));
+        for k in POSITIONS {
+            others.extend([
+                constraint(k),
+                guard(k),
+                braces_constraint(k),
+                braces_guard(k),
+            ]);
+        }
+        for other in &others {
+            assert_eq!(element_of(other), None, "{other:?}");
+            assert_eq!(count_name(other), None, "{other:?}");
+        }
+        for e in elements() {
+            assert_eq!(member_name(&element(&e)), None, "{e:?}");
+            assert_eq!(count_name(&element(&e)), None, "{e:?}");
+            assert_eq!(constraint_index(&element(&e)), None, "{e:?}");
+            assert_eq!(guard_index(&element(&e)), None, "{e:?}");
+        }
+        for n in member_names() {
+            assert_ne!(count(&n), member(&n), "{n:?}");
+            assert_eq!(member_name(&count(&n)), None, "{n:?}");
+            assert_eq!(element_of(&count(&n)), None, "{n:?}");
+        }
     }
 
     #[test]
@@ -406,6 +507,25 @@ mod tests {
         }
         assert_eq!(core_steps(&[PathStep::Summary]), Ok(vec![summary()]));
         assert_eq!(core_steps(&[PathStep::Arguments]), Ok(vec![arguments()]));
+
+        let vents = name("vents");
+        assert_eq!(
+            core_steps(&[PathStep::Count(vents.clone())]),
+            Ok(vec![count(&vents)])
+        );
+        let second = PathElement::Index(2);
+        assert_eq!(
+            core_steps(&[
+                PathStep::Member(vents.clone()),
+                PathStep::Element(second.clone())
+            ]),
+            Ok(vec![member(&vents), element(&second)])
+        );
+        let intake = PathElement::Key(PathKey::new("intake"));
+        assert_eq!(
+            core_steps(&[PathStep::Constraint(0), PathStep::Element(intake.clone())]),
+            Ok(vec![constraint(0), element(&intake)])
+        );
     }
 
     #[test]

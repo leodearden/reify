@@ -125,8 +125,6 @@ fn point_verdict<'t>(param: &'t Type, arg: &'t Type) -> ArgVerdict<'t> {
         (Type::Point { n: param_n, .. }, Type::Point { n: arg_n, .. }) if param_n == arg_n => {
             quantity_verdict(param, arg)
         }
-        // Spec §4.9 Known limitation (#8121): a scalar at a Point field is not rejected.
-        _ if is_numeric_scalar_leaf(arg) => ArgVerdict::Accept,
         _ => ArgVerdict::Reject(ParamFamily::Point),
     }
 }
@@ -232,8 +230,8 @@ fn arg_type_is_unverifiable(arg_ty: &Type) -> bool {
 }
 
 /// The scalar-family arg types: `Int`, any `Scalar` whatever its dimension, and a
-/// dimension-generic `ScalarParam`. The Point arm tolerates them (#8121); the Matrix/Tensor
-/// arm admits them only at a rank-0 Tensor.
+/// dimension-generic `ScalarParam`. The Matrix/Tensor arm admits them only at a rank-0
+/// Tensor, and `list_bottoms_out_numeric` accepts them as a nested list's bottom.
 fn is_numeric_scalar_leaf(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Scalar { .. } | Type::ScalarParam(_))
 }
@@ -599,25 +597,27 @@ mod tests {
     }
 
     #[test]
-    fn point_checks_arity_and_quantity_slot_and_accepts_numeric_placeholders() {
+    fn point_checks_arity_and_quantity_slot_and_rejects_scalars() {
         let (length, mass, real) = (length(), mass(), real());
         let p3 = || Type::point3(length.clone());
         let reject = ArgVerdict::Reject(ParamFamily::Point);
         assert_rows(&[
             ("same arity and quantity", p3(), p3(), ArgVerdict::Accept),
             ("other arity", p3(), Type::point2(length.clone()), reject),
-            ("int placeholder", p3(), Type::Int, ArgVerdict::Accept),
+            ("int", p3(), Type::Int, reject),
+            ("scalar of another dimension", p3(), mass.clone(), reject),
             (
-                "dimensioned scalar placeholder",
+                "scalar of the point's own dimension",
                 p3(),
-                mass.clone(),
-                ArgVerdict::Accept,
+                length.clone(),
+                reject,
             ),
+            ("dimensionless scalar", p3(), real.clone(), reject),
             (
-                "scalar-param placeholder",
+                "scalar param: no binding of Q makes a scalar a point",
                 p3(),
                 Type::ScalarParam("Q".to_string()),
-                ArgVerdict::Accept,
+                reject,
             ),
             ("string arg", p3(), Type::String, reject),
             (

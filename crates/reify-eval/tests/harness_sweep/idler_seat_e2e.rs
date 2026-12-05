@@ -364,12 +364,13 @@ fn idler_cell_of(values: &ValueMap, file: &str, cell: &str, dim: Option<Dimensio
 ///
 /// The BARE TEMPLATE is what this reads, and what every gate in this module
 /// reads. printer.ri instantiates `IdlerPulley` 31 times, and four of those
-/// sites DO override `sheave_od` (`IdlerPulley(sheave_od: r_pitch * 2)`, in
-/// `CarriageIdlers`) — they carry the template's numbers today only because
-/// #4147 drops a parameter override dropped through a `sub`. When #4147 lands
-/// they will not, and those four instances will want a read of their own: the
-/// derivation here is parametric, so the identities should still hold
-/// symbolically, but nothing in this module would observe it if they did not.
+/// sites override `sheave_od` (`IdlerPulley(sheave_od: r_pitch * 2)`, in
+/// `FairleadPair` and `FairleadPairMirrored`). The override is honoured (it
+/// has been since #4147); those instances carry the template's numbers only
+/// because `r_pitch * 2` equals the default 36mm. If the two ever differ,
+/// those instances will want a read of their own: the derivation here is
+/// parametric, so the identities should still hold symbolically, but nothing
+/// in this module would observe it if they did not.
 fn idler_cell(cell: &str, expected_dim: DimensionVector) -> f64 {
     entity_cell(
         &printer_checked().values,

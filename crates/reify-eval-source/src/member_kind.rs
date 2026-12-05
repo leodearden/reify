@@ -12,6 +12,10 @@ pub enum MemberKind {
     /// A `param` or `let` whose value is geometry, which only a kernel makes.
     GeometryMember,
     Constraint,
+    /// `xs.count == n`: the source of the list collection `xs`'s count cell,
+    /// which gives no verdict. The lowering tells it from a constraint, since
+    /// that takes the definition's collections.
+    CountConstraint,
     /// `constraint Name(..)`, applying a `constraint def`.
     AppliedConstraintDefinition,
     /// `purpose Name(..)`, applying a purpose.

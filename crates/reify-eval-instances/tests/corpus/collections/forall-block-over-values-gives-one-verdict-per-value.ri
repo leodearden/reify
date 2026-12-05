@@ -1,0 +1,5 @@
+structure def Asm {
+    param n : Int = 2
+    forall i in 0..n : constraint i < 2
+    forall w in [1mm, 3mm] : constraint w > 2mm
+}

@@ -2,7 +2,8 @@
 //! assignments (PRD 5.4): the writer's definition, whose units the members'
 //! unit ids are, and the braces' member table. The instance of the sub
 //! holds them as a constant, bound only where the sub has braces, so its
-//! braces children follow what was written there.
+//! braces children follow what was written there. An element of a keyed
+//! collection holds its entry's braces the same way.
 
 use std::hash::{Hash, Hasher};
 

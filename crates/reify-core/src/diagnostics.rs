@@ -1446,7 +1446,7 @@ pub enum DiagnosticCode {
     /// Origin: `crates/reify-stdlib/src/mechanism.rs` (task 2528 — `mechanism().body(...)`
     /// builder). Emitted when a `body()` call attaches a solid that is already recorded
     /// in the same Mechanism (detected by structural `Value::Eq`; the docs spec says
-    /// referential identity — gap documented in mechanism.rs and tracked in task 2538).
+    /// referential identity — a gap documented in mechanism.rs and owned by #11080).
     ///
     /// Canonical message form (sourced verbatim from the Map's `error_message` field,
     /// as produced by `make_duplicate_solid_error` in `mechanism.rs`):
@@ -5122,15 +5122,14 @@ pub enum DiagnosticCode {
     /// the workspace, so adding one variant is purely additive and round-trips
     /// through the feature-gated serde derives automatically.
     NoRegisteredComputeTrampoline,
-    /// Origin: the FEA load-kind read surface,
-    /// `crates/reify-eval/src/compute_targets/elastic_static.rs::extract_loads`
-    /// (:4111-4152), whose `PointLoad` / `PressureLoad` / `Gravity`
-    /// if/else-if chain has NO `else` arm and therefore silently DISCARDS every
-    /// other `type_name`. The two kinds this code exists for are stdlib-declared
-    /// but solver-unreachable: `TractionLoad`
-    /// (`crates/reify-compiler/stdlib/fea_multi_case.ri:447`) and `BodyForce`
-    /// (:477). An author who writes either one today gets a silently
-    /// zero-contribution solve rather than a fault.
+    /// Origin: the FEA load decode,
+    /// `reify_eval::compute_targets::stdlib_inputs::loads::decode_loads`,
+    /// surfaced through `InputDecodeError::into_failed`. It refuses a load
+    /// whose kind no stdlib load declares, and a declared kind the solver path
+    /// it decodes for (`LoadPath`) does not honour yet, naming the live task
+    /// that owns honouring it there. The two kinds this code was minted for
+    /// are stdlib-declared but honoured by no solver path yet: `TractionLoad`
+    /// and `BodyForce` (`crates/reify-compiler/stdlib/fea_multi_case.ri`).
     ///
     /// Emitted at `Severity::Error`. Per PRD
     /// `docs/prds/v0_6/dimension-checked-readers.md` §6 decision 6, BOTH kinds
@@ -5148,21 +5147,13 @@ pub enum DiagnosticCode {
     /// (`crates/reify-eval/src/modal_ops.rs`), on a `ForcingFunction`
     /// conformer it has no sampler for.
     ///
-    /// Canonical message forms:
-    /// `"{solver}: unsupported FEA load kind '{type_name}'"` (the load-kind
-    /// surface) and `"{target}: {input}: unsupported kind '{kind}'"` (the
-    /// stdlib-input decode, e.g.
-    /// `"transient_response: ForcingFunction: unsupported kind 'MyForce'"`).
+    /// Canonical message form: `"{target}: {input}: unsupported kind '{kind}'"`
+    /// (e.g. `"transient_response: ForcingFunction: unsupported kind
+    /// 'MyForce'"`), followed, for a kind a solver path refuses, by
+    /// `" on {path}; honouring it there is owned by #{task}"`.
     ///
     /// PRD-prose mnemonic: `E_FeaLoadKindUnsupported` (severity convention:
     /// `E_*` → Error).
-    ///
-    /// The load-kind surface's EMITTING call site is leaf γ3's, NOT task
-    /// 5791's — α mints the vocabulary only. Note that the existing guard
-    /// `extract_loads_unknown_type_name_is_silently_skipped`
-    /// (`elastic_static.rs:8493-8524`) asserts ZERO NUMERIC CONTRIBUTION and
-    /// NOT the absence of a diagnostic, so γ3 can start emitting without
-    /// retargeting it.
     ///
     /// Minting rationale: `DiagnosticCode` is `#[non_exhaustive]` with no
     /// `impl` block anywhere in the workspace (no `as_str`/`Display`/`FromStr`/

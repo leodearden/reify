@@ -300,8 +300,9 @@ pub enum TypeExprKind {
     /// analogue. The `auto_keyword` grammar rule is shared between param-default
     /// and type-arg positions (grammar.js:433–436,654–657).
     ///
-    /// Actual auto-type resolution semantics are deferred to task 3477/3558
-    /// (B1 grammar-fiction chain). Task 3665 wires the lowering extension only.
+    /// Resolution happens in reify-compiler's auto-type-param phase
+    /// (`compile_builder/auto_type_param_phase.rs`, B1 grammar-fiction chain).
+    /// Task 3665 wires the lowering extension only.
     Auto { free: bool, bound: String },
     /// A qualified associated-type reference in type position: `Beam::Material`,
     /// `T::Material` (type-param base), or the FORK-G trait-disambiguated form

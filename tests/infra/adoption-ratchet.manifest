@@ -98,3 +98,7 @@ shape-recognizer | ^ *(pub(\(crate\))? )?fn try_eval_ | crates/reify-eval/src/ge
 # "$(... --print-plan ...)" capture lacks the oracle too and this row cannot
 # see it, so a 0 here does not mean that no raw capture is left.
 raw-print-plan-capture | --print-plan[^|]*[|] *grep | tests/infra/test_*.sh | 0 | θ3 #9107
+# kernel-name-literal-set: #kernel(...) targets derive from KernelId::ALL filtered
+# by KernelId::is_pragma_target (crates/reify-core/src/kernel.rs), so
+# module_pragmas.rs quotes no kernel registry name outside a // comment.
+kernel-name-literal-set | ^[^/]*"(fidget|gmsh|manifold|occt|openvdb)" | crates/reify-compiler/src/module_pragmas.rs | 0 | ι₁ #8987

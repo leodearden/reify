@@ -1,6 +1,7 @@
 //! A unit driven to its end on the core (PRD 5.5): each need of its rounds
-//! is answered by one batched read of the cells it names. The cell kind and
-//! the constraint kind share it, and each decides what its result is.
+//! is answered by one batched read of the cells it names. The cell kind, the
+//! constraint kind and the forall-values kind share it, and each decides
+//! what its result is.
 
 use reify_eval_core::{Cx, Ref};
 use reify_eval_source::Unit;

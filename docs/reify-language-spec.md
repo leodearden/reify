@@ -979,6 +979,8 @@ Semantics:
 - **Pure** -- no side effects, no state.
 - **Block body** -- `{ }` block containing `let` bindings, each terminated by `;`, and a final expression (the return value). No `return` keyword. A body with no bindings may instead be written `= expr` (as `as_percent` shows).
 - **Type annotations mandatory** on parameters and return type.
+- **Parameter defaults** -- a parameter may declare a default, `name : Type = expr`. A call may leave off trailing arguments when every parameter left off has a default, and each takes its default (subject to **Declaration order** below). A default sees module-level names (other functions, and structures as **Declaration order** below allows) but no parameter of the same `fn`, so `fn f(a : Real, b : Real = a)` is an unresolved-name error. The default's type must equal the parameter's declared type exactly: `x : Real = 1` is `FnParamDefaultTypeMismatch` (`E_FN_PARAM_DEFAULT_TYPE_MISMATCH`).
+- **Declaration order** -- a free `fn`'s body and its parameter defaults compile in source order, interleaved with the module's `structure def`s, so they may construct a same-module structure only if its `structure def` is declared above the `fn`. A body likewise may not read a member of any value (a parameter, a `let` binding or a call result) typed as a structure declared below. Either use is `StructureDeclaredAfterFunction`, and the fix is to move the `structure def` above the `fn`. A default that uses a same-module structure, directly or by leaving off another `fn`'s such default, exists only from its `fn`'s place in that order, so only a free function or a structure declared below the `fn` may leave that argument off; a structure declared above the `fn` must pass it explicitly (`FnDefaultNotYetAvailable`). A default that uses a same-module structure in neither way is not affected and may be left off from any site. **Known limitation (#9942).** A `field def`, a trait-static `fn` and an ambient `default` declaration must pass such an argument too, wherever they sit.
 - **Can be `pub`** for cross-module reuse.
 - **Supports type parameters:** `fn gap<Q: Dimension>(a : Point3<Q>, b : Point3<Q>) -> Scalar<Q> { ... }`
 - **`@optimized` hook available** for built-in fast paths.
@@ -1267,6 +1269,7 @@ structure def Fixture {
 | `VectorN<Q>` | a vector of arity `N`, or a rank-1 tensor | legal when its quantity matches `Q`: `vec3(1kg, 2kg, 3kg)` at `Vector3<Length>` is illegal. A dimensionless vector (`vec3(0, 1, 0)`, `vec3(0.0, 1.0, 0.0)`) is legal only at `Q = Dimensionless` / `Real`; at `Vector3<Length>` it is illegal: write dimensioned components (`vec3(0mm, 1mm, 0mm)`) for a position or displacement, or declare a `Direction` field and pass `dir(x, y, z)` |
 | `VectorN<Q>` | another arity, or a non-vector | illegal |
 | `PointN<Q>` | a point | same arity and quantity rule as `VectorN<Q>`: a `point2(...)` at `Point3<Length>` is illegal |
+| `PointN<Q>` | another arity, a scalar (a bare number, a quantity of any dimension, or a dimension-generic `Scalar<Q>`, including a scalar-returning call), or any other non-point | illegal: `5`, `3mm` and `5kg` at `Point3<Length>` are illegal |
 | `Matrix<M, N, Q>` / `Tensor<R, N, Q>` | a matrix, a tensor, a vector, or a numeric nested list literal (`[[1, 0], [0, 1]]`) | legal; element counts are not checked. A matrix, tensor or vector argument's quantity must match `Q` as for `VectorN<Q>`: `matrix([[1.0, 0.0], [0.0, 1.0]])` at `Matrix<2, 2, Length>` is illegal |
 | `Matrix<M, N, Q>`, or `Tensor<R, N, Q>` with `R ≥ 1` | a scalar: a bare number, a quantity of any dimension, or a dimension-generic `Scalar<Q>` | illegal: a scalar is a rank-0 value. `5kg` at `Matrix<3, 3, MomentOfInertia>` and `5Pa` at `Tensor<2, 3, Pressure>` are illegal |
 | `Tensor<0, N, Q>` | a scalar | legal when its quantity matches `Q`, since a rank-0 tensor is a single scalar value (§3.3.1 "Tensor conversion"): `5m` at `Tensor<0, 3, Length>` is legal and `5kg` is illegal; a bare number is legal only at a dimensionless `Q`; a dimension-generic `Scalar<Q>` is legal, since its dimension is decided only at instantiation |
@@ -1325,7 +1328,6 @@ structure def Assembly {
 - **Known limitation (#7956).** A single selector given to a `List<Geometry>` field is rejected at construction sites, though the same argument to a `fn` parameter is accepted. At a `fn` parameter the selector resolves to the geometry it selects wherever the call is evaluated against realized geometry (§3.3.3); with no realization the parameter holds the selector itself.
 - **Known limitation (#7958).** These field types are not yet checked and accept any argument: `Transform3`, `Orientation`, `Complex`, `Range`, `BoundingBox`, function types, and generic structure types.
 - **Known limitation (#8101).** A `Geometry`-typed field accepts any argument, though a `Geometry` parameter default is checked.
-- **Known limitation (#8121).** A scalar argument at a `Point` field (a bare number, a quantity of any dimension, or a scalar-returning call) is not rejected.
 - **Known limitation (#8100).** Constructors inside associated-function bodies (structure-body and trait default `fn`s) are not checked.
 - **Known limitation (#7874).** Omitting a field that has no default is not diagnosed; the field is simply absent.
 - **Known limitation (#6946).** In the `sub x = T(...)` form, neither an unknown named field nor a named argument supplied twice is diagnosed. The block form `sub x : T { ... }` reports the unknown field and warns on the repeated assignment.
@@ -2003,7 +2005,7 @@ All name resolution is lexical. A name reference resolves to the lexically enclo
 
 ### 8.2 Order-Independence
 
-All declarations within a body are mutually visible regardless of textual order. A constraint may reference a parameter declared below it. The language is declarative. Import statements are conventionally placed at the top but need not precede the declarations that use them.
+All declarations within a body are mutually visible regardless of textual order. A constraint may reference a parameter declared below it. The language is declarative. Import statements are conventionally placed at the top but need not precede the declarations that use them. Two source-order rules apply to a free `fn`, and §4.3 **Declaration order** states both: its body and parameter defaults may not construct, or read a member of, a same-module `structure def` declared below the `fn` (`StructureDeclaredAfterFunction`), and a structure declared above the `fn` must pass any of the `fn`'s defaults that use a same-module structure (`FnDefaultNotYetAvailable`).
 
 ### 8.3 Downward Visibility
 
@@ -2998,7 +3000,7 @@ fn_decl         ::= 'pub'? 'fn' IDENT type_params? '(' fn_params? ')' '->' type_
                      fn_body
 
 fn_params       ::= fn_param (',' fn_param)*
-fn_param        ::= IDENT ':' type_expr
+fn_param        ::= IDENT ':' type_expr ('=' expr)?
 
 fn_body         ::= '{' fn_let_decl* expr '}' | '=' expr
 fn_let_decl     ::= 'let' IDENT (':' type_expr)? '=' expr ';'
@@ -3040,13 +3042,14 @@ unit_decl       ::= 'unit' IDENT ':' type_expr ('=' expr)? ('offset' expr)? ('sc
 (* === Type expressions === *)
 type_params     ::= '<' type_param (',' type_param)* '>'
 type_param      ::= TYPE_IDENT (':' trait_bound)? ('=' type_expr)?
-                   | IDENT ':' kind ('=' expr)?
+                   (* A kind bound (§3.9) is an ordinary bound, written `N: Nat`
+                      or `Q: Dimension`; there is no separate kind production. The
+                      compiler gives `Dimension` its kind meaning on function type
+                      parameters (§3.9.1). *)
 
 trait_bound     ::= trait_ref ('+' trait_ref)*
 trait_list      ::= ':' trait_ref ('+' trait_ref)*
 trait_ref       ::= type_expr
-
-kind            ::= 'Nat' | 'Dimension'
 
 type_expr       ::= TYPE_IDENT type_args?
                    | type_expr '*' type_expr

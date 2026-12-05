@@ -16,16 +16,21 @@ import argparse
 import enum
 import fcntl
 import json
+import math
 import os
+import random
 import re
 import secrets
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ElementTree
-from datetime import datetime
+from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from verify_events_lib import read_events  # noqa: E402  (imported after sys.path manipulation)
@@ -899,6 +904,11 @@ def counter_totals(snapshot):
     )
 
 
+def concurrency_bucket(concurrency, field="other_verify_runs"):
+    """The D10 bucket of one step's (before, after) snapshot pair: the larger count."""
+    return max(concurrency["before"][field], concurrency["after"][field])
+
+
 def sccache_sample(step):
     """(bucket, (hits, misses, not_cacheable) deltas), a discard reason, or None if not a sample."""
     pair = step.get("sccache")
@@ -908,8 +918,7 @@ def sccache_sample(step):
     if not all(isinstance(side, dict) and "stats" in side for side in (before, after)):
         return "sccache-unavailable"
     try:
-        concurrency = step["concurrency"]
-        bucket = max(concurrency["before"]["other_verify_runs"], concurrency["after"]["other_verify_runs"])
+        bucket = concurrency_bucket(step["concurrency"])
     except (KeyError, TypeError):
         return "no-concurrency"
     try:
@@ -947,6 +956,290 @@ def sccache_report(ledger_dir, min_samples):
             }
         )
     return {"min_samples": min_samples, "buckets": buckets, "discarded": discarded}
+
+
+# ---------------------------------------------------------------------------
+# Phase report: whole-run and per-phase walls of one population (role, action,
+# verdict), grouped by when the run started (ISO week, or the named window
+# holding it: a scope's cpu.weight is read at spawn) and bucketed by the D10
+# rule lifted to the record (the max over its steps' snapshot pairs).
+# ---------------------------------------------------------------------------
+
+STRATIFY_FIELDS = {"verify-runs": "other_verify_runs", "agent-cargo": "cargo_outside_verifies"}
+P90 = Fraction(9, 10)
+
+
+def record_stratum(record, field):
+    buckets = []
+    for step in record.get("steps") or []:
+        try:
+            buckets.append(concurrency_bucket(step["concurrency"], field))
+        except (KeyError, TypeError):
+            continue
+    return max(buckets, default=None)
+
+
+def iso_week(epoch):
+    year, week, _ = datetime.fromtimestamp(epoch, timezone.utc).isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def utc_iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+
+
+class Window(NamedTuple):
+    """A named half-open span [start, end) of epoch seconds."""
+
+    label: str
+    start: float
+    end: float
+
+    def holds(self, epoch):
+        return self.start <= epoch < self.end
+
+    def __str__(self):
+        return f"{self.label}=[{utc_iso(self.start)}, {utc_iso(self.end)})"
+
+
+def parse_instant(text):
+    """ISO 8601 -> epoch seconds; a naive time is UTC."""
+    moment = datetime.fromisoformat(text)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def parse_window(spec):
+    label, equals, span = spec.partition("=")
+    start, slash, end = span.partition("/")
+    if not (label and equals and slash):
+        raise argparse.ArgumentTypeError(f"{spec!r}: expected LABEL=START/END")
+    try:
+        window = Window(label, parse_instant(start), parse_instant(end))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{spec!r}: {exc}") from None
+    if window.end <= window.start:
+        raise argparse.ArgumentTypeError(f"{spec!r}: END must be after START")
+    return window
+
+
+def window_conflicts(windows):
+    """One message per duplicate label or overlapping pair, in CLI order."""
+    for index, later in enumerate(windows):
+        for earlier in windows[:index]:
+            if later.label == earlier.label:
+                yield f"duplicate window label {later.label!r}"
+            elif later.start < earlier.end and earlier.start < later.end:
+                yield f"window {later} overlaps window {earlier}"
+
+
+def grouping_axis(windows):
+    """(started_at -> group label or None, labels seen -> report order)."""
+    if not windows:
+        return iso_week, sorted
+    labels = [window.label for window in windows]
+
+    def window_label(epoch):
+        return next((window.label for window in windows if window.holds(epoch)), None)
+
+    return window_label, lambda _seen: labels
+
+
+def in_population(record, population):
+    return all(record.get(key) == value for key, value in population.items())
+
+
+def record_cell_key(record, field, group_of):
+    """(group, stratum) of one population record, or the reason it is discarded."""
+    started_at, wall = record.get("started_at"), record.get("wall_secs")
+    if not (is_number(started_at) and is_number(wall)):
+        return "untimed"
+    group = group_of(started_at)
+    if group is None:
+        return "outside-windows"
+    stratum = record_stratum(record, field)
+    if stratum is None:
+        return "no-concurrency"
+    return group, stratum
+
+
+def new_cell():
+    return {"wall": [], "phases": {}, "pre_exec": [], "exec": []}
+
+
+def debug_nextest_split(step):
+    split = step.get("nextest")
+    if step.get("phase") != Phase.DEBUG_NEXTEST or not isinstance(split, dict):
+        return None
+    if not (is_number(split.get("pre_exec_secs")) and is_number(split.get("exec_secs"))):
+        return None
+    return split["pre_exec_secs"], split["exec_secs"]
+
+
+def add_record(cell, record):
+    """Fold one record into its cell: run wall, per-phase totals, debug nextest splits."""
+    cell["wall"].append(record["wall_secs"])
+    totals = {}
+    for step in record.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        if is_number(step.get("wall_secs")):
+            totals[step.get("phase")] = totals.get(step.get("phase"), 0) + step["wall_secs"]
+        split = debug_nextest_split(step)
+        if split is not None:
+            cell["pre_exec"].append(split[0])
+            cell["exec"].append(split[1])
+    for phase, total in totals.items():
+        cell["phases"].setdefault(phase, []).append(total)
+
+
+def gather_cells(ledger_dir, population, field, group_of, discarded):
+    """{group: {stratum: cell}} over the population records of the ledger."""
+    cells = {}
+    for record in iter_ledger(ledger_dir, discarded):
+        if not in_population(record, population):
+            continue
+        key = record_cell_key(record, field, group_of)
+        if isinstance(key, str):
+            discarded[key] = discarded.get(key, 0) + 1
+            continue
+        group, stratum = key
+        add_record(cells.setdefault(group, {}).setdefault(stratum, new_cell()), record)
+    return cells
+
+
+def nearest_rank(values, q):
+    ordered = sorted(values)
+    return ordered[max(math.ceil(q * len(ordered)) - 1, 0)]
+
+
+def spread(values):
+    return {"median": statistics.median(values), "p90": nearest_rank(values, P90)}
+
+
+def median_or_none(values):
+    return statistics.median(values) if values else None
+
+
+def summarize_cell(stratum, cell, min_samples):
+    return {
+        "stratum": stratum,
+        "samples": len(cell["wall"]),
+        "conclusive": len(cell["wall"]) >= min_samples,
+        "wall_secs": spread(cell["wall"]),
+        "phases": {phase: {"samples": len(v), **spread(v)} for phase, v in cell["phases"].items()},
+        "debug_nextest_split": {
+            "samples": len(cell["exec"]),
+            "pre_exec_secs": median_or_none(cell["pre_exec"]),
+            "exec_secs": median_or_none(cell["exec"]),
+        },
+    }
+
+
+def summarize_group(group, strata, min_samples):
+    return {"group": group, "strata": [summarize_cell(k, strata[k], min_samples) for k in sorted(strata)]}
+
+
+class Comparison(NamedTuple):
+    """Window B against window A: B-minus-A medians with a seeded bootstrap interval."""
+
+    a: str
+    b: str
+    reps: int
+    seed: int
+
+
+BOOTSTRAP_LEVEL = Fraction(19, 20)
+BOOTSTRAP_LOW = (1 - BOOTSTRAP_LEVEL) / 2
+BOOTSTRAP_HIGH = 1 - BOOTSTRAP_LOW
+
+
+def resampled_median_diff(a_values, b_values, rng):
+    a_draw = rng.choices(a_values, k=len(a_values))
+    b_draw = rng.choices(b_values, k=len(b_values))
+    return statistics.median(b_draw) - statistics.median(a_draw)
+
+
+def median_diff_interval(a_values, b_values, reps, rng):
+    diffs = [resampled_median_diff(a_values, b_values, rng) for _ in range(reps)]
+    return {
+        "median_diff": statistics.median(b_values) - statistics.median(a_values),
+        "low": nearest_rank(diffs, BOOTSTRAP_LOW),
+        "high": nearest_rank(diffs, BOOTSTRAP_HIGH),
+    }
+
+
+def interval_or_none(a_values, b_values, min_samples, reps, rng):
+    if min(len(a_values), len(b_values)) < max(min_samples, 1):
+        return None
+    return median_diff_interval(a_values, b_values, reps, rng)
+
+
+def compare_stratum(stratum, cell_a, cell_b, min_samples, reps, rng):
+    phases = dict.fromkeys([*cell_a["phases"], *cell_b["phases"]])
+    wall = interval_or_none(cell_a["wall"], cell_b["wall"], min_samples, reps, rng)
+    return {
+        "stratum": stratum,
+        "samples": {"a": len(cell_a["wall"]), "b": len(cell_b["wall"])},
+        "conclusive": wall is not None,
+        "wall_secs": wall,
+        "phases": {
+            phase: interval_or_none(
+                cell_a["phases"].get(phase, []), cell_b["phases"].get(phase, []), min_samples, reps, rng
+            )
+            for phase in phases
+        },
+    }
+
+
+def compare_windows(cells, comparison, min_samples):
+    """Every stratum present in either arm, ascending; one Random per invocation."""
+    rng = random.Random(comparison.seed)
+    arm_a, arm_b = cells.get(comparison.a, {}), cells.get(comparison.b, {})
+    strata = [
+        compare_stratum(k, arm_a.get(k, new_cell()), arm_b.get(k, new_cell()), min_samples, comparison.reps, rng)
+        for k in sorted(arm_a.keys() | arm_b.keys())
+    ]
+    return {
+        "a": comparison.a,
+        "b": comparison.b,
+        "bootstrap": {"reps": comparison.reps, "seed": comparison.seed, "level": float(BOOTSTRAP_LEVEL)},
+        "strata": strata,
+    }
+
+
+def phase_report(ledger_dir, population, stratify, min_samples, windows=(), comparison=None):
+    discarded = {}
+    group_of, order = grouping_axis(windows)
+    cells = gather_cells(ledger_dir, population, STRATIFY_FIELDS[stratify], group_of, discarded)
+    report = {
+        "filter": population,
+        "stratify": stratify,
+        "min_samples": min_samples,
+        "groups": [summarize_group(group, cells.get(group, {}), min_samples) for group in order(cells)],
+        "discarded": discarded,
+    }
+    if comparison is not None:
+        report["comparison"] = compare_windows(cells, comparison, min_samples)
+    return report
+
+
+def compare_conflicts(labels, windows, reps):
+    defined = [window.label for window in windows]
+    if not defined:
+        yield "--compare needs both labels defined by --window"
+    for label in labels if defined else ():
+        if label not in defined:
+            yield f"--compare label {label!r} names no --window (defined: {', '.join(defined)})"
+    if reps < 1:
+        yield f"--bootstrap-reps must be at least 1, got {reps}"
+
+
+def phase_report_conflicts(args):
+    yield from window_conflicts(args.window)
+    if args.compare is not None:
+        yield from compare_conflicts(args.compare, args.window, args.bootstrap_reps)
 
 
 # ---------------------------------------------------------------------------
@@ -1018,6 +1311,16 @@ def cmd_sccache_report(args):
     sys.stdout.write(json.dumps(sccache_report(args.ledger_dir, args.min_samples), indent=2) + "\n")
 
 
+def cmd_phase_report(args):
+    conflicts = list(phase_report_conflicts(args))
+    if conflicts:
+        args.usage_error("; ".join(conflicts))
+    population = {"role": args.role, "action": args.action, "verdict": args.verdict}
+    comparison = None if args.compare is None else Comparison(*args.compare, args.bootstrap_reps, args.seed)
+    report = phase_report(args.ledger_dir, population, args.stratify, args.min_samples, args.window, comparison)
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
+
+
 def cmd_seed_stamp(args):
     write_seed_stamp(args.lane_dir, args.mode, args.started_at)
 
@@ -1067,7 +1370,23 @@ def build_parser():
     report = sub.add_parser("sccache-report", help="sccache counter deltas bucketed by concurrency (read-only)")
     report.add_argument("--ledger-dir", required=True)
     report.add_argument("--min-samples", type=int, default=10)
-    report.set_defaults(func=cmd_sccache_report)
+    report.set_defaults(func=cmd_sccache_report, fail_open=False)
+
+    phases = sub.add_parser("phase-report", help="run and phase walls per start week and concurrency stratum (read-only)")
+    phases.add_argument("--ledger-dir", required=True)
+    phases.add_argument("--role", default="merge")
+    phases.add_argument("--action", default="test")
+    phases.add_argument("--verdict", default="pass")
+    phases.add_argument("--stratify", choices=tuple(STRATIFY_FIELDS), default="verify-runs")
+    phases.add_argument("--min-samples", type=int, default=10)
+    phases.add_argument(
+        "--window", type=parse_window, action="append", default=[], metavar="LABEL=START/END",
+        help="group by this half-open window of started_at instead of ISO week (repeatable; naive times are UTC)",
+    )
+    phases.add_argument("--compare", nargs=2, metavar=("A", "B"), help="bootstrap window B against window A")
+    phases.add_argument("--bootstrap-reps", type=int, default=2000)
+    phases.add_argument("--seed", type=int, default=0)
+    phases.set_defaults(func=cmd_phase_report, usage_error=phases.error, fail_open=False)
 
     seed = sub.add_parser("seed-stamp", help="atomically (re)write <lane_dir>.seed-stamp.json after a seed")
     seed.add_argument("--lane-dir", required=True)
@@ -1117,8 +1436,10 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         args.func(args)
-    except Exception as exc:  # fail-open: an instrument never changes a verify outcome
-        record_instrument_error(args, exc)
+    except Exception as exc:
+        if not getattr(args, "fail_open", True):
+            raise  # a read-only reader's readout must never pass for an empty success
+        record_instrument_error(args, exc)  # fail-open: an instrument never changes a verify outcome
     return 0
 
 

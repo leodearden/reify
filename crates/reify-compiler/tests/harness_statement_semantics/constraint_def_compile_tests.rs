@@ -678,16 +678,12 @@ fn pub_constraint_def_parsed() {
     );
 }
 
-// ── Test 13: type mismatch — Bool where Length expected (ignored pending task 875) ───
+// ── Test 13: type mismatch — Bool where Length expected ───
 
-/// Documents the expected behavior once param-level type checking is implemented:
-/// passing a Bool literal where a Length param is expected must produce at least one
-/// error-level diagnostic mentioning "type" or "mismatch".
-///
-/// Currently ignored because the compiler defers type checking to compile_expr and
-/// does not yet detect Bool-for-Length mismatches at the constraint instantiation
-/// level. Remove the `#[ignore]` attribute once param-level type checking (task 875)
-/// is implemented — the test will then pass without modification.
+/// Passing a Bool literal where a Length param is expected must produce at least one
+/// error-level diagnostic mentioning "type" or "mismatch". The param-level check
+/// (`ConstraintArgTypeMismatch`, emitted by `expand_constraint_inst`) landed with
+/// task 4546, which un-ignored this test.
 #[test]
 fn type_mismatch_bool_for_length() {
     let source = r#"

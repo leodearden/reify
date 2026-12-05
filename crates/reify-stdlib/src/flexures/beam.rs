@@ -705,6 +705,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prb_cantilever_beam_rejects_a_present_non_finite_neutral() {
+        let nan = cantilever_with_neutral(Some(Value::angle(f64::NAN)));
+        assert!(
+            nan.is_undef(),
+            "a NaN neutral is refused, not read as angle(0): got {nan:?}"
+        );
+    }
+
     /// A valid 6-arg cantilever argument list (step-1 geometry).
     fn valid_cantilever_args() -> Vec<Value> {
         vec![

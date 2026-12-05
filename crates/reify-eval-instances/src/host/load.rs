@@ -21,9 +21,9 @@ pub(crate) type Inputs = BTreeMap<InputKey, Input>;
 /// The table of member kinds, the root marker, the definition names, one
 /// member table and one input per unit of source for each definition, one
 /// root declaration for each of `roots` in the list, and the core's depth
-/// setting where `settings` bound the path depth. A root not in the list
-/// gets no input, so it answers absent. Panics if two inputs built from the
-/// list share a key.
+/// and children-per-node settings where `settings` bound them. A root not
+/// in the list gets no input, so it answers absent. Panics if two inputs
+/// built from the list share a key.
 pub(crate) fn inputs(
     definitions: &DefinitionList,
     member_kinds: &MemberKinds,
@@ -73,12 +73,16 @@ pub(crate) fn inputs(
                 )
             }),
     );
-    inputs.extend(settings.path_depth.map(|depth| {
-        let depth = u64::from(depth);
-        (
-            InputKey::Limit(Limit::Depth),
-            Input::of(depth, content_of(&depth)),
-        )
+    let limits = [
+        (Limit::Depth, settings.path_depth),
+        (Limit::ChildrenPerNode, settings.children_per_node),
+    ];
+    inputs.extend(limits.into_iter().filter_map(|(limit, setting)| {
+        let setting = u64::from(setting?);
+        Some((
+            InputKey::Limit(limit),
+            Input::of(setting, content_of(&setting)),
+        ))
     }));
     inputs
 }

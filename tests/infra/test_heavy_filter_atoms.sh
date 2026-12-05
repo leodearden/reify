@@ -9,15 +9,17 @@
 # Assertions:
 #   A. scripts/heavy-test-filter-lib.sh exists on disk.
 #   B. REIFY_HEAVY_NEXTEST_FILTER is defined and non-empty once the lib is sourced.
-#   C. Each of the 8 expected binary-level atoms is present in the expression
-#      (task 6368 added the 7th, a test-scoped atom on harness_fea_solver_e2e).
+#   C. Each of the 9 expected binary-level atoms is present in the expression
+#      (task 6368 added the 7th, a test-scoped atom on harness_fea_solver_e2e;
+#      the 9th, eval_core's store_validity_wider, is test-scoped too).
 #   D. Drift-guard: the total count of `package(X) & binary(Y)` atoms parsed out
-#      of the expression is exactly 8 (catches silent membership drift -- an
+#      of the expression is exactly 9 (catches silent membership drift -- an
 #      extra or missing atom). The parser matches only the `package()`/`binary()`
 #      prefix of an atom, so the 7th atom's trailing `& test(...)` clause does
 #      not change how it is counted here.
-#   E. Resolve-to-disk: every parsed (pkg, bin) atom maps to a real
-#      crates/<pkg>/tests/<bin>.rs file on disk (a typo'd/renamed/deleted binary
+#   E. Resolve-to-disk: every parsed (pkg, bin) atom maps to a real binary
+#      root on disk -- crates/<pkg>/tests/<bin>.rs, or <bin>/main.rs for a
+#      binary Cargo discovers as a directory (a typo'd/renamed/deleted binary
 #      becomes a CI failure here, not a silent coverage hole). Assumes the
 #      Cargo package name equals its crate directory name under crates/ (true
 #      for every heavy package today); see the inline note at Assertion E.
@@ -90,6 +92,22 @@ assert "scripts/heavy-test-filter-lib.sh exists on disk" \
 # failing left-of-&& command does not itself trigger set -e.
 [ -f "$LIB" ] && source "$LIB"
 
+# _binary_root <pkg> <bin> -- print the root file of the test binary <bin> of
+# <pkg>, and fail when it has none: crates/<pkg>/tests/<bin>.rs, or
+# crates/<pkg>/tests/<bin>/main.rs for a binary Cargo discovers as a directory
+# (eval_core is one). Cargo refuses a binary that has both, so at most one
+# exists.
+_binary_root() {
+    local _flat="$REPO_ROOT/crates/$1/tests/$2.rs" _dir="$REPO_ROOT/crates/$1/tests/$2/main.rs"
+    if [ -f "$_flat" ]; then
+        printf '%s' "$_flat"
+    elif [ -f "$_dir" ]; then
+        printf '%s' "$_dir"
+    else
+        return 1
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Assertion B: REIFY_HEAVY_NEXTEST_FILTER is defined and non-empty
 # ---------------------------------------------------------------------------
@@ -100,7 +118,7 @@ assert "REIFY_HEAVY_NEXTEST_FILTER is defined and non-empty" \
     test -n "${REIFY_HEAVY_NEXTEST_FILTER:-}"
 
 # ---------------------------------------------------------------------------
-# Assertion C: each of the 8 expected atoms is present in the expression
+# Assertion C: each of the 9 expected atoms is present in the expression
 # ---------------------------------------------------------------------------
 echo ""
 echo "--- Assertion C: expected atoms present in the heavy filter ---"
@@ -136,11 +154,14 @@ assert "heavy filter contains package(reify-eval) & binary(harness_fea_solver_e2
 assert "heavy filter contains package(reify-eval) & binary(harness_fea_solver_e2e) & test(/^fea_bracket_minimize_mass_e2e::/) (task 2930)" \
     _atom_present "package(reify-eval) & binary(harness_fea_solver_e2e) & test(/^fea_bracket_minimize_mass_e2e::/)"
 
+assert "heavy filter contains package(reify-eval-core) & binary(eval_core) & test(/^store_validity_wider::/) (the wider store-validity walk)" \
+    _atom_present "package(reify-eval-core) & binary(eval_core) & test(/^store_validity_wider::/)"
+
 # ---------------------------------------------------------------------------
-# Assertion D: drift-guard -- exactly 8 package(X) & binary(Y) atoms total
+# Assertion D: drift-guard -- exactly 9 package(X) & binary(Y) atoms total
 # ---------------------------------------------------------------------------
 echo ""
-echo "--- Assertion D: drift-guard -- exactly 8 binary-level atoms total ---"
+echo "--- Assertion D: drift-guard -- exactly 9 binary-level atoms total ---"
 
 # Parse every `package(X) & binary(Y)` atom out of the expression. Guarded with
 # `|| true` so a zero-match grep (RED state, filter unset/empty) does not trip
@@ -152,8 +173,8 @@ if [ -n "$_ATOMS" ]; then
     _ATOM_COUNT="$(printf '%s\n' "$_ATOMS" | wc -l | tr -d '[:space:]')"
 fi
 
-assert "exactly 8 package(X) & binary(Y) atoms parsed from heavy filter (count=${_ATOM_COUNT}; no silent membership drift)" \
-    test "$_ATOM_COUNT" -eq 8
+assert "exactly 9 package(X) & binary(Y) atoms parsed from heavy filter (count=${_ATOM_COUNT}; no silent membership drift)" \
+    test "$_ATOM_COUNT" -eq 9
 
 # ---------------------------------------------------------------------------
 # Assertion E: resolve-to-disk -- every parsed atom maps to a real test file
@@ -180,8 +201,8 @@ if [ -n "$_ATOMS" ]; then
         if [[ "$_atom" =~ $_atom_re ]]; then
             _pkg="${BASH_REMATCH[1]}"
             _bin="${BASH_REMATCH[2]}"
-            assert "crates/$_pkg/tests/$_bin.rs exists on disk (heavy filter atom not dangling)" \
-                test -f "$REPO_ROOT/crates/$_pkg/tests/$_bin.rs"
+            assert "crates/$_pkg/tests/$_bin.rs or $_bin/main.rs exists on disk (heavy filter atom not dangling)" \
+                _binary_root "$_pkg" "$_bin"
         fi
     done <<< "$_ATOMS"
 else
@@ -229,15 +250,17 @@ _submodule_file_exists() {
     test -f "$REPO_ROOT/crates/$1/tests/$2/$3.rs"
 }
 
-# _submodule_mod_declared <pkg> <bin> <stem> -- 0 iff the harness root
-# crates/<pkg>/tests/<bin>.rs declares `mod <stem>;`. Anchored at column 0
+# _submodule_mod_declared <pkg> <bin> <stem> -- 0 iff the binary's root
+# (_binary_root) declares `mod <stem>;`. Anchored at column 0
 # because that is how the harness root writes them (the `#[path = "..."]`
 # attribute sits on the preceding line); a nested/indented `mod` inside some
 # other module would NOT produce the top-level `<stem>::` path prefix the
 # filterset needs, so matching it would be a false PASS. <stem> comes from
 # this file's own [a-z0-9_]+ parser, so it carries no regex metacharacters.
 _submodule_mod_declared() {
-    grep -qE "^mod ${3};[[:space:]]*$" "$REPO_ROOT/crates/$1/tests/$2.rs"
+    local _root
+    _root="$(_binary_root "$1" "$2")" || return 1
+    grep -qE "^mod ${3};[[:space:]]*$" "$_root"
 }
 
 # Parse the full (pkg, bin, stem) triple out of every TEST-SCOPED atom.
@@ -263,7 +286,7 @@ if [ -n "$_TEST_SCOPED" ]; then
             _bin="${BASH_REMATCH[2]}"
             _stem="${BASH_REMATCH[3]}"
             if _submodule_file_exists "$_pkg" "$_bin" "$_stem"; then
-                assert "crates/$_pkg/tests/$_bin.rs declares 'mod $_stem;' (so test(/^$_stem::/) resolves to a real module path, not the empty set)" \
+                assert "the root of crates/$_pkg/tests/$_bin declares 'mod $_stem;' (so test(/^$_stem::/) resolves to a real module path, not the empty set)" \
                     _submodule_mod_declared "$_pkg" "$_bin" "$_stem"
             else
                 echo "  ANNOUNCE: atom 'package($_pkg) & binary($_bin) & test(/^$_stem::/)' is INERT."
@@ -476,8 +499,9 @@ if [ -n "$_WHOLE_BINARY" ]; then
             # its module dir (a consolidated harness). Check both shapes;
             # whichever does not exist simply contributes no files.
             _wb_files=()
-            [ -f "$REPO_ROOT/crates/$_wb_pkg/tests/$_wb_bin.rs" ] \
-                && _wb_files+=("$REPO_ROOT/crates/$_wb_pkg/tests/$_wb_bin.rs")
+            if _wb_root="$(_binary_root "$_wb_pkg" "$_wb_bin")"; then
+                _wb_files+=("$_wb_root")
+            fi
             if [ -d "$REPO_ROOT/crates/$_wb_pkg/tests/$_wb_bin" ]; then
                 while IFS= read -r _wb_member; do
                     [ -n "$_wb_member" ] || continue
