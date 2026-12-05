@@ -248,6 +248,73 @@ else
     echo "  SKIP B8: host does not support cgroup governance (fail-open host)"
 fi
 
+# B9: the scope lifetime tie's owner lookup (task 5908, PRD C-G5).
+# cgroup_owning_service maps a cgroup path to the nearest *.service strictly
+# below user@<uid>.service, or to nothing; it returns 0 in every case.
+B9_USER_MGR="/user.slice/user-1000.slice/user@1000.service"
+b9_owner_row() {
+    local label="$1" path="$2" want="$3"
+    assert "$label" \
+        bash -c '
+            source "$1"
+            got=$(cgroup_owning_service "$2"); rc=$?
+            echo "path=[$2] got=[$got] want=[$3] rc=$rc"
+            [ "$rc" -eq 0 ] && [ "$got" = "$3" ]
+        ' _ "$LIB" "$path" "$want"
+}
+b9_owner_row "B9a: owner of the agent spawn path (DelegateSubgroup=daemon) is the orchestrator service" \
+    "$B9_USER_MGR/df.slice/df-reify.slice/orchestrator-reify.service/daemon" \
+    "orchestrator-reify.service"
+b9_owner_row "B9b: owner of the orchestrator service's own cgroup is that service" \
+    "$B9_USER_MGR/df.slice/df-reify.slice/orchestrator-reify.service" \
+    "orchestrator-reify.service"
+b9_owner_row "B9c: a merge-verify df-verify scope has no owning service" \
+    "$B9_USER_MGR/df.slice/df-reify.slice/df-verify-reify-merge-abc.scope" \
+    ""
+b9_owner_row "B9d: an interactive terminal scope has no owning service" \
+    "$B9_USER_MGR/app.slice/app-org.gnome.Terminal.slice/vte-spawn-1.scope" \
+    ""
+b9_owner_row "B9e: an ssh session scope (no user manager in the path) has no owning service" \
+    "/user.slice/user-1000.slice/session-3.scope" \
+    ""
+b9_owner_row "B9f: a system-manager service has no owning user service" \
+    "/system.slice/foo.service" \
+    ""
+b9_owner_row "B9g: the user manager's init.scope has no owning service" \
+    "$B9_USER_MGR/init.scope" \
+    ""
+b9_owner_row "B9h: the empty path has no owning service (exit 0)" \
+    "" \
+    ""
+
+# cgroup_self_path reads the 0:: line of REIFY_CPU_GOVERN_PROC_CGROUP_PATH
+# (a read-redirect seam, default /proc/self/cgroup).
+printf '0::/a/b.service/daemon\n' > "$WORK/proc_cgroup_unified"
+printf '1:name=systemd:/x\n0::/y\n' > "$WORK/proc_cgroup_hybrid"
+assert "B9i: cgroup_self_path echoes the 0:: path of the redirected file" \
+    bash -c '
+        source "$1"
+        got=$(REIFY_CPU_GOVERN_PROC_CGROUP_PATH="$2" cgroup_self_path)
+        echo "got=[$got]"
+        [ "$got" = "/a/b.service/daemon" ]
+    ' _ "$LIB" "$WORK/proc_cgroup_unified"
+assert "B9j: cgroup_self_path skips a hybrid-layout v1 line before 0::" \
+    bash -c '
+        source "$1"
+        got=$(REIFY_CPU_GOVERN_PROC_CGROUP_PATH="$2" cgroup_self_path)
+        echo "got=[$got]"
+        [ "$got" = "/y" ]
+    ' _ "$LIB" "$WORK/proc_cgroup_hybrid"
+assert "B9k: cgroup_self_path with the knob unset reads /proc/self/cgroup" \
+    bash -c '
+        source "$1"
+        unset REIFY_CPU_GOVERN_PROC_CGROUP_PATH
+        got=$(cgroup_self_path)
+        want=$(sed -n "s/^0:://p" /proc/self/cgroup)
+        echo "got=[$got] want=[$want]"
+        [ "$got" = "$want" ]
+    ' _ "$LIB"
+
 # ---------------------------------------------------------------------------
 # C: fail-open / degrade assertions — host-independent.
 # (added in step-5)
