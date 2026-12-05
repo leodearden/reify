@@ -83,7 +83,7 @@ branch, only after BRE acquire (C-S2).
 | Acquire half `plan ∖ held` (existing BRE, composes) | `grep:scheduler.py:3440 try_acquire_additional` (wired-on-main) | **PASS** (already present) |
 | **Persist tightened set to `metadata.files` on the success branch** (the δ residual) | `producer:task-δ` (DF) — substrate: the success path's scope assignment in `workflow.py` is in-memory only (grep `_reconcile_scope_locks` / `derive_modules` to find it today; it read `self.modules = plan_modules` at the pinned HEAD, since refactored); the requeue branch `scheduler.py` `update_task(... {'files': needed})` is the **pattern to mirror** onto the success path | **PASS** (producer = δ; substrate confirmed) |
 | Waiter dispatches after release (downstream of release) | existing scheduler dispatch on freed lock (`get_scheduler_events task_started`); observed in ζ row 5 | **PASS** |
-| Observability ζ asserts on | `grep:scheduler.py:3444 EventType.lock_released` (wired); per-module vs single `set_to_plan` event is OQ#4 (decide during δ) | **PASS** |
+| Observability ζ asserts on | `grep:scheduler.py:3444 EventType.lock_released` (wired); per-module vs single `set_to_plan` event is OQ#4 (decide during δ) | **PASS** <!-- pcite:allow — dark-factory EventType member (event_store.py) --> |
 | Wired into a consumer (anti-orphan) | downstream `producer:task-ζ` (δ→ζ) | **PASS** |
 
 *G6 note:* δ's PRD-as-authored premise ("adds the release half; success path writes
@@ -102,7 +102,7 @@ set; **revalidation** passes are unaffected (C-A2).
 | Capability | Evidence | Verdict |
 |---|---|---|
 | Architect plan-derivation input assembly (the hide-point) | `substrate:orchestrator/src/orchestrator/mcp/plan_tools.py create_plan` / `update_plan_metadata`; `BriefingAssembler.build_plan_tightening_prompt`. **Exact field to suppress = ⚠️ confirm-at-impl** (PRD §6 / OQ#3) | **PASS-with-⚠️** (hide-point is a known tactical OQ, DF-owned; not a blocker) |
-| First-derivation vs revalidation distinction (C-A2 — anti-anchor first only) | `grep:workflow.py:2146 revalidation = False` / `:2209 revalidation = True` + `build_revalidation_prompt` `:255` — the two paths are already distinguishable on main | **PASS** |
+| First-derivation vs revalidation distinction (C-A2 — anti-anchor first only) | `grep:workflow.py:2146 revalidation = False` / `:2209 revalidation = True` + `build_revalidation_prompt` `:255` — the two paths are already distinguishable on main | **PASS** <!-- pcite:allow — dark-factory briefing.py symbol --> |
 | Derived `plan.files` independent of queue-time set | `producer:task-ε` (DF builds the suppression) | **PASS** |
 | Wired into a consumer (anti-orphan) | downstream `producer:task-ζ` (ε→ζ); ε is also what makes δ's existing release fire (un-dormants it) | **PASS** |
 

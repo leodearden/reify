@@ -55,7 +55,7 @@ set result (canonical-ordered, dedup'd).
 |---|---|---|
 | composition over `Value::Selector` + K1 kind closure | `producer:α` (the value + kind); new combinator code | PASS |
 | `E_SELECTOR_KIND_MISMATCH` diagnostic code | `DiagnosticCode` enum extensible + production-emitted via `Diagnostic` — precedent `TopologyTagStale` @ `crates/reify-types/src/diagnostics.rs` | PASS (new code, established mechanism) |
-| Named-leaf interim resolution | `grep:crates/reify-eval/src/topology_selectors.rs:864` (`resolve_unique_by_tag`); full name→handle is the **soft seam** to persistent-naming-v2 (D8 / G4) — non-blocking, interim `W_TOPOLOGY_TAG_STALE` | PASS (interim path exists) |
+| Named-leaf interim resolution | `grep:crates/reify-eval/src/topology_selectors.rs:864` (the `LeafQuery::Named` arm); full name→handle is the **soft seam** to persistent-naming-v2 (D8 / G4) — non-blocking, interim `W_TOPOLOGY_TAG_STALE` | PASS (interim path exists) |
 
 ## ε — boundary-test integration gate (G5 H)  (**leaf**)
 

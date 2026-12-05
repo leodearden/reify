@@ -34,7 +34,7 @@ the same diff — no orphan-op possible).
 
 | Capability | Evidence | Verdict |
 |---|---|---|
-| `Shell` op + `MakeThickSolid` face-removal already wired | `grep:crates/reify-ir/src/geometry.rs:765` `Shell { target, thickness, faces_to_remove }`; eval `geometry_ops.rs:446-501`; kernel `lib.rs:2174`; cpp `occt_wrapper.cpp:2035` `MakeThickSolid` | PASS (wired) |
+| `Shell` op + `BRepOffsetAPI_MakeThickSolid` face-removal already wired | `grep:crates/reify-ir/src/geometry.rs:765` `Shell { target, thickness, faces_to_remove }`; eval `geometry_ops.rs:446-501`; kernel `lib.rs:2174`; cpp `occt_wrapper.cpp:2035` `BRepOffsetAPI_MakeThickSolid` | PASS (wired) |
 | selection helper to map `open_faces:List<Geometry>` → face sub-handles | `producer:task-α` upstream (dep wired γ→α) | PASS (DAG-direction ✓) |
 | `shell_open` named fn + face-handle removal | γ's deliverable (extends existing index-based `faces_to_remove` to sub-handles) | PASS (self-delivered) |
 | hollow-box-open-top: 1 face removed, wall vol within 3% | OCCT thick-solid volume analytic; 3% covers thin-wall meshing | PASS (`bound>floor`) |
@@ -44,7 +44,7 @@ the same diff — no orphan-op possible).
 
 | Capability | Evidence | Verdict |
 |---|---|---|
-| `Draft` op + `DraftAngle` + neutral-plane arg already wired | `grep:crates/reify-ir/src/geometry.rs:754` `Draft { target, angle, plane }`; eval `geometry_ops.rs:502-518`; cpp `occt_wrapper.cpp:2071` `DraftAngle` | PASS (wired) |
+| `Draft` op + `BRepOffsetAPI_DraftAngle` + neutral-plane arg already wired | `grep:crates/reify-ir/src/geometry.rs:754` `Draft { target, angle, plane }`; eval `geometry_ops.rs:502-518`; cpp `occt_wrapper.cpp:2071` `BRepOffsetAPI_DraftAngle` | PASS (wired) |
 | `Plane` value constructible (neutral_plane) | `grep:crates/reify-stdlib/src/geometry.rs:804-811` `plane_xy/xz/yz`; `make_plane:1091` | PASS (wired — gap-register "missing" grepped only compiler/eval) |
 | selection helper for `faces:List<Geometry>` | `producer:task-α` upstream (dep wired δ→α) | PASS (DAG-direction ✓) |
 | per-face `DraftAngle::Add` (4-arg form) | δ's deliverable (today's draft is 3-arg, all-faces) | PASS (self-delivered) |
