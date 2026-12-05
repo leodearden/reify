@@ -536,7 +536,6 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // LAYER 2 — union-find edges must follow `dependent_cells`
-    // (task #5467 / PRD2 α, step-7 RED)
     //
     // `collect_value_refs ∩ param_index` is ONE HOP. For
     // `let s = a + b; constraint s == 10.0` the constraint's ref set is `{s}`,
@@ -821,7 +820,7 @@ mod tests {
     /// the reached autos' OWN types, and `S.a`/`S.b` are dimensioned scalars,
     /// so there is nothing non-numeric to mix in — this is the guard that the
     /// widening does not smear every let-indirected component to `CrossDomain`
-    /// and route the PRD2 α leaf signal away from `DimensionalSolver`.
+    /// and route a let-indirected numeric component away from `DimensionalSolver`.
     #[test]
     fn the_all_numeric_alpha_fixture_stays_dimensional() {
         let (params, constraints, dependent_cells) = alpha_fixture();
@@ -1176,8 +1175,7 @@ mod tests {
     }
 
     /// An ENUMERABLE `Type::Enum` auto reached from a `Dimensional`-base
-    /// constraint must not leave the component `Dimensional` (review round 3,
-    /// suggestion 2).
+    /// constraint must not leave the component `Dimensional`.
     ///
     /// This is the ONE unit in this module that discriminates `domain_of_auto`'s
     /// ARM ORDER. Every other enum/int case here sits on a `Logical` base built
@@ -1271,9 +1269,8 @@ mod tests {
     ///
     /// Same `Dimensional` base as the sibling above, so the contribution is
     /// visible rather than absorbed. `Geometric` is what `widen_domain`'s
-    /// `(Geometric, Dimensional)` arm exists for — and the arm had no coverage
-    /// at all before this test and
-    /// `widen_domain_absorbs_dimensional_into_geometric` below.
+    /// `(Geometric, Dimensional)` arm exists for; this test and
+    /// `widen_domain_absorbs_dimensional_into_geometric` below cover that arm.
     #[test]
     fn a_geometry_auto_behind_a_numeric_cell_widens_to_geometric() {
         let params = vec![AutoParam {
@@ -1309,12 +1306,9 @@ mod tests {
 
     /// Direct coverage of `widen_domain`'s two `Geometric` arms.
     ///
-    /// The exhaustive-match doc argues at length that a catch-all would let a
-    /// future `ConstraintDomain` variant collapse SILENTLY to `Dimensional`.
-    /// That argument is only worth the verbosity if the arms it forces are
-    /// actually exercised — and until this unit, 2 of the 5 were dead in the
-    /// suite. Both ORDERS of every mixed pair are asserted: `widen_domain` is
-    /// documented as a least-upper-bound, so asymmetry would be a bug.
+    /// The exhaustive match forces these arms into existence, so this unit
+    /// exercises both `Geometric` arms in both ORDERS of every mixed pair:
+    /// `widen_domain` is a least-upper-bound, so asymmetry would be a bug.
     #[test]
     fn widen_domain_absorbs_dimensional_into_geometric() {
         use ConstraintDomain::{CrossDomain, Dimensional, Geometric, Logical};
