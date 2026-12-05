@@ -121,9 +121,10 @@ impl ExpandedObjectiveRefs {
 ///   * everything else → `CrossDomain`: no base classification absorbs it, so an
 ///     auto no solver slot represents always reaches the fallback.
 ///
-/// The `Bool` and `Enum` arms answer the DOMAIN question, so they precede the
-/// capability probe; otherwise a `Dimensional` base would route a logical auto
-/// at `DimensionalSolver`.
+/// `Bool` and an enumerable `Enum` answer their DOMAIN (`Logical`), not the
+/// capability answer (`None`), so no `_ if enumerable()` arm may precede them;
+/// otherwise a `Dimensional` base would route a logical auto at
+/// `DimensionalSolver`.
 ///
 /// `domain` derives the component's feasible domains on first call, over the
 /// component's own constraints (see [`decompose_into_components_with_reads`]);
@@ -436,8 +437,9 @@ pub(crate) fn decompose_into_components_with_reads(
     }
 
     // Memoized `domain_of_auto` verdict, one slot per auto (outer `None` = not
-    // yet probed). Filled at most once, from the auto's own component's slice,
-    // because `can_enumerate`'s `Enum` arm walks every expression in the slice.
+    // yet probed). Sound because an auto's inputs, itself and its own
+    // component's slice, are fixed; memoized because `can_enumerate`'s `Enum`
+    // arm walks the whole slice.
     let mut auto_domain: Vec<Option<Option<ConstraintDomain>>> = vec![None; n_params];
 
     // An auto in a component that NO constraint reads, syntactically or
@@ -769,7 +771,7 @@ mod tests {
     /// `constraint ok == true`.
     ///
     /// The syntactic classification is `Logical` — the walk sees only
-    /// `{ok: Bool, literal true}`. Post-α the auto `S.a` (a dimensioned
+    /// `{ok: Bool, literal true}`. The auto `S.a` (a dimensioned
     /// `Scalar`) is nonetheless unioned into this component, so a `Logical`
     /// verdict would route a numeric auto to whatever sits in the `Logical`
     /// slot. `CpSatSolver` — `production()`'s occupant —
@@ -1297,8 +1299,8 @@ mod tests {
             components[0].domain,
             ConstraintDomain::Geometric,
             "a geometry handle is GEOMETRIC. Getting `Dimensional` means \
-             `domain_of_auto` fabricated the numeric flag its own doc refuses \
-             to fabricate; getting `CrossDomain` means it fell through to the \
+             `domain_of_auto` fabricated a numeric flag for a geometry auto; \
+             getting `CrossDomain` means it fell through to the \
              no-solver-can-represent-this arm instead of naming the domain \
              `widen_domain` already has arms for",
         );
