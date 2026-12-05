@@ -68,7 +68,8 @@ pub(crate) fn try_dispatch(name: &str, args: &[Value]) -> Option<Value> {
 /// The hand-written expected values live once, in
 /// `tests/registry_dispatch_seed_parity.rs`, which drives the public
 /// `eval_builtin`. The first three tests here tie both private paths to that
-/// public answer on the same probe arguments, so the expectations are not
+/// public answer on each row's representative arguments ([`probe_args`],
+/// restated from that file's well-formed probes), so the expectations are not
 /// restated here.
 #[cfg(test)]
 mod tests {

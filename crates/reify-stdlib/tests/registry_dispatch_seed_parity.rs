@@ -19,8 +19,9 @@
 //! (`registry_dispatch::try_dispatch`) are private to the crate. They are
 //! tested in `registry_dispatch`'s own `#[cfg(test)]` module in
 //! `src/registry_dispatch.rs`: that `eval_builtin` returns the registry's
-//! answer for every `EvalBuiltin` row, that the registry claims exactly its
-//! rows' declared arities, and that it declines every name it does not own.
+//! answer for every `EvalBuiltin` row on that row's representative arguments,
+//! that the registry claims exactly its rows' declared arities, and that it
+//! declines every name it does not own.
 //!
 //! # The boundary, recorded for the next author
 //!
@@ -41,8 +42,11 @@
 //! vacuous once both route through the same code. So each probe carries a
 //! HAND-WRITTEN expected `Value` reproducing what the pre-registry string path
 //! returned. `registry_dispatch`'s in-crate tests pin that `eval_builtin`
-//! returns the registry's answer on the same arguments, which makes these
-//! expectations the registry's values too. Where the
+//! returns the registry's answer on each row's representative arguments,
+//! which they restate from the well-formed probes here. For those probes,
+//! then, these expectations are the registry's values too. The two
+//! malformed-input probes (`"bogus"`) have no in-crate counterpart and are
+//! pinned through `eval_builtin` alone. Where the
 //! arithmetic is exactly representable in `f64` the expectation is spelled as
 //! that arithmetic (`parse_length("12mm")` → `12.0 * 0.001`; von Mises of the
 //! shared uniaxial window → `√(σ²)` = exactly σ; `safety_factor` →
