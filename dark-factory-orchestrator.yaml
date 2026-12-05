@@ -1119,7 +1119,7 @@ main_tip_sweep_cold_interval_secs: 315360000
 # reify after the same ruling on dark-factory). workflow.py's _rebase_before_enqueue
 # rebases the task branch onto main (rebase_onto_main) BEFORE submitting to the merge
 # queue, and no task-role verify runs there: dark_factory:6580 (Leo, 2026-10-09) retired
-# the advisory post-rebase verify, whose verdict had had no reader since task 1724. It
+# the advisory post-rebase verify, whose verdict had had no reader since dark_factory:1724. It
 # survives only as the pre_merge_reverify rollback switch (default false, left unset
 # here). The merge queue's own rebase + post-merge verify is the sole verify that lands
 # a task. max_pre_merge_retries still bounds the rebase attempts: the stock loop repeats
