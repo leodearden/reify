@@ -1,20 +1,24 @@
 /**
  * Editor per-keystroke store-sync performance invariants.
  *
- * This file contains two categories of tests:
+ * Two categories of tests:
  *
- * 1. Deterministic spy-based invariant tests (steps 1, 3, 9)
+ * 1. Deterministic spy-based invariant tests — always run.
  *    Verify that Editor.tsx's updateListener does NOT call store.updateFileContent
- *    or bridge.updateSource per keystroke — only the 300ms-debounced path does.
+ *    or bridge.updateSource per keystroke; only the 300ms-debounced path does.
  *
- * 2. Wall-clock micro-benchmark (step 5)
- *    Feeds 100 keystrokes into a 10k-line document and asserts that the
- *    median per-keystroke dispatch time stays under 15ms. Using the median
- *    rather than a total budget makes the guard robust to tail-latency spikes
- *    from 48-task parallel suite load — the median stays dominated by actual
- *    in-process work, not system-load outliers — while keeping the threshold
- *    tight enough to catch any sub-perceptible-lag regression (15ms sits just
- *    below the 16ms ≈ 60fps frame budget).
+ * 2. Wall-clock latency guard — runs only under REIFY_GUI_PERF=1.
+ *    Feeds 100 keystrokes into a 10k-line document and asserts the median
+ *    per-keystroke dispatch time stays under MEDIAN_BUDGET_MS. An absolute
+ *    wall-clock bound in the shared merge gate reds unrelated branches
+ *    whenever the host is loaded, so it is opt-in. The median is used because
+ *    it is robust to tail spikes. A sensitivity test injects a
+ *    INJECTED_REGRESSION_MS-per-keystroke regression and asserts the budget
+ *    catches it, so the budget cannot drift above the regression it promises
+ *    to detect.
+ *
+ *    Run it on its own, so it is serialized:
+ *      REIFY_GUI_PERF=1 scripts/gui-test.sh --no-typecheck -- src/__tests__/editor-perf.test.tsx
  *
  * Reuses the @tauri-apps mocking pattern, setupStore helpers, and getEditorView
  * from Editor.test.tsx.
@@ -120,7 +124,8 @@ describe('Editor per-keystroke invariants', () => {
 });
 
 // ─── Step 5: wall-clock micro-benchmark ───────────────────────────────────
-const MEDIAN_BUDGET_MS = 40;
+const GUI_PERF_MODE = process.env.REIFY_GUI_PERF === '1';
+const MEDIAN_BUDGET_MS = 10;
 const INJECTED_REGRESSION_MS = 10;
 
 /**
@@ -160,13 +165,13 @@ function busyWaitMs(ms: number): void {
   }
 }
 
-describe('Editor wall-clock latency', () => {
+describe.runIf(GUI_PERF_MODE)('Editor wall-clock latency (REIFY_GUI_PERF=1)', () => {
   beforeEach(() => {
     // Real timers so performance.now() measures genuine wall-clock time
     vi.useRealTimers();
   });
 
-  it('median per-keystroke dispatch on a 10k-line doc stays under the budget', () => {
+  it(`median per-keystroke dispatch on a 10k-line doc stays under ${MEDIAN_BUDGET_MS}ms`, () => {
     const samples = timeKeystrokes();
     // The second argument surfaces median, min, max, and the full sample list
     // in the Vitest failure message so CI triage does not require a local re-run.
