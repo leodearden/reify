@@ -43,8 +43,9 @@ pub struct AppState {
     ///
     /// Design: the engine mutex is held for the duration of a solve, so we
     /// cannot reach the `CancellationHandle` through `AppState::engine` without
-    /// deadlocking.  Publishing a clone here (the same pattern used by
-    /// `cancellation_compute_dispatch.rs:124-127`) sidesteps the lock order
+    /// deadlocking.  Publishing a clone here (which is what
+    /// `EngineSession::with_solve_slot` does through
+    /// `PendingSolveCancelSink::solve_started`) sidesteps the lock order
     /// issue.  PRD §11 Q2 / compute-node-contract §2 SLA.
     ///
     /// # Stale-handle invariant
