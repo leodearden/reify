@@ -25,6 +25,7 @@ The language covers parametric modeling, dimensional analysis (9-base-quantity S
 - **14-crate Rust workspace** with clean dependency layering
 - **Custom incremental evaluation engine** (Salsa was evaluated and rejected — see `docs/research/salsa-fit-gap-analysis.md`)
 - **Evaluation graph** with 7 node types: ValueCell, ConstraintNode, ResolutionNode, RealizationNode, ComputeNode, SchemaNode, SourceNode
+  - *Correction (2026-12-05): never built as listed.* `EvaluationGraph` in `crates/reify-eval/src/graph.rs` holds value cells, constraints, realizations and compute nodes. It also has a `resolutions` map, which only test code fills. No `SchemaNode` type exists, and `SourceNodeId` (reify-core `identity.rs`) is declared but used by no production code. The schema-node elaboration described in `docs/reify-implementation-architecture.md` §2 was not built.
 - **Two-phase cycle:** elaboration (build graph from AST) → value evaluation (demand-driven pull)
 - **Immutable snapshots** backed by persistent data structures (HAMT via `im-rs`)
 - **Content-hash caching** (XXH3-128) with early cutoff — unchanged subtrees skip recomputation
