@@ -34,6 +34,10 @@
 //! and reify-ir's `#[cfg(test)]` `unit_cube_mesh`, which builds its cube from
 //! the same index block). Spell the module path:
 //! `reify_test_support::mesh_fixtures::…`.
+//!
+//! [`mesh_aabb`] is the one exception: it was crate-root API before it moved
+//! here, so `lib.rs` re-exports it by name, and `reify_test_support::mesh_aabb`
+//! is its canonical path outside this crate.
 
 use reify_ir::Mesh;
 

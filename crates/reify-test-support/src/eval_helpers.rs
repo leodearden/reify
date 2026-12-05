@@ -617,10 +617,10 @@ mod tests {
             !result.meshes.is_empty(),
             "an engine with a geometry kernel must surface the `body` mesh; got none (a kernel-less engine returns empty meshes)"
         );
-        let canned = crate::mesh_aabb(&crate::mocks::minimal_valid_mesh(true));
+        let canned = crate::mesh_fixtures::mesh_aabb(&crate::mocks::minimal_valid_mesh(true));
         for surface in &result.meshes {
             assert_eq!(
-                crate::mesh_aabb(&surface.mesh),
+                crate::mesh_fixtures::mesh_aabb(&surface.mesh),
                 canned,
                 "surface {} must carry MockGeometryKernel's canned tetrahedron",
                 surface.entity_path

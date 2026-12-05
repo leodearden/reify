@@ -517,7 +517,7 @@ pub fn bracket_compiled_module() -> CompiledModule {
 /// realizations are still distinct, separately-registerable mesh keys
 /// (`TwoBody#realization[0]` vs `[1]`), which is exactly what the harness needs.
 pub fn two_body_module() -> CompiledModule {
-    crate::compile_source(
+    crate::compile::compile_source(
         r#"structure TwoBody {
     param drive: Length = 10mm
     let body_a = box(drive, drive, drive)

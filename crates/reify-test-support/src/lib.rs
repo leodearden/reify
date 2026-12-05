@@ -62,7 +62,7 @@ pub mod workspace_sweep;
 // - `ctor_conformance_debt`
 // - `design_files`
 // - `examples_corpus`
-// - `mesh_fixtures`
+// - `mesh_fixtures`, all but `mesh_aabb`, which is re-exported by name below
 // - `result_parity`
 // - `rust_fixture_scan`
 // - `selector_fixtures`

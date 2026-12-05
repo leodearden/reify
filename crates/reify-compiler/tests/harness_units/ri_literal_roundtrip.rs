@@ -188,10 +188,10 @@ fn assert_round_trips_under(cases: &[Case], prelude: Prelude) {
 /// prelude's `pub unit` declarations are seeded into the `UnitRegistry`.
 ///
 /// Inlined here rather than added to `reify-test-support` as an
-/// `eval_source_with_stdlib` sibling of the existing `check_source_with_stdlib`:
-/// `crates/reify-test-support/src/eval_helpers.rs` was outside task #5095's
-/// locked scope. Everything it uses is already public API, so the only cost of
-/// keeping it local is this comment.
+/// `eval_source_with_stdlib` sibling of the existing `check_source_with_stdlib`
+/// (now in `crates/reify-test-support/src/eval_helpers.rs`): reify-test-support's
+/// helpers module was outside task #5095's locked scope. Everything it uses is
+/// already public API, so the only cost of keeping it local is this comment.
 fn eval_source_with_stdlib(source: &str) -> reify_eval::EvalResult {
     let compiled = reify_test_support::parse_and_compile_with_stdlib(source);
     let mut engine = reify_test_support::make_engine();
