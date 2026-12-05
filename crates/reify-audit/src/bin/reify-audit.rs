@@ -56,7 +56,7 @@
 //! into `reify-audit`. See design §12 (minimal deps).
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -273,11 +273,9 @@ fn high_severity_exit_code(findings: &[Finding]) -> u8 {
 struct Args {
     task_id: Option<String>,
     pre_done: bool,
-    /// Validated comma-separated detector token list (e.g. `"P1,P2,P5"`).
-    /// Each token is a member of [`pattern_flag::TOKENS`].
-    /// `None` means no restriction — all default-sweep detectors run.
-    /// Use `pattern_selects(val, token)` to test membership.
-    pattern: Option<String>,
+    /// The detectors this run dispatches: `--pattern`, resolved once in
+    /// [`parse_args`], or the default sweep when it is absent.
+    run_set: RunSet,
     /// `Some(path)` → load TaskMetadata from a JSON fixture (test path).
     /// `None` → load live from fused-memory MCP at `fused_memory_url`.
     /// Default is `None` (live loader); `--tasks-file` opts into the
@@ -346,7 +344,7 @@ struct Args {
 fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut task_id = None;
     let mut pre_done = false;
-    let mut pattern = None;
+    let mut run_set = RunSet::DefaultSweep;
     let mut tasks_file: Option<String> = None;
     // Default uses `/mcp` (no trailing slash) — `/mcp/` triggers a 307
     // redirect that drops the `mcp-session-id` header and breaks the
@@ -415,25 +413,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--pattern" => {
                 i += 1;
-                let p = argv.get(i).ok_or("--pattern requires a value")?.as_str();
-                // Validate each comma-separated token individually.
-                for tok in p.split(',') {
-                    let tok = tok.trim();
-                    if tok.is_empty() {
-                        return Err(
-                            "empty --pattern token; remove the stray comma \
-                             (e.g. use 'P1,P2' not 'P1,P2,')"
-                                .to_string(),
-                        );
-                    }
-                    if !pattern_flag::TOKENS.contains(&tok) {
-                        return Err(format!(
-                            "unknown --pattern value '{tok}'; expected one of: {}",
-                            pattern_flag::TOKENS.join(", ")
-                        ));
-                    }
-                }
-                pattern = Some(p.to_string());
+                run_set = RunSet::from_pattern(argv.get(i).ok_or("--pattern requires a value")?)?;
             }
             "--tasks-file" => {
                 i += 1;
@@ -505,7 +485,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     Ok(Args {
         task_id,
         pre_done,
-        pattern,
+        run_set,
         tasks_file,
         fused_memory_url,
         runs_db,
@@ -610,21 +590,17 @@ fn load_tasks_from_fused_memory(
 // Dispatch helpers
 // -----------------------------------------------------------------------
 
-/// Return true when the validated comma-separated `pattern` value selects `token`.
-///
-/// `pattern` is the raw stored value (e.g. `"P1,P2,P5"`); callers pass
-/// `args.pattern.as_deref()` and handle `None` (no restriction) themselves.
-fn pattern_selects(pattern: &str, token: &str) -> bool {
-    pattern.split(',').map(str::trim).any(|t| t == token)
-}
-
 /// Return true when at least one selected detector queries jcodemunch, so the
 /// run needs a live client. `--pre-done` never connects: it runs inside
 /// fused-memory's write lock under a hard timeout, and at hook time H2 has no
 /// persisted provenance to query anyway.
 fn needs_jcodemunch(args: &Args) -> bool {
     !args.pre_done
-        && selected_detectors(args.pattern.as_deref()).any(|detector| detector.jcodemunch.queries())
+        && args
+            .run_set
+            .detectors()
+            .into_iter()
+            .any(|detector| detector.jcodemunch.queries())
 }
 
 /// The branch whose history [`RealGitOps`] snapshots for this run, or `None`
@@ -663,9 +639,12 @@ fn history_snapshot_branch(args: &Args) -> Option<&'static str> {
 ///
 /// `false` for a pattern-less run: the default sweep is mixed by definition.
 fn jcodemunch_only_run_set(args: &Args) -> bool {
-    args.pattern.is_some()
-        && selected_detectors(args.pattern.as_deref())
-            .all(|detector| matches!(detector.jcodemunch, JcodemunchUse::Required { .. }))
+    match &args.run_set {
+        RunSet::DefaultSweep => false,
+        RunSet::Named(rows) => rows
+            .iter()
+            .all(|detector| matches!(detector.jcodemunch, JcodemunchUse::Required { .. })),
+    }
 }
 
 /// Return true when EVERY detector selected by `--pattern` refuses an empty
@@ -675,15 +654,23 @@ fn jcodemunch_only_run_set(args: &Args) -> bool {
 ///
 /// `false` for a pattern-less run: the default sweep is mixed by definition.
 fn task_corpus_only_run_set(args: &Args) -> bool {
-    args.pattern.is_some()
-        && selected_detectors(args.pattern.as_deref())
-            .all(|detector| detector.refuses_empty_task_corpus)
+    match &args.run_set {
+        RunSet::DefaultSweep => false,
+        RunSet::Named(rows) => rows
+            .iter()
+            .all(|detector| detector.refuses_empty_task_corpus),
+    }
 }
 
 /// Return true when the run set includes a detector that reads the task DB,
 /// so `--require-tasks-db` has a lane to guard. `--pre-done` runs P5 alone.
 fn run_set_reads_tasks_db(args: &Args) -> bool {
-    !args.pre_done && selected_detectors(args.pattern.as_deref()).any(Detector::reads_tasks_db)
+    !args.pre_done
+        && args
+            .run_set
+            .detectors()
+            .into_iter()
+            .any(Detector::reads_tasks_db)
 }
 
 /// One detector a sweep can dispatch. Every fact the binary knows about a
@@ -759,11 +746,6 @@ impl JcodemunchUse {
 }
 
 impl Detector {
-    /// `None` is the pattern-less default sweep.
-    fn selected_by(&self, pattern: Option<&str>) -> bool {
-        pattern.map_or(self.in_default_sweep, |p| pattern_selects(p, self.token))
-    }
-
     /// The run-level finding that records this detector as unexamined in a
     /// run whose jcodemunch seam was unavailable for `reason`, if it records
     /// one.
@@ -802,6 +784,53 @@ const DETECTORS: &[Detector] = &[
     Detector { token: pattern_flag::PLINECITE,   in_default_sweep: false, refuses_empty_task_corpus: false, reads_tasks_db: false, check: Check::Tree(Pattern::PLineCite, |ctx, tracked| plinecite::check(ctx, tracked).into()),   jcodemunch: JcodemunchUse::Never },
     Detector { token: pattern_flag::POLDCORE,    in_default_sweep: false, refuses_empty_task_corpus: true,  reads_tasks_db: false, check: Check::Corpus(|ctx| poldcore::check(ctx).into()),                                   jcodemunch: JcodemunchUse::Never },
 ];
+
+/// The [`DETECTORS`] rows a run dispatches, resolved from `--pattern` once, in
+/// [`parse_args`].
+enum RunSet {
+    /// No `--pattern`: the rows with [`Detector::in_default_sweep`].
+    DefaultSweep,
+    /// The rows `--pattern` named, in [`DETECTORS`] order, each once. Never
+    /// empty.
+    Named(Vec<&'static Detector>),
+}
+
+impl RunSet {
+    /// Resolve a `--pattern` value: comma-separated [`pattern_flag::TOKENS`]
+    /// members, each trimmed. `Err` is the message `parse_args` reports.
+    fn from_pattern(value: &str) -> Result<RunSet, String> {
+        let mut row_indices = BTreeSet::new();
+        for tok in value.split(',') {
+            let tok = tok.trim();
+            if tok.is_empty() {
+                return Err("empty --pattern token; remove the stray comma \
+                            (e.g. use 'P1,P2' not 'P1,P2,')"
+                    .to_string());
+            }
+            let Some(row_index) = DETECTORS.iter().position(|row| row.token == tok) else {
+                return Err(format!(
+                    "unknown --pattern value '{tok}'; expected one of: {}",
+                    pattern_flag::TOKENS.join(", ")
+                ));
+            };
+            row_indices.insert(row_index);
+        }
+        Ok(RunSet::Named(
+            row_indices.into_iter().map(|i| &DETECTORS[i]).collect(),
+        ))
+    }
+
+    /// The rows this run dispatches, in [`DETECTORS`] order.
+    fn detectors(&self) -> Vec<&'static Detector> {
+        match self {
+            RunSet::DefaultSweep => DETECTORS
+                .iter()
+                .filter(|detector| detector.in_default_sweep)
+                .collect(),
+            RunSet::Named(rows) => rows.clone(),
+        }
+    }
+}
 
 /// What one detector run produced.
 struct DetectorOutput {
@@ -908,14 +937,6 @@ fn tree_unexamined(token: &str, pattern: Pattern, cause: &EnumerationError) -> F
     )
 }
 
-/// The [`DETECTORS`] rows a run with this `--pattern` value dispatches, in
-/// row order.
-fn selected_detectors(pattern: Option<&str>) -> impl Iterator<Item = &'static Detector> {
-    DETECTORS
-        .iter()
-        .filter(move |detector| detector.selected_by(pattern))
-}
-
 /// The jcodemunch repo identity this invocation acts on: `--jcodemunch-repo`
 /// when given, otherwise derived from `--project-root` per §4.2. One function,
 /// so the identity `--print-repo-id` PRINTS and the identity the gate
@@ -969,8 +990,10 @@ fn bind_jcodemunch(args: &Args, git: &RealGitOps, repo_id: &str) -> Result<Seam,
 
 /// The one stderr line for a run whose seam is unavailable: why, which of the
 /// selected detectors ran without jcodemunch, and the remedy for that cause.
-fn seam_unavailable_breadcrumb(reason: &SeamUnavailable, pattern: Option<&str>) -> String {
-    let degraded: Vec<&str> = selected_detectors(pattern)
+fn seam_unavailable_breadcrumb(reason: &SeamUnavailable, run_set: &RunSet) -> String {
+    let degraded: Vec<&str> = run_set
+        .detectors()
+        .into_iter()
         .filter(|detector| detector.jcodemunch.queries())
         .map(|detector| detector.token)
         .collect();
@@ -1035,7 +1058,7 @@ fn main() -> ExitCode {
         return ExitCode::from(ERROR_EXIT);
     }
     // --pre-done cannot be combined with --pattern.
-    if args.pre_done && args.pattern.is_some() {
+    if args.pre_done && matches!(args.run_set, RunSet::Named(_)) {
         eprintln!("reify-audit: error: --pre-done cannot be combined with --pattern");
         return ExitCode::from(ERROR_EXIT);
     }
@@ -1121,10 +1144,7 @@ fn main() -> ExitCode {
         }
     };
     if let Some(reason) = seam.unavailable() {
-        eprintln!(
-            "{}",
-            seam_unavailable_breadcrumb(reason, args.pattern.as_deref())
-        );
+        eprintln!("{}", seam_unavailable_breadcrumb(reason, &args.run_set));
     }
 
     let ctx = AuditContext::new(PathBuf::from(&args.project_root), &conn, &git, seam.ops())
@@ -1143,7 +1163,7 @@ fn main() -> ExitCode {
         // Spot-check or sweep: every detector this run selects. A refusal
         // returns before any findings array is serialized, like the fast path.
         match dispatch(
-            selected_detectors(args.pattern.as_deref()),
+            args.run_set.detectors(),
             &ctx,
             args.require_tasks_db,
             seam.unavailable(),

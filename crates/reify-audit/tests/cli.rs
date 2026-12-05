@@ -2261,7 +2261,12 @@ mod cli {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let dir = tmp.path();
 
-        let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
+        let tasks = vec![task_fixture(
+            "3242",
+            "done",
+            Some("merged"),
+            Some("deadbeef"),
+        )];
         let tasks_file = write_tasks_json(dir, &tasks);
         let runs_db = write_empty_runs_db(dir);
         git_init_commit_all(dir);
