@@ -5,8 +5,9 @@
 # ignored. Parsed by run-all-spawn-order-lib.sh.
 #
 # run_all.sh's pool starts weighted members heaviest first, then unweighted
-# members in discovered order. A stale or missing row costs only wall, never
-# a verdict.
+# members in discovered order. At runtime a stale or missing row costs only
+# wall, never a verdict; but a row naming a test that is no longer a pool
+# member fails the gate (see below), so rename or drop its row with the test.
 #
 # Values: the median member duration, in rounded seconds, over the passing
 # merge test legs of 2026-W48/W49 in data/verify-logs/verify-runs.jsonl (74

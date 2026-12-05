@@ -379,6 +379,9 @@ scripts/provision-warm-lane-fs.sh    tests/infra/test_warm_lane_sizing_lifecycle
 # (see CLAUDE.md) — editing any of these three artifacts routes the task
 # through the full --scope all gate.
 tests/infra/run-all-classification.manifest    tests/infra/test_run_all_classification.sh
+# Task 11180: every spawn-weights row must name a pool member, so a
+# reclassification or rename here selects that lint at branch scope.
+tests/infra/run-all-classification.manifest    tests/infra/test_run_all_spawn_order.sh
 tests/infra/run-all-classification-lib.sh      tests/infra/test_run_all_classification.sh
 # Task 9441: run_all.sh's per-member budget lib; every run_all*-driving suite
 # spawns its members through it.
