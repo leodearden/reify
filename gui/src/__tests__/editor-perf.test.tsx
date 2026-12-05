@@ -22,6 +22,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen } from '@solidjs/testing-library';
 import { EditorView } from '@codemirror/view';
+import { StateEffect, type Extension } from '@codemirror/state';
 import { createEditorStore } from '../stores/editorStore';
 import * as bridge from '../bridge';
 import type { FileData } from '../types';
@@ -119,53 +120,66 @@ describe('Editor per-keystroke invariants', () => {
 });
 
 // ─── Step 5: wall-clock micro-benchmark ───────────────────────────────────
-describe('Editor wall-clock latency', () => {
-  it('median per-keystroke dispatch on a 10k-line doc stays under 40ms', () => {
-    // Switch to real timers so performance.now() measures genuine wall-clock time
-    vi.useRealTimers();
+const MEDIAN_BUDGET_MS = 40;
+const INJECTED_REGRESSION_MS = 10;
 
-    const store = setupLargeStore();
-    // Prevent bridge.updateSource from calling invoke (mock returns undefined → would fail)
-    vi.spyOn(bridge, 'updateSource').mockResolvedValue(undefined as any);
+/**
+ * Wall-clock cost of 100 single-character insertions into the 10k-line editor,
+ * one sample per keystroke.  `extensions` are appended to the live editor
+ * before timing starts, so a test can inject extra per-keystroke work.
+ */
+function timeKeystrokes(extensions: Extension[] = []): number[] {
+  const store = setupLargeStore();
+  // Prevent bridge.updateSource from calling invoke (mock returns undefined → would fail)
+  vi.spyOn(bridge, 'updateSource').mockResolvedValue(undefined as any);
 
-    const { unmount } = render(() => <Editor store={store} />);
-    const container = screen.getByTestId('editor-container');
-    const view = getEditorView(container);
+  const { unmount } = render(() => <Editor store={store} />);
+  const view = getEditorView(screen.getByTestId('editor-container'));
+  view.dispatch({ effects: StateEffect.appendConfig.of(extensions) });
 
-    const perKeystroke: number[] = [];
-    try {
-      for (let i = 0; i < 100; i++) {
-        const t0 = performance.now();
-        view.dispatch({ changes: { from: 0, insert: 'x' } });
-        perKeystroke.push(performance.now() - t0);
-      }
-    } finally {
-      // Unmount in a finally block so the 300ms debounce timer is always
-      // cancelled via Editor.tsx's onCleanup → clearTimeout(debounceTimer),
-      // even if an unexpected error is thrown inside the loop.
-      unmount();
+  const perKeystroke: number[] = [];
+  try {
+    for (let i = 0; i < 100; i++) {
+      const t0 = performance.now();
+      view.dispatch({ changes: { from: 0, insert: 'x' } });
+      perKeystroke.push(performance.now() - t0);
     }
+  } finally {
+    // Unmount in a finally block so the 300ms debounce timer is always
+    // cancelled via Editor.tsx's onCleanup → clearTimeout(debounceTimer),
+    // even if an unexpected error is thrown inside the loop.
+    unmount();
+  }
+  return perKeystroke;
+}
 
-    // Guard: median per-keystroke dispatch must stay under 40ms.
-    //
-    // Why median, not total elapsed?  The median is robust to tail-latency
-    // spikes from 48-task parallel suite load — a few outlier keystrokes do
-    // not inflate the median, so the threshold can remain tight and still be
-    // stable under system load.
-    //
-    // Why 40ms?  Under normal conditions a single view.dispatch on a 10k-line
-    // doc costs ~1–5ms (JSDOM, no layout), giving a ~8–40× safety margin for
-    // genuine regressions.  This guard chases a bimodal CI-load artefact, not a
-    // code regression: the threshold was first 15ms (flaky at a measured 15.02ms
-    // median), then raised to 20ms, and under current heavy CI parallelism the
-    // median reached 26.80ms (sample set bimodal: many 0.5–3ms, many 80–175ms).
-    // 40ms sits well above both the real ~1–5ms cost and the observed load-driven
-    // 26.80ms median, while still catching any hot-path change that pushes
-    // dispatch time into the multi-frame-lag range.
-    //
+function busyWaitMs(ms: number): void {
+  const start = performance.now();
+  while (performance.now() - start < ms) {
+    // spin: forces at least `ms` of wall time
+  }
+}
+
+describe('Editor wall-clock latency', () => {
+  beforeEach(() => {
+    // Real timers so performance.now() measures genuine wall-clock time
+    vi.useRealTimers();
+  });
+
+  it('median per-keystroke dispatch on a 10k-line doc stays under the budget', () => {
+    const samples = timeKeystrokes();
     // The second argument surfaces median, min, max, and the full sample list
     // in the Vitest failure message so CI triage does not require a local re-run.
-    expect(median(perKeystroke), formatPerfSamples(perKeystroke)).toBeLessThan(40);
+    expect(median(samples), formatPerfSamples(samples)).toBeLessThan(MEDIAN_BUDGET_MS);
+  });
+
+  it('an injected 10ms-per-keystroke regression breaches the median budget', () => {
+    const samples = timeKeystrokes([
+      EditorView.updateListener.of(update => {
+        if (update.docChanged) busyWaitMs(INJECTED_REGRESSION_MS);
+      }),
+    ]);
+    expect(median(samples), formatPerfSamples(samples)).toBeGreaterThanOrEqual(MEDIAN_BUDGET_MS);
   });
 });
 
