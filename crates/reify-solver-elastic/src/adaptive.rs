@@ -506,8 +506,10 @@ pub fn dorfler_size_hints(marked: &[usize], current_sizes: &[f64]) -> Vec<f64> {
 ///
 /// This is the canonical producer of [`refine_marked_elements`]'s
 /// `current_sizes`. The mean edge is the length gmsh's background size field
-/// targets, so feeding it back unchanged makes a zero-mark refine reproduce
-/// the input density. Measurements:
+/// targets, so feeding it back unchanged keeps a zero-mark refine close to the
+/// input density on the measured fixtures (tet-count ratio 0.93-1.10). Coarse
+/// or thin sections still densify through the MIN vertex projection (a unit
+/// box at 0.25 reads 1.36; residual owned by #7702). Measurements:
 /// `tests/volume_refine_tests.rs::zero_mark_refine_keeps_the_tet_count_within_band_of_the_input`.
 ///
 /// # Panics
@@ -1034,6 +1036,73 @@ mod tests {
     fn dorfler_size_hints_respects_nonuniform_current_sizes() {
         let hints = dorfler_size_hints(&[0], &[0.8, 0.4]);
         assert_eq!(hints, vec![0.4, 0.4], "marked 0.8 → 0.4; unmarked 0.4 kept");
+    }
+
+    // -----------------------------------------------------------------------
+    // tet_mean_edge_lengths — the per-element size convention behind
+    // `current_sizes`
+    // -----------------------------------------------------------------------
+
+    /// `tet_mean_edge_lengths` yields, per tet and in `conns` order, the mean of
+    /// that tet's six edge lengths.
+    #[test]
+    fn tet_mean_edge_lengths_is_the_mean_of_each_tets_six_edges() {
+        let close = |got: f64, want: f64, what: &str| {
+            assert!(
+                (got - want).abs() <= 1e-12,
+                "{what}: got {got}, want {want}"
+            );
+        };
+
+        // Regular tet of edge a: all six edges equal a, so their mean is a.
+        // `(6V)^(1/3)` would report a * 2^(-1/6) ≈ 0.891a here.
+        let a = 0.3_f64;
+        let regular = [
+            [0.0, 0.0, 0.0],
+            [a, 0.0, 0.0],
+            [a / 2.0, a * 3.0_f64.sqrt() / 2.0, 0.0],
+            [
+                a / 2.0,
+                a * 3.0_f64.sqrt() / 6.0,
+                a * (2.0_f64 / 3.0).sqrt(),
+            ],
+        ];
+        let sizes = tet_mean_edge_lengths(&regular, &[[0, 1, 2, 3]]);
+        assert_eq!(sizes.len(), 1, "one size per tet");
+        close(sizes[0], a, "regular tet");
+
+        // Right-corner reference tet: three unit legs, three sqrt(2) hypotenuses.
+        // A fifth node below the shared face (0,1,2) gives a second tet with a
+        // different mean edge, so the output order is observable.
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -2.0],
+        ];
+        let corner_mean = (1.0 + 2.0_f64.sqrt()) / 2.0;
+        let sizes = tet_mean_edge_lengths(&nodes, &[[0, 1, 2, 3]]);
+        close(sizes[0], corner_mean, "right-corner reference tet");
+
+        // Edges of (0,1,2,4): 1, 1, 2, sqrt(2), sqrt(5), sqrt(5).
+        let deep_mean = (4.0 + 2.0_f64.sqrt() + 2.0 * 5.0_f64.sqrt()) / 6.0;
+        let conns = [[0, 1, 2, 4], [0, 1, 2, 3]];
+        let sizes = tet_mean_edge_lengths(&nodes, &conns);
+        assert_eq!(sizes.len(), 2, "one size per tet");
+        close(sizes[0], deep_mean, "first conn (apex at z = -2)");
+        close(sizes[1], corner_mean, "second conn (apex at z = +1)");
+
+        // Edge lengths are homogeneous of degree 1 in the coordinates.
+        let doubled: Vec<[f64; 3]> = nodes.iter().map(|p| p.map(|c| 2.0 * c)).collect();
+        let doubled_sizes = tet_mean_edge_lengths(&doubled, &conns);
+        for (e, (d, s)) in doubled_sizes.iter().zip(&sizes).enumerate() {
+            close(
+                *d,
+                2.0 * s,
+                &format!("tet {e} with every coordinate doubled"),
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

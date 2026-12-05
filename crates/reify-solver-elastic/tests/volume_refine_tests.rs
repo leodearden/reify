@@ -826,8 +826,9 @@ fn mid_span_size_reduction_refines_the_mid_span_band() {
 }
 
 // ---- geometry helpers ----
-/// Mean over the band's tets of each tet's own mean edge length, paired with
-/// the band's tet count so a caller can reject a vacuous band before dividing.
+/// Mean over the band's tets of each tet's own mean edge length
+/// ([`tet_mean_edge_lengths`]), paired with the band's tet count so a caller
+/// can reject a vacuous band before dividing.
 ///
 /// Same statistic as `SplitStats` in
 /// `reify-kernel-gmsh/tests/refine_volume_tests.rs` — a per-tet mean edge is
@@ -835,41 +836,20 @@ fn mid_span_size_reduction_refines_the_mid_span_band() {
 /// generalised from a single split point to an arbitrary centroid-x band so
 /// both end bands can be pooled.
 fn mean_tet_edge_where(vm: &VolumeMesh, keep: impl Fn(f64) -> bool) -> (usize, f64) {
-    let tet_indices = vm.tet_indices().expect("fixture is tet-only");
-    let n = tet_indices.len() / 4;
-    let mut total = 0.0_f64;
-    let mut count = 0usize;
-    for e in 0..n {
-        if !keep(tet_centroid_x(vm, e)) {
-            continue;
-        }
-        let base = e * 4;
-        let verts: Vec<[f64; 3]> = (0..4)
-            .map(|k| {
-                let vi = tet_indices[base + k] as usize;
-                [
-                    vm.vertices[vi * 3] as f64,
-                    vm.vertices[vi * 3 + 1] as f64,
-                    vm.vertices[vi * 3 + 2] as f64,
-                ]
-            })
-            .collect();
-        let mut tet_edge_total = 0.0_f64;
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                let dx = verts[i][0] - verts[j][0];
-                let dy = verts[i][1] - verts[j][1];
-                let dz = verts[i][2] - verts[j][2];
-                tet_edge_total += (dx * dx + dy * dy + dz * dz).sqrt();
-            }
-        }
-        total += tet_edge_total / 6.0;
-        count += 1;
-    }
-    let mean = if count == 0 { 0.0 } else { total / count as f64 };
-    (count, mean)
+    let (nodes, conns) = nodes_conns(vm);
+    let band: Vec<f64> = tet_mean_edge_lengths(&nodes, &conns)
+        .into_iter()
+        .enumerate()
+        .filter(|&(e, _)| keep(tet_centroid_x(vm, e)))
+        .map(|(_, size)| size)
+        .collect();
+    let mean = if band.is_empty() {
+        0.0
+    } else {
+        band.iter().sum::<f64>() / band.len() as f64
+    };
+    (band.len(), mean)
 }
-
 
 fn tet_centroid_x(vm: &VolumeMesh, elem_idx: usize) -> f64 {
     let base = elem_idx * 4;
@@ -1050,68 +1030,6 @@ fn extracted_boundary_is_a_usable_refine_surface_for_the_mesh_it_came_from() {
 // ---------------------------------------------------------------------------
 // task #7890: the per-element size convention behind `current_sizes`
 // ---------------------------------------------------------------------------
-
-/// `tet_mean_edge_lengths` yields, per tet and in `conns` order, the mean of
-/// that tet's six edge lengths.
-#[test]
-fn tet_mean_edge_lengths_is_the_mean_of_each_tets_six_edges() {
-    let close = |got: f64, want: f64, what: &str| {
-        assert!(
-            (got - want).abs() <= 1e-12,
-            "{what}: got {got}, want {want}"
-        );
-    };
-
-    // Regular tet of edge a: all six edges equal a, so their mean is a.
-    // `(6V)^(1/3)` would report a * 2^(-1/6) ≈ 0.891a here.
-    let a = 0.3_f64;
-    let regular = [
-        [0.0, 0.0, 0.0],
-        [a, 0.0, 0.0],
-        [a / 2.0, a * 3.0_f64.sqrt() / 2.0, 0.0],
-        [
-            a / 2.0,
-            a * 3.0_f64.sqrt() / 6.0,
-            a * (2.0_f64 / 3.0).sqrt(),
-        ],
-    ];
-    let sizes = tet_mean_edge_lengths(&regular, &[[0, 1, 2, 3]]);
-    assert_eq!(sizes.len(), 1, "one size per tet");
-    close(sizes[0], a, "regular tet");
-
-    // Right-corner reference tet: three unit legs, three sqrt(2) hypotenuses.
-    // A fifth node below the shared face (0,1,2) gives a second tet with a
-    // different mean edge, so the output order is observable.
-    let nodes = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [0.0, 0.0, -2.0],
-    ];
-    let corner_mean = (1.0 + 2.0_f64.sqrt()) / 2.0;
-    let sizes = tet_mean_edge_lengths(&nodes, &[[0, 1, 2, 3]]);
-    close(sizes[0], corner_mean, "right-corner reference tet");
-
-    // Edges of (0,1,2,4): 1, 1, 2, sqrt(2), sqrt(5), sqrt(5).
-    let deep_mean = (4.0 + 2.0_f64.sqrt() + 2.0 * 5.0_f64.sqrt()) / 6.0;
-    let conns = [[0, 1, 2, 4], [0, 1, 2, 3]];
-    let sizes = tet_mean_edge_lengths(&nodes, &conns);
-    assert_eq!(sizes.len(), 2, "one size per tet");
-    close(sizes[0], deep_mean, "first conn (apex at z = -2)");
-    close(sizes[1], corner_mean, "second conn (apex at z = +1)");
-
-    // Edge lengths are homogeneous of degree 1 in the coordinates.
-    let doubled: Vec<[f64; 3]> = nodes.iter().map(|p| p.map(|c| 2.0 * c)).collect();
-    let doubled_sizes = tet_mean_edge_lengths(&doubled, &conns);
-    for (e, (d, s)) in doubled_sizes.iter().zip(&sizes).enumerate() {
-        close(
-            *d,
-            2.0 * s,
-            &format!("tet {e} with every coordinate doubled"),
-        );
-    }
-}
 
 /// A zero-mark refine must reproduce the input mesh density: with nothing
 /// marked, `refine_marked_elements` hands gmsh each element's current size

@@ -12782,7 +12782,7 @@ mod tests {
     /// The seed puts four elements across the box's 0.1 m section: measured
     /// ratio 1.031 (3562 -> 3672 tets), against 1.593 under the retired
     /// `(6V)^(1/3)` proxy. At two across (`0.05`) the thin section alone reads
-    /// 1.55 under the mean edge.
+    /// 1.55 under the mean edge, a residual owned by #7702.
     #[test]
     fn realized_adaptive_problem_zero_mark_refine_keeps_the_tet_count_within_band_of_the_seed() {
         if !reify_solver_elastic::GMSH_AVAILABLE {
