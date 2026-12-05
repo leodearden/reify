@@ -315,20 +315,15 @@ mod tests {
             Diagnostic::warning("a warning"),
             Diagnostic::error("second error"),
         ];
-        let errors = super::collect_errors(&diags);
-        assert!(
-            !errors.is_empty(),
-            "collect_errors should return the Error diagnostics of a mixed slice"
+        let messages: Vec<&str> = super::collect_errors(&diags)
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            ["first error", "second error"],
+            "collect_errors should return every Error diagnostic, in input order"
         );
-        // All returned diagnostics must be Error severity.
-        for d in &errors {
-            assert_eq!(
-                d.severity,
-                Severity::Error,
-                "collect_errors returned non-Error: {:?}",
-                d
-            );
-        }
     }
 
     #[test]
@@ -337,10 +332,14 @@ mod tests {
             .diagnostic(Diagnostic::error("an error"))
             .diagnostic(Diagnostic::warning("a warning"))
             .build();
-        let errors = super::errors_only(&module);
-        assert!(
-            !errors.is_empty(),
-            "errors_only should return the module's Error diagnostics"
+        let messages: Vec<&str> = super::errors_only(&module)
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            ["an error"],
+            "errors_only should return only the module's Error diagnostics"
         );
     }
 
@@ -355,16 +354,6 @@ mod tests {
                     .with_code(DiagnosticCode::UnresolvedFunction),
             )
             .build();
-        assert!(
-            module
-                .diagnostics
-                .iter()
-                .any(|d| d.severity == Severity::Warning
-                    && d.code == Some(DiagnosticCode::UnresolvedFunction)),
-            "precondition: the fixture must carry an UnresolvedFunction warning so the \
-             severity filter is exercised; got {:?}",
-            module.diagnostics
-        );
         assert_eq!(
             super::error_codes(&module),
             vec![Some(DiagnosticCode::UnresolvedName)]
