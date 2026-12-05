@@ -1331,7 +1331,7 @@ fn describe_failure(
 /// and classify the pair. Only [`ParityVerdict::Matches`] is a pass; anything
 /// else must be named in [`PARITY_EXEMPTION_LEDGER`].
 ///
-/// # Why reify-expr's evaluator, not `eval_builtin` or α's id-keyed shim
+/// # Why reify-expr's evaluator, not `eval_builtin` or the id-keyed `registry_dispatch::dispatch`
 ///
 /// `reify_expr::eval_expr` is the path the engine evaluates a builtin call
 /// through. For every argument shape reify-expr does not intercept, it reaches
