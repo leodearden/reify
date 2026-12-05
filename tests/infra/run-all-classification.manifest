@@ -269,6 +269,7 @@ test_run_all_member_lifetime.sh pool
 test_run_all_member_tmpdir.sh pool
 test_run_all_phase_log.sh pool
 test_run_all_pool_lock_host_global.sh pool
+test_run_all_spawn_order.sh pool
 test_run_all_tiering.sh pool
 test_run_all_timing.sh pool
 test_run_gui_scripts.sh pool

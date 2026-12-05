@@ -1420,6 +1420,7 @@ D_ROSTER=(
     test_run_all_phase_log.sh
     test_run_all_pool_lock_host_global.sh
     test_run_all.sh
+    test_run_all_spawn_order.sh
     test_run_all_timing.sh
     test_slot_event_log.sh
     test_test_run_semaphore.sh
@@ -1572,6 +1573,13 @@ D_ROSTER=(
 #   (stdout=PIPE, stderr=PIPE). Its fixture members never reach a pool
 #   deadline (private pool lock). Kept static-only for the same wall-clock
 #   reason as test_run_all_member_lifetime.sh.
+#   test_run_all_spawn_order.sh (task 11180) -- bucket pool; route run_all.sh
+#   through its `.py` sibling (RUN_ALL bound at module level, exec'd as
+#   `["bash", str(RUN_ALL), ...]` in RunAllFixture.run). Measured CLEAN on the
+#   SITE channel: its subprocess.run calls -- that funnel and call_lib, which
+#   sources the spawn-order lib -- pass capture_output=True. Its fixture
+#   members never reach a pool deadline (private pool lock, concurrency 1).
+#   Kept static-only for the same wall-clock reason as test_run_all_timing.sh.
 #   test_verify_env_ambient_isolation.sh -- bucket pool; route
 #   test_occt_flock_gate.sh (`bash "$SCRIPT_DIR/test_occt_flock_gate.sh"
 #   2>&1` :177). The capture at the site is correct (into $amb_out,
@@ -3200,6 +3208,10 @@ G_MEMBERS=(
     # Route run_all.sh: RUN_ALL bound :19; Test 24 forces a real pool deadline
     # every green run (30s holder on slot-1 vs REIFY_RUN_ALL_POOL_WAIT=2).
     test_run_all.sh
+    # Route run_all.sh via its `.py` sibling (task 11180): RUN_ALL bound at
+    # module level, exec'd by RunAllFixture.run's subprocess.run, which is
+    # therefore the site -- see G_SCAN below.
+    test_run_all_spawn_order.sh
     # Route run_all.sh via its `.py` sibling (task 7424): RUN_ALL bound at
     # module level, exec'd by Fixture.run's single subprocess.run funnel, which
     # is therefore the site -- see G_SCAN below.
@@ -3251,6 +3263,7 @@ G_SITE=(
     'subprocess\.(run|Popen)\('
     '"\$REAL_RUN_ALL"'
     '"\$RUN_ALL"'
+    'subprocess\.run\('
     'subprocess\.run\('
     '"\$(SEM|OCCT|LIB)"'
     'subprocess\.Popen\('
@@ -3311,6 +3324,7 @@ G_SCAN=(
     test_run_all_member_tmpdir.py
     test_run_all_phase_log.py
     '' ''
+    test_run_all_spawn_order.py
     test_run_all_timing.py
     ''
     test_verify_env_ambient_isolation.py
