@@ -16,9 +16,8 @@
 //! `realize_voxel_from_mesh`, `realize_voxel_from_mesh_with_options` and
 //! `realize_mesh_from_voxel_with_options` are public surface beyond the
 //! `GeometryKernel` trait, whose dispatch routes through `execute()` /
-//! `query()`. The integration-test probes (`active_voxel_count`,
-//! `sample_sdf_at`, `write_vdb_grid` and the `*_for_test` methods) sit in a
-//! separate impl block gated behind the `test-fixtures` feature.
+//! `query()`. The integration-test probes sit in a separate `impl` block
+//! gated behind the `test-fixtures` feature; that block is their one list.
 
 use std::collections::HashMap;
 #[cfg(feature = "test-fixtures")]
@@ -464,10 +463,9 @@ impl Default for OpenVdbKernel {
 //     with `getConstAccessor()` accessors only — no tree-topology write,
 //     no bbox-cache call, no LUT lazy-init path touched.
 //
-// The `&self` probes above (`active_voxel_count`, `sample_sdf_at`,
-// `write_vdb_grid`, `grid_name_for_test`) are compiled only under the
-// `test-fixtures` feature, but stay on this list because `Sync` must hold in
-// those builds too.
+// Entries above that live in the `test-fixtures`-gated `impl` block are
+// compiled only under that feature, but stay on this list because `Sync`
+// must hold in those builds too.
 //
 // Mutating methods (`realize_voxel_from_mesh`, `open_vdb_grid_for_test`,
 // `register_fog_volume_for_test`, `densify_grid_to_sampled`,
