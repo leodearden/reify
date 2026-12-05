@@ -4920,7 +4920,6 @@ dependencies = [
  "reify-core",
  "reify-gcode",
  "reify-ir",
- "reify-stdlib",
  "reify-test-support",
  "tracing",
  "workspace-feature-union",

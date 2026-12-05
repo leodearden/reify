@@ -964,12 +964,16 @@ indicative only.
   #9884) still rebuilt reify-eval.
 - **Advisory MEMBER-SPLIT reporting: adopted.** Failing on the accepted
   splits would red the gate permanently.
-- **Next candidate**, now that the tree-sitter share is gone (#9896 removed
-  the acquire's `git clean` trigger and #10168 the freshness force after a
-  seed; the build-script variants were fixed by #9884): reify-stdlib
-  `test-support`,
-  behind the remaining 3 split-only
-  units (reify-stdlib, reify-expr and reify-constraints).
+- **reify-stdlib `test-support`: removed** by #9230, which deleted the
+  feature, the two test shims it exposed and the self-pull dev-dependency
+  that enabled it. The registry seam test now drives only public API, and the
+  private dispatch paths are tested in-crate. After the deletion,
+  `python3 scripts/workspace-feature-union.py check` printed no
+  MEMBER-SPLIT line for reify-stdlib and reported OK with 15 advisory
+  MEMBER-SPLIT lines, naming reify-compiler, reify-eval, reify-git-env,
+  reify-kernel-gmsh (2 lines), reify-kernel-manifold, reify-kernel-occt,
+  reify-kernel-openvdb (2), reify-lsp, reify-mcp, reify-mesh-morph,
+  reify-solver-elastic and reify-test-support (2).
 
 Landing cost: the reify-core, reify-ast and reify-ir member variants change,
 so the base rehashes every workspace unit once. External units are unchanged:
