@@ -1,7 +1,10 @@
 //! Cfg predicate evaluator for conditional-compilation (`#cfg(...)`) pragmas.
 //!
-//! This module provides two public items:
+//! This module provides these public items:
 //! - [`CfgSet`] — the active compile-time configuration (flags, target, kv pairs).
+//! - [`CfgSet::from_args`] and [`CfgArgError`] — the `key=value|flag` value
+//!   grammar that builds a `CfgSet`, shared by `reify --cfg` and the LSP's
+//!   `initializationOptions.cfg`.
 //! - [`cfg_satisfied`] — a pure predicate: given a `#cfg(...)` pragma and an
 //!   active `CfgSet`, returns `true` iff all args of the pragma are satisfied.
 
@@ -10,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The active compile-time configuration used to evaluate `#cfg(...)` pragmas.
 ///
 /// All three fields are optional/empty by default (see [`Default`]).
-/// - `target`: the platform target string (e.g. `"linux"`, `"wasm"`). Populated
-///   by `--cfg target=<value>` in the driver (Task δ).
+/// - `target`: the platform target string (e.g. `"linux"`, `"wasm"`). Set by a
+///   `target=<value>` arg to [`CfgSet::from_args`], the one grammar home shared
+///   by `reify --cfg` and the LSP's `initializationOptions.cfg`.
 /// - `flags`: boolean feature flags (e.g. `--cfg linux`). A flag is either
 ///   present or absent.
 /// - `kv`: arbitrary key→value pairs for non-`target` keys (e.g. `feature="x"`).
@@ -37,7 +41,69 @@ impl CfgSet {
             ..Default::default()
         }
     }
+
+    /// Builds the active configuration from `key=value|flag` args, as
+    /// `reify --cfg` takes them.
+    ///
+    /// Starts from [`CfgSet::host_default`] and applies each arg in order:
+    /// - `target=<v>` overrides the target (an empty `<v>` is allowed);
+    /// - any other `key=value` is inserted into `kv`;
+    /// - an arg with no `=` is a bare flag inserted into `flags`.
+    ///
+    /// Per PRD §4 D-2, only an explicit `target=` changes the target, so a
+    /// feature flag can never silently disable platform gating. An empty arg
+    /// or an empty key rejects the whole set.
+    pub fn from_args<I, S>(args: I) -> Result<CfgSet, CfgArgError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut cfg = Self::host_default();
+        for arg in args {
+            cfg.apply_arg(arg.as_ref())?;
+        }
+        Ok(cfg)
+    }
+
+    fn apply_arg(&mut self, arg: &str) -> Result<(), CfgArgError> {
+        match arg.split_once('=') {
+            None if arg.is_empty() => return Err(CfgArgError::Empty),
+            None => {
+                self.flags.insert(arg.to_string());
+            }
+            Some(("", _)) => {
+                return Err(CfgArgError::EmptyKey {
+                    arg: arg.to_string(),
+                });
+            }
+            Some(("target", value)) => self.target = Some(value.to_string()),
+            Some((key, value)) => {
+                self.kv.insert(key.to_string(), value.to_string());
+            }
+        }
+        Ok(())
+    }
 }
+
+/// A `key=value|flag` arg that [`CfgSet::from_args`] refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CfgArgError {
+    /// The arg is the empty string: neither a flag nor a `key=value`.
+    Empty,
+    /// The arg has the `=value` shape with nothing before the `=`.
+    EmptyKey { arg: String },
+}
+
+impl std::fmt::Display for CfgArgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CfgArgError::Empty => write!(f, "value is empty"),
+            CfgArgError::EmptyKey { arg } => write!(f, "value '{arg}' has an empty key"),
+        }
+    }
+}
+
+impl std::error::Error for CfgArgError {}
 
 /// Returns `true` iff every arg in `pragma` is satisfied under `active`.
 ///
@@ -402,5 +468,84 @@ mod tests {
         assert_eq!(cfg.target, Some(std::env::consts::OS.to_string()));
         assert!(cfg.flags.is_empty(), "flags should start empty");
         assert!(cfg.kv.is_empty(), "kv should start empty");
+    }
+
+    // -------------------------------------------------------------------------
+    // CfgSet::from_args — the `key=value|flag` grammar shared by `reify --cfg`
+    // and the LSP's initializationOptions.cfg.
+    // -------------------------------------------------------------------------
+
+    const NO_ARGS: [&str; 0] = [];
+
+    #[test]
+    fn from_args_with_no_args_is_the_host_default() {
+        assert_eq!(CfgSet::from_args(NO_ARGS), Ok(CfgSet::host_default()));
+    }
+
+    #[test]
+    fn from_args_target_value_overrides_the_host_target() {
+        let cfg = CfgSet::from_args(["target=wasm"]).expect("valid cfg");
+        assert_eq!(cfg.target.as_deref(), Some("wasm"));
+    }
+
+    #[test]
+    fn from_args_allows_an_explicit_empty_value() {
+        let cfg = CfgSet::from_args(["target="]).expect("valid cfg");
+        assert_eq!(cfg.target.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn from_args_bare_flag_keeps_the_host_target() {
+        // PRD §4 D-2: a feature flag never silently disables platform gating.
+        let cfg = CfgSet::from_args(["feat"]).expect("valid cfg");
+        assert!(cfg.flags.contains("feat"));
+        assert_eq!(cfg.target.as_deref(), Some(std::env::consts::OS));
+    }
+
+    #[test]
+    fn from_args_non_target_key_value_lands_in_kv_and_keeps_the_host_target() {
+        let cfg = CfgSet::from_args(["k=v"]).expect("valid cfg");
+        assert_eq!(cfg.kv.get("k").map(String::as_str), Some("v"));
+        assert_eq!(cfg.target.as_deref(), Some(std::env::consts::OS));
+    }
+
+    #[test]
+    fn from_args_applies_args_in_order() {
+        let cfg = CfgSet::from_args(["target=wasm", "target=linux"]).expect("valid cfg");
+        assert_eq!(cfg.target.as_deref(), Some("linux"));
+    }
+
+    #[test]
+    fn from_args_accepts_owned_strings() {
+        let args = vec!["feat".to_string()];
+        let cfg = CfgSet::from_args(&args).expect("valid cfg");
+        assert!(cfg.flags.contains("feat"));
+    }
+
+    #[test]
+    fn from_args_rejects_an_empty_arg() {
+        assert_eq!(CfgSet::from_args([""]), Err(CfgArgError::Empty));
+    }
+
+    #[test]
+    fn from_args_rejects_an_empty_key() {
+        assert_eq!(
+            CfgSet::from_args(["=v"]),
+            Err(CfgArgError::EmptyKey {
+                arg: "=v".to_string()
+            }),
+        );
+    }
+
+    #[test]
+    fn cfg_arg_error_display_names_the_offending_value() {
+        assert_eq!(CfgArgError::Empty.to_string(), "value is empty");
+        assert_eq!(
+            CfgArgError::EmptyKey {
+                arg: "=v".to_string()
+            }
+            .to_string(),
+            "value '=v' has an empty key",
+        );
     }
 }

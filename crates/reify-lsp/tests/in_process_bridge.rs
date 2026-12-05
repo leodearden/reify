@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tower_lsp::lsp_types::{
-    Diagnostic, DidChangeTextDocumentParams, MessageType, TextDocumentContentChangeEvent, Url,
-    VersionedTextDocumentIdentifier,
+    Diagnostic, DidChangeTextDocumentParams, InitializeParams, MessageType,
+    TextDocumentContentChangeEvent, Url, VersionedTextDocumentIdentifier,
 };
 use tower_lsp::{LanguageServer, LspService};
 
@@ -1280,6 +1280,10 @@ impl NotificationSink for LockProbeSink {
 /// store mutation. No `NotificationSink::log_message` call may run while it
 /// is held.
 ///
+/// The same probe covers `initialize`'s warning for a malformed
+/// `initializationOptions.cfg` (task #6802), which must likewise be sent
+/// after `initialize`'s own `state` write-lock block.
+///
 /// Task #6162 narrowed that lock scope and its own comment admitted the
 /// narrowing had no dedicated regression test — both e2e guards would pass
 /// unchanged if a future edit moved the call back inside the lock. This test
@@ -1309,6 +1313,15 @@ async fn log_message_is_never_called_while_the_state_write_lock_is_held() {
             "LockProbeSink::state must be injected exactly once, before any request"
         );
 
+        // A cfg option that is not a list fires initialize's cfg log site.
+        server
+            .initialize(InitializeParams {
+                initialization_options: Some(json!({"cfg": "not-a-list"})),
+                ..InitializeParams::default()
+            })
+            .await
+            .expect("a malformed cfg option must not fail initialize");
+
         // Never opened, so DocumentStore::update returns false and the
         // unknown-URI log site fires.
         server
@@ -1336,6 +1349,13 @@ async fn log_message_is_never_called_while_the_state_write_lock_is_held() {
             "expected did_change to emit the unknown-URI WARNING through the sink — without it \
              the ordering assertion below is vacuous. Recorded calls: {calls:?}"
         );
+        assert!(
+            calls.iter().any(|(typ, message, _)| {
+                *typ == MessageType::WARNING && message.contains("initializationOptions.cfg")
+            }),
+            "expected initialize to emit the malformed-cfg WARNING through the sink — without \
+             it the ordering assertion below does not cover that site. Recorded calls: {calls:?}"
+        );
 
         let while_locked: Vec<_> = calls
             .iter()
@@ -1343,12 +1363,13 @@ async fn log_message_is_never_called_while_the_state_write_lock_is_held() {
             .collect();
         assert!(
             while_locked.is_empty(),
-            "a NotificationSink::log_message call ran while did_change held the `state` WRITE \
-             lock. That lock must guard ONLY the document-store mutation: holding it across a \
-             log call re-queues every other did_open/did_change/did_close behind an arbitrary \
+            "a NotificationSink::log_message call ran while did_change or initialize held the \
+             `state` WRITE lock. That lock must guard ONLY each handler's own brief state \
+             mutation: holding it across a log call re-queues every other did_open/did_change/did_close behind an arbitrary \
              sink implementation (in the GUI, one that re-enters the Tauri event bus). This is \
              the hazard task #6162 fixed by narrowing the lock scope and task #6329 pinned \
-             here — move the log call back below the `let known = {{ ... }};` block. \
+             here — move the log call back below the `let known = {{ ... }};` block (for \
+             initialize's cfg warning, below its `state` write-lock block). \
              Offending calls: {while_locked:?}"
         );
     });

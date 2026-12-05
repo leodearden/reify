@@ -25,8 +25,14 @@ pub(crate) mod eval_guard;
 ///
 /// Holds the Engine and last compiled module so the server can incrementally
 /// update diagnostics when the source changes.
+///
+/// It compiles every document under the one [`CfgSet`] it was built with: the
+/// LSP session's cfg, the host default unless `initializationOptions.cfg`
+/// selects another. Binding the cfg to the state's lifetime is what keeps the
+/// eval cache sound, since the eval-cache key does not cover the cfg.
 pub struct EvalState {
     engine: reify_eval::Engine,
+    cfg: CfgSet,
     version_counter: u64,
     /// The last evaluated document's eval-cache key.
     last_eval_cache_key: Option<ContentHash>,
@@ -47,11 +53,26 @@ impl EvalState {
     /// obscure that the compile-time injection is the thing task #6798
     /// changes.
     pub fn new() -> Self {
+        Self::with_session_cfg(CfgSet::host_default())
+    }
+
+    /// Like [`EvalState::new`], compiling every document under `cfg`.
+    pub fn with_session_cfg(cfg: CfgSet) -> Self {
         let checker = SimpleConstraintChecker;
         Self {
             engine: reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(checker), None),
+            cfg,
             version_counter: 0,
             last_eval_cache_key: None,
+        }
+    }
+
+    /// Compile later documents under `cfg`. A cfg other than the one held
+    /// starts a fresh state, since the eval-cache key does not cover the cfg;
+    /// the cfg already held keeps the warm engine and eval-cache key.
+    pub(crate) fn adopt_session_cfg(&mut self, cfg: CfgSet) {
+        if self.cfg != cfg {
+            *self = Self::with_session_cfg(cfg);
         }
     }
 
@@ -251,7 +272,7 @@ pub fn compute_diagnostics_with_state(
         Ok(parsed) => parsed,
         Err(parse_diagnostics) => return DiagnosticsResult::stopped(parse_diagnostics),
     };
-    let (document, mut diagnostics) = compile_stage(&parsed, source, uri);
+    let (document, mut diagnostics) = compile_stage(&parsed, source, uri, &state.cfg);
 
     // Containment (task #6851): a FAILED `auto:` resolution leaves an
     // unsubstituted `Type::TypeParam` value cell that panics eval in debug
@@ -334,13 +355,15 @@ fn parse_stage(
 
 /// Compile `parsed` with the real checker (task #6798, PRD leaf pi) — see
 /// [`compute_diagnostics_with_state`]'s "## Compile-time checker" doc section
-/// for the full rationale — and convert the compile diagnostics.
+/// for the full rationale — under the session `cfg` held by [`EvalState`], and
+/// convert the compile diagnostics.
 fn compile_stage(
     parsed: &reify_ast::ParsedModule,
     source: &str,
     uri: &Url,
+    cfg: &CfgSet,
 ) -> (CompiledDocument, Vec<lsp_types::Diagnostic>) {
-    let document = document_compile::compile_document(parsed, source, uri, &CfgSet::host_default());
+    let document = document_compile::compile_document(parsed, source, uri, cfg);
     let diagnostics = document
         .module()
         .diagnostics

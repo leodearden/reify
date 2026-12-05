@@ -4,12 +4,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use reify_compiler::cfg::CfgSet;
 use tokio::sync::RwLock;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
 use crate::blocking_work::BlockingWorkPlacement;
+use crate::cfg_option::cfg_from_initialization_options;
 use crate::diagnostics::EvalState;
 use crate::document::{DocumentState, DocumentStore};
 
@@ -58,20 +60,20 @@ pub trait NotificationSink: Send + Sync {
     /// would queue every other `did_open`/`did_change`/`did_close` behind
     /// third-party code.
     ///
-    /// WHAT ENFORCES IT, exactly. The server has three log sites and two
+    /// WHAT ENFORCES IT, exactly. The server has four log sites and two
     /// probe tests, each observing the write lock at the moment a line
     /// arrives:
     /// `log_message_is_never_called_while_the_state_write_lock_is_held`
     /// (`crates/reify-lsp/tests/in_process_bridge.rs`) covers `did_change`'s
-    /// unknown-URI line, and
+    /// unknown-URI line and `initialize`'s malformed-cfg warning, and
     /// `eval_state_poison_recovery_is_reported_on_the_log_channel` (this
     /// file) covers [`ReifyLanguageServer::lock_eval_state`]'s notice. The
-    /// third site — the diagnostics pipeline's own lines — has no trigger
+    /// remaining site — the diagnostics pipeline's own lines — has no trigger
     /// reachable from the public handler surface (it needs `EvalState`
     /// internals), so it is not probed directly; it fires from the same
-    /// [`ReifyLanguageServer::evaluate_and_forward_logs`] body as the second,
-    /// which acquires no `ServerState` lock, so the second probe's verdict
-    /// is the third's as well.
+    /// [`ReifyLanguageServer::evaluate_and_forward_logs`] body as
+    /// `lock_eval_state`'s notice, which acquires no `ServerState` lock, so
+    /// that probe's verdict is the pipeline's as well.
     fn log_message(&self, line: LogLine);
 }
 
@@ -262,10 +264,10 @@ impl ReifyLanguageServer {
     /// `eval_state_poison_recovery_is_reported_on_the_log_channel`, which
     /// drives both handlers and asserts exactly one notice.
     ///
-    /// Shared by `did_open` and `did_change` so the recovery semantics, the
-    /// wording and the severity have exactly one spelling. Both callers
-    /// invoke it outside every [`ServerState`] write-lock scope — see
-    /// [`NotificationSink::log_message`]'s contract.
+    /// Shared by `did_open`, `did_change` and `initialize` so the recovery
+    /// semantics, the wording and the severity have exactly one spelling.
+    /// Every caller invokes it outside every [`ServerState`] write-lock scope
+    /// — see [`NotificationSink::log_message`]'s contract.
     fn lock_eval_state(&self) -> std::sync::MutexGuard<'_, EvalState> {
         self.eval_state.lock().unwrap_or_else(|e| {
             let already_reported = self
@@ -405,6 +407,7 @@ impl LanguageServer for ReifyLanguageServer {
             .and_then(|opts| opts.get("stdlibPath"))
             .and_then(|v| v.as_str())
             .map(PathBuf::from);
+        let cfg = cfg_from_initialization_options(params.initialization_options.as_ref());
         // Only an explicit `true` opts the client into versioned documentChanges;
         // an absent capability is the LSP default (false) and keeps the legacy
         // `changes` map that third-party stdio editors rely on.
@@ -421,6 +424,18 @@ impl LanguageServer for ReifyLanguageServer {
             state.stdlib_path = stdlib_path;
             state.client_supports_document_changes = supports_document_changes;
         }
+        let cfg = cfg.unwrap_or_else(|error| {
+            self.sink.log_message(LogLine {
+                typ: MessageType::WARNING,
+                message: format!(
+                    "[reify-lsp] initializationOptions.cfg ignored, compiling under the host \
+                     default: {}",
+                    truncate_for_log(&error.to_string())
+                ),
+            });
+            CfgSet::host_default()
+        });
+        self.lock_eval_state().adopt_session_cfg(cfg);
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
@@ -2716,12 +2731,8 @@ mod tests {
     /// `RecordingSink::probe_state`. Co-located rather than split into its
     /// own test because the poisoning dance above is the whole cost of the
     /// scenario, and a second copy of it would be two tests obliged to stay
-    /// in lockstep for one extra assertion. Its sibling probe lives in
-    /// `crates/reify-lsp/tests/in_process_bridge.rs`
-    /// (`log_message_is_never_called_while_the_state_write_lock_is_held`),
-    /// which covers `did_change`'s unknown-URI site; between them they cover
-    /// both log sites reachable from the public handler surface, and the
-    /// third inherits this one's verdict — see
+    /// in lockstep for one extra assertion. The server's log sites, and
+    /// which probe covers each, are enumerated once, in
     /// [`NotificationSink::log_message`].
     #[tokio::test]
     async fn eval_state_poison_recovery_is_reported_on_the_log_channel() {
@@ -2792,9 +2803,10 @@ mod tests {
             );
         }
 
-        // THE ORDERING INVARIANT at this log site: `lock_eval_state` reports
-        // recovery from inside `evaluate_and_forward_logs`, which both
-        // handlers call between their two brief `state` write-lock scopes.
+        // THE ORDERING INVARIANT at this log site: every caller of
+        // `lock_eval_state` invokes it outside every `state` write-lock scope
+        // (see its doc); the two handlers driven here reach it through
+        // `evaluate_and_forward_logs`, between their two brief scopes.
         // A call arriving with that lock held would queue every other
         // did_open/did_change/did_close behind an arbitrary sink
         // implementation — in the GUI, one that re-enters the Tauri event
@@ -2896,6 +2908,48 @@ mod tests {
         assert!(
             state.stdlib_path.is_none(),
             "stdlib_path should be None when initialization_options are absent"
+        );
+    }
+
+    /// The GUI re-sends `initialize` to its one long-lived in-process server
+    /// on every editor mount, so resetting the eval state there would turn
+    /// every remount into a cold eval. A different cfg must still reset it:
+    /// the eval-cache key does not cover the cfg (see [`EvalState`]).
+    #[tokio::test]
+    async fn re_initialize_keeps_the_warm_eval_state_only_for_an_unchanged_cfg() {
+        let (service, _socket) = test_service();
+        let server = service.inner();
+        let warm = || server.eval_state().lock().unwrap().last_content_hash().is_some();
+
+        server.initialize(InitializeParams::default()).await.unwrap();
+        server
+            .did_open(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: test_uri(),
+                    language_id: "reify".to_string(),
+                    version: 1,
+                    text: reify_test_support::bracket_source().to_string(),
+                },
+            })
+            .await;
+        assert!(warm(), "did_open must leave an eval-cache key behind");
+
+        server.initialize(InitializeParams::default()).await.unwrap();
+        assert!(
+            warm(),
+            "re-initialize under the cfg already in force must keep the warm eval state"
+        );
+
+        server
+            .initialize(InitializeParams {
+                initialization_options: Some(serde_json::json!({"cfg": ["feature=pulleys"]})),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !warm(),
+            "re-initialize under a different cfg must start a fresh eval state"
         );
     }
 

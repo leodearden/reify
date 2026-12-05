@@ -7,6 +7,7 @@
 pub mod analysis;
 pub mod blocking_work;
 pub mod bridge;
+mod cfg_option;
 pub mod completion;
 pub mod convert;
 pub mod decl_oracle;
