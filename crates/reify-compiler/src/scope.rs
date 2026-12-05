@@ -1,9 +1,13 @@
-use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+
+use reify_core::{DimensionVector, Type, ValueCellId};
+use reify_ir::Value;
 
 use crate::source_unit::{ExprMode, SourceUnitRecorder};
 use crate::source_unit_tables::LOCAL_REFERENCE_ENTITY;
+use crate::types::{CompiledAssocFnSig, GuardedDeclGroup, TopologyTemplate};
+use crate::units::UnitRegistry;
 
 // --- Compilation context ---
 
@@ -776,6 +780,10 @@ impl<'u> CompilationScope<'u> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use reify_ir::CompiledExpr;
+
+    use crate::types::GuardedDeclArm;
 
     // ── match-arm-group registration (task 2372, step-3) ─────────────────────
 

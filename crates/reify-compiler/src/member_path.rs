@@ -29,7 +29,10 @@
 //! `geometry_operand` (geometry-position acceptance, task #5425) today, the
 //! sub-matcher retirement (#5430) next — so no `pub` export is warranted.
 
-use super::*;
+use reify_core::{Diagnostic, DiagnosticCode, DiagnosticLabel, Type, ValueCellId};
+
+use crate::scope::CompilationScope;
+use crate::types::{ValueCellDecl, ValueCellKind, Visibility};
 
 // ─────────────────────────── vocabulary ───────────────────────────
 
@@ -661,6 +664,16 @@ impl MemberPathError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::collections::{HashMap, HashSet};
+
+    use reify_core::{ContentHash, RealizationNodeId, Severity, SourceSpan};
+    use reify_ir::{CompiledExpr, Value};
+
+    use crate::types::{
+        CompiledGuardedGroup, CompiledPort, EntityKind, GuardState, RealizationDecl,
+        SubComponentDecl, TopologyTemplate,
+    };
 
     /// An otherwise-empty `TopologyTemplate` named `name`, for tests to fill in
     /// via functional-update syntax (`TopologyTemplate { value_cells: …,

@@ -1,4 +1,24 @@
-use crate::*;
+use std::collections::{HashMap, HashSet};
+
+use reify_core::{
+    ConstraintNodeId, Diagnostic, DiagnosticCode, DiagnosticLabel, Severity, SourceSpan, Type,
+    ValueCellId,
+};
+use reify_ir::{CompiledExpr, CompiledFunction};
+
+use crate::entity::EntityDefRef;
+use crate::expr::compile_expr;
+use crate::functions::compile_assoc_function;
+use crate::scope::CompilationScope;
+use crate::trait_requirements::{MergeContext, collect_all_requirements};
+use crate::type_compat::{implicitly_converts_to, type_compatible};
+use crate::type_resolution::{
+    TypeAliasRegistry, resolve_assoc_type_name, resolve_type_expr_with_aliases,
+};
+use crate::types::{
+    CompiledAssocFn, CompiledAssocFnSig, CompiledAssocType, CompiledConstraint, CompiledTrait,
+    DefaultKind, RequirementKind, ValueCellDecl, ValueCellKind, Visibility,
+};
 
 /// Tag used when cross-checking requirements against available defaults.
 /// A `param` requirement can only be satisfied by a `param` default, and a `let`

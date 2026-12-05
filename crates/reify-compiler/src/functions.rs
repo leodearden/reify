@@ -1,8 +1,22 @@
-use super::*;
+use std::collections::{HashMap, HashSet};
 
+use reify_core::{
+    ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, FIELD_ENTITY_PREFIX, Type,
+    ValueCellId,
+};
+use reify_ir::{CompiledExpr, CompiledExprKind, CompiledFnBody, CompiledFunction};
+
+use crate::annotations::{lower_annotations, optimized_target, validate_annotations};
 pub(crate) use crate::call_table::CallTable;
+use crate::expr::compile_expr;
 use crate::fn_return_check::{FnOwner, reconcile_fn_return};
-use crate::types::TopologyTemplate;
+use crate::scope::CompilationScope;
+use crate::type_compat::{fn_param_default_compatible, implicitly_converts_to};
+use crate::type_resolution::{
+    TypeAliasRegistry, convert_type_params, resolve_enum_type_with_args,
+    resolve_type_expr_with_aliases_kinded, resolve_type_with_aliases,
+};
+use crate::types::{CompiledField, CompiledFieldSource, TopologyTemplate};
 
 /// Push the appropriate unresolved-type diagnostic for a fn signature position.
 ///
@@ -1544,6 +1558,8 @@ mod tests {
     //!
     //! Covers suggestion #16 (field-composition portion) from task 231.
     use super::*;
+
+    use reify_ir::{ResolvedFunction, Value};
 
     /// Build a minimal `CompiledField` for testing.
     /// Only `name`, `domain_type`, and `codomain_type` are semantically relevant

@@ -1,4 +1,8 @@
-use super::*;
+use reify_core::{Diagnostic, DiagnosticLabel, SourceSpan};
+use reify_ir::CompiledExpr;
+
+use crate::arg_check::{check_arg_count_at_least, check_arg_count_exact};
+use crate::types::{CompiledGeometryOp, GeomRef, ModifyKind};
 
 /// Shared helper for 2-argument modify operations (thicken, chamfer, fillet).
 ///
@@ -365,6 +369,11 @@ pub(crate) fn compile_modify_op(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use reify_core::{DiagnosticCode, Type, ValueCellId};
+    use reify_ir::{CompiledExprKind, Value};
+
+    use crate::types::BooleanOp;
 
     fn scalar_literal(v: f64) -> CompiledExpr {
         CompiledExpr::literal(Value::Real(v), Type::dimensionless_scalar())

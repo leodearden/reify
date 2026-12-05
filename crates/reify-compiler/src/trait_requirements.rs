@@ -1,6 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use super::*;
+use reify_core::{ContentHash, Diagnostic, DiagnosticCode, DiagnosticLabel, SourceSpan, Type};
+
+use crate::types::{
+    CompiledAssocFnSig, CompiledTrait, DefaultKind, RequirementKind, TraitDefault, TraitRequirement,
+};
 
 /// Maximum allowed depth for trait refinement chains to prevent stack overflow
 /// from pathologically deep but acyclic hierarchies. Realistic refinement chains
@@ -537,6 +542,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use reify_core::Severity;
 
     /// Verify that `collect_all_requirements` collects a single `Param` requirement
     /// from a trait with no refinements.
