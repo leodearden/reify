@@ -815,9 +815,12 @@ impl RunSet {
             };
             row_indices.insert(row_index);
         }
-        Ok(RunSet::Named(
-            row_indices.into_iter().map(|i| &DETECTORS[i]).collect(),
-        ))
+        let rows: Vec<&'static Detector> = row_indices.into_iter().map(|i| &DETECTORS[i]).collect();
+        debug_assert!(
+            !rows.is_empty(),
+            "--pattern {value:?} resolved to no rows; an empty RunSet::Named dispatches nothing"
+        );
+        Ok(RunSet::Named(rows))
     }
 
     /// The rows this run dispatches, in [`DETECTORS`] order.
@@ -1767,6 +1770,19 @@ mod tests {
         );
     }
 
+    /// A `--pattern` that names nothing is rejected, never resolved to an
+    /// empty `RunSet::Named` (which would dispatch no detector and exit 0).
+    #[test]
+    fn parse_args_pattern_naming_no_token_is_rejected() {
+        for blank in ["", " ", ",", " , "] {
+            let err = unwrap_err(parse_args(&["--pattern".to_string(), blank.to_string()]));
+            assert!(
+                err.contains("empty --pattern token"),
+                "--pattern {blank:?} must be rejected as an empty token; got: {err}"
+            );
+        }
+    }
+
     /// needs_jcodemunch must route comma-separated patterns correctly:
     /// - P2,P5 → false (neither P1/PDEAD/PUNTESTED present)
     /// - P2,P1 → true  (P1 present)
@@ -2161,10 +2177,6 @@ mod tests {
             tokens(&args.run_set),
             [pattern_flag::P1, pattern_flag::PDCHECK]
         );
-        assert!(
-            selects(pattern_flag::PDCHECK, Some("P1,PDCHECK")),
-            "P1,PDCHECK must enable PDCHECK"
-        );
     }
 
     /// An accepted-but-undiscoverable pattern is a usability bug: the error
@@ -2253,10 +2265,6 @@ mod tests {
             tokens(&args.run_set),
             [pattern_flag::P1, pattern_flag::PCITE]
         );
-        assert!(
-            selects(pattern_flag::PCITE, Some("P1,PCITE")),
-            "P1,PCITE must enable PCITE"
-        );
     }
 
     #[test]
@@ -2329,10 +2337,6 @@ mod tests {
         assert_eq!(
             tokens(&args.run_set),
             [pattern_flag::P1, pattern_flag::PPRDSTATUS]
-        );
-        assert!(
-            selects(pattern_flag::PPRDSTATUS, Some("P1,PPRDSTATUS")),
-            "P1,PPRDSTATUS must enable PPRDSTATUS"
         );
     }
 
@@ -2439,10 +2443,6 @@ mod tests {
         assert_eq!(
             tokens(&args.run_set),
             [pattern_flag::P1, pattern_flag::POLDCORE]
-        );
-        assert!(
-            selects(pattern_flag::POLDCORE, Some("P1,POLDCORE")),
-            "P1,POLDCORE must enable POLDCORE"
         );
     }
 

@@ -2255,11 +2255,17 @@ mod cli {
 
     /// How the operator spells a `--pattern` list (order, padding, repeats)
     /// does not change which detectors run: two spellings of one run set give
-    /// the same findings from the real binary.
+    /// the same findings from the real binary. Each detector in the list fires
+    /// on the fixture (P5 on the phantom-done task, PTODO on the untracked
+    /// marker), so a spelling that drops or repeats either one shows.
     #[test]
     fn pattern_spelling_does_not_change_the_run_set() {
-        let tmp = tempfile::tempdir().expect("create tempdir");
-        let dir = tmp.path();
+        let repo = tempfile::tempdir().expect("create repo tempdir");
+        let aux = tempfile::tempdir().expect("create aux tempdir");
+
+        std::fs::write(repo.path().join("untracked.rs"), "// TODO: wire this\n")
+            .expect("write untracked.rs");
+        git_init_commit_all(repo.path());
 
         let tasks = vec![task_fixture(
             "3242",
@@ -2267,16 +2273,13 @@ mod cli {
             Some("merged"),
             Some("deadbeef"),
         )];
-        let tasks_file = write_tasks_json(dir, &tasks);
-        let runs_db = write_empty_runs_db(dir);
-        git_init_commit_all(dir);
+        let tasks_file = write_tasks_json(aux.path(), &tasks);
+        let runs_db = write_empty_runs_db(aux.path());
 
         let bin = test_package::bin_exe("reify-audit");
         let run = |pattern: &str| {
             let out = Command::new(&bin)
                 .args([
-                    "--task",
-                    "3242",
                     "--no-jcodemunch",
                     "--pattern",
                     pattern,
@@ -2285,7 +2288,7 @@ mod cli {
                     "--runs-db",
                     runs_db.to_str().unwrap(),
                     "--project-root",
-                    dir.to_str().unwrap(),
+                    repo.path().to_str().unwrap(),
                 ])
                 .output()
                 .unwrap_or_else(|e| panic!("invoke reify-audit --pattern {pattern:?}: {e}"));
@@ -2308,18 +2311,20 @@ mod cli {
             (out.status.code(), triples)
         };
 
-        let (canonical_code, canonical) = run("P2,P5");
-        let (respelled_code, respelled) = run(" P5 , P2,P5,P2");
+        let (canonical_code, canonical) = run("PTODO,P5");
+        let (respelled_code, respelled) = run(" P5 , PTODO,P5,PTODO");
 
-        assert!(
-            canonical.contains(&(
-                "P5PhantomDone".to_string(),
-                "High".to_string(),
-                "3242".to_string()
-            )),
-            "the canonical run must find P5PhantomDone/High/3242, or the \
-             comparison is vacuous; got: {canonical:?}"
-        );
+        for (pattern, subject_key) in [("P5PhantomDone", "3242"), ("PTodo", "untracked.rs")] {
+            assert!(
+                canonical
+                    .iter()
+                    .any(|(found_pattern, severity, found_key)| {
+                        found_pattern == pattern && severity == "High" && found_key == subject_key
+                    }),
+                "the canonical run must find {pattern}/High/{subject_key}, or the \
+                 comparison does not pin that detector; got: {canonical:?}"
+            );
+        }
         assert_eq!(
             respelled_code, canonical_code,
             "respelling the run set must not change the exit code"
