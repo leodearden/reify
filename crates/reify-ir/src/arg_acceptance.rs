@@ -201,10 +201,11 @@ pub struct ArgRejection {
 impl ArgRejection {
     /// Format the message TEXT of this rejection; the severity is the caller's.
     ///
-    /// Most rejections are emitted as errors via [`ArgRejection::to_error`].
-    /// Some eval-side scalar readers deliberately keep `Severity::Warning`; the
-    /// reason lives in one place, the `SEVERITY SPLIT` comment in reify-eval
-    /// `geometry_ops`' `resolve_spec_arg`.
+    /// Most rejections are emitted as coded `Severity::Error` diagnostics, the
+    /// form [`ArgRejection::to_error`] renders. Some eval-side readers
+    /// deliberately emit a `Severity::Warning` instead; for the `ArgSpec`-backed
+    /// scalar readers (`resolve_spec_arg` and the density ladder) the reason
+    /// lives in the `SEVERITY SPLIT` comment in reify-eval `geometry_ops`.
     ///
     /// `builtin` is the calling builtin name (e.g. `"moment_of_inertia"`);
     /// `arg_name` is the argument name (e.g. `"density"`).
@@ -479,11 +480,10 @@ pub fn velocity_spec() -> ArgSpec {
 /// Returns the [`ArgSpec`] for an ACCELERATION-semantic reader position
 /// (m·s⁻²).
 ///
-/// PRD §3 Leg B routes `acceleration_limit` and `max_accel` here. Note the
-/// already-shipped `validate_dimensioned_scalar` call at
-/// `reify-stdlib/src/fea/loads.rs:161` passes an `accel_dim` of
-/// `DimensionVector::ACCELERATION`, so this is the spec its consuming leaf
-/// adopts.
+/// PRD §3 Leg B routes `acceleration_limit` and `max_accel` here. The Gravity
+/// `magnitude` reader of reify-eval's `stdlib_inputs::loads` reads through the
+/// same spec, so every acceleration position shares the one
+/// `DimensionVector::ACCELERATION` wording.
 ///
 /// `migration_hint` is intentionally `None` — see the section banner above.
 pub fn acceleration_spec() -> ArgSpec {
@@ -530,11 +530,10 @@ pub fn moment_of_inertia_spec() -> ArgSpec {
 /// position (N·m⁻¹ = kg·s⁻²).
 ///
 /// `DimensionVector::TRANSLATIONAL_STIFFNESS` is a NAME ALIAS of
-/// `DimensionVector::STIFFNESS` (`reify-core/src/dimension.rs:302`); the alias
-/// is used here so the reader names the joint kind it serves. Its revolute
-/// sibling [`rotational_stiffness_spec`] is a genuinely DISTINCT vector — PRD
-/// §3 Leg B routes `spring_rate` to one or the other BY JOINT KIND, so the two
-/// must never collapse. Pinned by
+/// `DimensionVector::STIFFNESS`; the alias is used here so the reader names
+/// the joint kind it serves. Its revolute sibling [`rotational_stiffness_spec`]
+/// is a genuinely DISTINCT vector — PRD §3 Leg B routes `spring_rate` to one or
+/// the other BY JOINT KIND, so the two must never collapse. Pinned by
 /// `translational_stiffness_and_stiffness_are_the_same_vector`.
 ///
 /// `migration_hint` is intentionally `None` — see the section banner above.
@@ -689,11 +688,11 @@ pub fn dimensionless_spec() -> ArgSpec {
 ///   This arm is the **ONLY** departure from the seam frozen by amendment A1,
 ///   and it is provably INERT at every pre-existing call site: MEASURED, the
 ///   only `ArgSpec`s constructed anywhere in the workspace before task 5791
-///   were [`density_spec`] (MASS_DENSITY), [`length_spec`] (LENGTH) and the
-///   single inline literal at `reify-eval/src/geometry_ops.rs:10300`, whose
-///   lone caller (`resolve_scalar_dim_arg`, :10326) passes ANGLE. None is
-///   DIMENSIONLESS, so the guard is false for all of them and their observable
-///   behaviour is byte-identical. Pinned by
+///   were [`density_spec`] (MASS_DENSITY), [`length_spec`] (LENGTH) and a
+///   single inline literal in `geometry_ops`' angle reader, which carried
+///   ANGLE (since replaced by [`angle_spec`]). None is DIMENSIONLESS, so the
+///   guard is false for all of them and their observable behaviour is
+///   byte-identical. Pinned by
 ///   `bare_real_int_stay_rejected_at_every_dimensioned_spec`, which must be
 ///   read as the other half of this arm: without the guard, a bare `10` at a
 ///   LENGTH position would be silently read as 10 SI **metres** instead of
@@ -1174,9 +1173,9 @@ mod tests {
         );
     }
 
-    /// `TRANSLATIONAL_STIFFNESS` is a NAME ALIAS of `STIFFNESS` (dimension.rs:302)
-    /// while `ROTATIONAL_STIFFNESS` (dimension.rs:283) is a DISTINCT vector,
-    /// re-dimensioned by task #5799 to carry slot 7 (angle) at -2.
+    /// `TRANSLATIONAL_STIFFNESS` is a NAME ALIAS of `STIFFNESS` while
+    /// `ROTATIONAL_STIFFNESS` is a DISTINCT vector, re-dimensioned by task
+    /// #5799 to carry slot 7 (angle) at -2.
     ///
     /// PRD §3 Leg B routes a joint's `spring_rate` to ONE OR THE OTHER by joint
     /// kind (prismatic → translational, revolute → rotational), so a silent
@@ -1189,7 +1188,7 @@ mod tests {
         assert_eq!(
             translational_stiffness_spec().dimension,
             DV::STIFFNESS,
-            "TRANSLATIONAL_STIFFNESS aliases STIFFNESS (dimension.rs:302)"
+            "TRANSLATIONAL_STIFFNESS aliases STIFFNESS"
         );
         assert_ne!(
             rotational_stiffness_spec().dimension,
@@ -1590,10 +1589,11 @@ mod tests {
             "bare Real at a PRESSURE position must stay Rejected"
         );
 
-        // The ONLY other ArgSpec constructed anywhere in the workspace is the
-        // inline literal at `reify-eval/src/geometry_ops.rs:10300`, whose lone
-        // caller (`resolve_scalar_dim_arg`, :10326) passes ANGLE. Reconstructed
-        // here byte-for-byte so the freeze is asserted over the real shape.
+        // The ONLY other ArgSpec constructed in the workspace when this seam
+        // was frozen was the inline ANGLE literal in `geometry_ops`' angle
+        // reader (since replaced by `angle_spec()`). Reconstructed here
+        // byte-for-byte so the freeze is asserted over the shape that literal
+        // had.
         let angle_spec = ArgSpec {
             type_name: "Angle",
             dimension: DV::ANGLE,
@@ -1605,8 +1605,8 @@ mod tests {
                 Acceptance::Rejected(_)
             ),
             "bare Real at the inline ANGLE spec must stay Rejected — this is \
-             the shape geometry_ops.rs:10300 builds, and amendment A1 freezes \
-             its behaviour"
+             the shape the former inline literal had, and amendment A1 \
+             freezes its behaviour"
         );
     }
 
