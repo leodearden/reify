@@ -4,7 +4,7 @@
 //! (src/type_compat.rs). This file is the one home for the helpers that count that code.
 
 use reify_core::*;
-use reify_test_support::{compile_source, compile_template, diags_with_code, error_diags};
+use reify_test_support::{collect_errors, compile_source, compile_template, diags_with_code};
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -31,7 +31,7 @@ fn assert_sole_error_is_constraint_arg_type_mismatch(diags: &[Diagnostic]) {
         "ConstraintArgTypeMismatch must be Error severity; diagnostics: {:?}",
         diags
     );
-    let errors = error_diags(diags);
+    let errors = collect_errors(diags);
     assert_eq!(
         errors.len(),
         1,
@@ -61,7 +61,7 @@ fn assert_arg_type_mismatches(source: &str, expected: usize, what: &str) {
         expected, what, got, module.diagnostics
     );
     if expected == 0 {
-        let errors = error_diags(&module.diagnostics);
+        let errors = collect_errors(&module.diagnostics);
         assert!(
             errors.is_empty(),
             "expected {} to compile CLEAN, but got error diagnostic(s): {:?}. \
@@ -224,7 +224,7 @@ structure S {{
 "#
         );
         let (tmpl, diags) = compile_template(&source, "S");
-        let errors = error_diags(&diags);
+        let errors = collect_errors(&diags);
         assert_eq!(
             errors.len(),
             1,
@@ -459,7 +459,7 @@ structure S {
         "expected zero ConstraintArgTypeMismatch for Int at Int and Real params, got: {:?}",
         mismatches
     );
-    let errors = error_diags(&diags);
+    let errors = collect_errors(&diags);
     assert!(
         errors.is_empty(),
         "expected zero errors for Int at Int and Real params, got: {:?}",

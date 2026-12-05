@@ -71,7 +71,7 @@ use reify_test_support::{compile_source_with_stdlib, errors_only};
 /// than its `parse_and_compile_with_stdlib` sibling. The sibling already runs
 /// this same emptiness check internally — the
 /// `assert!(errors.is_empty(), "compile errors: {:?}", errors)` in
-/// `reify-test-support/src/helpers.rs` — and panics with an unlabelled
+/// `reify-test-support/src/compile.rs` — and panics with an unlabelled
 /// `compile errors: [...]`, which would make the labelled assert below
 /// unreachable dead code and leave a compile regression reported without
 /// naming WHICH fixture or pin broke. Going through the non-asserting entry

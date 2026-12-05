@@ -11,7 +11,7 @@ use reify_compiler::{CompiledModule, SubComponentDecl, find_template};
 use reify_config::Manifest;
 use reify_core::{DiagnosticCode, ModulePath, Severity, Type};
 use reify_test_support::{
-    check_source_with_stdlib, compile_source_with_stdlib, error_diags, errors_only,
+    check_source_with_stdlib, collect_errors, compile_source_with_stdlib, errors_only,
 };
 
 /// The sub-component named `sub` inside the compiled `owner` template.
@@ -1494,7 +1494,7 @@ fn explicit_applied_type_arg_is_seeded_by_head_only_known_limitation() {
 
     // (4) Eval-level: a compile-only test cannot see a hydration panic (#6854).
     let result = check_source_with_stdlib(source);
-    let eval_errors = error_diags(&result.diagnostics);
+    let eval_errors = collect_errors(&result.diagnostics);
     assert!(
         eval_errors.is_empty(),
         "expected clean evaluation, got: {:?}",

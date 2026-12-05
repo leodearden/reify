@@ -9,7 +9,7 @@ use reify_core::{Diagnostic, DiagnosticLabel, Severity, SourceSpan};
 use reify_ir::{
     ConstraintChecker, ConstraintDiagnostics, ConstraintInput, ConstraintResult, Satisfaction,
 };
-use reify_test_support::{check_source, error_diags, parse_and_compile};
+use reify_test_support::{check_source, collect_errors, parse_and_compile};
 
 /// Shared fixture: violated single-predicate constraint def instantiation.
 /// `thickness = 1` means `wall > 2` is Violated, producing label `MinWall#0[0]`.
@@ -56,7 +56,7 @@ fn violated_constraint_def_produces_labeled_diagnostic() {
     );
 
     // At least one Error diagnostic containing "MinWall#0[0]"
-    let error_diags = error_diags(&result.diagnostics);
+    let error_diags = collect_errors(&result.diagnostics);
     assert!(
         !error_diags.is_empty(),
         "expected at least one Error diagnostic"
@@ -190,7 +190,7 @@ structure S {
         entry.label
     );
 
-    let error_diags = error_diags(&result.diagnostics);
+    let error_diags = collect_errors(&result.diagnostics);
     assert!(
         error_diags.is_empty(),
         "expected no Error diagnostics, got: {:?}",
@@ -226,7 +226,7 @@ structure S {
     );
 
     // No violation diagnostics
-    let error_diags = error_diags(&result.diagnostics);
+    let error_diags = collect_errors(&result.diagnostics);
     assert!(
         error_diags.is_empty(),
         "expected no Error diagnostics when guard is false, got: {:?}",
@@ -281,7 +281,7 @@ structure S {
     );
 
     // Exactly one Error-severity diagnostic, and its message carries the label.
-    let error_diags = error_diags(&result.diagnostics);
+    let error_diags = collect_errors(&result.diagnostics);
     assert_eq!(
         error_diags.len(),
         1,
@@ -402,7 +402,7 @@ structure S {
     );
 
     // The diagnostic should use the raw ConstraintNodeId format
-    let error_diags = error_diags(&result.diagnostics);
+    let error_diags = collect_errors(&result.diagnostics);
     assert!(
         !error_diags.is_empty(),
         "expected at least one Error diagnostic"
@@ -476,7 +476,7 @@ structure S {
     let mut engine = reify_eval::Engine::new(reify_eval::SolverPosture::SolverFree, Box::new(LabelEmittingChecker), None);
     let result = engine.check(&compiled);
 
-    let error_diags = error_diags(&result.diagnostics);
+    let error_diags = collect_errors(&result.diagnostics);
     assert!(
         !error_diags.is_empty(),
         "expected at least one Error diagnostic"
@@ -588,7 +588,7 @@ fn non_embedding_checker_does_not_panic_on_labeled_constraint() {
         entry.label
     );
 
-    let errors = error_diags(&result.diagnostics);
+    let errors = collect_errors(&result.diagnostics);
     assert_eq!(
         errors.len(),
         1,

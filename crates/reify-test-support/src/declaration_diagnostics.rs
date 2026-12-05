@@ -2,7 +2,8 @@
 
 use reify_core::DiagnosticCode;
 
-use crate::helpers::{compile_source, errors_only};
+use crate::compile::compile_source;
+use crate::diagnostics::errors_only;
 
 /// Compile `source` (stdlib-less [`compile_source`]) and assert it yields exactly one
 /// Error-severity diagnostic. That diagnostic must carry `code`, its message must quote

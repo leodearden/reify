@@ -77,7 +77,7 @@ const FIXTURE_BINDINGS: [(&str, &str); 3] = [
 /// each numbered assertion below reports its own failure — which is why this
 /// routes through `compile_source_with_stdlib_allow_parse_errors` rather than
 /// plain `compile_source_with_stdlib`.  The plain helper parses via
-/// `parse_with_stdlib_or_panic` (`crates/reify-test-support/src/helpers.rs`),
+/// `parse_with_stdlib_or_panic` (`crates/reify-test-support/src/compile.rs`),
 /// which `assert!(parsed.errors.is_empty())` — so a `·` PARSE regression would
 /// panic INSIDE this function with `parse errors: [...]` and test (i)'s
 /// `Severity::Error` filter would never run.  The `_allow_parse_errors` variant

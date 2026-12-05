@@ -133,7 +133,7 @@ fn assert_attributed_here(site: &PanicSite, needle: &str) {
 }
 
 #[test]
-fn require_default_expr_panic_reports_caller_not_helpers_rs() {
+fn require_default_expr_panic_reports_caller_not_helper_module() {
     let template = reify_test_support::TopologyTemplateBuilder::new("S")
         .auto_param("S", "x", reify_core::Type::dimensionless_scalar())
         .build();
@@ -147,7 +147,7 @@ fn require_default_expr_panic_reports_caller_not_helpers_rs() {
 
 #[cfg(feature = "eval-helpers")]
 #[test]
-fn cell_value_panic_reports_caller_not_helpers_rs() {
+fn cell_value_panic_reports_caller_not_helper_module() {
     let result = reify_test_support::eval_source("structure S { let x = 1.0 }");
 
     let site = panic_site(|| {
@@ -158,7 +158,7 @@ fn cell_value_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn get_value_cell_empty_module_panic_reports_caller_not_helpers_rs() {
+fn get_value_cell_empty_module_panic_reports_caller_not_helper_module() {
     let module =
         reify_test_support::CompiledModuleBuilder::new(reify_core::ModulePath::single("empty"))
             .build();
@@ -171,7 +171,7 @@ fn get_value_cell_empty_module_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn get_value_cell_missing_cell_panic_reports_caller_not_helpers_rs() {
+fn get_value_cell_missing_cell_panic_reports_caller_not_helper_module() {
     let module = reify_test_support::compile_source("structure S { let x = 1.0 }");
 
     let site = panic_site(|| {
@@ -182,7 +182,7 @@ fn get_value_cell_missing_cell_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn get_value_cell_in_missing_template_panic_reports_caller_not_helpers_rs() {
+fn get_value_cell_in_missing_template_panic_reports_caller_not_helper_module() {
     let module = reify_test_support::compile_source("structure S { let x = 1.0 }");
 
     let site = panic_site(|| {
@@ -193,7 +193,7 @@ fn get_value_cell_in_missing_template_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn get_let_expr_in_missing_cell_panic_reports_caller_not_helpers_rs() {
+fn get_let_expr_in_missing_cell_panic_reports_caller_not_helper_module() {
     let module = reify_test_support::compile_source("structure S { let x = 1.0 }");
 
     let site = panic_site(|| {
@@ -204,7 +204,7 @@ fn get_let_expr_in_missing_cell_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn get_let_expr_ambiguous_cell_panic_reports_caller_not_helpers_rs() {
+fn get_let_expr_ambiguous_cell_panic_reports_caller_not_helper_module() {
     let template = reify_test_support::TopologyTemplateBuilder::new("Bracket")
         .auto_param("First", "x", reify_core::Type::dimensionless_scalar())
         .auto_param("Second", "x", reify_core::Type::dimensionless_scalar())
@@ -222,7 +222,7 @@ fn get_let_expr_ambiguous_cell_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn get_let_expr_empty_module_panic_reports_caller_not_helpers_rs() {
+fn get_let_expr_empty_module_panic_reports_caller_not_helper_module() {
     let module =
         reify_test_support::CompiledModuleBuilder::new(reify_core::ModulePath::single("empty"))
             .build();
@@ -280,7 +280,7 @@ const PARSE_ERROR_SOURCE: &str = "not valid {";
 const EVAL_ERROR_SOURCE: &str = "structure S {\n    let a = b + 1.0\n    let b = a + 1.0\n}";
 
 #[test]
-fn parse_and_compile_with_stdlib_compile_error_panic_reports_caller_not_helpers_rs() {
+fn parse_and_compile_with_stdlib_compile_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::parse_and_compile_with_stdlib(COMPILE_ERROR_SOURCE);
     });
@@ -289,7 +289,7 @@ fn parse_and_compile_with_stdlib_compile_error_panic_reports_caller_not_helpers_
 }
 
 #[test]
-fn compile_source_with_stdlib_parse_error_panic_reports_caller_not_helpers_rs() {
+fn compile_source_with_stdlib_parse_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::compile_source_with_stdlib(PARSE_ERROR_SOURCE);
     });
@@ -298,7 +298,7 @@ fn compile_source_with_stdlib_parse_error_panic_reports_caller_not_helpers_rs() 
 }
 
 #[test]
-fn parse_and_compile_with_stdlib_parse_error_panic_reports_caller_not_helpers_rs() {
+fn parse_and_compile_with_stdlib_parse_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::parse_and_compile_with_stdlib(PARSE_ERROR_SOURCE);
     });
@@ -307,7 +307,7 @@ fn parse_and_compile_with_stdlib_parse_error_panic_reports_caller_not_helpers_rs
 }
 
 #[test]
-fn parse_and_compile_compile_error_panic_reports_caller_not_helpers_rs() {
+fn parse_and_compile_compile_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::parse_and_compile(COMPILE_ERROR_SOURCE);
     });
@@ -316,7 +316,7 @@ fn parse_and_compile_compile_error_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn parse_and_compile_parse_error_panic_reports_caller_not_helpers_rs() {
+fn parse_and_compile_parse_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::parse_and_compile(PARSE_ERROR_SOURCE);
     });
@@ -325,7 +325,7 @@ fn parse_and_compile_parse_error_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn compile_source_named_parse_error_panic_reports_caller_not_helpers_rs() {
+fn compile_source_named_parse_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::compile_source_named(PARSE_ERROR_SOURCE, "named");
     });
@@ -334,7 +334,7 @@ fn compile_source_named_parse_error_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn compile_source_with_prelude_parse_error_panic_reports_caller_not_helpers_rs() {
+fn compile_source_with_prelude_parse_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::compile_source_with_prelude(PARSE_ERROR_SOURCE, &[]);
     });
@@ -343,7 +343,7 @@ fn compile_source_with_prelude_parse_error_panic_reports_caller_not_helpers_rs()
 }
 
 #[test]
-fn parse_compile_expect_err_clean_source_panic_reports_caller_not_helpers_rs() {
+fn parse_compile_expect_err_clean_source_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::parse_compile_expect_err("structure S { let x = 1.0 }", "");
     });
@@ -352,7 +352,7 @@ fn parse_compile_expect_err_clean_source_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn compile_first_template_no_template_panic_reports_caller_not_helpers_rs() {
+fn compile_first_template_no_template_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::compile_first_template("");
     });
@@ -361,7 +361,7 @@ fn compile_first_template_no_template_panic_reports_caller_not_helpers_rs() {
 }
 
 #[test]
-fn compile_template_missing_name_panic_reports_caller_not_helpers_rs() {
+fn compile_template_missing_name_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::compile_template("structure S { let x = 1.0 }", "Nope");
     });
@@ -371,7 +371,7 @@ fn compile_template_missing_name_panic_reports_caller_not_helpers_rs() {
 
 #[cfg(feature = "eval-helpers")]
 #[test]
-fn eval_source_compile_error_panic_reports_caller_not_helpers_rs() {
+fn eval_source_compile_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::eval_source(COMPILE_ERROR_SOURCE);
     });
@@ -381,7 +381,7 @@ fn eval_source_compile_error_panic_reports_caller_not_helpers_rs() {
 
 #[cfg(feature = "eval-helpers")]
 #[test]
-fn eval_source_eval_error_panic_reports_caller_not_helpers_rs() {
+fn eval_source_eval_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::eval_source(EVAL_ERROR_SOURCE);
     });
@@ -391,7 +391,7 @@ fn eval_source_eval_error_panic_reports_caller_not_helpers_rs() {
 
 #[cfg(feature = "eval-helpers")]
 #[test]
-fn check_source_compile_error_panic_reports_caller_not_helpers_rs() {
+fn check_source_compile_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::check_source(COMPILE_ERROR_SOURCE);
     });
@@ -401,7 +401,7 @@ fn check_source_compile_error_panic_reports_caller_not_helpers_rs() {
 
 #[cfg(feature = "eval-helpers")]
 #[test]
-fn check_source_with_stdlib_compile_error_panic_reports_caller_not_helpers_rs() {
+fn check_source_with_stdlib_compile_error_panic_reports_caller_not_helper_module() {
     let site = panic_site(|| {
         reify_test_support::check_source_with_stdlib(COMPILE_ERROR_SOURCE);
     });
