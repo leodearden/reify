@@ -15,7 +15,7 @@ Reify is in active development. Two things to set expectations:
 - **Linux only right now.** Specifically Ubuntu 24.04. The release ships a `.deb` and an AppImage, both built for Ubuntu 24.04 (x86_64); macOS, Windows and other distros don't work yet.
 - **Things will break.** Please report what fails — see "Feedback" below.
 
-What the release ships, from the [GitHub releases page](https://github.com/leodearden/reify/releases):
+What the release ships, from the [GitHub releases page](https://github.com/purposeshape/purposeshape/releases):
 
 - `Reify_<version>_amd64.deb` — **the headline asset.** One `apt install` gives you the `reify` CLI on your `PATH`, the `reify-gui` app and a desktop entry. It brings its own copies of OpenCASCADE, gmsh, OpenVDB and oneTBB, so there is no PPA, conda or build step.
 - `Reify_<version>_amd64.AppImage` — the same GUI as a single file, for when you don't want to install a package. It needs a desktop session (GTK 3 and the usual GL libraries, which a stock Ubuntu desktop has). It carries the `reify` CLI inside it too; run it as `./Reify_*_amd64.AppImage cli <command>` (see [Install](#install)).
@@ -30,7 +30,7 @@ What does work, end-to-end:
 
 What's flaky or missing:
 
-- Some [examples](https://github.com/leodearden/reify/tree/main/examples) exercise features that are still under construction. If `reify check` errors on one, try a different one; `m5_geometry.ri`, the file you fetched in [Install](#install), is the safest baseline.
+- Some [examples](https://github.com/purposeshape/purposeshape/tree/main/examples) exercise features that are still under construction. If `reify check` errors on one, try a different one; `m5_geometry.ri`, the file you fetched in [Install](#install), is the safest baseline.
 - Double-clicking a `.ri` file in your file manager does not open Reify yet (the package doesn't register the `.ri` file type). Open files from the Start view, or pass the path: `reify-gui file.ri`.
 
 ---
@@ -44,7 +44,7 @@ What's flaky or missing:
 
 ## Install
 
-1. Download `Reify_<version>_amd64.deb` from the newest `v0.x-alpha` prerelease on the [releases page](https://github.com/leodearden/reify/releases).
+1. Download `Reify_<version>_amd64.deb` from the newest `v0.x-alpha` prerelease on the [releases page](https://github.com/purposeshape/purposeshape/releases).
 2. Install it (apt resolves the package's own dependencies):
 
    ```sh
@@ -54,7 +54,7 @@ What's flaky or missing:
 3. Check it works. The examples are in this repository, not in the package, so fetch one:
 
    ```sh
-   curl -fsSLO https://raw.githubusercontent.com/leodearden/reify/main/examples/m5_geometry.ri
+   curl -fsSLO https://raw.githubusercontent.com/purposeshape/purposeshape/main/examples/m5_geometry.ri
    reify check m5_geometry.ri
    ```
 
@@ -128,7 +128,7 @@ scripts/                setup-dev.sh, run-gui.sh, run-gui-dev.sh
 Building from source is for working on Reify itself, not for trying it. It is Ubuntu 24.04 only too, and needs `sudo` (apt installs during setup), ~10 GB of disk for the build cache, and Node.js with npm on your `PATH` (see [System requirements](#system-requirements)).
 
 ```sh
-git clone https://github.com/leodearden/reify.git
+git clone https://github.com/purposeshape/purposeshape.git reify
 cd reify
 scripts/setup-dev.sh
 cargo build --release
@@ -162,7 +162,7 @@ Installers are built with `scripts/build-bundle.sh` and published with `scripts/
 
 ## Feedback
 
-Open an issue at <https://github.com/leodearden/reify/issues>. Useful things to include:
+Open an issue at <https://github.com/purposeshape/purposeshape/issues>. Useful things to include:
 
 - Which asset you installed (`.deb` or AppImage) and the output of the failing install step; if you built from source, the output of `scripts/setup-dev.sh`.
 - The `.ri` file you ran and the full command output.

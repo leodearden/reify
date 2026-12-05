@@ -41,7 +41,7 @@ fi
 if [ "${ID:-}" != "ubuntu" ] || [ "${VERSION_ID:-}" != "24.04" ]; then
     err "This script supports Ubuntu 24.04 only. Detected: ${PRETTY_NAME:-unknown}"
     err "Other distros aren't supported yet — please file an issue at"
-    err "  https://github.com/leodearden/reify/issues"
+    err "  https://github.com/purposeshape/purposeshape/issues"
     err "describing your platform if you'd like to help port it."
     exit 1
 fi
@@ -738,7 +738,7 @@ if ./target/release/reify check examples/m5_geometry.ri; then
     ok "smoke test passed"
 else
     err "smoke test FAILED — please file an issue at"
-    err "  https://github.com/leodearden/reify/issues"
+    err "  https://github.com/purposeshape/purposeshape/issues"
     err "with the output above and your platform info (uname -a, lsb_release -a)."
     exit 1
 fi
