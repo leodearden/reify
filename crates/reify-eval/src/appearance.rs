@@ -249,16 +249,18 @@ fn make_appearance(color: Value, finish: &str, metalness: f64, roughness: f64) -
 ///
 /// Returns `None` when `coating.process == Uncoated` (inert sentinel: preserves B5
 /// back-compat — any body with a defaulted Uncoated coating resolves identically to
-/// the pre-β material/neutral path).
+/// the pre-β material/neutral path), and also when the process is missing or is not a
+/// declared `CoatingProcess` variant (out-of-contract; falls through like a malformed
+/// coating). Every declared variant has an arm below, pinned against
+/// `stdlib/surface_finish.ri` by `every_stdlib_coating_process_projects_or_is_uncoated`.
 ///
-/// For all non-Uncoated processes returns `Some(Appearance)` where:
+/// For all other processes returns `Some(Appearance)` where:
 /// - `color`: `coating.color` when meaningful (named non-empty OR any of r/g/b nonzero),
 ///   else a process-characteristic default `Color` so egress never sees a silent black.
 /// - `finish` / `metalness` / `roughness`: editorial PBR projection (PRD §OQ2):
 ///   Anodize → Matte, dielectric, rougher;
-///   PowderCoat/Paint → color pass-through, dielectric, Satin/Gloss (S4);
-///   Electroplate → metallic (S4); Passivate → subtle (S4).
-///   S2 implements Anodize fully; other arms default to Satin/dielectric/0.5 (S4).
+///   PowderCoat/Paint → color pass-through, dielectric, Satin/Gloss;
+///   Electroplate → metallic; Passivate → subtle.
 ///
 /// `pub`: mirrors `resolve_color` as a named seam fn consumed by `resolve_appearance_opt`.
 pub fn coating_appearance(coating: &Value) -> Option<Value> {
@@ -327,8 +329,9 @@ pub fn coating_appearance(coating: &Value) -> Option<Value> {
             0.4_f64,
             make_color("", 0.75, 0.78, 0.72), // near-substrate light grey
         ),
-        // Unknown future variants: safe dielectric mid-grey default.
-        _ => ("Satin", 0.0_f64, 0.5_f64, make_color("", 0.5, 0.5, 0.5)),
+        // Not a declared `CoatingProcess` variant: out-of-contract, handled like a
+        // malformed coating (falls through to the finish/material layers).
+        _ => return None,
     };
 
     let color_field = if is_meaningful {
@@ -352,7 +355,10 @@ pub fn coating_appearance(coating: &Value) -> Option<Value> {
 /// - Polished / Lapped → Gloss, roughness ~0.1 (high sheen = low roughness)
 /// - Ground / Brushed → Satin, roughness ~0.35
 /// - BeadBlasted / AsCast → Matte, roughness ~0.8
-/// - Unknown future variants → identity (conservative; back-compat)
+///
+/// Every declared `FinishProcess` variant has an arm below, pinned against
+/// `stdlib/surface_finish.ri` by `every_stdlib_finish_process_modulates_or_is_as_machined`.
+/// The identity fallback covers only out-of-contract values.
 ///
 /// `pub`: consumed by the functional layer of `resolve_appearance_opt` (§7.3 precedence).
 pub fn finish_modulation(finish_process: &Value, base_appearance: &Value) -> Value {
@@ -370,7 +376,7 @@ pub fn finish_modulation(finish_process: &Value, base_appearance: &Value) -> Val
         "Polished" | "Lapped" => ("Gloss", 0.1),
         "Ground" | "Brushed" => ("Satin", 0.35),
         "BeadBlasted" | "AsCast" => ("Matte", 0.8),
-        // Unknown future variants → identity (conservative; forward-compat).
+        // Not a declared `FinishProcess` variant: out-of-contract → identity.
         _ => return base_appearance.clone(),
     };
 
@@ -393,14 +399,16 @@ pub fn finish_modulation(finish_process: &Value, base_appearance: &Value) -> Val
 ///
 /// ## Precedence (all three checks performed in order):
 ///
-/// 1. **Coating** (`body.coating`): if the field is a non-Uncoated `Coating`
-///    StructureInstance → `coating_appearance(coating)` is returned (producer even
-///    without a material, overrides material color/finish).  Uncoated is the inert
-///    sentinel and falls through to the next layer.
-/// 2. **Finish-process modulation** (`body.finish_process`): if non-AsMachined AND a
-///    material appearance was found → `Some(finish_modulation(fp, material_app))`.
-///    AsMachined is the inert sentinel (falls through).  No material → no modulation
-///    (finish_modulation is defined as modulating the material's appearance).
+/// 1. **Coating** (`body.coating`): if `coating_appearance(coating)` returns `Some`
+///    (a `Coating` whose process is a declared, non-Uncoated variant) it is returned
+///    (producer even without a material, overrides material color/finish).  Uncoated,
+///    malformed and unrecognised coatings yield `None` and fall through to the next
+///    layer.
+/// 2. **Finish-process modulation** (`body.finish_process`): if the field is present
+///    AND a material appearance was found → `Some(finish_modulation(fp, material_app))`.
+///    The AsMachined inert sentinel is `finish_modulation`'s identity, so it yields the
+///    material appearance unchanged.  No material → no modulation (finish_modulation
+///    is defined as modulating the material's appearance).
 /// 3. **Material** (`body.material.appearance`): existing pre-β navigation.
 ///
 /// Returns `None` when none of the three layers resolves (honest-hash fallback).
@@ -417,14 +425,12 @@ pub fn resolve_appearance_opt(body: &Value) -> Option<Value> {
         _ => return None,
     };
 
-    // Layer 1: coating (highest precedence).
-    // Uncoated coating_appearance returns None → falls through; non-Uncoated → Some.
+    // Layer 1: coating (highest precedence); fires only when `coating_appearance` is Some.
     if let Some(coating_val) = data.fields.get("coating")
         && let Some(app) = coating_appearance(coating_val)
     {
         return Some(app);
     }
-    // Uncoated (or malformed coating): fall through to material/finish layers.
 
     // Navigate body.material.appearance → material_app (Option<Value>).
     let material_app: Option<Value> =
@@ -436,16 +442,15 @@ pub fn resolve_appearance_opt(body: &Value) -> Option<Value> {
             None
         };
 
-    // Layer 2: finish-process modulation (non-AsMachined + material required).
-    if let Some(fp @ Value::Enum { variant, .. }) = data.fields.get("finish_process")
-        && variant != "AsMachined"
-        && let Some(ref mat_app) = material_app
-    {
-        return Some(finish_modulation(fp, mat_app));
-    }
-
+    // Layer 2: finish-process modulation (requires a material appearance; the
+    // AsMachined identity lives in `finish_modulation`).
     // Layer 3: plain material appearance (unchanged pre-β behavior).
-    material_app
+    match (data.fields.get("finish_process"), material_app) {
+        (Some(finish_process), Some(material_app)) => {
+            Some(finish_modulation(finish_process, &material_app))
+        }
+        (_, material_app) => material_app,
+    }
 }
 
 /// Resolve the `Appearance` for a body, navigating `body.material.appearance`.
@@ -1500,8 +1505,8 @@ mod tests {
     /// `coating_appearance` returns `None`; `resolve_appearance_opt` falls through to
     /// the material layer and returns the material's appearance.
     ///
-    /// Guards the "Uncoated (or malformed coating): fall through" comment in
-    /// `resolve_appearance_opt` — a regression that swallows a malformed coating
+    /// Guards the "unusable coatings fall through" contract in the
+    /// `resolve_appearance_opt` doc — a regression that swallows a malformed coating
     /// into None-without-fallthrough would return None here instead of the material app.
     #[test]
     fn resolve_appearance_opt_malformed_coating_falls_through_to_material() {
@@ -1533,6 +1538,162 @@ mod tests {
             result,
             Some(app),
             "malformed coating must fall through to material layer; expected Some(material_app)"
+        );
+    }
+
+    /// A coating whose `process` is not a declared `CoatingProcess` variant is
+    /// out-of-contract exactly like a malformed coating: `coating_appearance` returns
+    /// `None` and `resolve_appearance_opt` falls through to the material layer.
+    ///
+    /// The colour is deliberately meaningful so the result cannot be explained by the
+    /// default-colour path.
+    #[test]
+    fn coating_appearance_unknown_variant_returns_none() {
+        let unknown_coating = coating("Galvanize", color("#3366CC", 0.0, 0.0, 0.0));
+
+        assert!(
+            coating_appearance(&unknown_coating).is_none(),
+            "an undeclared CoatingProcess variant must not invent a coated look"
+        );
+
+        let app = appearance_val(0.4, 0.4, 0.42);
+        let material = material_with_appearance(app.clone());
+        let body = body_with_surface(Some(material), Some(unknown_coating), None);
+        assert_eq!(
+            resolve_appearance_opt(&body),
+            Some(app),
+            "an unrecognised coating must fall through to the material layer"
+        );
+    }
+
+    // ── Exhaustiveness against the stdlib enums ───────────────────────────────
+
+    /// Variant names of `enum_name` as declared in the production stdlib module at
+    /// `module_path` (e.g. `"std/surface_finish"`). Panics naming the available modules
+    /// or enums when either is absent.
+    fn stdlib_enum_variants(module_path: &str, enum_name: &str) -> Vec<&'static str> {
+        let modules = reify_compiler::stdlib_loader::load_stdlib();
+        let module = modules
+            .iter()
+            .find(|m| m.path.to_string() == module_path)
+            .unwrap_or_else(|| {
+                panic!(
+                    "stdlib should contain module {module_path}; available paths: {:?}",
+                    modules
+                        .iter()
+                        .map(|m| m.path.to_string())
+                        .collect::<Vec<_>>()
+                )
+            });
+        let enum_def = module
+            .enum_defs
+            .iter()
+            .find(|e| e.name == enum_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected `enum {enum_name}` in {module_path}, got enum_defs: {:?}",
+                    module.enum_defs.iter().map(|e| &e.name).collect::<Vec<_>>()
+                )
+            });
+        enum_def.variants.iter().map(|v| v.name.as_str()).collect()
+    }
+
+    /// Assert that `appearance.finish` is a `Finish` enum value declared by the stdlib.
+    fn assert_finish_is_declared(appearance: &Value, finish_names: &[&str], context: &str) {
+        match struct_field_unit(appearance, "finish") {
+            Some(Value::Enum { variant, .. }) => assert!(
+                finish_names.contains(&variant.as_str()),
+                "{context}: projected finish `{variant}` is not a declared stdlib Finish \
+                 variant {finish_names:?}"
+            ),
+            other => panic!("{context}: expected a Finish enum in `finish`, got {other:?}"),
+        }
+    }
+
+    /// Every `CoatingProcess` variant declared in `surface_finish.ri` is either the
+    /// inert `Uncoated` sentinel or has an arm in `coating_appearance` projecting a
+    /// declared `Finish`.
+    #[test]
+    fn every_stdlib_coating_process_projects_or_is_uncoated() {
+        let variants = stdlib_enum_variants("std/surface_finish", "CoatingProcess");
+        assert!(
+            variants.contains(&"Uncoated") && variants.len() > 1,
+            "anti-vacuity: CoatingProcess must declare Uncoated and at least one other \
+             variant, got {variants:?}"
+        );
+        let finish_names = stdlib_enum_variants("std/materials/appearance", "Finish");
+
+        for v in variants {
+            let result = coating_appearance(&coating(v, color("", 0.0, 0.0, 0.0)));
+            if v == "Uncoated" {
+                assert!(
+                    result.is_none(),
+                    "Uncoated is the inert sentinel, got {result:?}"
+                );
+                continue;
+            }
+            let appearance = result.unwrap_or_else(|| {
+                panic!(
+                    "CoatingProcess.{v} has no arm in coating_appearance \
+                     (INV-SF-3: declared coating intent would be dropped)"
+                )
+            });
+            assert_finish_is_declared(&appearance, &finish_names, v);
+        }
+    }
+
+    /// Every `FinishProcess` variant declared in `surface_finish.ri` is either the
+    /// inert `AsMachined` sentinel or has an arm in `finish_modulation`.
+    ///
+    /// The base carries an out-of-range roughness marker (2.0) that no arm produces, so
+    /// an in-range roughness proves an arm fired rather than the identity fallback.
+    #[test]
+    fn every_stdlib_finish_process_modulates_or_is_as_machined() {
+        let variants = stdlib_enum_variants("std/surface_finish", "FinishProcess");
+        assert!(
+            variants.contains(&"AsMachined") && variants.len() > 1,
+            "anti-vacuity: FinishProcess must declare AsMachined and at least one other \
+             variant, got {variants:?}"
+        );
+        let finish_names = stdlib_enum_variants("std/materials/appearance", "Finish");
+
+        let mut base = appearance_val(0.4, 0.4, 0.42);
+        let Value::StructureInstance(data) = &mut base else {
+            panic!("appearance_val must build a StructureInstance");
+        };
+        data.fields
+            .insert("roughness".to_string(), Value::Real(2.0));
+
+        for v in variants {
+            let result = finish_modulation(&Value::enum_unit("FinishProcess", v), &base);
+            if v == "AsMachined" {
+                assert_eq!(result, base, "AsMachined is the inert sentinel");
+                continue;
+            }
+            match struct_field_unit(&result, "roughness") {
+                Some(Value::Real(r)) => assert!(
+                    (0.0..=1.0).contains(&r),
+                    "FinishProcess.{v} has no arm in finish_modulation: roughness {r} is \
+                     still the out-of-range marker"
+                ),
+                other => panic!("FinishProcess.{v}: expected Real roughness, got {other:?}"),
+            }
+            assert_finish_is_declared(&result, &finish_names, v);
+        }
+    }
+
+    /// An undeclared `FinishProcess` variant leaves the base appearance unchanged.
+    ///
+    /// Pins the identity fallback that `every_stdlib_finish_process_modulates_or_is_as_machined`
+    /// relies on to tell "an arm fired" from "fell through".
+    #[test]
+    fn finish_modulation_unknown_variant_is_identity() {
+        let base = appearance_val(0.4, 0.4, 0.42);
+        let result =
+            finish_modulation(&Value::enum_unit("FinishProcess", "Electropolished"), &base);
+        assert_eq!(
+            result, base,
+            "an undeclared FinishProcess variant must be identity"
         );
     }
 
