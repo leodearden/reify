@@ -8,6 +8,8 @@
 #   cgroup_role_slice <role>        echo systemd slice name for task|merge role
 #   cgroup_governance_supported     return 0 if cgroup governance is available
 #   cgroup_set_slice_weight <slice> <weight>  best-effort set slice cpu.weight
+#   cgroup_self_path                echo this process's cgroup-v2 path (0:: line)
+#   cgroup_owning_service <path>    echo the user service owning <path>, or nothing
 #
 # Knobs:
 #   REIFY_CPU_GOVERN_DISABLE           set to 1 for total bypass (break-glass)
@@ -17,6 +19,8 @@
 #   REIFY_CPU_GOVERN_SLICE_MERGE       merge role slice (default df-reify-governed-merge.slice)
 #   REIFY_CPU_GOVERN_CONTROLLERS_PATH  override for delegation detection (test seam;
 #                                      mirrors REIFY_COMPILE_GATE_PROC_PATH pattern)
+#   REIFY_CPU_GOVERN_PROC_CGROUP_PATH  override for /proc/self/cgroup read by
+#                                      cgroup_self_path (test seam; same pattern)
 
 # Source guard — prevent double-sourcing (mirrors lib_portable.sh / lib_test_semaphore.sh).
 if [ "${_REIFY_LIB_CGROUP_SH_SOURCED:-}" = "1" ]; then
@@ -98,6 +102,46 @@ cgroup_role_slice() {
 }
 
 # ---------------------------------------------------------------------------
+# cgroup_self_path
+#   Echo the cgroup-v2 path of the calling process: the text after `0::` on
+#   the unified line of REIFY_CPU_GOVERN_PROC_CGROUP_PATH (default
+#   /proc/self/cgroup). Echoes nothing if there is no such line or the file is
+#   unreadable. Always returns 0.
+# ---------------------------------------------------------------------------
+cgroup_self_path() {
+    sed -n '/^0::/{s/^0:://p;q}' \
+        "${REIFY_CPU_GOVERN_PROC_CGROUP_PATH:-/proc/self/cgroup}" 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------
+# cgroup_owning_service <cgroup-path>
+#   Echo the user service that owns <cgroup-path>: walking from the leaf
+#   upwards, the first `*.service` component found strictly below the
+#   `user@<uid>.service` component. Echoes nothing when the path has no user
+#   manager component (a system unit, an ssh session scope) or no service
+#   between it and the leaf (a df-verify scope, an app.slice terminal scope).
+#   Emptiness is the only signal: always returns 0, so `$(...)` captures are
+#   safe under `set -euo pipefail`.
+# ---------------------------------------------------------------------------
+cgroup_owning_service() {
+    local -a parts=()
+    local i owner=""
+    IFS=/ read -r -a parts <<<"$1"
+    for (( i = ${#parts[@]} - 1; i >= 0; i-- )); do
+        if [[ "${parts[i]}" =~ ^user@[0-9]+\.service$ ]]; then
+            if [ -n "$owner" ]; then
+                echo "$owner"
+            fi
+            return 0
+        fi
+        if [ -z "$owner" ] && [[ "${parts[i]}" == *.service ]]; then
+            owner="${parts[i]}"
+        fi
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # cgroup_governance_supported
 #   Return 0 if cgroup-v2 cpu.weight governance is available on this host.
 #   Return non-zero (1) if any prerequisite is missing or DISABLE is set.
@@ -138,7 +182,7 @@ cgroup_governance_supported() {
         # its own cgroup.controllers listing what is delegated to it.
         # Path: /sys/fs/cgroup/<user-manager-cgroup>/cgroup.controllers
         local _user_cgroup _walk
-        _user_cgroup="$(grep '^0::' /proc/self/cgroup 2>/dev/null | sed 's|^0::||')"
+        _user_cgroup="$(cgroup_self_path)"
         if [ -z "$_user_cgroup" ]; then
             return 1
         fi
