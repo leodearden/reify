@@ -201,11 +201,17 @@ and **auditable** — the drift-guard lists exactly what is deferred.
   | tier | ceiling | members |
   |---|---|---|
   | default | 1200s | everything with no more specific override |
-  | gate-resident | 1800s | `representation_within_assertion` (LPT tier 50) |
+  | gate-resident | 1800s | `representation_within_assertion` (LPT tier 50); the eval_core reduce gate shards, `sequences::reduce::tests::every_candidate_of_gate_shard_*` (test-scoped, LPT tier 50) |
   | heavy | 2160s (120s x 18) | all 8 members of `REIFY_HEAVY_NEXTEST_FILTER` |
 
   `solve_elastic_static_body_e2e` was in the gate-resident tier from task 7339 until task 9910 moved it
   back to the default on post-9858 measurements (`docs/notes/elastic-body-e2e-solver-threading-measurement.md`).
+
+  **Gate-resident members carry an LPT priority** (task 11244), so their start offset is the build
+  term alone, not a queue position. Assertion K in `tests/infra/test_nextest_slow_priority.sh` checks
+  each one against the same `O_bound` by the reachability rule below, as Assertion L does for the heavy
+  members, and requires the priority. The remote-laptop debug builds logged in `data/verify-logs`
+  (worst 13m08s = 788s, task 10045, over 20 runs from 2026-11-18 to 2026-12-05) sit under that budget.
 
   **What the ceiling buys.** On expiry nextest SIGTERMs the offending test BY NAME. The pass-level
   `timeout` wall in `scripts/verify.sh` does not: it kills the whole nextest process tree as exit 124

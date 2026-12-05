@@ -46,9 +46,11 @@ occt = { max-threads = 24 }
 # THREE TIERS of ceiling live in this file (task 6485):
 #   - default (here): 1200s = 120s x 10. Everything with no more specific
 #     override.
-#   - gate-resident: 1800s = 120s x 15, on the one block that DOES run on the
-#     merge gate — representation_within_assertion (LPT tier 50). It must stay
-#     strictly under the 3600s pass-level wall.
+#   - gate-resident: 1800s = 120s x 15, on the blocks that DO run on the merge
+#     gate. Members: GATE_RESIDENT_FILTERS in
+#     tests/infra/test_nextest_slow_priority.sh (Assertion K). Each carries an
+#     LPT priority and must be REACHABLE by DA6's rule (the wall minus the
+#     ceiling exceeds the start offset), not merely under the wall.
 #   - heavy: 2160s = 120s x 18, on every member of
 #     REIFY_HEAVY_NEXTEST_FILTER (scripts/heavy-test-filter-lib.sh). Was 43200s
 #     (12h) until task 7552, which measured the heavy set for the first time and
