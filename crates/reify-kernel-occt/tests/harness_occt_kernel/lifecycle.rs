@@ -367,7 +367,7 @@ fn extract_vertices_idempotency_returns_same_handles() {
     );
 }
 
-fn release_box(kernel: &mut OcctKernel, side: f64) -> GeometryHandleId {
+fn mint_box(kernel: &mut OcctKernel, side: f64) -> GeometryHandleId {
     kernel
         .execute(&GeometryOp::Box {
             size_x: Value::length(side),
@@ -378,7 +378,7 @@ fn release_box(kernel: &mut OcctKernel, side: f64) -> GeometryHandleId {
         .id
 }
 
-fn release_cylinder(kernel: &mut OcctKernel, radius: f64, height: f64) -> GeometryHandleId {
+fn mint_cylinder(kernel: &mut OcctKernel, radius: f64, height: f64) -> GeometryHandleId {
     kernel
         .execute(&GeometryOp::Cylinder {
             radius: Value::length(radius),
@@ -407,8 +407,8 @@ fn assert_relatively_equal(after: f64, before: f64, what: &str) {
 #[test]
 fn release_frees_each_shape_until_the_resident_count_is_zero() {
     let mut kernel = OcctKernel::new();
-    let a = release_box(&mut kernel, 0.01);
-    let c = release_cylinder(&mut kernel, 0.004, 0.02);
+    let a = mint_box(&mut kernel, 0.01);
+    let c = mint_cylinder(&mut kernel, 0.004, 0.02);
     let s = kernel
         .execute(&GeometryOp::Sphere {
             radius: Value::length(0.005),
@@ -441,8 +441,8 @@ fn release_frees_each_shape_until_the_resident_count_is_zero() {
 #[test]
 fn a_released_handle_is_refused_everywhere_and_a_second_release_is_an_error() {
     let mut kernel = OcctKernel::new();
-    let b = release_box(&mut kernel, 0.01);
-    let s = release_box(&mut kernel, 0.02);
+    let b = mint_box(&mut kernel, 0.01);
+    let s = mint_box(&mut kernel, 0.02);
 
     let released = kernel.release(b);
     assert!(released.is_ok(), "releasing resident {b:?}: {released:?}");
@@ -487,7 +487,7 @@ fn a_released_handle_is_refused_everywhere_and_a_second_release_is_an_error() {
         0.02_f64.powi(3),
         "the live sibling's volume",
     );
-    let later = release_box(&mut kernel, 0.01);
+    let later = mint_box(&mut kernel, 0.01);
     assert!(
         later.0 > b.0.max(s.0),
         "id minting continues past every earlier id: minted {later:?} after {b:?} and {s:?}"
@@ -500,8 +500,8 @@ fn a_released_handle_is_refused_everywhere_and_a_second_release_is_an_error() {
 #[test]
 fn releasing_operands_leaves_results_that_share_their_sub_shapes_intact() {
     let mut kernel = OcctKernel::new();
-    let a = release_box(&mut kernel, 0.01);
-    let c = release_cylinder(&mut kernel, 0.004, 0.02);
+    let a = mint_box(&mut kernel, 0.01);
+    let c = mint_cylinder(&mut kernel, 0.004, 0.02);
     let u = kernel
         .execute(&GeometryOp::Union { left: a, right: c })
         .expect("Union should succeed")
@@ -542,8 +542,8 @@ fn releasing_operands_leaves_results_that_share_their_sub_shapes_intact() {
         .expect("the union's faces still extract after its operands are released");
     assert!(!faces.is_empty(), "the union has faces");
 
-    let a2 = release_box(&mut kernel, 0.01);
-    let c2 = release_cylinder(&mut kernel, 0.004, 0.02);
+    let a2 = mint_box(&mut kernel, 0.01);
+    let c2 = mint_cylinder(&mut kernel, 0.004, 0.02);
     let u2 = kernel
         .execute(&GeometryOp::Union {
             left: a2,
@@ -575,7 +575,7 @@ fn releasing_operands_leaves_results_that_share_their_sub_shapes_intact() {
 #[test]
 fn releasing_a_body_keeps_its_extracted_sub_shapes_and_drops_its_extraction_cache() {
     let mut kernel = OcctKernel::new();
-    let b = release_box(&mut kernel, 0.01);
+    let b = mint_box(&mut kernel, 0.01);
     let faces = kernel.extract_faces(b).expect("extract_faces on the box");
     let edges = kernel.extract_edges(b).expect("extract_edges on the box");
     let vertices = kernel
@@ -621,7 +621,7 @@ fn releasing_a_body_keeps_its_extracted_sub_shapes_and_drops_its_extraction_cach
 #[test]
 fn a_released_sub_shape_is_refused_in_selections_and_re_extraction_stays_stable() {
     let mut kernel = OcctKernel::new();
-    let b = release_box(&mut kernel, 0.01);
+    let b = mint_box(&mut kernel, 0.01);
     let faces = kernel.extract_faces(b).expect("extract_faces on the box");
     let released = kernel.release(faces[0]);
     assert!(
