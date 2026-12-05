@@ -115,29 +115,24 @@ cgroup_self_path() {
 
 # ---------------------------------------------------------------------------
 # cgroup_owning_service <cgroup-path>
-#   Echo the user service that owns <cgroup-path>: walking from the leaf
-#   upwards, the first `*.service` component found strictly below the
-#   `user@<uid>.service` component. Echoes nothing when the path has no user
-#   manager component (a system unit, an ssh session scope) or no service
-#   between it and the leaf (a df-verify scope, an app.slice terminal scope).
+#   Echo the user service that owns <cgroup-path>, by systemd's own rule
+#   (cg_path_get_user_unit): below the `user@<uid>.service` component, skip
+#   `*.slice` components and take the first unit, echoing it only if it is a
+#   `*.service`. A unit contains no units, so a `*.service` deeper than that
+#   is a name inside the unit's delegated subtree, never an owner. Echoes
+#   nothing when the path has no user manager reached through slices alone (a
+#   system unit, an ssh session scope) or its first unit is not a service (a
+#   df-verify scope, an app.slice terminal scope, init.scope).
 #   Emptiness is the only signal: always returns 0, so `$(...)` captures are
 #   safe under `set -euo pipefail`.
 # ---------------------------------------------------------------------------
 cgroup_owning_service() {
-    local -a parts=()
-    local i owner=""
-    IFS=/ read -r -a parts <<<"$1"
-    for (( i = ${#parts[@]} - 1; i >= 0; i-- )); do
-        if [[ "${parts[i]}" =~ ^user@[0-9]+\.service$ ]]; then
-            if [ -n "$owner" ]; then
-                echo "$owner"
-            fi
-            return 0
-        fi
-        if [ -z "$owner" ] && [[ "${parts[i]}" == *.service ]]; then
-            owner="${parts[i]}"
-        fi
-    done
+    local slices='(/[^/]+\.slice)*'
+    local first_unit_is_service="^${slices}/user@[0-9]+\.service${slices}/[^/]+\.service(/|\$)"
+    if [[ "$1" =~ $first_unit_is_service ]]; then
+        local through_owner="${BASH_REMATCH[0]%/}"
+        echo "${through_owner##*/}"
+    fi
     return 0
 }
 

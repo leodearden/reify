@@ -250,8 +250,9 @@ else
 fi
 
 # B9: the scope lifetime tie's owner lookup (task 5908, PRD C-G5).
-# cgroup_owning_service maps a cgroup path to the nearest *.service strictly
-# below user@<uid>.service, or to nothing; it returns 0 in every case.
+# cgroup_owning_service maps a cgroup path to the first unit below
+# user@<uid>.service (slices skipped) when that unit is a *.service, or to
+# nothing; it returns 0 in every case.
 B9_USER_MGR="/user.slice/user-1000.slice/user@1000.service"
 b9_owner_row() {
     local label="$1" path="$2" want="$3"
@@ -286,6 +287,12 @@ b9_owner_row "B9g: the user manager's init.scope has no owning service" \
     ""
 b9_owner_row "B9h: the empty path has no owning service (exit 0)" \
     "" \
+    ""
+b9_owner_row "B9l: a *.service inside a service's delegated subtree is not the owner" \
+    "$B9_USER_MGR/df.slice/df-reify.slice/orchestrator-x.service/daemon/sub.service" \
+    "orchestrator-x.service"
+b9_owner_row "B9m: a *.service inside a scope's subtree makes no owner" \
+    "$B9_USER_MGR/app.slice/foo.scope/bar.service" \
     ""
 
 # cgroup_self_path reads the 0:: line of REIFY_CPU_GOVERN_PROC_CGROUP_PATH

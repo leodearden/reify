@@ -269,8 +269,10 @@ cpu-admit.sh requeue    # exit-75-on-timeout mode (verify test phase)
   heavy-subcommands only, and only on hosts where the shim dir precedes the real
   `cargo` on `PATH` — other spawned work on a non-cgroup host gets `nice` alone.
 - **C-G5 (lifetime follows the owning service).** A governed scope is bound with
-  systemd `BindsTo=` to the user service its caller runs in: the nearest `*.service`
-  below `user@<uid>.service` in the caller's own cgroup
+  systemd `BindsTo=` to the user service its caller runs in: the first unit below
+  `user@<uid>.service` in the caller's own cgroup, slices skipped, when that unit is
+  a `*.service` (systemd's own `cg_path_get_user_unit` rule; a `*.service` name
+  deeper than that lies inside the unit's delegated subtree and is not a unit)
   (`scripts/lib_cgroup.sh::cgroup_owning_service`). Stopping, restarting or crashing
   that service stops the scope and every process in it, separate-session build and
   test children included. A caller with no owning user service (a df-verify scope, an
