@@ -207,11 +207,35 @@ and **auditable** — the drift-guard lists exactly what is deferred.
   `solve_elastic_static_body_e2e` was in the gate-resident tier from task 7339 until task 9910 moved it
   back to the default on post-9858 measurements (`docs/notes/elastic-body-e2e-solver-threading-measurement.md`).
 
-  **Gate-resident members carry an LPT priority** (task 11244), so their start offset is the build
-  term alone, not a queue position. Assertion K in `tests/infra/test_nextest_slow_priority.sh` checks
-  each one against the same `O_bound` by the reachability rule below, as Assertion L does for the heavy
-  members, and requires the priority. The remote-laptop debug builds logged in `data/verify-logs`
-  (worst 13m08s = 788s, task 10045, over 20 runs from 2026-11-18 to 2026-12-05) sit under that budget.
+  **Gate-resident members carry an LPT priority** (task 11244). Their start offset is then the build
+  plus nextest's test listing and a first-wave slot, not a position in the default-priority queue
+  (unprioritised, the reduce shards started about 1430s into the test phase of task 10977's
+  remote-laptop run). Assertion K in `tests/infra/test_nextest_slow_priority.sh` checks each one against
+  the same `O_bound` by the reachability rule below, as Assertion L does for the heavy members, and
+  requires the priority. That `O_bound` covers the offset by inference, not by measurement. The
+  remote-laptop debug builds logged in `data/verify-logs` (worst 13m08s = 788s, task 10045, over 20 runs
+  from 2026-11-18 to 2026-12-05) are the build term alone, read from ``Finished `test` profile``. They
+  are compared with a budget measured on the main host. The listing (about 716 binaries) and the wait
+  behind same-tier peers are not in the 788s, and the remaining 291s is expected, not shown, to cover
+  them.
+
+  The reduce gate shards joined the tier because the remote-laptop verify host runs them in 880-1200s+,
+  against 320-415s on the workstation, and the 1200s default killed 2 of 8 in task 10977's verify and 6
+  of 8 in task 11180's. **The 1800s ceiling's margin over that runtime is unmeasured.** 8 of the 16
+  shard observations in those two runs are TIMEOUTs censored at about 1200s, so 1800s is under 1.5x the
+  slowest shards' real runtime, short of the 3x false-kill floor the heavy tier is held to. If a shard
+  comes near the ceiling, add arms to `reduce.rs`'s `gate_shards!` list rather than raising it.
+  Assertion K holds the whole tier at one 1800s ceiling, and K-tier keeps that strictly under every
+  heavy ceiling (2160s).
+
+  **Knock-on for `O_bound`.** Tier 50 now runs the shards ahead of the unprioritised
+  `harness_fea_solver_e2e` heavy atoms. Before task 11244 those atoms ran first, because nextest's
+  default order puts package `reify-eval` before `reify-eval-core`. They are the latest-starting atoms
+  behind `O_bound`, so on `background` its queue term grows by about Σ(shard time) / test-threads,
+  roughly 100s on the 32-core main host (an estimate, not a measurement). The heavy tier's 1440s
+  headroom still covers that on paper, but 1078.7s was measured on the earlier schedule. Re-measure `O`
+  before relying on it again, or take the structural alternative below, which reduces `O` to the build
+  term.
 
   **What the ceiling buys.** On expiry nextest SIGTERMs the offending test BY NAME. The pass-level
   `timeout` wall in `scripts/verify.sh` does not: it kills the whole nextest process tree as exit 124

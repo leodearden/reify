@@ -271,10 +271,11 @@ test-threads = "num-cpus"
 filter = 'package(reify-kernel-occt) | package(reify-kernel-conformance) | package(reify-eval) | package(reify-cli) | package(reify-config)'
 test-group = 'occt'
 
-# LPT (Longest-Processing-Time-first) scheduling for the 5 heaviest test binaries.
-# These dominate the branch-scope --include-infra makespan: a >180s straggler in
-# tensegrity_t0a plus four other heavy-compute binaries collectively push the
-# tail past the 1800s orchestrator wall (esc-4536-63, task #4627).
+# LPT (Longest-Processing-Time-first) scheduling for the heaviest test binaries
+# and test sets, listed by tier below. The tiers were introduced because a >180s
+# straggler in tensegrity_t0a plus four other heavy-compute binaries pushed the
+# branch-scope --include-infra makespan past the 1800s orchestrator wall
+# (esc-4536-63, task #4627).
 #
 # nextest schedules higher-priority tests first (signed-8-bit range -100..100,
 # default 0).  Starting the heaviest binary at t=0 lets it overlap the rest of
@@ -437,21 +438,11 @@ filter = 'package(reify-eval-core) & binary(eval_core) & test(/^store_validity_w
 slow-timeout = { period = "120s", terminate-after = 18 }
 
 # The reduce gate shards: TEST-scoped, same eval_core binary. Unlike the wider
-# store-validity walk these RUN ON THE GATE (gate-resident, not heavy), so the
-# ceiling is the gate-resident 1800s (120s x 15).
-# On the remote-laptop verify host (verify_task_host_policy remote_all) the
-# eight shards take 880-1200s+ against 320-415s on the workstation, and the
-# default 1200s ceiling killed 2 of 8 (task 10977's verify) and 6 of 8
-# (task 11180's) with a TIMEOUT unrelated to the task's diff (task 11244).
-#
-# The ceiling must be REACHABLE by the rule in docs/prds/offline-deep-test-lane.md
-# DA6, which smaller-than-the-wall does not satisfy. `priority = 50` (the LPT
-# secondary tier) starts the shards with the first wave of the test phase, so
-# their start offset is essentially the build. Without it they started ~1430s
-# into the test phase of 10977's remote-laptop run. Remote-laptop debug builds in
-# data/verify-logs: 5m13s on 10977, worst 13m08s on 10045, over 20 logged runs.
-# Cheaper alternatives if this is rejected: more shards in reduce.rs's
-# gate_shards! list, or the cost cut tracked by #10849.
+# store-validity walk these RUN ON THE GATE, so they are gate-resident: the
+# 1800s ceiling (120s x 15) plus LPT tier 50, which is what makes that ceiling
+# reachable by DA6's rule in docs/prds/offline-deep-test-lane.md. Raised from the
+# 1200s default for the remote-laptop verify host (task 11244). The evidence, and
+# what to do if a shard nears the ceiling, are in DA6.
 [[profile.default.overrides]]
 filter = 'package(reify-eval-core) & binary(eval_core) & test(/^sequences::reduce::tests::every_candidate_of_gate_shard_/)'
 priority = 50
