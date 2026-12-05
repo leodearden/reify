@@ -869,7 +869,7 @@ mod hc4_over_compiled_exprs {
     }
 
     #[test]
-    fn acceptance_slack_agrees_with_the_solver_on_order_rows() {
+    fn acceptance_slack_relaxes_order_rows_by_the_inequality_threshold() {
         let classes = Classes::of(&["x"]);
         let leaves = [
             ge(real_ref("x"), num(1.0)),

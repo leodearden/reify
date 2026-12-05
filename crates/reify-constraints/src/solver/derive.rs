@@ -28,10 +28,10 @@
 //!   - the CLAMP box, the table narrowed by the synthesised floor's sides
 //!     ([`DomainTable::narrowed_by`]) — i.e. INCLUDING the floor — under
 //!     [`StrictBound::Dropped`](crate::domain::StrictBound::Dropped).  A clamp
-//!     target is a value the solver will actually return, so a `Gt`-sourced
-//!     bound must never become one: clamping `x > 5mm` to exactly 5mm violates
-//!     the strict comparison and would trade a false Infeasible for a different
-//!     false Infeasible.  This costs
+//!     edge is a value a solve lands on, so a `Gt`-sourced bound must not
+//!     become one: acceptance compares exactly and rejects `x > 5mm` at 5mm,
+//!     so a solve clamped there would fall back to its seed instead of
+//!     returning the optimum.  This costs
 //!     nothing in the case above: `synthesise_floor_constraints` emits its slack
 //!     constraints as `Ge`, and the floored bound is strictly interior to the
 //!     original `>`/`>=` bound by construction, so the clamp still gets it.
@@ -41,16 +41,16 @@
 //!     γ is floor-free by PRD §2.4/§8.1, so there is no strictly-interior
 //!     floored bound for the rule above to fall back on — and γ does not want
 //!     one: PRD §8.1's λ=1 answer IS the boundary.  For a strict bound that infimum is not attained, so the box stops
-//!     one representable value inside it, and the λ=1 answer SATISFIES the model's
-//!     own strict comparison (`reify check` compares exactly).  This is a THIRD
+//!     one representable value inside it, and the λ=1 answer is a value
+//!     acceptance takes (it compares exactly, as `reify check` does).  This is a THIRD
 //!     named case, not a widening of the second; see `SolveRegime::TradeoffBlend`'s
 //!     variant doc and the `bounds` match arm in `solve_core_with_sd_tolerance`.
 //!
 //! The clamp is load-bearing, not just the seed.  Minimising `q + PENALTY_WEIGHT ·
 //! (1.02 − q)²` places the penalty method's unconstrained minimiser ~5e-7 BELOW the
 //! floor: a penalty method converges to a boundary it is pulled onto from the
-//! outside and can never satisfy it to `FEASIBILITY_THRESHOLD = 1e-12`.  Only the
-//! clamp snaps that undershoot onto the feasible optimum.
+//! outside and never reaches a point that satisfies it, so acceptance rejects
+//! its answer.  Only the clamp snaps that undershoot onto the feasible optimum.
 
 use std::collections::{HashMap, HashSet};
 
@@ -61,7 +61,7 @@ use reify_ir::{
     ValueMap, dimension_of,
 };
 
-use super::residual::{FEASIBILITY_THRESHOLD, order_holds};
+use super::residual::{FEASIBILITY_THRESHOLD, LeafVerdict, comparison_verdict};
 use crate::dependent_reads::{CellReads, DependentCellReads};
 use crate::domain::{BoundSource, DomainTable, Endpoint, Integrality, Refuted, Sides, fits_i64};
 use crate::hc4;
@@ -333,17 +333,20 @@ fn constant_operand_value(expr: &CompiledExpr, ctx: &DerivationCtx<'_>) -> Optio
 ///
 /// 1. the pre-solve interval refutation (task #6655): contract EVERY leaf
 ///    conjunct, auto-free ones included, from the whole real line, relaxed by
-///    the solver's own acceptance (`FEASIBILITY_THRESHOLD` for order rows, the
-///    #6653 policy for `==`). An empty box is a PROOF that no point is
-///    accepted, reported as [`Refuted`] naming the constraint whose narrowing
-///    emptied it — before any solver evaluation;
+///    at least the solver's acceptance (`FEASIBILITY_THRESHOLD` for order
+///    rows, which acceptance compares exactly; the #6653 policy for `==`). An
+///    empty box is a PROOF that no point is accepted, reported as [`Refuted`]
+///    naming the constraint whose narrowing emptied it — before any solver
+///    evaluation;
 /// 2. each auto's sides, sourced by constraint, and its blind spots, which the
 ///    walk records leaf by leaf.
 ///
 /// Reading 1 is the ONLY refutation. Per-leaf sides that still cross after it
-/// cross inside the solver's acceptance — a crossing beyond it empties the
-/// contraction — so they make a degenerate domain, not a proof
-/// (`x >= 1mm ∧ x <= 1mm − 1e-13` is solved, and must not be refuted).
+/// cross inside its slack — a crossing beyond it empties the contraction — so
+/// they make a degenerate domain, not a proof. `x >= 1mm ∧ x <= 1mm − 1e-13`
+/// must not be refuted; acceptance, exact for order rows, takes no point
+/// there either, so the solve reports it Infeasible
+/// (`ConstraintUnsatisfiable`).
 ///
 /// The dimension-default box (`default_bounds_for`) is not part of either
 /// proof: a box it empties has no constraint to name.
@@ -700,9 +703,9 @@ impl<'p> LeafProbe<'p> {
         (derived, closure != self.op)
     }
 
-    /// Whether `left OP right` holds, by [`order_holds`], in the model's
-    /// evaluator with the auto at `value`; `false` for anything that does not
-    /// evaluate to two numbers.
+    /// Whether `left OP right` holds, by [`comparison_verdict`], in the
+    /// model's evaluator with the auto at `value`; `false` for a leaf with no
+    /// verdict there (a NaN or non-numeric side).
     fn holds_at(&mut self, op: BinOp, value: f64) -> bool {
         let trial = match self.kind {
             ProbeValue::Scalar(dimension) => Value::Scalar {
@@ -715,11 +718,11 @@ impl<'p> LeafProbe<'p> {
         let values = self.values.get_or_insert_with(|| ctx.values.clone());
         values.insert(ctx.autos[self.auto].id.clone(), trial);
         let eval = ctx_with(values, ctx.functions, ctx.dispatch);
-        let side = |expr: &CompiledExpr| reify_expr::eval_expr(expr, &eval).as_f64();
-        match (side(self.left), side(self.right)) {
-            (Some(l), Some(r)) => order_holds(op, l, r) == Some(true),
-            _ => false,
-        }
+        let side = |expr: &CompiledExpr| reify_expr::eval_expr(expr, &eval);
+        matches!(
+            comparison_verdict(op, &side(self.left), &side(self.right)),
+            LeafVerdict::Satisfied { .. }
+        )
     }
 }
 
@@ -2037,8 +2040,8 @@ mod tests {
 
     /// (c) A strict `q > 1.0` derives lo = 1.0 flagged strict, and each
     /// [`crate::domain::StrictBound`] consumer composes it differently: the general clamp
-    /// DROPS it (a clamp target must never be a value at which the strict
-    /// comparison is violated), a seed KEEPS it (a seed has no such obligation),
+    /// DROPS it (so the clamp edge is never a value acceptance rejects), a seed
+    /// KEEPS it (a seed has no such obligation),
     /// and the γ clamp steps one representable value INSIDE it (the closest value
     /// the exact comparison accepts). The mirrored `q < 5.0` pins the high side.
     #[test]

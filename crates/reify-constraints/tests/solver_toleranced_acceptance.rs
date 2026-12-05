@@ -1,12 +1,16 @@
-//! DimensionalSolver accepts an equality row, and a `!=` row as its
-//! complement, under the same toleranced policy the `==` verdict uses (task
-//! #6653), so a point the solver returns is one the verdict checker calls
-//! Satisfied — while a genuine conflict stays Infeasible and reports its worst
+//! DimensionalSolver acceptance agrees with the verdict checker: a point the
+//! solver returns is one `SimpleConstraintChecker` calls Satisfied. An
+//! equality row, and a `!=` row as its complement, is accepted under the same
+//! toleranced policy the `==` verdict uses (task #6653); an order row is
+//! accepted exactly, as the checker compares; a NaN or Undef row is never
+//! accepted, and a NaN seed or bound is a typed failure, never a panic. A
+//! genuine conflict stays Infeasible and reports its worst
 //! REJECTED row, the early exit stays tight, an accepted seed still backs the
-//! drift fallback, and no dimension's acceptance gets stricter than the
-//! pre-#6653 gate.
+//! drift fallback, and no dimension's equality acceptance gets stricter than
+//! the pre-#6653 gate.
 
 use std::borrow::Cow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use reify_constraints::{DimensionalSolver, SimpleConstraintChecker};
 use reify_core::{ConstraintNodeId, DiagnosticCode, DimensionVector, Type};
@@ -15,8 +19,8 @@ use reify_ir::{
     ObjectiveSense, ObjectiveSet, ResolutionProblem, Satisfaction, SolveResult, Value, ValueMap,
 };
 use reify_test_support::{
-    and, binop, cnid, conditional_expr, eq, ge, le, literal, meters, mm, ne, or, value_ref_typed,
-    vcid,
+    and, binop, cnid, conditional_expr, eq, ge, gt, le, literal, lt, meters, mm, ne, or,
+    value_ref_typed, vcid,
 };
 
 const ENTITY: &str = "Part";
@@ -123,10 +127,15 @@ fn single_length_auto_pinned_twice(first_mm: f64, second_mm: f64) -> ResolutionP
     )
 }
 
-fn assert_checker_satisfies_the_solved_point(problem: &ResolutionProblem, label: &str) {
+/// Solve `problem`; when the result is Solved, the verdict checker must call
+/// every constraint Satisfied at the solved point. Any other result passes.
+fn assert_checker_accepts_any_solved_point(
+    problem: &ResolutionProblem,
+    label: &str,
+) -> SolveResult {
     let result = DimensionalSolver.solve(problem);
     let SolveResult::Solved { values: solved, .. } = &result else {
-        panic!("{label}: expected Solved; got {result:?}");
+        return result;
     };
     let mut values = problem.current_values.clone();
     for (id, value) in solved {
@@ -151,6 +160,15 @@ fn assert_checker_satisfies_the_solved_point(problem: &ResolutionProblem, label:
             verdict.id
         );
     }
+    result
+}
+
+fn assert_checker_satisfies_the_solved_point(problem: &ResolutionProblem, label: &str) {
+    let result = assert_checker_accepts_any_solved_point(problem, label);
+    assert!(
+        matches!(result, SolveResult::Solved { .. }),
+        "{label}: expected Solved; got {result:?}"
+    );
 }
 
 #[test]
@@ -459,4 +477,193 @@ fn ne_outside_tolerance_is_solved_and_satisfied() {
         1e-6,
     );
     assert_checker_satisfies_the_solved_point(&clear_of_the_target, "w == 10mm; w != 10.01mm");
+}
+
+/// `x > 1µm` minimised: the optimizer runs onto the strict bound itself, a
+/// value the checker's exact `>` rejects.
+fn minimised_onto_a_strict_micrometre(free: bool) -> ResolutionProblem {
+    let length = Type::length();
+    let x = || cell("x", &length);
+    ResolutionProblem {
+        objective: Some(ObjectiveSet::single(ObjectiveSense::Minimize, x())),
+        ..problem(
+            vec![AutoParam {
+                free,
+                ..auto("x", &length)
+            }],
+            vec![gt(x(), literal(meters(1e-6)))],
+            ValueMap::new(),
+        )
+    }
+}
+
+#[test]
+fn a_landing_on_a_strict_bound_is_not_solved_where_the_checker_rejects_it() {
+    assert_checker_satisfies_the_solved_point(
+        &minimised_onto_a_strict_micrometre(true),
+        "free x > 1µm, minimise x",
+    );
+}
+
+#[test]
+fn a_strict_auto_landing_on_a_strict_bound_is_not_solved() {
+    assert_checker_accepts_any_solved_point(
+        &minimised_onto_a_strict_micrometre(false),
+        "strict x > 1µm, minimise x",
+    );
+}
+
+/// The sides cross by 1e-13 m, inside the pre-solve refutation's slack, so the
+/// model is not refuted; no point satisfies both rows exactly, so it is not
+/// solved either.
+#[test]
+fn a_crossing_inside_the_refutation_slack_is_infeasible_not_solved() {
+    let length = Type::length();
+    let x = || cell("x", &length);
+    let crossing = problem(
+        vec![auto("x", &length)],
+        vec![
+            ge(x(), literal(mm(1.0))),
+            le(x(), literal(meters(1e-3 - 1e-13))),
+        ],
+        ValueMap::new(),
+    );
+    let label = "x >= 1mm; x <= 1mm - 1e-13 m";
+    let result = assert_checker_accepts_any_solved_point(&crossing, label);
+    unsatisfiable_message(&result);
+    let SolveResult::Infeasible { diagnostics } = &result else {
+        unreachable!("unsatisfiable_message accepts only Infeasible");
+    };
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d.code == Some(DiagnosticCode::ConstraintRefuted)),
+        "{label}: the crossing lies inside the refutation's slack, so it is no proof; got {diagnostics:?}"
+    );
+}
+
+/// A NaN seed with no centrality objective and no derived box (the sole row
+/// is an `Or`) must not come back Solved at x = NaN, nor at any other point
+/// the checker rejects.
+#[test]
+fn a_nan_seed_row_is_never_reported_satisfied() {
+    let length = Type::length();
+    let x = || cell("x", &length);
+    let mut seed = ValueMap::new();
+    seed.insert(vcid(ENTITY, "x"), meters(f64::NAN));
+    assert_checker_accepts_any_solved_point(
+        &problem(
+            vec![AutoParam {
+                free: true,
+                ..auto("x", &length)
+            }],
+            vec![or(gt(x(), literal(mm(1.0))), gt(x(), literal(mm(2.0))))],
+            seed,
+        ),
+        "free x > 1mm or x > 2mm from a NaN seed",
+    );
+}
+
+/// The executor.run() error path, reached through a NaN seed: every simplex
+/// vertex is NaN (`build_simplex`'s clamp keeps a NaN), so the bound penalty
+/// `(val − val.clamp(lo, hi))²` and the cost are NaN, and argmin's NelderMead
+/// errors with "Reached unreachable point". The reason must carry that error
+/// as "solver error: ...".
+#[test]
+fn executor_error_returns_no_progress_with_reason() {
+    let length = Type::length();
+    let mut seed = ValueMap::new();
+    seed.insert(vcid(ENTITY, "x"), meters(f64::NAN));
+    let result = DimensionalSolver.solve(&problem(
+        vec![auto("x", &length)],
+        vec![gt(cell("x", &length), literal(mm(1.0)))],
+        seed,
+    ));
+    match result {
+        SolveResult::NoProgress { reason } => assert!(
+            reason.starts_with("solver error: "),
+            "executor error reason should start with 'solver error: ', got: {reason}"
+        ),
+        other => panic!("a NaN seed must reach the executor-error path; got {other:?}"),
+    }
+}
+
+/// A NaN-valued bound constraint is a typed failure, never a panic: no clamp
+/// box is built from it, and the solve reports NoProgress or Infeasible.
+#[test]
+fn a_nan_bound_is_a_typed_failure_never_a_panic() {
+    let length = Type::length();
+    let x = || cell("x", &length);
+    let nan = || literal(meters(f64::NAN));
+    let mut five_mm_seed = ValueMap::new();
+    five_mm_seed.insert(vcid(ENTITY, "x"), mm(5.0));
+    let cases = [
+        (
+            "free x > NaN m",
+            true,
+            vec![gt(x(), nan())],
+            ValueMap::new(),
+        ),
+        (
+            "strict x > NaN m",
+            false,
+            vec![gt(x(), nan())],
+            ValueMap::new(),
+        ),
+        (
+            "free x < NaN m and x > 1mm",
+            true,
+            vec![and(lt(x(), nan()), gt(x(), literal(mm(1.0))))],
+            ValueMap::new(),
+        ),
+        (
+            "free x > NaN m from a 5mm seed",
+            true,
+            vec![gt(x(), nan())],
+            five_mm_seed,
+        ),
+    ];
+    for (label, free, constraints, current_values) in cases {
+        let nan_bounded = problem(
+            vec![AutoParam {
+                free,
+                ..auto("x", &length)
+            }],
+            constraints,
+            current_values,
+        );
+        match catch_unwind(AssertUnwindSafe(|| DimensionalSolver.solve(&nan_bounded))) {
+            Ok(SolveResult::NoProgress { .. } | SolveResult::Infeasible { .. }) => {}
+            Ok(other) => panic!("{label}: expected NoProgress or Infeasible; got {other:?}"),
+            Err(_) => panic!("{label}: the solve panicked"),
+        }
+    }
+}
+
+/// `x > NaN m` has no verdict, so an `Or` holding it is accepted only through
+/// its other side, which `x <= 100mm` rules out.
+#[test]
+fn a_nan_operand_inside_an_or_row_is_not_accepted() {
+    let length = Type::length();
+    let x = || cell("x", &length);
+    let mut seed = ValueMap::new();
+    seed.insert(vcid(ENTITY, "x"), mm(50.0));
+    let result = DimensionalSolver.solve(&problem(
+        vec![AutoParam {
+            free: true,
+            ..auto("x", &length)
+        }],
+        vec![
+            or(
+                gt(x(), literal(meters(f64::NAN))),
+                gt(x(), literal(mm(200.0))),
+            ),
+            le(x(), literal(mm(100.0))),
+        ],
+        seed,
+    ));
+    assert!(
+        matches!(result, SolveResult::Infeasible { .. }),
+        "(x > NaN m or x > 200mm); x <= 100mm must be Infeasible; got {result:?}"
+    );
 }

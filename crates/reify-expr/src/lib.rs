@@ -4057,12 +4057,9 @@ fn eval_binop(op: BinOp, left: &CompiledExpr, right: &CompiledExpr, ctx: &EvalCo
         BinOp::Div => eval_div(&lv, &rv),
         BinOp::Mod => eval_mod(&lv, &rv),
         BinOp::Pow => eval_pow(&lv, &rv),
-        BinOp::Eq => eval_eq(&lv, &rv),
-        BinOp::Ne => eval_ne(&lv, &rv),
-        BinOp::Lt => eval_cmp(&lv, &rv, |a, b| a < b),
-        BinOp::Le => eval_cmp(&lv, &rv, |a, b| a <= b),
-        BinOp::Gt => eval_cmp(&lv, &rv, |a, b| a > b),
-        BinOp::Ge => eval_cmp(&lv, &rv, |a, b| a >= b),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            eval_comparison(op, &lv, &rv).expect("every comparison op has a verdict")
+        }
         BinOp::And | BinOp::Or | BinOp::Implies => unreachable!(),
     };
     // Push OpContractFailed when the result is Undef AND a sink is attached.
@@ -5245,6 +5242,25 @@ pub(crate) fn eval_ne(lv: &Value, rv: &Value) -> Value {
     }
 }
 
+/// The language's verdict on the comparison `lv op rv` for the six comparison
+/// ops (`==` `!=` `<` `<=` `>` `>=`), `None` for any other op: the one
+/// comparison table, which `eval_binop` routes through. Public so the
+/// DimensionalSolver's acceptance calls the checker's own verdict, as it
+/// calls [`eval_eq`] for equality rows (#6653), instead of re-deriving the
+/// dimension and Enum dispatch.
+pub fn eval_comparison(op: BinOp, lv: &Value, rv: &Value) -> Option<Value> {
+    let verdict = match op {
+        BinOp::Eq => eval_eq(lv, rv),
+        BinOp::Ne => eval_ne(lv, rv),
+        BinOp::Lt => eval_cmp(lv, rv, |a, b| a < b),
+        BinOp::Le => eval_cmp(lv, rv, |a, b| a <= b),
+        BinOp::Gt => eval_cmp(lv, rv, |a, b| a > b),
+        BinOp::Ge => eval_cmp(lv, rv, |a, b| a >= b),
+        _ => return None,
+    };
+    Some(verdict)
+}
+
 /// The language's order verdict on two evaluated operands: `Undef` when
 /// [`dimensions_incomparable`] holds, and for any Enum operand.
 pub(crate) fn eval_cmp(lv: &Value, rv: &Value, cmp: fn(f64, f64) -> bool) -> Value {
@@ -6367,6 +6383,67 @@ mod tests {
 
         assert_eq!(eval_eq(&mm_val(3.0), &mm_val(3.0)), Value::Bool(true));
         assert_eq!(eval_ne(&mm_val(3.0), &mm_val(4.0)), Value::Bool(true));
+    }
+
+    #[test]
+    fn eval_comparison_is_the_verdict_eval_expr_gives_each_comparison_op() {
+        let mass = Value::Scalar {
+            si_value: 1.0,
+            dimension: DimensionVector::MASS,
+        };
+        let operand_pairs = [
+            (mm_val(3.0), mm_val(4.0)),
+            (mm_val(4.0), mm_val(3.0)),
+            (mm_val(3.0), mm_val(3.0)),
+            (mm_val(10.0), mm_val(10.0005)),
+            (mm_val(1.0), mass),
+            (Value::Int(2), Value::Real(2.5)),
+            (
+                Value::enum_unit("Fit", "Loose"),
+                Value::enum_unit("Fit", "Tight"),
+            ),
+        ];
+        let comparison_ops = [
+            BinOp::Eq,
+            BinOp::Ne,
+            BinOp::Lt,
+            BinOp::Le,
+            BinOp::Gt,
+            BinOp::Ge,
+        ];
+        let values = ValueMap::new();
+        for (left, right) in &operand_pairs {
+            for op in comparison_ops {
+                let expr = CompiledExpr::binop(
+                    op,
+                    lit(left.clone(), left.infer_type()),
+                    lit(right.clone(), right.infer_type()),
+                    Type::Bool,
+                );
+                assert_eq!(
+                    eval_comparison(op, left, right),
+                    Some(eval_expr(&expr, &EvalContext::simple(&values))),
+                    "{left:?} {op:?} {right:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_comparison_has_no_verdict_for_a_non_comparison_op() {
+        for op in [
+            BinOp::Add,
+            BinOp::Mul,
+            BinOp::And,
+            BinOp::Or,
+            BinOp::Implies,
+        ] {
+            assert_eq!(
+                eval_comparison(op, &mm_val(3.0), &mm_val(3.0)),
+                None,
+                "{op:?}"
+            );
+        }
     }
 
     // ── Enum eval tests ──────────────────────────────────

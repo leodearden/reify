@@ -22,22 +22,20 @@ fn host() -> Host {
 
 const SRC: &[&str] = &["src/"];
 
-const ORIENTATION_EXEMPT_AND_TEST_ITEMS: &[&str] = &[
-    TEST_ITEMS[0],
-    "pub(super) fn order_holds",
-    "fn comparison_violation",
-    "fn settled_edge",
-];
+const ORIENTATION_EXEMPT_AND_TEST_ITEMS: &[&str] = &[TEST_ITEMS[0], "fn settled_edge"];
 const SIGNED_TERM_EXPR_AND_TEST_ITEMS: &[&str] = &[TEST_ITEMS[0], "fn signed_term_expr"];
 
 const RATCHETS: &[Ratchet] = &[
     // Needle `BinOp::Gt =>` matches both a combined `BinOp::Ge | BinOp::Gt =>`
     // arm and a separate `BinOp::Gt =>` arm anywhere under src/, hc4.rs and
-    // interval.rs included. The three skipped fns compare f64 values or map
-    // strictness, not operand orientation. A skip matches an item's header,
-    // visibility included, in every file under src/, so each names one item:
-    // solver/residual.rs's order_holds and comparison_violation, and
-    // solver/derive.rs's LeafProbe::settled_edge. A textual proxy: a
+    // interval.rs included. One fn is skipped: solver/derive.rs's
+    // LeafProbe::settled_edge, whose `BinOp::Gt => BinOp::Ge` maps
+    // strictness, not operand orientation or comparison semantics. A skip
+    // matches an item's header, visibility included, in every file under
+    // src/, so it names one item. Nothing else is skipped: solver/residual.rs's
+    // comparison_verdict is the single comparison table, and the NM cost
+    // (comparison_violation) and LeafProbe::holds_at route through it, so an
+    // order arm reappearing in either fails this row. A textual proxy: a
     // `BinOp::Gt | BinOp::Ge =>` spelling escapes it.
     Ratchet {
         name: "ge-gt-orientation-arms",
