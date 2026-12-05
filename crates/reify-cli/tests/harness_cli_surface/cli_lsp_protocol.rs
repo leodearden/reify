@@ -23,7 +23,7 @@ static LSP_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// tests. The lock guards `()` (unit type), so there is no inconsistent state
 /// to worry about; silent recovery is strictly better than propagating the
 /// poison. This pattern is used at several other sites in the codebase,
-/// e.g. `priority_promotion.rs` and `mocks.rs`. It was also used by
+/// e.g. `mocks.rs`. It was also used by
 /// `reify-runtime/src/concurrent.rs` and
 /// `reify-runtime/src/concurrent_eval.rs`, both deleted in c1b8dba3f7
 /// (task 5065, task ο step-2); neither file exists any more.

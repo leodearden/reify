@@ -272,7 +272,7 @@ subprojects:
       - decision: "Custom incremental engine instead of Salsa; immutable im-rs HAMT snapshots with O(1) clone"
         why: "docs/research/salsa-fit-gap-analysis.md — the snapshot model, two-phase resolution and topology-changing guards don't fit Salsa. NodeCache clone intentionally drops warm_state."
       - decision: "reify-runtime's async ConcurrentScheduler / ConcurrentEvalAdapter were DELETED as dead code (task 5065, 2026-07-18)"
-        why: "Zero production callers. The crate is now commitment.rs + priority_promotion.rs + warm_startable_assert.rs, consumed by reify-ir, reify-cli dev and the kernels' warm_register sites. Do not flag the missing scheduler as a regression, and do not resurrect it without a consumer. WarmStatePool lives in reify-eval; its drain_events are journaled and consumed by the GUI's EngineSession (task 3582)."
+        why: "Zero production callers. The crate is now commitment.rs + warm_startable_assert.rs (PriorityPromoter / priority_promotion.rs was deleted for the same reason by #9211), consumed by reify-ir, reify-cli dev and the kernels' warm_register sites. Do not flag the missing scheduler as a regression, and do not resurrect it without a consumer. WarmStatePool lives in reify-eval; its drain_events are journaled and consumed by the GUI's EngineSession (task 3582)."
       - decision: "Type::Real was deleted (task 4373); Real is a resolver spelling of the dimensionless scalar"
         why: "Canonicalisation is complete, not partial — there is one dimensionless cell."
       - decision: "reify-builtins is an enum-keyed registry (BuiltinRow/BuiltinId) that holds no Value and no fn pointers, depends on reify-core only, and has migrated only the α seed"
