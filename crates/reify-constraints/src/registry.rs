@@ -309,8 +309,8 @@ impl SolverRegistry {
     /// Slot assignments (discrete routing: PRD2 §4.1,
     /// `docs/prds/v0_6/discrete-cost-minimisation.md`):
     /// - Dimensional: `DimensionalSolver` (Nelder-Mead; handles length/angle/scalar)
-    /// - Geometric: `SolveSpaceSolver` (SolveSpace; handles `std::distance`,
-    ///   `std::angle_between`, `std::parallel`, `std::tangent`, `std::geo::*`)
+    /// - Geometric: `SolveSpaceSolver` (SolveSpace); a component reaches it by
+    ///   [`crate::ConstraintClassifier`]'s name table (classifier.rs)
     /// - Logical: `CpSatSolver`
     /// - CrossDomain fallback: `DiscreteFirstFallback` — an all-discrete
     ///   component goes to CP-SAT, anything else to `DimensionalSolver`

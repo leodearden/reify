@@ -14,7 +14,7 @@ struct DomainFlags {
     has_numeric: bool,
     /// Saw a Bool leaf or Bool-typed ValueRef.
     has_logical: bool,
-    /// Saw a geometry-related function call.
+    /// Saw a call that routes to the geometric solver (`is_geometry_qualified_name`).
     has_geometric: bool,
 }
 
@@ -37,35 +37,31 @@ impl DomainFlags {
     }
 }
 
-/// Known geometry-related function qualified name prefixes.
+/// Whether a call routes its constraint to the geometric solver. Entries are the
+/// compiler's emitted `std::<name>`:
+/// - `std::distance`, the arity-2 query, is the one a compile-clean `constraint` reaches;
+/// - the relation names follow the compiler's `RELATION_FN_NAMES` (held by
+///   classifier_tests' relation-vocabulary test), although the compiler refuses a
+///   relation in `constraint` position.
 ///
-/// The trailing `matches!` arm names individual geometry builtins that do not
-/// share the `std::geo::` / `std::geometry::` prefixes. It includes the
-/// geometric-relation vocabulary (geometric-relations γ, task 4383): a relation
-/// is a DOF-removal directive over geometry, so a relation call classifies as
-/// `Geometric` exactly like the geometry queries. `std::parallel`/`std::tangent`
-/// were already present (they are also relation names); the remaining seven
-/// (`coincident`/`on`/`antiparallel`/`perpendicular`/`concentric`/`flush`/`offset`)
-/// are added here. `std::distance`/`std::angle` already route via this arm and
-/// the `starts_with` prefixes, so the arity-3 DRIVE forms route too.
+/// `std::angle` is deliberately absent: SolveSpace's angle pattern needs segment
+/// operands, while the compiler's `angle` takes Directions (held by the
+/// compiled-angle test).
 fn is_geometry_qualified_name(qualified_name: &str) -> bool {
-    qualified_name.starts_with("std::geo::")
-        || qualified_name.starts_with("std::geometry::")
-        || matches!(
-            qualified_name,
-            "std::distance"
-                | "std::angle_between"
-                | "std::parallel"
-                | "std::tangent"
-                | "std::concentric"
-                | "std::flush"
-                | "std::offset"
-                | "std::coincident"
-                | "std::perpendicular"
-                | "std::antiparallel"
-                | "std::on"
-                | "std::fasten"
-        )
+    matches!(
+        qualified_name,
+        "std::distance"
+            | "std::parallel"
+            | "std::tangent"
+            | "std::concentric"
+            | "std::flush"
+            | "std::offset"
+            | "std::coincident"
+            | "std::perpendicular"
+            | "std::antiparallel"
+            | "std::on"
+            | "std::fasten"
+    )
 }
 
 /// Classifies constraint expressions into their constraint domain.
