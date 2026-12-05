@@ -2253,6 +2253,78 @@ mod cli {
         );
     }
 
+    /// How the operator spells a `--pattern` list (order, padding, repeats)
+    /// does not change which detectors run: two spellings of one run set give
+    /// the same findings from the real binary.
+    #[test]
+    fn pattern_spelling_does_not_change_the_run_set() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let dir = tmp.path();
+
+        let tasks = vec![task_fixture("3242", "done", Some("merged"), Some("deadbeef"))];
+        let tasks_file = write_tasks_json(dir, &tasks);
+        let runs_db = write_empty_runs_db(dir);
+        git_init_commit_all(dir);
+
+        let bin = test_package::bin_exe("reify-audit");
+        let run = |pattern: &str| {
+            let out = Command::new(&bin)
+                .args([
+                    "--task",
+                    "3242",
+                    "--no-jcodemunch",
+                    "--pattern",
+                    pattern,
+                    "--tasks-file",
+                    tasks_file.to_str().unwrap(),
+                    "--runs-db",
+                    runs_db.to_str().unwrap(),
+                    "--project-root",
+                    dir.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap_or_else(|e| panic!("invoke reify-audit --pattern {pattern:?}: {e}"));
+            assert_ne!(
+                out.status.code(),
+                Some(125),
+                "--pattern {pattern:?} must be accepted; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let findings = parse_findings_from_stderr(&String::from_utf8_lossy(&out.stderr));
+            // A sorted Vec, not a set, so a detector dispatched twice shows.
+            let mut triples: Vec<(String, String, String)> = findings
+                .iter()
+                .map(|f| {
+                    let field = |name: &str| f[name].as_str().unwrap_or_default().to_string();
+                    (field("pattern"), field("severity"), field("subject_key"))
+                })
+                .collect();
+            triples.sort();
+            (out.status.code(), triples)
+        };
+
+        let (canonical_code, canonical) = run("P2,P5");
+        let (respelled_code, respelled) = run(" P5 , P2,P5,P2");
+
+        assert!(
+            canonical.contains(&(
+                "P5PhantomDone".to_string(),
+                "High".to_string(),
+                "3242".to_string()
+            )),
+            "the canonical run must find P5PhantomDone/High/3242, or the \
+             comparison is vacuous; got: {canonical:?}"
+        );
+        assert_eq!(
+            respelled_code, canonical_code,
+            "respelling the run set must not change the exit code"
+        );
+        assert_eq!(
+            respelled, canonical,
+            "respelling the run set must not change the findings"
+        );
+    }
+
     /// `--pattern P1,BOGUS` must exit 125 with a clear error naming `BOGUS`
     /// and listing the known tokens.
     #[test]
