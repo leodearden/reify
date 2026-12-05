@@ -734,8 +734,8 @@ _recoverable() {
 # `[ -f ]` FOLLOWS symlinks, which is what makes the common real-lane shape
 # degrade correctly with no special case: .task/plan.json is an absolute symlink
 # into dark-factory's task-meta storage, and it dangles until the architect
-# writes the plan. Where that layout is defined: the runbook's "What a lane's
-# `.task/` holds" (docs/notes/warm-lane-audit-runbook.md).
+# writes the plan. Where to find that layout's definition: the runbook's "What a
+# lane's `.task/` holds" (docs/notes/warm-lane-audit-runbook.md).
 _plan_record() {
     local dir="$1"
     local record="$dir/.task/plan.json"

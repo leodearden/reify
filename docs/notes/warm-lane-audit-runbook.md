@@ -318,21 +318,22 @@ Folding `STRANDED` into the ranked verdict would either hide it beneath `LIVE` o
   describes one instant of one record — the orchestrator rewrites these on every acquire/release.
   See "Reading a PINNED-heavy pool" for the cause vocabulary and what each one means.
 
-- **A6 — fail-safe, read-only plan read.** An unreadable or corrupt `<lane>/.task/plan.json`, an
-  anchor commit absent from the object DB, or an anchor whose patch equivalence cannot be decided,
-  all degrade that lane to `plan_sync=UNKNOWN`. It never aborts, and — exactly as A1 binds the
+- **A6 — fail-safe, read-only plan read.** A corrupt `<lane>/.task/plan.json`, one that passes the
+  existence-and-readability guard but whose read then fails (cause `no-readable-record`), an anchor
+  commit absent from the object DB, or an anchor whose patch equivalence cannot be decided, all
+  degrade that lane to `plan_sync=UNKNOWN`. It never aborts, and — exactly as A1 binds the
   other two surfaces — never creates the `.task/` dir or the record: no `>`-open, `touch` or
   `mkdir` anywhere on that path, and every git call is a pure reader (`cat-file -e`,
   `merge-base --is-ancestor`, `cherry`). It **never accuses a strand it cannot evidence**: an
   absent anchor object is `UNKNOWN`, never `STRANDED`, and a non-ancestor anchor whose patch
   survives in `HEAD` is `REWRITTEN`, never `STRANDED`. "Nothing recorded yet" stays the distinct
-  `-` sentinel, so a fresh lane's all-pending plan never inflates the unknown count. A missing
-  `plan.json` reads `-` too, including the **dangling** absolute symlink into dark-factory's
-  task-meta storage: it dangles until the architect writes the plan, and again once a terminal
-  task's storage has been reclaimed. Verdict, cause, anchor and `task_id` all come from a **single
-  read**, so one row never describes two instants of a record the architect and the
-  implementer both rewrite mid-run. The script **never repairs** what it finds (A1; PRD §9.5
-  inv.12).
+  `-` sentinel, so a fresh lane's all-pending plan never inflates the unknown count. A missing or
+  unreadable `plan.json` fails that guard and reads `-` too, including the **dangling** absolute
+  symlink into dark-factory's task-meta storage: it dangles until the architect writes the plan,
+  and again once a terminal task's storage has been reclaimed. Verdict, cause, anchor and `task_id`
+  all come from a **single read**, so one row never describes two instants of a record the
+  architect and the implementer both rewrite mid-run. The script **never repairs** what it finds
+  (A1; PRD §9.5 inv.12).
 
 ### What a lane's `.task/` holds
 
@@ -340,8 +341,7 @@ This audit reads only `<lane>/.task/plan.json`, through the link. Which task art
 `.task/` links, and where the rest (`metadata.json`, `reviews/`, `verdicts/`) live, is defined only
 by dark-factory's routing table, `orchestrator/src/orchestrator/artifacts.py` (`ARTIFACT_ROOTS`,
 `LANE_SYMLINKED_ARTIFACTS`); its agent-facing statement is
-`orchestrator/src/orchestrator/agents/lane_task_guidance.py`. A task's identity and status come from
-the fused-memory `get_task` tool, not from a file under `.task/`.
+`orchestrator/src/orchestrator/agents/lane_task_guidance.py`.
 
 ## "A plan.json done-step commit SHA is dangling / unreachable" — EXPECTED, not a defect
 
