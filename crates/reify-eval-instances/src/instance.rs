@@ -691,19 +691,11 @@ fn declared_members(
     written
         .into_iter()
         .map(|written| {
-            let (evaluated_by, guards) =
+            let (evaluated_by, guards, role) =
                 evaluation(&written.name, &written.declarations, member_kinds, scope);
-            let (deciding, _) = written
-                .declarations
-                .last()
-                .expect("a written name has a declaration");
             DeclaredMember {
-                parameter: deciding.parameter,
-                contained: match deciding.kind {
-                    MemberKind::Sub => Some(Contained::Sub),
-                    MemberKind::Collection => Some(Contained::Collection),
-                    _ => None,
-                },
+                parameter: role.parameter,
+                contained: role.contained,
                 name: written.name,
                 evaluated_by,
                 guards,
@@ -908,25 +900,65 @@ fn declared_guards(table: &MemberTable, site: TableSite<'_>) -> Vec<DeclaredGuar
     guards
 }
 
-/// How `name`, with `declarations`, is evaluated in `scope`, and the
-/// guard cells it is declared under. One declaration outside an alternative
-/// is evaluated by its row under its guards. A name of θ₂'s answers
-/// no-kind-supplied under a guard: one declared in an alternative, under
-/// the guards enclosing it, or one declared more than once where any
-/// declaration is guarded, under none (rule E).
+/// What a name is to its instance's value and member lists: whether the
+/// value reads it as a parameter, and whether the lists list it as a sub or
+/// a collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Role {
+    parameter: bool,
+    contained: Option<Contained>,
+}
+
+impl Role {
+    /// The role `member` declares.
+    fn of(member: &Member) -> Self {
+        Self {
+            parameter: member.parameter,
+            contained: match member.kind {
+                MemberKind::Sub => Some(Contained::Sub),
+                MemberKind::Collection => Some(Contained::Collection),
+                _ => None,
+            },
+        }
+    }
+
+    /// Every role any of `declarations` declares: a parameter if any is
+    /// one, contained as the first contained one is. A name that answers
+    /// no-kind-supplied takes this, so the value and the lists read it and
+    /// fail whatever its declarations' order, rather than leave it out.
+    fn of_any(declarations: &[(&Member, Placement)]) -> Self {
+        let roles = || declarations.iter().map(|(member, _)| Self::of(member));
+        Self {
+            parameter: roles().any(|role| role.parameter),
+            contained: roles().find_map(|role| role.contained),
+        }
+    }
+}
+
+/// How `name`, with `declarations`, is evaluated in `scope`, the guard
+/// cells it is declared under, and its role. One declaration outside an
+/// alternative is evaluated by its row under its guards. A name of θ₂'s
+/// answers no-kind-supplied under a guard, taking every role any of its
+/// declarations declares: one declared in an alternative, under the guards
+/// enclosing it, or one declared more than once where any declaration is
+/// guarded, under none (rule E). Otherwise the last declaration decides.
 fn evaluation(
     name: &PathName,
     declarations: &[(&Member, Placement)],
     member_kinds: &MemberKinds,
     scope: &Scope<'_>,
-) -> (Evaluation, Vec<Step>) {
+) -> (Evaluation, Vec<Step>, Role) {
     if let [(member, placement)] = declarations {
         if placement.in_alternative {
             let failure = Evaluation::Failure(no_kind_supplied(member, true));
-            return (failure, placement.guards.clone());
+            return (failure, placement.guards.clone(), Role::of(member));
         }
         let guards = placement.under(scope.site, member.guard);
-        return (by_row(name, member, member_kinds, scope), guards);
+        return (
+            by_row(name, member, member_kinds, scope),
+            guards,
+            Role::of(member),
+        );
     }
     if let Some((guarded, _)) = declarations
         .iter()
@@ -935,12 +967,17 @@ fn evaluation(
         return (
             Evaluation::Failure(no_kind_supplied(guarded, true)),
             Vec::new(),
+            Role::of_any(declarations),
         );
     }
     let (deciding, _) = declarations
         .last()
         .expect("a written name has a declaration");
-    (by_row(name, deciding, member_kinds, scope), Vec::new())
+    (
+        by_row(name, deciding, member_kinds, scope),
+        Vec::new(),
+        Role::of(deciding),
+    )
 }
 
 /// How `name`, decided by its declaration `deciding`, is evaluated in
@@ -1324,6 +1361,48 @@ mod tests {
                 InstanceKind::declares(&c, &step_map::as_value()),
                 Some(expected.clone()),
                 "at_root {at_root}"
+            );
+        }
+    }
+
+    /// The name `x`, a parameter where `on` holds and a `let` where it does
+    /// not, written in the order `first` then `second`.
+    fn guarded_parameter_source(first: &str, second: &str) -> String {
+        format!(
+            "structure def Top {{ param on : Bool = true  where on {{ {first} }}  where not on \
+             {{ {second} }}  param y : Int = 3 }}\n"
+        )
+    }
+
+    #[test]
+    fn a_name_answering_no_kind_supplied_is_read_by_the_value_and_lists_whatever_its_order() {
+        let param = "param x : Int = 1";
+        let let_x = "let x = 2";
+        let expected = declarations::as_value(&AsValueReads {
+            definition: in_entry("Top"),
+            parameters: vec![name("on"), name("x"), name("y")],
+        });
+        for (first, second) in [(param, let_x), (let_x, param)] {
+            let definitions = compiled(&guarded_parameter_source(first, second));
+            let top = instance_of(&definitions, "Top", false);
+            assert_eq!(
+                InstanceKind::declares(&top, &step_map::as_value()),
+                Some(expected.clone()),
+                "{first} then {second}"
+            );
+        }
+        let sub = "sub x : Fan";
+        let children = MemberValues(vec![Listed::Value(vec![member("x"), step_map::as_value()])]);
+        for (first, second) in [(sub, let_x), (let_x, sub)] {
+            let source = format!(
+                "structure def Fan {{ param d : Length = 40mm }}\n{}",
+                guarded_parameter_source(first, second)
+            );
+            let top = instance_of(&compiled(&source), "Top", false);
+            assert_eq!(
+                InstanceKind::declares(&top, &step_map::structural_query(InstanceQuery::Children)),
+                Some(declarations::member_values(&children)),
+                "{first} then {second}"
             );
         }
     }
