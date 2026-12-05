@@ -11,7 +11,7 @@
 use std::ops::ControlFlow;
 
 use reify_core::Type;
-use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind};
+use reify_ir::{CompiledExpr, CompiledExprKind, DeterminacyPredicateKind, Value};
 
 use crate::failure::Unbuilt;
 
@@ -41,6 +41,9 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
     {
         return Some(Unbuilt::SelectorOrGeometry);
     }
+    if opens_a_structure_value(node) {
+        return Some(Unbuilt::OpeningAValue);
+    }
     match &node.kind {
         CompiledExprKind::StructureInstanceCtor { .. } => Some(Unbuilt::MakingAnInstance),
         CompiledExprKind::UserFunctionCall { .. } => Some(Unbuilt::UserFunction),
@@ -53,8 +56,8 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
         CompiledExprKind::AdHocSelector { .. }
         | CompiledExprKind::ResolveSelector { .. }
         | CompiledExprKind::CrossSubGeometryRef(_) => Some(Unbuilt::SelectorOrGeometry),
-        CompiledExprKind::PurposeReflectiveAggregation { .. } => Some(Unbuilt::PurposeReflection),
-        CompiledExprKind::ReflectiveCellList(_) => Some(Unbuilt::ReflectiveList),
+        CompiledExprKind::PurposeReflectiveAggregation { .. }
+        | CompiledExprKind::ReflectiveCellList(_) => Some(Unbuilt::PurposeReflection),
         CompiledExprKind::MetaAccess { .. } => Some(Unbuilt::MetaAccess),
         CompiledExprKind::Literal(_)
         | CompiledExprKind::ValueRef(_)
@@ -74,6 +77,34 @@ fn unbuilt_form(node: &CompiledExpr) -> Option<Unbuilt> {
         | CompiledExprKind::OptionNone
         | CompiledExprKind::RangeConstructor { .. }
         | CompiledExprKind::VariantCtor { .. } => None,
+    }
+}
+
+/// The type the existing compile gives an element of a structural query and
+/// a purpose's generic subject: a copy of reify-compiler's
+/// `WILDCARD_STRUCTURE_KIND`, recorded in PRD section 16.
+const WILDCARD_STRUCTURE: &str = "Structure";
+
+/// A member read on a structure value that the second output's walk did not
+/// type: the compiler lowers `<receiver>.<member>` on a structure-typed
+/// receiver to an index by the member's name. Only a parameter read through
+/// a read of a concrete structure type stays built, since the walk routes
+/// every other member of such a receiver to a reference. A receiver that is
+/// not a read, or a read typed as the wildcard structure (an element of
+/// `self.children` and its kin) or as a trait object, is opening a value
+/// (#10652); an index computed from data is #10886's.
+fn opens_a_structure_value(node: &CompiledExpr) -> bool {
+    let CompiledExprKind::IndexAccess { object, index } = &node.kind else {
+        return false;
+    };
+    if !matches!(index.kind, CompiledExprKind::Literal(Value::String(_))) {
+        return false;
+    }
+    let read = matches!(object.kind, CompiledExprKind::ValueRef(_));
+    match &object.result_type {
+        Type::StructureRef(name) => !read || name == WILDCARD_STRUCTURE,
+        Type::TraitObject(_) => true,
+        _ => false,
     }
 }
 
@@ -99,6 +130,27 @@ mod tests {
         census(&member_unit(&definitions, "A", member).tree)
     }
 
+    /// Member reads on a collection's element value: through a computed
+    /// index, through a conditional, through a quantifier's binder, through
+    /// a binder over `self.children`, which the walk types as the wildcard
+    /// structure, and through a binder typed as a trait object.
+    const VALUES: &str = "trait Tr { param d : Length = 1mm }\n\
+                          structure def Vent { param w : Length = 2mm  pub let r = w / 2 }\n\
+                          structure def B { sub vs : List<Vent>  constraint vs.count == 2  \
+                          param ts : List<Tr>  \
+                          param i : Int = 0  \
+                          let wi = vs[i].w  \
+                          let pick = (if i > 0 then vs[0] else vs[1]).w  \
+                          let q = forall v in vs: v.w > 1mm  \
+                          let qc = forall c in self.children: c.r == c.r  \
+                          let qw = forall c in self.children: c.w == c.w  \
+                          let qt = forall t in ts: t.d > 0mm }\n";
+
+    fn census_of_value_read(member: &str) -> Option<Unbuilt> {
+        let definitions = compiled(VALUES);
+        census(&member_unit(&definitions, "B", member).tree)
+    }
+
     #[test]
     fn making_an_instance_is_not_built() {
         assert_eq!(census_of("c"), Some(Unbuilt::MakingAnInstance));
@@ -120,5 +172,23 @@ mod tests {
     fn arithmetic_and_determined_are_built() {
         assert_eq!(census_of("plain"), None);
         assert_eq!(census_of("d"), None);
+    }
+
+    #[test]
+    fn a_member_read_on_a_structure_value_that_is_not_a_read_opens_a_value() {
+        assert_eq!(census_of_value_read("wi"), Some(Unbuilt::OpeningAValue));
+        assert_eq!(census_of_value_read("pick"), Some(Unbuilt::OpeningAValue));
+    }
+
+    #[test]
+    fn a_concretely_typed_binders_parameter_read_is_built() {
+        assert_eq!(census_of_value_read("q"), None);
+    }
+
+    #[test]
+    fn a_member_read_through_a_binder_the_walk_cannot_type_opens_a_value() {
+        assert_eq!(census_of_value_read("qc"), Some(Unbuilt::OpeningAValue));
+        assert_eq!(census_of_value_read("qw"), Some(Unbuilt::OpeningAValue));
+        assert_eq!(census_of_value_read("qt"), Some(Unbuilt::OpeningAValue));
     }
 }

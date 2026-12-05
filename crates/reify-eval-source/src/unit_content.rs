@@ -276,9 +276,10 @@ struct Conformer<'m> {
 }
 
 impl<'m> InstanceReads<'m> {
-    /// The reads of a unit whose roots are `roots`: each reference with no steps
-    /// that reads the value of the instance the unit is about, or in a sub's
-    /// braces of the writer. Their ids are local to the unit already.
+    /// The reads of a unit whose roots are `roots`: each reference that reads
+    /// the value of the instance the unit is about, or in a sub's braces of
+    /// the writer, its one step `/as-value`. Their ids are local to the unit
+    /// already.
     fn of_unit(
         references: &ReferenceTable,
         roots: &Roots<'_>,
@@ -287,7 +288,8 @@ impl<'m> InstanceReads<'m> {
         let reads = references
             .iter()
             .filter(|reference| {
-                reference.steps.is_empty() && matches!(reference.read, ReferenceRead::Value)
+                reference.steps == [PathStep::AsValue]
+                    && matches!(reference.read, ReferenceRead::Value)
             })
             .filter_map(|reference| {
                 let definition = match &reference.root {

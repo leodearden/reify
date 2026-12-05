@@ -25,6 +25,7 @@ use reify_eval_core::{
 };
 
 use crate::arguments_verdict::ArgumentsVerdictKind;
+use crate::as_value::AsValueKind;
 use crate::cell::CellKind;
 use crate::collection::CollectionKind;
 use crate::constraint::ConstraintKind;
@@ -36,6 +37,7 @@ use crate::host::answer::{self, AnswerFailure, HostAnswer};
 use crate::host::body_runs::BodyRuns;
 use crate::instance::InstanceKind;
 use crate::member_table::MemberTableKind;
+use crate::member_values::MemberValuesKind;
 use crate::presence::PresenceUndetermined;
 use crate::summary::SummaryKind;
 use crate::unsupplied::UnsuppliedKind;
@@ -69,6 +71,7 @@ impl OnCore {
     pub(crate) fn new() -> Self {
         let registered = Registered::default()
             .kind::<ArgumentsVerdictKind>()
+            .and_then(Registered::kind::<AsValueKind>)
             .and_then(Registered::kind::<CellKind>)
             .and_then(Registered::kind::<CollectionKind>)
             .and_then(Registered::kind::<ConstraintKind>)
@@ -77,6 +80,7 @@ impl OnCore {
             .and_then(Registered::kind::<ForallValuesKind>)
             .and_then(Registered::kind::<InstanceKind>)
             .and_then(Registered::kind::<MemberTableKind>)
+            .and_then(Registered::kind::<MemberValuesKind>)
             .and_then(Registered::kind::<SummaryKind>)
             .and_then(Registered::kind::<UnsuppliedKind>)
             .expect("this crate's kind ids are distinct");

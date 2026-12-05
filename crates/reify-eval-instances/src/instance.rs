@@ -69,32 +69,43 @@
 //! collection: a count written there is an ordinary constraint. They do
 //! declare forall blocks, numbered among the braces' constraints.
 //!
-//! Every instance declares `summary` and `arguments`, the built-in verdict
-//! on its arguments, which is given the parameters its declarer wrote an
-//! argument for, each with its argument's braces guard and whether the
-//! instance's table declares it. The summary is handed what it reads: each
-//! constraint, each forall block, each member that is an instance or a
+//! Every instance declares `summary`, `arguments`, the built-in verdict on
+//! its arguments, and `as-value`, itself read as a value. The verdict is
+//! given the parameters its declarer wrote an argument for, each with its
+//! argument's braces guard and whether the instance's table declares it.
+//! The value is given the definition and each name of its table whose role
+//! is a parameter. Every instance also declares its member lists,
+//! `children`, `members` and `descendants`, each a list of member values
+//! ([`crate::member_lists`]) over the names of its table whose role is a sub
+//! or a collection, in declaration order; braces declare neither. A name
+//! one declaration decides takes that declaration's role. A name of θ₂'s,
+//! which answers no-kind-supplied, takes every role any of its declarations
+//! gives it ([`Role::of_any`]), so the value and the lists read it and are
+//! blocked, whatever its declarations' order, rather than leave it out.
+//! The summary is handed what it reads:
+//! each constraint, each forall block, each member that is an instance or a
 //! collection, every other named member, and each guard and count cell; it
 //! reads the verdict on arguments, a fixed child, untold.
 
 use reify_core::{DefinitionName, PathName};
 use reify_eval_core::{Cx, Declaration, Hash128, InputKey, Kind, KindId, Produced, Ref, Step};
 use reify_eval_source::{
-    ArgumentScope, CollectionMember, CollectionRoot, DeclaredType, ForallOver, Guard, KeyedEntry,
-    Member, MemberKind, MemberTable,
+    ArgumentScope, CollectionMember, CollectionRoot, DeclaredType, ForallOver, Guard,
+    InstanceQuery, KeyedEntry, Member, MemberKind, MemberTable,
 };
 
 use crate::content::content_of;
 use crate::core_seam;
 use crate::declarations::{
-    self, ARGUMENTS, AT_ROOT, AtRoot, BRACES, CellSource, Collection, CollectionAt, CollectionBy,
-    ConstraintSource, DEFINITION, Given, Instantiation, MEMBER_KINDS, SummaryReads, TABLE,
-    WrittenEntry,
+    self, ARGUMENTS, AT_ROOT, AsValueReads, AtRoot, BRACES, CellSource, Collection, CollectionAt,
+    CollectionBy, ConstraintSource, DEFINITION, Given, Instantiation, MEMBER_KINDS, SummaryReads,
+    TABLE, WrittenEntry,
 };
 use crate::failure::{CountFailure, InstanceFailure, Unbuilt};
 use crate::guards;
 use crate::kind_ids;
 use crate::member_kinds::MemberKinds;
+use crate::member_lists::{self, Contained};
 use crate::step_map;
 use crate::table_site::TableSite;
 use crate::unit_key;
@@ -105,14 +116,15 @@ pub(crate) struct InstanceKind;
 
 /// An instance: whether it is a root, what its definition's table
 /// declares, what the table written in its braces declares, the guard
-/// cells of its arguments among the braces', and the parameters its
-/// declarer gave an argument.
+/// cells of its arguments among the braces', the parameters its declarer
+/// gave an argument, and what its value reads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PresentInstance {
     at_root: bool,
     own: Declared,
     braces: Declared,
     given: Vec<Given>,
+    as_value: AsValueReads,
 }
 
 /// What one table declares: its members, its constraints, the `k`th at
@@ -126,13 +138,17 @@ struct Declared {
     guards: Vec<DeclaredGuard>,
 }
 
-/// A named member, how it is evaluated, and the guard cells it is declared
-/// under, outermost first.
+/// A named member, how it is evaluated, the guard cells it is declared
+/// under, outermost first, and its role ([`Role`]): whether its instance's
+/// value reads it as a parameter, and whether its instance's member lists
+/// list it as a sub or a collection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DeclaredMember {
     name: PathName,
     evaluated_by: Evaluation,
     guards: Vec<Step>,
+    parameter: bool,
+    contained: Option<Contained>,
 }
 
 /// A constraint, and the guard cells it is declared under.
@@ -200,7 +216,7 @@ enum ConstraintEvaluation {
 impl Kind for InstanceKind {
     type Out = PresentInstance;
     const ID: KindId = kind_ids::INSTANCE;
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 11;
 
     async fn run(cx: &Cx) -> Produced<PresentInstance> {
         match instance(cx).await {
@@ -222,6 +238,15 @@ impl Kind for InstanceKind {
         }
         if *step == step_map::arguments() {
             return Some(declarations::arguments_verdict(&out.given));
+        }
+        if *step == step_map::as_value() {
+            return Some(declarations::as_value(&out.as_value));
+        }
+        if let Some(query) = STRUCTURAL_QUERIES
+            .into_iter()
+            .find(|query| *step == step_map::structural_query(*query))
+        {
+            return Some(declarations::member_values(&out.own.member_values(query)));
         }
         if let Some(k) = step_map::constraint_index(step) {
             return out.own.constraint(k);
@@ -249,15 +274,28 @@ impl Kind for InstanceKind {
         let defs = out.at_root.then(step_map::defs);
         let members = out.member_steps().map(|(step, _)| step);
         let constraints = out.constraint_steps().map(|(step, _)| step);
-        let fixed = [step_map::summary(), step_map::arguments()];
+        let fixed = [
+            step_map::summary(),
+            step_map::arguments(),
+            step_map::as_value(),
+        ];
+        let queries = STRUCTURAL_QUERIES.map(step_map::structural_query);
         defs.into_iter()
             .chain(members)
             .chain(constraints)
             .chain(out.count_steps())
             .chain(out.guard_steps())
             .chain(fixed)
+            .chain(queries)
     }
 }
+
+/// The structural queries every instance answers, each a member list.
+const STRUCTURAL_QUERIES: [InstanceQuery; 3] = [
+    InstanceQuery::Children,
+    InstanceQuery::Members,
+    InstanceQuery::Descendants,
+];
 
 impl PresentInstance {
     /// What the instance's summary reads.
@@ -462,6 +500,15 @@ impl Written<'_> {
                 .arguments
                 .map(|arguments| given(arguments, &own.members))
                 .unwrap_or_default(),
+            as_value: AsValueReads {
+                definition: self.definition.clone(),
+                parameters: own
+                    .members
+                    .iter()
+                    .filter(|member| member.parameter)
+                    .map(|member| member.name.clone())
+                    .collect(),
+            },
             own,
             braces,
         }
@@ -503,6 +550,17 @@ impl Declared {
         let guard = self.guards.iter().find(|guard| guard.k == k)?;
         let declaration = guard.evaluated_by.declaration(at_root);
         Some(declarations::under_guards(declaration, &guard.guards))
+    }
+
+    /// What `query` lists of these members: each sub and collection, in
+    /// declaration order.
+    fn member_values(&self, query: InstanceQuery) -> member_lists::MemberValues {
+        member_lists::of_members(
+            query,
+            self.members
+                .iter()
+                .filter_map(|member| member.contained.map(|contained| (&member.name, contained))),
+        )
     }
 
     /// The member `name`, under its guards, declared by an instance that is
@@ -637,9 +695,11 @@ fn declared_members(
     written
         .into_iter()
         .map(|written| {
-            let (evaluated_by, guards) =
+            let (evaluated_by, guards, role) =
                 evaluation(&written.name, &written.declarations, member_kinds, scope);
             DeclaredMember {
+                parameter: role.parameter,
+                contained: role.contained,
                 name: written.name,
                 evaluated_by,
                 guards,
@@ -844,25 +904,65 @@ fn declared_guards(table: &MemberTable, site: TableSite<'_>) -> Vec<DeclaredGuar
     guards
 }
 
-/// How `name`, with `declarations`, is evaluated in `scope`, and the
-/// guard cells it is declared under. One declaration outside an alternative
-/// is evaluated by its row under its guards. A name of θ₂'s answers
-/// no-kind-supplied under a guard: one declared in an alternative, under
-/// the guards enclosing it, or one declared more than once where any
-/// declaration is guarded, under none (rule E).
+/// What a name is to its instance's value and member lists: whether the
+/// value reads it as a parameter, and whether the lists list it as a sub or
+/// a collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Role {
+    parameter: bool,
+    contained: Option<Contained>,
+}
+
+impl Role {
+    /// The role `member` declares.
+    fn of(member: &Member) -> Self {
+        Self {
+            parameter: member.parameter,
+            contained: match member.kind {
+                MemberKind::Sub => Some(Contained::Sub),
+                MemberKind::Collection => Some(Contained::Collection),
+                _ => None,
+            },
+        }
+    }
+
+    /// Every role any of `declarations` declares: a parameter if any is
+    /// one, contained as the first contained one is. A name that answers
+    /// no-kind-supplied takes this, so the value and the lists read it and
+    /// fail whatever its declarations' order, rather than leave it out.
+    fn of_any(declarations: &[(&Member, Placement)]) -> Self {
+        let roles = || declarations.iter().map(|(member, _)| Self::of(member));
+        Self {
+            parameter: roles().any(|role| role.parameter),
+            contained: roles().find_map(|role| role.contained),
+        }
+    }
+}
+
+/// How `name`, with `declarations`, is evaluated in `scope`, the guard
+/// cells it is declared under, and its role. One declaration outside an
+/// alternative is evaluated by its row under its guards. A name of θ₂'s
+/// answers no-kind-supplied under a guard, taking every role any of its
+/// declarations declares: one declared in an alternative, under the guards
+/// enclosing it, or one declared more than once where any declaration is
+/// guarded, under none (rule E). Otherwise the last declaration decides.
 fn evaluation(
     name: &PathName,
     declarations: &[(&Member, Placement)],
     member_kinds: &MemberKinds,
     scope: &Scope<'_>,
-) -> (Evaluation, Vec<Step>) {
+) -> (Evaluation, Vec<Step>, Role) {
     if let [(member, placement)] = declarations {
         if placement.in_alternative {
             let failure = Evaluation::Failure(no_kind_supplied(member, true));
-            return (failure, placement.guards.clone());
+            return (failure, placement.guards.clone(), Role::of(member));
         }
         let guards = placement.under(scope.site, member.guard);
-        return (by_row(name, member, member_kinds, scope), guards);
+        return (
+            by_row(name, member, member_kinds, scope),
+            guards,
+            Role::of(member),
+        );
     }
     if let Some((guarded, _)) = declarations
         .iter()
@@ -871,12 +971,17 @@ fn evaluation(
         return (
             Evaluation::Failure(no_kind_supplied(guarded, true)),
             Vec::new(),
+            Role::of_any(declarations),
         );
     }
     let (deciding, _) = declarations
         .last()
         .expect("a written name has a declaration");
-    (by_row(name, deciding, member_kinds, scope), Vec::new())
+    (
+        by_row(name, deciding, member_kinds, scope),
+        Vec::new(),
+        Role::of(deciding),
+    )
 }
 
 /// How `name`, decided by its declaration `deciding`, is evaluated in
@@ -1013,12 +1118,13 @@ fn written_with_no_unit() -> InstanceFailure {
 mod tests {
     use reify_core::PathName;
     use reify_eval_core::{Kind, KindId, Step};
-    use reify_eval_source::{DefinitionList, MemberKind};
+    use reify_eval_source::{DefinitionList, InstanceQuery, MemberKind};
 
     use super::{InstanceKind, PresentInstance, Written};
-    use crate::declarations::{self, CellSource};
+    use crate::declarations::{self, AsValueReads, CellSource};
     use crate::kind_ids;
     use crate::member_kinds::MemberKinds;
+    use crate::member_lists::{Listed, MemberValues};
     use crate::step_map;
     use crate::test_support::{compiled, declared_steps, in_entry, member_of};
     use crate::unit_key;
@@ -1121,7 +1227,11 @@ mod tests {
                 step_map::constraint(0),
                 step_map::guard(0),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         assert!(InstanceKind::declares(&root, &member("nothing")).is_none());
@@ -1141,7 +1251,11 @@ mod tests {
                 step_map::constraint(0),
                 step_map::guard(0),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         assert!(InstanceKind::declares(&below, &step_map::defs()).is_none());
@@ -1162,7 +1276,11 @@ mod tests {
                 step_map::braces_guard(0),
                 step_map::braces_guard(1),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         assert!(InstanceKind::declares(&p, &member("u")).is_none());
@@ -1194,7 +1312,11 @@ mod tests {
                 step_map::constraint(1),
                 step_map::count(&vents),
                 step_map::summary(),
-                step_map::arguments()
+                step_map::arguments(),
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Children),
+                step_map::structural_query(InstanceQuery::Members),
+                step_map::structural_query(InstanceQuery::Descendants)
             ]
         );
         let count_unit = definitions
@@ -1221,5 +1343,115 @@ mod tests {
             kind_at(&root, &step_map::constraint(1)),
             kind_ids::CONSTRAINT
         );
+    }
+
+    /// Parameters, one inside a guarded group with a sub, a sub, a `let`
+    /// and a `pub let`.
+    const VALUE_SOURCE: &str = "structure def Fan { param d : Length = 40mm }\nstructure def C { \
+                                param a : Bool = true  param t : Length = 1mm  where a { param \
+                                rpm : Int = 1  sub g : Fan }  sub f : Fan  let n = 2  pub let m \
+                                = 3 }\n";
+
+    #[test]
+    fn an_instance_declares_its_value_handed_its_definition_and_its_parameters_only() {
+        let definitions = compiled(VALUE_SOURCE);
+        let expected = declarations::as_value(&AsValueReads {
+            definition: in_entry("C"),
+            parameters: vec![name("a"), name("t"), name("rpm")],
+        });
+        for at_root in [true, false] {
+            let c = instance_of(&definitions, "C", at_root);
+            assert_eq!(
+                InstanceKind::declares(&c, &step_map::as_value()),
+                Some(expected.clone()),
+                "at_root {at_root}"
+            );
+        }
+    }
+
+    /// The name `x`, a parameter where `on` holds and a `let` where it does
+    /// not, written in the order `first` then `second`.
+    fn guarded_parameter_source(first: &str, second: &str) -> String {
+        format!(
+            "structure def Top {{ param on : Bool = true  where on {{ {first} }}  where not on \
+             {{ {second} }}  param y : Int = 3 }}\n"
+        )
+    }
+
+    #[test]
+    fn a_name_answering_no_kind_supplied_is_read_by_the_value_and_lists_whatever_its_order() {
+        let param = "param x : Int = 1";
+        let let_x = "let x = 2";
+        let expected = declarations::as_value(&AsValueReads {
+            definition: in_entry("Top"),
+            parameters: vec![name("on"), name("x"), name("y")],
+        });
+        for (first, second) in [(param, let_x), (let_x, param)] {
+            let definitions = compiled(&guarded_parameter_source(first, second));
+            let top = instance_of(&definitions, "Top", false);
+            assert_eq!(
+                InstanceKind::declares(&top, &step_map::as_value()),
+                Some(expected.clone()),
+                "{first} then {second}"
+            );
+        }
+        let sub = "sub x : Fan";
+        let children = MemberValues(vec![Listed::Value(vec![member("x"), step_map::as_value()])]);
+        for (first, second) in [(sub, let_x), (let_x, sub)] {
+            let source = format!(
+                "structure def Fan {{ param d : Length = 40mm }}\n{}",
+                guarded_parameter_source(first, second)
+            );
+            let top = instance_of(&compiled(&source), "Top", false);
+            assert_eq!(
+                InstanceKind::declares(&top, &step_map::structural_query(InstanceQuery::Children)),
+                Some(declarations::member_values(&children)),
+                "{first} then {second}"
+            );
+        }
+    }
+
+    /// A single sub, a guarded sub, a list collection with its count
+    /// constraint, a parameter, a `let` and a constraint.
+    const LISTS: &str = "structure def Fan { param d : Length = 40mm }\nstructure def V { param w \
+                         : Length = 2mm }\nstructure def L { param a : Bool = true  sub f : Fan  \
+                         sub g : Fan where a  sub vs : List<V>  constraint vs.count == 2  let k \
+                         = 1  constraint k > 0 }\n";
+
+    #[test]
+    fn an_instance_declares_its_member_lists_from_its_subs_and_collections_in_order() {
+        let definitions = compiled(LISTS);
+        let value = |m: &str| Listed::Value(vec![member(m), step_map::as_value()]);
+        let spliced = |m: &str| Listed::Splice(vec![member(m), step_map::as_value()]);
+        let below = |m: &str| {
+            Listed::Splice(vec![
+                member(m),
+                step_map::structural_query(InstanceQuery::Descendants),
+            ])
+        };
+        let lists = [
+            (
+                InstanceQuery::Children,
+                vec![value("f"), value("g"), value("vs")],
+            ),
+            (
+                InstanceQuery::Members,
+                vec![value("f"), value("g"), spliced("vs")],
+            ),
+            (
+                InstanceQuery::Descendants,
+                vec![value("f"), below("f"), value("g"), below("g"), below("vs")],
+            ),
+        ];
+        for at_root in [true, false] {
+            let l = instance_of(&definitions, "L", at_root);
+            for (query, listed) in &lists {
+                assert_eq!(
+                    InstanceKind::declares(&l, &step_map::structural_query(*query)),
+                    Some(declarations::member_values(&MemberValues(listed.clone()))),
+                    "{query:?}, at_root {at_root}"
+                );
+            }
+        }
     }
 }

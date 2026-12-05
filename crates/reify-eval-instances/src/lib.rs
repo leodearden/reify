@@ -3,6 +3,7 @@
 
 mod adapter;
 mod arguments_verdict;
+mod as_value;
 mod cause;
 mod cell;
 mod cell_result;
@@ -21,9 +22,12 @@ mod host;
 mod instance;
 mod kind_ids;
 mod member_kinds;
+mod member_lists;
 mod member_table;
+mod member_values;
 mod presence;
 mod step_map;
+mod structure_value;
 mod summary;
 mod summary_result;
 mod table_site;
@@ -42,3 +46,4 @@ pub use host::{
     SummaryAnswer, Totals, VerdictAnswer,
 };
 pub use member_kinds::MemberKinds;
+pub use structure_value::DECIDED_VALUES_FIELD;

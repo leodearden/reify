@@ -1,8 +1,11 @@
 //! The collection kind (PRD 5.4): a list or keyed collection answers its
 //! elements, each an instance of its element definition, and declares its
-//! `summary`, which reads them as instances. A guarded collection reads its
-//! guards first ([`guards::hold`]), so under a false guard it is absent, not
-//! empty.
+//! `summary`, which reads them as instances, and two lists of member values
+//! ([`crate::member_lists`]): `as-value`, each element's value, and
+//! `descendants`, each element's value then its descendants. A collection
+//! past the children limit answers that failure, so no list of it is read.
+//! A guarded collection reads its guards first ([`guards::hold`]), so under
+//! a false guard it is absent, not empty.
 //!
 //! A keyed collection has one element per entry its declaration binds. A
 //! list collection has as many as its count cell says: an undefined count
@@ -14,6 +17,7 @@
 
 use reify_core::DefinitionName;
 use reify_eval_core::{Cx, Declaration, Hash128, Kind, KindId, Produced, Ref, Step};
+use reify_eval_source::InstanceQuery;
 
 use crate::cause::Class;
 use crate::content::content_of;
@@ -23,6 +27,7 @@ use crate::elements::{Elements, ElementsBy};
 use crate::failure::{CountFailure, InstanceFailure};
 use crate::guards;
 use crate::kind_ids;
+use crate::member_lists;
 use crate::presence::PresenceUndetermined;
 use crate::step_map;
 
@@ -31,7 +36,7 @@ pub(crate) struct CollectionKind;
 impl Kind for CollectionKind {
     type Out = Elements;
     const ID: KindId = kind_ids::COLLECTION;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     async fn run(cx: &Cx) -> Produced<Elements> {
         match elements(cx).await {
@@ -51,11 +56,25 @@ impl Kind for CollectionKind {
                 ..SummaryReads::default()
             }));
         }
-        out.declaration(step)
+        let listed = if *step == step_map::as_value() {
+            InstanceQuery::Children
+        } else if *step == step_map::structural_query(InstanceQuery::Descendants) {
+            InstanceQuery::Descendants
+        } else {
+            return out.declaration(step);
+        };
+        Some(declarations::member_values(&member_lists::of_elements(
+            listed,
+            out.steps(),
+        )))
     }
 
     fn steps(out: &Elements) -> impl Iterator<Item = Step> {
-        out.steps().chain([step_map::summary()])
+        out.steps().chain([
+            step_map::summary(),
+            step_map::as_value(),
+            step_map::structural_query(InstanceQuery::Descendants),
+        ])
     }
 }
 
@@ -119,12 +138,13 @@ async fn positions(cx: &Cx) -> Result<u64, Produced<Elements>> {
 mod tests {
     use reify_core::{PathElement, PathKey, PathName};
     use reify_eval_core::{Kind, Step};
-    use reify_eval_source::{Argument, ArgumentScope, MemberTable};
+    use reify_eval_source::{Argument, ArgumentScope, InstanceQuery, MemberTable};
 
     use super::CollectionKind;
     use crate::declarations::{self, SummaryReads, WrittenEntry};
     use crate::elements::{Elements, ElementsBy};
     use crate::kind_ids;
+    use crate::member_lists::{Listed, MemberValues};
     use crate::step_map;
     use crate::test_support::{declared_steps, in_entry};
     use crate::written_arguments::WrittenArguments;
@@ -175,7 +195,14 @@ mod tests {
         };
         assert_eq!(
             declared_steps::<CollectionKind>(&elements),
-            [at(0), at(1), at(2), step_map::summary()]
+            [
+                at(0),
+                at(1),
+                at(2),
+                step_map::summary(),
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Descendants)
+            ]
         );
         let last = CollectionKind::declares(&elements, &at(2)).expect("element 2 is declared");
         assert_eq!(last.kind(), kind_ids::INSTANCE);
@@ -186,6 +213,35 @@ mod tests {
                 at(0),
                 at(1),
                 at(2)
+            ])))
+        );
+        let value = |e: Step| Listed::Value(vec![e, step_map::as_value()]);
+        let below = |e: Step| {
+            Listed::Splice(vec![
+                e,
+                step_map::structural_query(InstanceQuery::Descendants),
+            ])
+        };
+        assert_eq!(
+            CollectionKind::declares(&elements, &step_map::as_value()),
+            Some(declarations::member_values(&MemberValues(vec![
+                value(at(0)),
+                value(at(1)),
+                value(at(2))
+            ])))
+        );
+        assert_eq!(
+            CollectionKind::declares(
+                &elements,
+                &step_map::structural_query(InstanceQuery::Descendants)
+            ),
+            Some(declarations::member_values(&MemberValues(vec![
+                value(at(0)),
+                below(at(0)),
+                value(at(1)),
+                below(at(1)),
+                value(at(2)),
+                below(at(2))
             ])))
         );
     }
@@ -199,7 +255,13 @@ mod tests {
         };
         assert_eq!(
             declared_steps::<CollectionKind>(&elements),
-            [keyed("intake"), keyed("exhaust"), step_map::summary()]
+            [
+                keyed("intake"),
+                keyed("exhaust"),
+                step_map::summary(),
+                step_map::as_value(),
+                step_map::structural_query(InstanceQuery::Descendants)
+            ]
         );
         assert_eq!(
             CollectionKind::declares(&elements, &keyed("intake")),

@@ -57,6 +57,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
         origin,
         guard,
         visibility,
+        parameter,
         unit,
         arguments,
         collection,
@@ -70,6 +71,7 @@ fn hash_member<H: Hasher>(member: &Member, state: &mut H) {
     hash_origin(origin, state);
     hash_guard(*guard, state);
     hash_visibility(*visibility, state);
+    parameter.hash(state);
     hash_unit(*unit, state);
     hash_arguments(arguments, state);
     hash_collection(collection.as_ref(), state);

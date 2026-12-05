@@ -12,4 +12,5 @@ built = [
     "roots",
     "summary",
     "two-files",
+    "value",
 ]
