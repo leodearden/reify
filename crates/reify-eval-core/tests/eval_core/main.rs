@@ -19,6 +19,7 @@ mod failures;
 mod growth;
 mod hash;
 mod inheritance;
+mod inherited_children;
 mod last_waiter;
 mod limits;
 mod must_not_compile;

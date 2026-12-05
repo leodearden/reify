@@ -339,7 +339,7 @@ Kinds of test: a *named regression* is one test with the model as written; a *co
 - **Sequence:** S0: evaluate demand {ok} → S1 = S0.edit(flag := true); evaluate demand {ok, ok/X} → S2 = S1.edit(flag := false); evaluate demand {ok, ok/X}
 - **What went wrong in the draft reviewed:** Not reviewed: the rule is the post-round-4 fix to F4.
 - **What the contract requires:** S2: ok = true; ok/X answers absent, as a fresh evaluation of S2 does. Missing: a rule that fires whenever the parent's answer changes which children it records, whether that answer came from a run or from the store.
-- **The text does not yet settle this** (undetermined). See the PRD's list of open points.
+- **The text does not yet settle this** (undetermined). See the PRD's list of open points. Settled since: leaf μ₂ (#10565) built the rule, approved by Leo on 2026-12-02 (esc-10565-3); it is in contract 7.1, with a sentence in 4.4.
 
 ### `branch_left_by_an_edit_is_not_evaluated_before_its_reader_is_rechecked`
 
@@ -348,7 +348,7 @@ Kinds of test: a *named regression* is one test with the model as written; a *co
 - **Sequence:** S1 (load = 150N): evaluate demand {r}: detailed = true; the FEA child runs → S2 = S1.edit(load := 50N); evaluate demand {r}; read the FEA kind's body-run counter
 - **What went wrong in the draft reviewed:** Every input of a body's last trace was brought up to date before the body ran, including reads after one whose content had changed, so the untaken branch's expensive node was evaluated (against G3).
 - **What the contract requires:** S2: the FEA child's body runs 0 times; r = 25 (load / 2); a later request on S2 that demands the FEA child's path gets 'absent': the entry passed over when r left that branch was removed from S2's index, so it is not served. Missing: a sentence that a kept node reached by the outward work is not re-checked until its readers' earlier reads are known unchanged (equivalently, that kept nodes are re-checked only through their readers, in read order).
-- **The text does not yet settle this** (partly). See the PRD's list of open points.
+- **The text does not yet settle this** (partly). See the PRD's list of open points. Settled since: contract 7.1 says, as leaf μ₂ (#10565) proposed and Leo approved on 2026-12-02 (esc-10565-3), that a child whose declarer is deferred or passed over is not confirmed without a re-check through its declarer.
 
 ## Leaf ν: Inheriting a node that opened a view
 
@@ -682,7 +682,7 @@ These have no critic report behind them. Each was found by the review of the PRD
 - **Sequence:** flag false; demand `ok` and the child's path (answered "absent") → edit flag to true; evaluate the same demand.
 - **What goes wrong without a rule:** `ok` runs, declares the child and returns true. Its content is unchanged, so nothing downstream is looked at. Its earlier answer declared no child, so no child is re-checked. The child's path stays "absent".
 - **What the contract requires:** the child's path answers the child's result, as a fresh evaluation gives.
-- **The text does not yet settle this.** PRD section 13, point 9.
+- **The text does not yet settle this.** PRD section 13, point 9. Settled since: leaf μ₂ (#10565) built the rule, approved by Leo on 2026-12-02 (esc-10565-3); it is in contract 7.1, with a sentence in 4.4.
 
 ### `repointing_a_passed_along_binding_reaches_the_child`
 

@@ -1,6 +1,8 @@
 //! Which place a read names, and what a path is declared as (contract
 //! 2.1, 7.1-7.4).
 
+use std::sync::Arc;
+
 use crate::content::Content;
 use crate::declaration::{Binding, Declaration};
 use crate::index::{Declared, Entry, Index};
@@ -71,17 +73,19 @@ pub(crate) fn target<'a>(
 
 /// What a path below a node is declared as in a state.
 pub(crate) enum DeclaredBelow {
-    /// A child a running body or lookup declared: as that run declared
-    /// it, however the run ends (contract 7.1).
+    /// A child a run or lookup declared: as that run declared it, however
+    /// the run ends (contract 7.1).
     ByRun(Declared),
     /// Any other path: as its parent's answer gives it at its step, with
-    /// that answer's dependence, under a child a running body declared if
-    /// the parent is at or under one.
+    /// that answer's dependence and run declarers.
     ByParent(Declared<Outcome<Declaration>>),
 }
 
 /// What the path at `path`, at `step` below `parent`, is declared as in
-/// `index`; none where no run declared it and its parent is unanswered.
+/// `index`: as a run or lookup in this state declared it; else as the
+/// parent's answer records its run declared it, with that answer's
+/// dependence; else as the parent's answer gives it at its step. None
+/// where no run in this state declared it and its parent is unanswered.
 pub(crate) fn declared_below(
     path: PathId,
     parent: PathId,
@@ -92,14 +96,31 @@ pub(crate) fn declared_below(
     if let Some(declared) = index.declared_by_run(path) {
         return Some(DeclaredBelow::ByRun(declared.clone()));
     }
-    let parent = index.entry(parent)?;
-    let declaration = declaration_of(step, parent, kinds);
+    let answer = index.entry(parent)?;
+    if let Some(declared) = recorded(parent, step, answer) {
+        return Some(DeclaredBelow::ByRun(declared));
+    }
+    let declaration = declaration_of(step, answer, kinds);
     Some(DeclaredBelow::ByParent(Declared {
         read: declared_content(&declaration),
         declaration,
-        dependence: parent.dependence,
-        under_declared_child: parent.under_declared_child,
+        dependence: answer.dependence,
+        run_declarers: answer.run_declarers.clone(),
     }))
+}
+
+/// What the child at `step` below `parent`, answered `answer`, was
+/// declared as by the run that produced that answer, as its record holds
+/// it, with that answer's dependence; none where the run declared nothing
+/// there.
+pub(crate) fn recorded(parent: PathId, step: &Step, answer: &Entry) -> Option<Declared> {
+    let declaration = answer.children_declared.at(step)?;
+    Some(Declared {
+        read: Content::of_declaration(declaration),
+        declaration: Arc::clone(declaration),
+        dependence: answer.dependence,
+        run_declarers: answer.run_declarers.with_declarer(parent),
+    })
 }
 
 /// What the child at `step` below a node answered `entry` is, where no run

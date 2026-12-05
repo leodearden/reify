@@ -8,13 +8,14 @@
 //! opened it runs and holds the view's handle.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::sync::Arc;
 
 use imbl::{OrdMap, OrdSet};
 
 use crate::content::Content;
 use crate::declaration::Declaration;
-use crate::declared_children::ChildSteps;
+use crate::declared_children::{ChildDeclarations, RunDeclarers};
 use crate::dependence::Dependence;
 use crate::input::{Input, InputKey};
 use crate::limits::Limits;
@@ -83,17 +84,19 @@ pub(crate) struct Order {
 }
 
 /// A path's final answer: its outcome, its content and, when a body
-/// produced it, the declaration of the node that body ran for and the
-/// steps of the children that run declared (contract 7.1); the level of
-/// the deepest substitution it depended on, which is never above its
-/// state's own; what it read; where it stands in its index; and what keeps
-/// a new snapshot from inheriting it.
+/// produced it, the declaration of the node that body ran for and each
+/// child that run declared, with its declaration (contract 7.1); the level
+/// of the deepest substitution it depended on, which is never above its
+/// state's own; what it read; where it stands in its index; what keeps a
+/// new snapshot from inheriting it; and which of its ancestors' runs
+/// declared the way down to it, which says which of its reads are back
+/// reads.
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub outcome: Outcome<Erased>,
     pub declaration: Option<Arc<Declaration>>,
     pub content: Content,
-    pub children_declared: ChildSteps,
+    pub children_declared: ChildDeclarations,
     pub dependence: Dependence,
     pub reads: Reads,
     /// Its place in the order answers are filed in the core's indexes,
@@ -107,8 +110,7 @@ pub(crate) struct Entry {
     /// Whether the run that produced it opened a view, or the lookup that
     /// found it checked what a view-opener's trials rested on.
     pub opened_view: bool,
-    /// Whether its path is a child a running body declared, or under one.
-    pub under_declared_child: bool,
+    pub run_declarers: RunDeclarers,
 }
 
 impl Entry {
@@ -121,13 +123,13 @@ impl Entry {
             outcome,
             declaration: None,
             content,
-            children_declared: ChildSteps::none(),
+            children_declared: ChildDeclarations::none(),
             dependence,
             reads: Arc::new([]),
             seq: 0,
             height: 0,
             opened_view: false,
-            under_declared_child: false,
+            run_declarers: RunDeclarers::default(),
         }
     }
 
@@ -138,16 +140,13 @@ impl Entry {
         }
     }
 
-    /// Whether a new snapshot may inherit it (contract 4.4, PRD 12.2):
-    /// not if its run declared children, if its path is at or under a
-    /// child a running body declared, or if it opened a view; nor if it
-    /// read nothing, being a fact about paths found on the waits, a ring's
-    /// "cycle", which nothing confirms.
+    /// Whether a new snapshot may inherit it (contract 4.4, 7.1, PRD
+    /// 12.2): not if it opened a view, nor if it read nothing, being a fact
+    /// about paths found on the waits, a ring's "cycle", which nothing
+    /// confirms. A node whose run declared children is inherited, and so is
+    /// what lies at and under those children.
     pub fn is_inheritable(&self) -> bool {
-        !self.reads.is_empty()
-            && !self.opened_view
-            && !self.under_declared_child
-            && self.children_declared.len() == 0
+        !self.reads.is_empty() && !self.opened_view
     }
 
     /// The answer of the node declared `declaration` at a path its view
@@ -166,13 +165,13 @@ impl Entry {
 /// deepest substitution that depended on: that of the parent's answer it
 /// was read from, or of what the run that declared it had read, in a
 /// snapshot none; the content of that declaration as its own read; and
-/// whether its path is a child a running body declared, or under one.
+/// which of its ancestors' runs declared the way down to it.
 #[derive(Clone)]
 pub(crate) struct Declared<D = Arc<Declaration>> {
     pub declaration: D,
     pub dependence: Dependence,
     pub read: Content,
-    pub under_declared_child: bool,
+    pub run_declarers: RunDeclarers,
 }
 
 impl<D> Declared<D> {
@@ -182,13 +181,13 @@ impl<D> Declared<D> {
             declaration,
             dependence,
             read,
-            under_declared_child,
+            run_declarers,
         } = self;
         Declared {
             declaration: f(declaration),
             dependence,
             read,
-            under_declared_child,
+            run_declarers,
         }
     }
 }
@@ -211,20 +210,27 @@ struct Opened {
 }
 
 /// What a snapshot's live requests keep (contract 4.4): the entries they
-/// demand and everything those entries read. It is kept count by count, as
-/// answers are filed and demands come and go, and never worked out by
-/// walking from the demand. A new snapshot shares all of it in structure.
+/// demand and everything those entries read, back reads apart. It is kept
+/// count by count, as answers are filed and demands come and go, and never
+/// worked out by walking from the demand. A new snapshot shares all of it
+/// in structure.
 #[derive(Default, Clone)]
 struct Kept {
     /// How many keep each path: the live demands on it, and the kept
-    /// entries whose reads name it, or its declaration.
+    /// entries whose reads, back reads apart, name it, or its declaration.
     keepers: OrdMap<PathId, usize>,
     /// The kept entries: each kept path's entry exactly as the index's
     /// own entries hold it. Only `Index::put`, `amend`, `keep` and
     /// `unkeep` write either copy, and each writes both alike.
     entries: OrdMap<PathId, Entry>,
-    /// Which kept entries read each place.
+    /// Which kept entries read each place, back reads apart.
     readers: OrdMap<Read, OrdSet<PathId>>,
+    /// Which kept entries back-read each place: they keep nothing, and are
+    /// made dirty through it, never decided on through it.
+    back_readers: OrdMap<Read, OrdSet<PathId>>,
+    /// The paths some kept entry back-reads that have no kept entry: whose
+    /// back readers a new snapshot cannot confirm through them.
+    unkept_targets: OrdSet<PathId>,
     /// The kept entries a new snapshot does not inherit.
     left_out: OrdSet<PathId>,
 }
@@ -249,6 +255,53 @@ pub(crate) fn read_keys<'a>(
         },
         Place::Read(read) => read.clone(),
     })
+}
+
+/// Each read of `entry`, the answer at `path`, as `read_keys` names it,
+/// with whether it is a back read: its own declaration where its parent's
+/// run declared its step, or the declaration of an ancestor whose run
+/// declared the next step down toward it. A run reads the child it
+/// declares, so a back read is the one way a read can lead back to a
+/// reader of the entry; it keeps nothing and links the entry as no reader.
+fn classified_reads<'a>(
+    path: PathId,
+    entry: &'a Entry,
+    paths: &'a PathTable,
+) -> impl Iterator<Item = (Read, bool)> + 'a {
+    let parent = paths.parent(path).map(|(parent, _)| parent);
+    let declarers = &entry.run_declarers;
+    let places = entry.reads.iter().map(|(place, _)| place);
+    places
+        .zip(read_keys(path, entry, paths))
+        .map(move |(place, read)| {
+            let back = match (place, &read) {
+                (Place::OwnDeclaration, _) => {
+                    parent.is_some_and(|parent| declarers.contains(parent))
+                }
+                (Place::Read(_), Read::Declaration(declarer)) => declarers.contains(*declarer),
+                (Place::Read(_), Read::Node(_) | Read::Input(_)) => false,
+            };
+            (read, back)
+        })
+}
+
+/// The reads of `entry`, the answer at `path`, that link it: every one but
+/// its back reads.
+fn linked_reads<'a>(
+    path: PathId,
+    entry: &'a Entry,
+    paths: &'a PathTable,
+) -> impl Iterator<Item = Read> + 'a {
+    classified_reads(path, entry, paths).filter_map(|(read, back)| (!back).then_some(read))
+}
+
+/// The back reads of `entry`, the answer at `path`.
+fn back_reads<'a>(
+    path: PathId,
+    entry: &'a Entry,
+    paths: &'a PathTable,
+) -> impl Iterator<Item = Read> + 'a {
+    classified_reads(path, entry, paths).filter_map(|(read, back)| back.then_some(read))
 }
 
 /// The path a read of `read` keeps: the node read, or the declarer whose
@@ -286,6 +339,10 @@ pub(crate) struct Index {
     /// afresh. Until then a read of an inherited entry waits. None once
     /// every entry counts.
     settled: Option<BTreeSet<PathId>>,
+    /// The inherited entries some kept entry back-reads that have left
+    /// the index not yet confirmed, since the walk confirming it last took
+    /// them: their back readers can no longer be confirmed through them.
+    left_unconfirmed: Vec<PathId>,
 }
 
 impl Index {
@@ -361,9 +418,30 @@ impl Index {
         self.declared_by_run.get(&path)
     }
 
-    /// The kept entries that read `read`, by path.
+    /// The kept entries that read `read`, back reads apart, by path.
     pub fn kept_readers(&self, read: &Read) -> impl Iterator<Item = PathId> + '_ {
         self.kept.readers.get(read).into_iter().flatten().copied()
+    }
+
+    /// The kept entries that back-read `read`, by path.
+    pub fn back_readers(&self, read: &Read) -> impl Iterator<Item = PathId> + '_ {
+        self.kept
+            .back_readers
+            .get(read)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
+    /// The kept entries that back-read the node or the declaration of a
+    /// path with no kept entry: found from those paths, which are kept as
+    /// entries come and go, not by walking the kept entries.
+    pub fn orphans(&self) -> BTreeSet<PathId> {
+        let targets = self.kept.unkept_targets.iter();
+        let reads = targets.flat_map(|path| [Read::Node(*path), Read::Declaration(*path)]);
+        reads
+            .flat_map(|read| self.back_readers(&read).collect::<Vec<_>>())
+            .collect()
     }
 
     /// The kept entries a new snapshot does not inherit, by path.
@@ -416,18 +494,28 @@ impl Index {
 
     /// Lets the entry at `path` go from the kept entries, forgetting it as
     /// a reader. An inherited entry not yet confirmed leaves the index with
-    /// it, since it was never given as an answer. Gives the paths its reads
-    /// kept, each to lose a keeper, and whether it left the index.
+    /// it, since it was never given as an answer, and is noted for the walk
+    /// if some kept entry back-reads it. Gives the paths its reads kept,
+    /// each to lose a keeper, and whether it left the index.
     fn unkeep(&mut self, path: PathId, paths: &PathTable) -> (Vec<PathId>, bool) {
         let left = !self.is_settled(path) && self.entries.remove(&path).is_some();
+        if left && self.is_back_read(path) {
+            self.left_unconfirmed.push(path);
+        }
         let Some(entry) = self.kept.entries.remove(&path) else {
             return (Vec::new(), left);
         };
         self.kept.left_out.remove(&path);
+        if self.is_back_read(path) {
+            self.kept.unkept_targets.insert(path);
+        }
         let mut released = Vec::new();
-        for read in read_keys(path, &entry, paths).collect::<Vec<_>>() {
+        for read in linked_reads(path, &entry, paths) {
             self.forget_reader(&read, path);
             released.extend(kept_path(&read));
+        }
+        for read in back_reads(path, &entry, paths) {
+            self.forget_back_reader(&read, path);
         }
         (released, left)
     }
@@ -448,16 +536,20 @@ impl Index {
     /// Keeps the entry filed at `path`, if any, and links it as a reader of
     /// each place it read, listing in `newly` each path those reads keep.
     fn keep(&mut self, path: PathId, paths: &PathTable, newly: &mut Vec<PathId>) {
-        let Some(entry) = self.entries.get(&path) else {
+        let Some(entry) = self.entries.get(&path).cloned() else {
             return;
         };
         self.kept.entries.insert(path, entry.clone());
+        self.kept.unkept_targets.remove(&path);
         if !entry.is_inheritable() {
             self.kept.left_out.insert(path);
         }
-        for read in read_keys(path, entry, paths) {
+        for read in linked_reads(path, &entry, paths) {
             newly.extend(kept_path(&read));
             self.kept.readers.entry(read).or_default().insert(path);
+        }
+        for read in back_reads(path, &entry, paths) {
+            self.add_back_reader(read, path);
         }
     }
 
@@ -470,11 +562,47 @@ impl Index {
         }
     }
 
+    /// Notes the kept entry at `reader` as a back reader of `read`, whose
+    /// path is an unkept target while it has no kept entry.
+    fn add_back_reader(&mut self, read: Read, reader: PathId) {
+        let target = kept_path(&read).expect("a back read is of a node or a declaration");
+        self.kept
+            .back_readers
+            .entry(read)
+            .or_default()
+            .insert(reader);
+        if !self.kept.entries.contains_key(&target) {
+            self.kept.unkept_targets.insert(target);
+        }
+    }
+
+    /// Forgets `reader` as a back reader of `read`; a path no kept entry
+    /// back-reads any more is no unkept target.
+    fn forget_back_reader(&mut self, read: &Read, reader: PathId) {
+        if let Some(readers) = self.kept.back_readers.get_mut(read) {
+            readers.remove(&reader);
+            if readers.is_empty() {
+                self.kept.back_readers.remove(read);
+            }
+        }
+        let target = kept_path(read).expect("a back read is of a node or a declaration");
+        if !self.is_back_read(target) {
+            self.kept.unkept_targets.remove(&target);
+        }
+    }
+
+    /// Whether some kept entry back-reads the node at `path` or its
+    /// declaration.
+    fn is_back_read(&self, path: PathId) -> bool {
+        let back_read = |read: Read| self.kept.back_readers.contains_key(&read);
+        back_read(Read::Node(path)) || back_read(Read::Declaration(path))
+    }
+
     /// The height of `entry`, the answer at `path`: one past the greatest
-    /// among the entries of this index at the places it read, inherited
-    /// ones not yet confirmed included.
+    /// among the entries of this index at the places it read, back reads
+    /// apart, inherited ones not yet confirmed included.
     fn height_of(&self, path: PathId, entry: &Entry, paths: &PathTable) -> u64 {
-        let read = read_keys(path, entry, paths)
+        let read = linked_reads(path, entry, paths)
             .filter_map(|read| kept_path(&read))
             .filter_map(|read| self.entries.get(&read))
             .map(|read| read.height);
@@ -485,9 +613,10 @@ impl Index {
     /// at `path`, or its declaration, and is not above it, to one above it,
     /// and so on to what read those, so that every such entry lies above
     /// what it read. One a new snapshot does not inherit has no place in
-    /// the order a confirmation takes entries in, and is passed by: a run
-    /// that declared a child and read it, and that child, read one another.
-    /// How many entries it raised.
+    /// the order a confirmation takes entries in, and is passed by. Back
+    /// reads are no links, so the readers it follows meet no ring: only a
+    /// read back from a run's declared children could close one. How many
+    /// entries it raised.
     fn raise_readers(&mut self, path: PathId) -> u64 {
         let mut raised = 0;
         let mut risen = vec![path];
@@ -549,7 +678,8 @@ impl Index {
         }
         entry.height = self.height_of(path, &entry, paths);
         let kept = self.kept.keepers.contains_key(&path);
-        let new_reads: Vec<_> = read_keys(path, &entry, paths).collect();
+        let new_reads: Vec<_> = linked_reads(path, &entry, paths).collect();
+        let new_back_reads: Vec<_> = back_reads(path, &entry, paths).collect();
         let inheritable = entry.is_inheritable();
         let old = self.put(path, entry);
         if self.opened.is_some() {
@@ -558,6 +688,10 @@ impl Index {
         let mut touched = self.raise_readers(path);
         if !kept {
             return touched;
+        }
+        self.kept.unkept_targets.remove(&path);
+        for read in &new_back_reads {
+            self.add_back_reader(read.clone(), path);
         }
         if inheritable {
             self.kept.left_out.remove(&path);
@@ -577,7 +711,12 @@ impl Index {
         let Some(old) = old else {
             return touched;
         };
-        for read in read_keys(path, &old, paths).collect::<Vec<_>>() {
+        for read in back_reads(path, &old, paths) {
+            if !new_back_reads.contains(&read) {
+                self.forget_back_reader(&read, path);
+            }
+        }
+        for read in linked_reads(path, &old, paths).collect::<Vec<_>>() {
             if !new_reads.contains(&read) {
                 self.forget_reader(&read, path);
             }
@@ -617,6 +756,7 @@ impl Indexes {
                 opened: None,
                 kept: Kept::default(),
                 settled: None,
+                left_unconfirmed: Vec::new(),
             });
     }
 
@@ -641,6 +781,7 @@ impl Indexes {
             opened: None,
             kept: source.kept.clone(),
             settled: Some(BTreeSet::new()),
+            left_unconfirmed: Vec::new(),
         };
         self.by_state.insert(StateId::of(snapshot.id()), index);
     }
@@ -683,6 +824,7 @@ impl Indexes {
             }),
             kept: Kept::default(),
             settled: None,
+            left_unconfirmed: Vec::new(),
         };
         self.views += 1;
         let state = StateId {
@@ -824,7 +966,20 @@ impl Indexes {
     ///
     /// If the index of `state` was never opened or has been dropped.
     pub fn end_confirming(&mut self, state: StateId) {
-        self.of_mut(state).settled = None;
+        let index = self.of_mut(state);
+        index.settled = None;
+        index.left_unconfirmed.clear();
+    }
+
+    /// Takes the inherited entries of the index of `state` some kept entry
+    /// back-reads that have left it not yet confirmed since they were last
+    /// taken.
+    ///
+    /// # Panics
+    ///
+    /// If the index of `state` was never opened or has been dropped.
+    pub fn take_left_unconfirmed(&mut self, state: StateId) -> Vec<PathId> {
+        mem::take(&mut self.of_mut(state).left_unconfirmed)
     }
 
     fn of_mut(&mut self, state: StateId) -> &mut Index {

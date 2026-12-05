@@ -33,6 +33,10 @@ pub(crate) enum Stepped {
     Differs,
     /// The read it is at awaits the answer at this path.
     Awaits(PathId),
+    /// The read it is at is of the child at this path, which the entry
+    /// records its run declaring: it is to be declared again as recorded
+    /// (O2), and the re-check queued again.
+    Declares(PathId),
 }
 
 /// How far a walk went on.
@@ -45,6 +49,10 @@ pub(crate) enum WalkOn {
     /// It started re-checking the entry at this key, its current entry,
     /// which is to be queued.
     Rechecking(NodeKey),
+    /// It chose the entry at `key` as its current entry, to be re-checked
+    /// as the child its declarer at `declarer` records: the child is to be
+    /// declared again as recorded (O2), then its re-check started.
+    RecheckingDeclared { declarer: NodeKey, key: NodeKey },
     /// It ended: every entry of its snapshot's index counts as answered.
     Ended,
 }
@@ -53,7 +61,8 @@ impl Confirming {
     /// Starts confirming what the index of `state` inherited from the
     /// snapshot `edited` names, the new snapshot's demand being kept: what
     /// the source's live requests kept is taken over, and the kept readers
-    /// of each place that changed are dirty.
+    /// of each place that changed are dirty, and so is each entry whose
+    /// back-read node was not inherited with it.
     pub fn start(
         &mut self,
         state: StateId,
@@ -69,6 +78,7 @@ impl Confirming {
         let walk = Walk::start(
             Arc::clone(&edited.changed),
             &taken.changed,
+            &taken.orphans,
             indexes.of(state),
         );
         self.walks.insert(state.snapshot, walk);
@@ -118,11 +128,24 @@ impl Confirming {
 
     /// Notes in its snapshot's walk, if one goes on, that the entry at
     /// `key` counts as answered, as `change` says it differs from the one
-    /// inherited there.
-    pub fn settled(&mut self, key: NodeKey, change: Change, indexes: &Indexes) {
-        if let Some(walk) = self.walk_mut(key) {
-            walk.settled(key.path, change, indexes.of(key.state));
-        }
+    /// inherited there, the children at the steps where the two records of
+    /// declared children differ included.
+    pub fn settled(
+        &mut self,
+        key: NodeKey,
+        change: &Change,
+        indexes: &Indexes,
+        paths: &mut PathTable,
+    ) {
+        let Some(walk) = self.walk_mut(key) else {
+            return;
+        };
+        let children: Vec<_> = change
+            .children()
+            .iter()
+            .map(|step| paths.child(key.path, step))
+            .collect();
+        walk.settled(key.path, change, &children, indexes.of(key.state));
     }
 
     /// Defers the inherited entry at `key`, whose re-check or new answer
@@ -198,6 +221,7 @@ impl Confirming {
             }
             Check::Differs => Stepped::Differs,
             Check::Awaits(path) => Stepped::Awaits(path),
+            Check::Declares(child) => Stepped::Declares(child),
         };
         Some(stepped)
     }
@@ -222,9 +246,11 @@ impl Confirming {
             .map(move |path| NodeKey { state, path })
     }
 
-    /// Takes the walk of `snapshot` on, while it works on no entry: decides
-    /// on the next dirty entry, deferring each it can until it starts a
-    /// re-check, and ends once none is left and nothing is being worked on.
+    /// Takes the walk of `snapshot` on, while it works on no entry: makes
+    /// dirty the back readers of each inherited entry that has left the
+    /// index not yet confirmed since, then decides on the next dirty entry,
+    /// deferring each it can until it starts a re-check, and ends once none
+    /// is left and nothing is being worked on.
     /// Each entry in `stalled`, one it was working on that is no longer in
     /// progress, its new answer not worked out, is deferred first. Once no
     /// live request is on the snapshot it is abandoned instead, and the
@@ -249,14 +275,16 @@ impl Confirming {
             self.dropped(*key, indexes);
         }
         loop {
+            let left = indexes.take_left_unconfirmed(state);
+            let index = indexes.of(state);
             let walk = self
                 .walks
                 .get_mut(&snapshot)
                 .expect("a confirmation going on");
+            walk.left_index(&left, index);
             if walk.current().is_some() {
                 return WalkOn::Waiting { moved };
             }
-            let index = indexes.of(state);
             let Some(path) = walk.next(index) else {
                 if walk.is_working() {
                     return WalkOn::Waiting { moved };
@@ -273,6 +301,13 @@ impl Confirming {
                 Decision::Recheck => {
                     self.recheck(key, true, indexes, counters);
                     return WalkOn::Rechecking(key);
+                }
+                Decision::RecheckDeclaredBy(declarer) => {
+                    let declarer = NodeKey {
+                        state,
+                        path: declarer,
+                    };
+                    return WalkOn::RecheckingDeclared { declarer, key };
                 }
                 Decision::Defer => walk.defer(path, index),
             }

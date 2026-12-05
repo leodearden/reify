@@ -9,7 +9,9 @@
 use reify_eval_core::{Core, Store};
 
 use super::families::{
-    a_constraint_over_a_call_s_child, a_constraint_over_a_child_an_independent_call_declared,
+    a_call_declaring_its_child_only_when_on, a_constraint_over_a_call_s_child,
+    a_constraint_over_a_child_an_independent_call_declared,
+    a_grandchild_under_a_call_declaring_its_child_only_when_on,
     a_solve_over_a_call_s_child_at_two_depths, a_solve_over_plain_cells, cells_behind_a_guard,
     limits_on_a_call_and_its_child_under_a_trial, roots_of_one_source_binding_k,
     sibling_instances_of_one_source, slots_reading_their_arguments,
@@ -169,4 +171,17 @@ fn a_solve_stored_under_roots_declared_alike_is_found_only_where_a_fresh_run_giv
 #[test]
 fn a_solve_stored_over_its_slot_s_arguments_is_found_only_where_a_fresh_run_gives_it() {
     walked(&slots_reading_their_arguments(), &Extent::GATE);
+}
+
+#[test]
+fn a_child_inherited_with_its_call_is_found_only_where_a_fresh_run_gives_it() {
+    walked(&a_call_declaring_its_child_only_when_on(), &Extent::GATE);
+}
+
+#[test]
+fn a_grandchild_inherited_under_its_call_is_found_only_where_a_fresh_run_gives_it() {
+    walked(
+        &a_grandchild_under_a_call_declaring_its_child_only_when_on(),
+        &Extent::GATE,
+    );
 }
