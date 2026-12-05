@@ -9,6 +9,7 @@ pub mod bare_scalar;
 pub mod bin_run;
 pub mod builders;
 mod compile;
+mod compiled_problem;
 pub mod ctor_conformance;
 pub mod ctor_conformance_debt;
 pub mod declaration_diagnostics;
@@ -74,6 +75,7 @@ pub mod workspace_sweep;
 // - `workspace_root`
 pub use builders::*;
 pub use compile::*;
+pub use compiled_problem::*;
 pub use ctor_conformance::*;
 pub use declaration_diagnostics::*;
 pub use diagnostics::*;
