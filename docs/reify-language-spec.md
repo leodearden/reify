@@ -3090,7 +3090,7 @@ sub_decl        ::= 'aux'? 'sub' IDENT ':' type_expr where_guard? ('{' member* '
 (* The constructor form takes named arguments only (`T(field: v)`, §4.9):
    positional arguments are a parse error here, unlike the general call
    'args' below. *)
-sub_constructor ::= (module_path '.')? TYPE_IDENT type_args? '(' named_args? ')'
+sub_constructor ::= (IDENT '.')? TYPE_IDENT type_args? '(' named_args? ')'
 named_args      ::= named_arg (',' named_arg)* ','?
 named_arg       ::= IDENT ':' expr
 
