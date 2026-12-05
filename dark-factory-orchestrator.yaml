@@ -1115,20 +1115,20 @@ merge_verify_breadth: "full"
 # Restart-only (not in RELOADABLE_FIELDS); live from the next orchestrator restart.
 main_tip_sweep_cold_interval_secs: 315360000
 
-# Pre-merge rebase-and-reverify: run it ONCE and never repeat it (Leo, 2026-09-06,
-# applied to reify after the same ruling on dark-factory). workflow.py's merge
-# phase rebases the task branch onto main and runs a full task-role scoped
-# verify (admission-gated) BEFORE submitting to the merge queue; the stock loop
-# repeats that whole cycle up to max_pre_merge_retries times whenever main moved
-# during the verify. MEASURED on the shared workstation 2026-09-06: the
-# "main moved during pre-merge rebase, retrying" line fired 29 times in one day
-# for dark-factory alone, each retry a 40-90 min verify under load. With 1 the
-# loop runs one rebase+verify; if main moved meanwhile the task submits anyway
-# with pre_rebased=False and the merge queue's own rebase + post-merge verify
-# (which happens regardless) is the one that lands it. NOT in RELOADABLE_FIELDS
-# -- takes effect at the next orchestrator restart. Follow-up lever (dark_factory
-# task 5098, the dispatch/speculation policy PRD): whether the pre-merge verify
-# should run at all when the queue re-verifies on landing.
+# Pre-merge rebase: attempt it ONCE and never repeat it (Leo, 2026-09-06, applied to
+# reify after the same ruling on dark-factory). workflow.py's _rebase_before_enqueue
+# rebases the task branch onto main (rebase_onto_main) BEFORE submitting to the merge
+# queue, and no task-role verify runs there: dark_factory:6580 (Leo, 2026-10-09) retired
+# the advisory post-rebase verify, whose verdict had had no reader since task 1724. It
+# survives only as the pre_merge_reverify rollback switch (default false, left unset
+# here). The merge queue's own rebase + post-merge verify is the sole verify that lands
+# a task. max_pre_merge_retries still bounds the rebase attempts: the stock loop repeats
+# the rebase whenever main moved while it ran. MEASURED on the shared workstation
+# 2026-09-06, when each attempt also carried a 40-90 min verify under load, the "main
+# moved during pre-merge rebase, retrying" line fired 29 times in one day for
+# dark-factory alone. With 1 the loop makes one attempt; if main moved meanwhile the task
+# submits anyway with pre_rebased=False and the merge queue rebases it. NOT in
+# RELOADABLE_FIELDS -- takes effect at the next orchestrator restart.
 max_pre_merge_retries: 1
 #
 # No `sccache:` shared-backend block: each verify host's own sccache.service serves a
