@@ -1770,6 +1770,13 @@ entries:
     manifested_phase: verify
     note: The agent chained sleep 60 with tail on a background task's output file to wait for test progress. The guard blocked it and directed the agent to Monitor or run_in_background. This matches the sleep-chain polling pattern the entry names.
     evidence_quote: 'Blocked: sleep 60 followed by: tail -20 /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-18/df86d5c1-feab-4e36-9ae2-6bc2ae845d4e/tasks/bf2g9az5i.output. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-04'
+    project: reify
+    session: 1add72ca-af3c-45dd-8cb5-36f1eac23269/subagents/agent-a81a88d7c269685b9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A chained sleep plus cat/tail poll of a background task's output file was blocked by the sandbox guard, which is the mechanism this entry names.
+    evidence_quote: '[blocked:] <tool_use_error>Blocked: sleep 100 followed by: cat /tmp/claude-1000/-home-leo-src-reify/1add72ca-af3c-45dd-8cb5-36f1eac23269/tasks/bkqrue0y9.output tail -5'
 - id: entry-cand-20260728-5
   title: grep with 2>/dev/null conflates 'no matches' with a real path/argument error
   severity: medium
@@ -9581,6 +9588,20 @@ entries:
     manifested_phase: unknown
     note: The agent chained a 240-second sleep with a tail check, and the anti-chaining guard blocked it. The digest shows the guard rejecting a sleep chained with a status check.
     evidence_quote: 'Blocked: sleep 240 followed by: tail -2 /tmp/t5802-s2fea.log. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.'
+  - date: '2026-12-04'
+    project: reify
+    session: 1add72ca-af3c-45dd-8cb5-36f1eac23269/subagents/agent-ae24d59c0576c2dfb
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Agent chained sleep 100 with a grep poll of a background run's output file; the anti-chaining guard blocked the whole chain and told it to use Monitor or run_in_background.
+    evidence_quote: 'Blocked: sleep 100 followed by: grep -E ''PASS: S|FAIL|^rc=|loadavg'' /tmp/infra-pool-study/serial-test-value/nx.out'
+  - date: '2026-12-04'
+    project: reify
+    session: 38c63ade-61b8-488a-b9e0-f7d3553dd2dd
+    origin_phase: verify
+    manifested_phase: verify
+    note: The agent chained sleep 240 with a cat/tail poll of a background task output file, and the anti-chaining guard blocked it. The guard message directs the agent to Monitor or run_in_background.
+    evidence_quote: '<tool_use_error>Blocked: sleep 240 followed by: cat /tmp/claude-1000/-home-leo-src-warm-lanes-worktrees--lane-19/38c63ade-61b8-488a-b9e0-f7d3553dd2dd/tasks/bezq19o7e.output tail -30. To wait for a condition, use Monitor with an until-loop'
   last_seen_runs:
   - census-reify-20261022
 - id: entry-cand-20260719-7
@@ -9926,6 +9947,13 @@ entries:
     manifested_phase: unknown
     note: Warm-lane worktree session reads .task/plan.json and gets 'File does not exist'. The digest shows the missing plan.json in a warm-lane worktree, which is the mechanism this entry names. The digest does not show whether the failure happens at bootstrap or which phase produced it, so both phases are unknown.
     evidence_quote: 'Read({"file_path": "/home/leo/src/warm-lanes/worktrees/_iact-store-validity-sync-1203/.task/plan.json"}) -> File does not exist. Note: your current working directory is /home/leo/src/warm-lanes/worktrees/_iact-store-validity-sync-1203.'
+  - date: '2026-12-04'
+    project: reify
+    session: dfe5a000-e2a1-4868-900e-8cdbab44626e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Warm-lane session (cwd under warm-lanes/worktrees/_lane-0) tries to read .task/plan.json and gets 'No such file', matching the title's missing-plan.json-at-warm-lane-bootstrap mechanism. The digest does not show the bootstrap phase, so both phases are unknown.
+    evidence_quote: 'cat: .task/plan.json: No such file or directory'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261106
@@ -11549,6 +11577,20 @@ entries:
     manifested_phase: unknown
     note: 'The digest shows a deferred tool called before its schema was loaded: the harness states the schema was not in the prompt at call time, and the call was made with empty arguments. The error is missing_required_argument rather than the wrong-parameter InputValidationError the title names, so this match is partial.'
     evidence_quote: This tool's input schema was not in your prompt when you called it.
+  - date: '2026-12-04'
+    project: reify
+    session: 1add72ca-af3c-45dd-8cb5-36f1eac23269/subagents/agent-ae24d59c0576c2dfb
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A deferred MCP tool (mcp__escalation__get_escalation) was called before its schema was loaded, so the call omitted the required escalation_id and failed argument validation. The digest notes the schema was not in the prompt and suggests ToolSearch.
+    evidence_quote: This tool's input schema was not in your prompt when you called it.
+  - date: '2026-12-04'
+    project: reify
+    session: 0173c257-cec0-47a7-aeea-adb934ded3fa
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Monitor was called before its schema was loaded via ToolSearch, and the call failed with InputValidationError for the missing required `description` parameter. The digest's own error text states the schema was not in the discovered-tool set.
+    evidence_quote: 'This tool''s schema was not sent to the API — it was not in the discovered-tool set derived from message history. Without the schema in your prompt, typed parameters (arrays, numbers, booleans) get emitted as strings and the client-side parser rejects them. Load the tool first: call ToolSearch with query "select:Monitor", then retry this call.'
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/reify
@@ -12164,6 +12206,13 @@ entries:
     manifested_phase: unknown
     note: A pkill -f pattern ('cargo-miri' / 'cargo miri') is issued from a Bash command line that contains the same text, so the shell kills itself and exits 144.
     evidence_quote: pkill -f 'cargo-miri' ; pkill -f 'cargo miri'; sleep 2; cat > /tmp/claude-1000/eval-core-miri/run.sh <<'EOF' ... -> [exit 144] Exit code 144
+  - date: '2026-12-04'
+    project: reify
+    session: 1add72ca-af3c-45dd-8cb5-36f1eac23269/subagents/agent-a81a88d7c269685b9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: pkill -f's pattern text also appears in the invoking command line, so the shell matches and kills itself, returning exit 144.
+    evidence_quote: pkill -f "pool-value/scratch_tree" ; pkill -f "count_spawns.py"; ... -> [exit 144] Exit code 144
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/reify
@@ -12624,6 +12673,13 @@ entries:
     manifested_phase: unknown
     note: A `;`-chained command reported exit 1 from its final subcommand (`cat` on a missing file, stderr suppressed) even though the earlier `ls` had already found the built binaries. The digest does not show the originating phase.
     evidence_quote: 'Bash({"command": "ls -la target/debug/reify target/release/reify 2>&1 | head; cat target/.reify-build-root 2>/dev/null", "description": "Check for a built reify binary"}) -> [exit 1] Exit code 1'
+  - date: '2026-12-04'
+    project: reify
+    session: 60184e16-feba-4d72-a243-a2e67de3d75e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The chain's reported exit 1 comes from the final `cat ... 2>/dev/null` subcommand, while the earlier git diff stat and `which cargo` output had already printed the needed data.
+    evidence_quote: 'Bash({"command": "git add crates/reify-lsp/src/diagnostics.rs && git diff --cached --stat HEAD -- crates/reify-lsp | tail -5; which cargo; cat target/.reify-build-root 2>/dev/null"}) -> [exit 1] Exit code 1'
   last_seen_runs:
   - census-reify-20261022
   - census-reify-20261106
@@ -33962,6 +34018,32 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: 'My mistake: this fixture''s autos are `width`/`height`, not `x`/`y`, so the box rows named unknown cells. Fixing both tests and restoring the probe message.'
+- id: cand-20261204-1
+  title: Escalation queue polled repeatedly with alternating level and compact filters instead of one consolidated query
+  cause: The watcher re-issues mcp__escalation__get_pending_escalations many times (x3 at level 1, x9 at level 2 compact, x7 at level 1 compact) while the queue state appears unchanged, cycling filter parameters rather than fetching once and acting on the result. This wastes context and tool calls and obscures which escalations are actually pending.
+  area: escalation-watcher
+  first_seen: '2026-12-04'
+  disposition: pending
+  sightings:
+  - date: '2026-12-04'
+    project: reify
+    session: b8563538-edfd-4640-8b58-ea21efad8133
+    origin_phase: ops
+    manifested_phase: ops
+    evidence_quote: 'mcp__escalation__get_pending_escalations x9: {"compact": true, "level": 2}'
+- id: cand-20261204-2
+  title: Shell test runner reports missing infrastructure tree as per-member test failures
+  cause: run_all emits one 'No such file or directory' FAILED line per member once the infra tree is gone, and the data-factory classifier treats these as test failures, with no self-check distinguishing missing infrastructure from real failures.
+  area: test harness / failure classification
+  first_seen: '2026-12-04'
+  disposition: pending
+  sightings:
+  - date: '2026-12-04'
+    project: reify
+    session: 1add72ca-af3c-45dd-8cb5-36f1eac23269/subagents/agent-ae24d59c0576c2dfb
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: run_all currently emits N per-member `No such file or directory` FAILED lines that DF classifies as test failures.
 historical_backfill:
   run_id: census-reify-20261022
   unmatched_task_ids:
