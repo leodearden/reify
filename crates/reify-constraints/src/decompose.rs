@@ -75,8 +75,7 @@ impl UnionFind {
 /// to a derived cell also names every auto that cell transitively drives.
 ///
 /// [`ExpandedObjectiveRefs::expand`] is the only constructor, so an unexpanded
-/// objective cannot reach the decomposition — the shape that split autos
-/// coupled only through a derived cell into separate components (task #5720).
+/// objective cannot reach the decomposition.
 ///
 /// Only FOLDABLE cells widen it, unlike the constraint side, which couples
 /// through unfoldable cells too. A cell no stored-order fold derives is never
@@ -172,21 +171,11 @@ fn domain_of_auto<'d>(
 /// re-apply the classifier's `into_domain` rules — geometric wins over numeric,
 /// and logical mixed with ANYTHING else is `CrossDomain`.
 ///
-/// Kept here rather than in `classifier.rs` because it exists only to widen an
-/// ALREADY-classified constraint with autos the classifier could not see; the
-/// classifier's own single-expression contract is unchanged.
+/// Kept here rather than in `classifier.rs` because it only widens an
+/// ALREADY-classified constraint.
 ///
-/// # Why the match is EXHAUSTIVE rather than `_ => Dimensional`
-///
-/// The two equal-pair arms at the bottom are unreachable at runtime (the
-/// `a == b` fast path returns first), and a catch-all would be shorter. But a
-/// catch-all makes a future `ConstraintDomain` variant collapse SILENTLY to
-/// `Dimensional` — the LEAST conservative answer — and route an unrepresentable
-/// component straight at `DimensionalSolver`. That is precisely the
-/// latent-misrouting class the rest of this module exists to close. Spelling
-/// every pair out turns a new variant into a COMPILE ERROR instead. The fast
-/// path is a runtime early-return, so the compiler still requires those arms
-/// and never warns `unreachable_patterns`.
+/// The match is exhaustive on purpose: a new `ConstraintDomain` variant is a
+/// compile error here rather than a silent `Dimensional`.
 fn widen_domain(a: ConstraintDomain, b: ConstraintDomain) -> ConstraintDomain {
     use ConstraintDomain::{CrossDomain, Dimensional, Geometric, Logical};
     if a == b {
@@ -199,8 +188,7 @@ fn widen_domain(a: ConstraintDomain, b: ConstraintDomain) -> ConstraintDomain {
         // geometric absorbs numeric (the classifier reports `Geometric` for a
         // geometry call over numeric leaves)
         (Geometric, Dimensional) | (Dimensional, Geometric) => Geometric,
-        // Unreachable at runtime via the `a == b` fast path above, but required
-        // for exhaustiveness — see the doc comment.
+        // Equal pairs: the fast path returns first; spelled out for exhaustiveness.
         (Dimensional, Dimensional) => Dimensional,
         (Geometric, Geometric) => Geometric,
     }
@@ -224,34 +212,24 @@ struct ConstraintInfo {
 /// verdict is widened by the own domain of every auto it reaches through a
 /// dependent cell; the UNANIMITY rule combines those (mixed → `CrossDomain`);
 /// the result is widened by every `objective_only` auto. `own(pi)` is
-/// [`domain_of_auto`] over THIS component's constraints.
+/// [`domain_of_auto`] over THIS component's constraints, because CP-SAT builds
+/// an auto's domain from the sub-problem it is handed.
 ///
 /// The classifier reads syntax only, so it never sees the type of an auto
 /// reached through a derived cell, nor of one the objective alone coupled in —
 /// yet connectivity puts both in the component, and routing must agree with
 /// it. `let ok = a > 5.0; constraint ok == true` over a `Real` auto classifies
-/// `Logical`; unwidened, that hands `a` to CP-SAT, whose
-/// `build_variable_domain` rejects it and fails the whole component with
-/// `NoProgress`. Widened to `CrossDomain`, it reaches `production()`'s
-/// fallback, `DiscreteFirstFallback`, which re-checks `can_enumerate` against
-/// the component and hands it to `DimensionalSolver`.
-///
-/// The probe reads the COMPONENT's constraints because CP-SAT builds an auto's
-/// domain from the sub-problem it is handed. Over the whole problem, an enum
-/// variant literal in ANOTHER component made an enum auto look enumerable and
-/// left its component `Logical`, for CP-SAT to reject.
+/// `Logical`; widened by `a` it is `CrossDomain`, so it reaches the fallback
+/// rather than CP-SAT, which cannot represent `a`.
 ///
 /// A reached auto may also be referenced syntactically, and so already folded
 /// in by the classifier; re-widening it is a no-op, since `widen_domain` is
 /// idempotent on a flag already present. A syntactically referenced auto is
 /// deliberately NOT re-widened otherwise: that classifier gap is #5416/#6681.
 ///
-/// FLAGLESS-EXPRESSION CAVEAT: `classify` answers `Dimensional` both for a
-/// numeric leaf and for an expression with no flag at all, so a flagless
-/// constraint reaching a `Bool` auto widens to `CrossDomain` where `Logical`
-/// would be exact. That is conservative — `CrossDomain` routes to the fallback
-/// slot, never to a solver that cannot represent a param — and making it exact
-/// needs `classify` itself to report "no flags".
+/// FLAGLESS-EXPRESSION CAVEAT: flagless constraints classify `Dimensional`, so
+/// a flagless constraint reaching a `Bool` auto widens to the conservative
+/// `CrossDomain`; exactness needs `classify` to report "no flags".
 fn component_domain(
     infos: &[&ConstraintInfo],
     objective_only: &[usize],
@@ -292,17 +270,13 @@ fn component_domain(
 /// Autos the classifier cannot see — reached through a derived cell, or coupled
 /// in by the objective alone — widen it by their own domain.
 ///
-/// Connectivity FOLLOWS `dependent_cells` (task #5467 / PRD2 α, layer 2).
-/// `collect_value_refs ∩ param_index` is ONE HOP: for
-/// `let s = a + b; constraint s == 10.0` the constraint's ref set is `{s}`,
-/// which intersects the auto params in NOTHING — so before α the constraint
-/// was skipped entirely and the decomposition came back EMPTY, which
-/// `solve_inner` reads as "all auto params are unconstrained".
+/// Connectivity FOLLOWS `dependent_cells`: a constraint reading only a `let`
+/// still couples the autos that `let` reads, so
+/// `let s = a + b; constraint s == 10.0` joins `a` and `b` into one component.
 ///
 /// This is a thin wrapper: it builds the transitive map, expands the objective
 /// through it, and delegates. Callers that ALREADY hold the map (notably
-/// `SolverRegistry::solve_inner`, which needs it for its per-component fold
-/// filter and its `objective_component` lookup) should call
+/// `SolverRegistry::solve_inner`) should call
 /// [`decompose_into_components_with_reads`] directly rather than pay for a
 /// second walk on the solve hot path.
 pub fn decompose_into_components(
@@ -380,10 +354,8 @@ pub(crate) fn decompose_into_components_with_reads(
     for (ci, (_cid, expr)) in constraints.iter().enumerate() {
         let mut refs = HashSet::new();
         collect_value_refs(expr, &mut refs);
-        // LAYER 2 (task #5467 / PRD2 α): a constraint that reads a derived
-        // cell references every auto that cell transitively drives, foldable
-        // or not. With an empty `auto_reads` nothing is reached, so the union
-        // edges and `referenced_params` below are exactly pre-α's.
+        // A constraint reading a derived cell references every auto that cell
+        // transitively drives, foldable or not.
         let reach = reach_of(&refs, auto_reads);
 
         // Filter to only auto params
@@ -433,8 +405,7 @@ pub(crate) fn decompose_into_components_with_reads(
     // Union every auto param the objective reaches (its refs from all terms,
     // already widened through `auto_reads`, the transitive twin of the
     // constraint side above), so they all land in the same component even if
-    // the constraints alone don't connect them. Single-term reduces to prior
-    // single-expr behavior identically.
+    // the constraints alone don't connect them.
     if let Some(objective) = objective {
         let obj_param_indices: Vec<usize> = objective
             .refs
@@ -464,17 +435,9 @@ pub(crate) fn decompose_into_components_with_reads(
         components[slot].1.push(info_idx);
     }
 
-    // MEMOIZED `domain_of_auto` verdict, one slot per auto param: `Some(v)` =
-    // probed, `None` = not yet; the inner `Option` is the verdict itself. Both
-    // arguments are fixed per param — the param, and the constraint slice of
-    // the ONE component it lives in — so each slot is filled at most once,
-    // always from its own component's slice. Unmemoized, an auto reached by
-    // many constraints (or repeatedly by one) would re-run
-    // `cpsat::can_enumerate`, whose `Type::Enum` arm walks every expression in
-    // the slice. A model whose constraints read every auto directly, with no
-    // auto coupled in by the objective alone, never fills a slot. The domain
-    // table a probe reads is derived at most once per component, on the first
-    // probe that needs it.
+    // Memoized `domain_of_auto` verdict, one slot per auto (outer `None` = not
+    // yet probed). Filled at most once, from the auto's own component's slice,
+    // because `can_enumerate`'s `Enum` arm walks every expression in the slice.
     let mut auto_domain: Vec<Option<Option<ConstraintDomain>>> = vec![None; n_params];
 
     // An auto in a component that NO constraint reads, syntactically or
@@ -496,29 +459,8 @@ pub(crate) fn decompose_into_components_with_reads(
             .map(|info| constraints[info.constraint_idx].clone())
             .collect();
 
-        // Every param in this component — which is exactly every param whose
-        // union-find root IS the component's root, directly referenced or not.
-        //
-        // This ONE pass replaces the two that stood here (review round 3,
-        // suggestion 4): an insert loop over each constraint's
-        // `referenced_params`, then a scan asking, per param, whether ANY
-        // constraint in the component referenced ANY param sharing that param's
-        // root. Both are subsumed, and the subsumption is exact rather than
-        // approximate: the constraint loop above unions every one of a
-        // constraint's `referenced_params` together, and each component's
-        // root is `uf.find(referenced_params[0])`, so `uf.find(rp) == root`
-        // holds for EVERY `rp` of EVERY constraint in `info_indices` by
-        // construction. The old predicate therefore reduced to `root_of(pi) ==
-        // root` — the root already in hand — and the first loop's inserts
-        // were a subset of what this one produces.
-        //
-        // Not merely tidier: the old form cost O(P x I_c x R) `uf.find` calls
-        // where O(P) suffices, and LAYER 2 made `R` grow. Pre-α
-        // `referenced_params` held the 1-2 SYNTACTICALLY visible autos; it is
-        // now derived from the WIDENED ref set, so one constraint reading a
-        // single `let` over the whole model carries `R = |component|` and the
-        // scan goes worst-case O(P^2 x C) — on the solve hot path, for exactly
-        // the let-indirected models this feature exists to make solvable.
+        // A component's members are exactly the params whose union-find root IS
+        // `root`, directly referenced or not: one O(P) pass.
         let mut members = Vec::new();
         let mut objective_only = Vec::new();
         for (pi, &read) in read_by_a_constraint.iter().enumerate() {
