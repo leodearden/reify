@@ -14,6 +14,11 @@
 # emits a warning and execs CMD directly (with nice de-prioritization if
 # available). Never blocks.
 #
+# Lifetime (C-G5): the scope is bound (BindsTo=) to the user service the
+# caller runs in, so it stops whenever that service stops, restarts or
+# crashes. A caller with no owning user service gets an untied scope. Contract:
+# docs/prds/cpu-load-admission-control.md C-G5.
+#
 # Knobs:
 #   REIFY_CPU_GOVERN_DISABLE       set to 1 to force the degrade/fail-open path
 #   REIFY_CPU_GOVERN_W_TASK        task role cpu.weight override (default 100)
@@ -22,6 +27,7 @@
 #   REIFY_CPU_GOVERN_SLICE_MERGE   merge role slice override
 #   REIFY_CPU_GOVERN_NICE          nice level for fail-open path (default 10)
 #   REIFY_CPU_GOVERN_CONTROLLERS_PATH  override for delegation detection (test seam)
+#   REIFY_CPU_GOVERN_PROC_CGROUP_PATH  override for the caller's /proc/self/cgroup (test seam)
 
 set -euo pipefail
 
@@ -135,6 +141,14 @@ fi
 weight="$(cgroup_role_weight "$role")"
 slice="$(cgroup_role_slice "$role")"
 
+# Bind the scope to the caller's owning user service (C-G5). Empty owner: no
+# tie, as for a df-verify scope, an ssh session or a terminal.
+owner="$(cgroup_owning_service "$(cgroup_self_path)")"
+tie=()
+if [ -n "$owner" ]; then
+    tie=(-p "BindsTo=$owner")
+fi
+
 # Best-effort: set the slice's cpu.weight so siblings share proportionally.
 cgroup_set_slice_weight "$slice" "$weight" || true
 
@@ -144,9 +158,13 @@ cgroup_set_slice_weight "$slice" "$weight" || true
 # transient unit quota may be exceeded.  A trivial probe scope (true) catches
 # these launch failures and distinguishes them from CMD's own non-zero exit,
 # so we can fall back cleanly (C-G4) without re-running CMD or losing its exit
-# code (which `systemd-run ... || exec "$@"` would do).
+# code (which `systemd-run ... || exec "$@"` would do).  The probe carries the
+# same tie as the placement, so it also catches systemd refusing the tie
+# because the owner is already stopping.  That refusal falls through to the
+# fail-open branch, which leaves CMD inside the owner's own cgroup: never retry
+# untied, which would place a scope that outlives its owner.
 if ! systemd-run --user --scope --quiet \
-    --slice="$slice" -p CPUWeight="$weight" -- true 2>/dev/null; then
+    --slice="$slice" -p CPUWeight="$weight" "${tie[@]}" -- true 2>/dev/null; then
     echo "WARNING — cgroup scope creation failed at runtime, degrading (fail-open): role=$role cmd=$1" >&2
     nice_level="${REIFY_CPU_GOVERN_NICE:-10}"
     if command -v nice >/dev/null 2>&1; then
@@ -161,4 +179,5 @@ fi
 exec systemd-run --user --scope --quiet \
     --slice="$slice" \
     -p CPUWeight="$weight" \
+    "${tie[@]}" \
     -- "$@"
