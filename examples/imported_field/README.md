@@ -48,11 +48,14 @@ half_width  = 3.0    # narrow-band width in voxels (band ≈ ±0.3)
 grid_name   = "vonMises"
 ```
 
-`write_vdb_grid` is a test-fixtures probe: it is reachable only with
-`reify-kernel-openvdb = { ..., features = ["test-fixtures"] }`, in practice
-from a test target as the CLI smoke test does, so the `cargo test -p reify-cli
-...` command above remains the easiest route. The corresponding Rust code
-(from the smoke test) is:
+The smoke test above does not leave a fixture behind: it writes the grid into
+a temporary directory that is deleted when the test ends. To get a standalone
+`examples/imported_field/fixtures/sample.vdb`, run the code below from a small
+program or test of your own. `write_vdb_grid` is a test-fixtures probe, so
+that program needs `reify-kernel-openvdb = { ..., features = ["test-fixtures"] }`.
+The snippet's `fixtures/sample.vdb` is relative to the working directory, so
+run it from `examples/imported_field/` or give it that full path. The
+corresponding Rust code (from the smoke test) is:
 
 ```rust
 let mut kernel = reify_kernel_openvdb::OpenVdbKernel::new();
