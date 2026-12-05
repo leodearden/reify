@@ -8,7 +8,7 @@ Evidence commands were run from `/home/leo/src/reify` (reify substrate) and `/ho
 
 | Capability the signal asserts | Evidence | Verdict |
 |---|---|---|
-| `git_ops.py` merge-worktree lifecycle to replace | `grep:orchestrator/src/orchestrator/git_ops.py` `_create_merge_worktree`:≈1404, `cleanup_merge_worktree`:≈1446, `prune_stale_merge_worktrees`:≈1491 | PASS (wired-on-main) |
+| `git_ops.py` merge-worktree lifecycle to replace | `grep:orchestrator/src/orchestrator/git_ops.py` `_create_merge_worktree`:≈1404, `cleanup_merge_worktree`:≈1446, `prune_stale_merge_worktrees`:≈1491 | PASS (wired-on-main) <!-- pcite:allow — dark-factory git_ops.py symbols --> |
 | serial-lane routing hook + cold timeout | `grep:orchestrator/src/orchestrator/merge_queue.py` `_MERGE_AHEAD_BOUND = 1`:103, `merge_verify_cold_command_timeout_secs` 7200 s | PASS |
 | `.worktrees/_merge-verify` fixed path is reset-in-place-safe | mechanism = normal cargo `target/` reuse across commits (fingerprint recompiles changed crates + reverse-dep closure); §10 invariants 1–2 | PASS (mechanism-basis) |
 | projected `~25–35m` warm wall-time | **expectation, not a gated bound** — signal = journal `verify start/end` delta below cold-baseline median + worktree-persists + safety-valve cold verify still green | PASS (numeric-floor N/A) |

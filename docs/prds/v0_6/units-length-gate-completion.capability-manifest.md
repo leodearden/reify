@@ -130,7 +130,7 @@ would block. **No binding in this manifest resolves to a blocking value.**
 | Capability | Binding | Verdict |
 |---|---|---|
 | `make_plane` / `make_axis` / `make_zero` | `grep:crates/reify-stdlib/src/geometry.rs:1112 / :1152 / :1125-1134` | PASS |
-| the locking test to flip | `grep:crates/reify-stdlib/src/geometry.rs:2928` `plane_xy_real_zero_produces_dimensionless_origin` | PASS |
+| the locking test to flip | `grep:crates/reify-stdlib/src/geometry.rs:2928` `plane_xy_real_zero_produces_dimensionless_origin` | PASS <!-- pcite:allow — pre-#5746 locking test, renamed `plane_xy_real_zero_is_rejected_expects_length` --> |
 | the post-gate behaviour is already proven | probe: `plane_xy(0mm)` → `plane(point(0 m, 0 m, 0 m), vec(0,0,1))` — `make_zero`'s dimension mirroring yields a LENGTH origin triple for free. The pre-state `plane_xy(0.0)` → `plane(point(0, 0, 0), …)` | PASS |
 | DAG-direction | δ (5745) upstream — the consumer side lands first, then the producer side | PASS |
 
