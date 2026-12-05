@@ -72,7 +72,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-// ─── Step 1: store.updateFileContent must NOT be called per keystroke ─────
+// ─── Per-keystroke store-sync invariants ──────────────────────────────────
 describe('Editor per-keystroke invariants', () => {
   it('store.updateFileContent is never called during 100 keystrokes (invariant guard)', () => {
     const store = setupLargeStore();
@@ -99,7 +99,7 @@ describe('Editor per-keystroke invariants', () => {
     expect(updateFileContentSpy).not.toHaveBeenCalled();
   });
 
-  // ─── Step 3: bridge.updateSource must be debounced, not per-keystroke ─────
+  // bridge.updateSource must be debounced, not per-keystroke
   it('bridge.updateSource not called per-keystroke — coalesces to exactly one call after 300ms', () => {
     const store = setupLargeStore();
     const updateSourceSpy = vi.spyOn(bridge, 'updateSource').mockResolvedValue(undefined as any);
@@ -123,10 +123,22 @@ describe('Editor per-keystroke invariants', () => {
   });
 });
 
-// ─── Step 5: wall-clock micro-benchmark ───────────────────────────────────
+// ─── Wall-clock latency guard (REIFY_GUI_PERF=1) ──────────────────────────
 const GUI_PERF_MODE = process.env.REIFY_GUI_PERF === '1';
 const MEDIAN_BUDGET_MS = 10;
 const INJECTED_REGRESSION_MS = 10;
+
+/**
+ * The file-level beforeEach installs fake timers, which freeze
+ * performance.now().  Timing helpers called under them would record all-zero
+ * samples (a vacuous pass) or, for a busy-wait, spin forever past any
+ * testTimeout, so they refuse to run instead.
+ */
+function requireRealTimers(caller: string): void {
+  if (vi.isFakeTimers()) {
+    throw new Error(`${caller}: needs real timers (performance.now is faked)`);
+  }
+}
 
 /**
  * Wall-clock cost of 100 single-character insertions into the 10k-line editor,
@@ -134,6 +146,7 @@ const INJECTED_REGRESSION_MS = 10;
  * before timing starts, so a test can inject extra per-keystroke work.
  */
 function timeKeystrokes(extensions: Extension[] = []): number[] {
+  requireRealTimers('timeKeystrokes');
   const store = setupLargeStore();
   // Prevent bridge.updateSource from calling invoke (mock returns undefined → would fail)
   vi.spyOn(bridge, 'updateSource').mockResolvedValue(undefined as any);
@@ -159,6 +172,7 @@ function timeKeystrokes(extensions: Extension[] = []): number[] {
 }
 
 function busyWaitMs(ms: number): void {
+  requireRealTimers('busyWaitMs');
   const start = performance.now();
   while (performance.now() - start < ms) {
     // spin: forces at least `ms` of wall time
@@ -178,7 +192,7 @@ describe.runIf(GUI_PERF_MODE)('Editor wall-clock latency (REIFY_GUI_PERF=1)', ()
     expect(median(samples), formatPerfSamples(samples)).toBeLessThan(MEDIAN_BUDGET_MS);
   });
 
-  it('an injected 10ms-per-keystroke regression breaches the median budget', () => {
+  it(`an injected ${INJECTED_REGRESSION_MS}ms-per-keystroke regression breaches the median budget`, () => {
     const samples = timeKeystrokes([
       EditorView.updateListener.of(update => {
         if (update.docChanged) busyWaitMs(INJECTED_REGRESSION_MS);
@@ -188,7 +202,7 @@ describe.runIf(GUI_PERF_MODE)('Editor wall-clock latency (REIFY_GUI_PERF=1)', ()
   });
 });
 
-// ─── Step 9: combined integration test ────────────────────────────────────
+// ─── Combined store-sync integration under load ───────────────────────────
 describe('Editor store sync under load', () => {
   it('200 keystrokes: updateFileContent=0, markDirty=200, updateSource=0 sync then 1 after debounce', () => {
     const store = setupLargeStore();
