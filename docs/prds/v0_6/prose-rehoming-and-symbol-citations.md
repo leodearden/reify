@@ -483,6 +483,7 @@ A leaf that moves a file under PLINECITE scope runs `--rename` in the same diff.
   - Rewrite `registry.rs:453/:789` → `SolverRegistry::solve_inner`'s sub-problem spread.
   - **Signal:** no ledger row under those paths; the two history markers are absent.
   - Prereqs: S14 ν #8645, ξ #8653, ο #8656, π #8658; #8822.
+  - *Added 2026-12-04 (#9233, finding fk-33bcae9b2dd4):* `crates/reify-constraints/src/decompose.rs`, the routing core of the auto-param path, sat in no leaf's path set. #9233 rehomed its review-round and history prose to its commit message, keeping each function's routing contract with a pointer to `discrete-cost-minimisation.md` §4.1; the file has no ledger row.
 - **δ₂ — `SolverRegistry::solve_inner`: rehome the 150-line block and the review/history prose (prose only)** (medium). Keys: **fk-7fbe91c20e82** (the prose half; the refactor half is `x_finding_part` on #6903, §12 OQ-2).
   - Paths: `crates/reify-constraints/src/registry.rs`.
   - The block over the `ResolutionProblem` literal: the "ORDERS OF MAGNITUDE" measurement and the "When task #5720 landed" / "LAYER 2" history go to the commit. The drift-guard rule stays as one line plus a pointer to its PRD. The rest of `solve_inner`'s review-round, step and amend references go the same way.
