@@ -5,7 +5,7 @@ This walks through editing your first `.ri` file, re-running it, and opening the
 The examples live in the repository, not in the package. Fetch the one this guide uses into your current directory:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/leodearden/reify/main/examples/m5_geometry.ri
+curl -fsSLO https://raw.githubusercontent.com/purposeshape/purposeshape/main/examples/m5_geometry.ri
 ```
 
 `main` moves on after each release. If `reify check` rejects the file, or its output differs from section 1 below, put your release's tag (for example `v0.2-alpha`) in the URL in place of `main`.
@@ -132,7 +132,7 @@ builds and launches the release-mode GUI. If you want hot-reload of frontend cha
 
 ## 5. Try other examples
 
-The 50+ files under [`examples/`](https://github.com/leodearden/reify/tree/main/examples) in the repository exercise different language features:
+The 50+ files under [`examples/`](https://github.com/purposeshape/purposeshape/tree/main/examples) in the repository exercise different language features:
 
 | File | What it shows |
 |------|---------------|
