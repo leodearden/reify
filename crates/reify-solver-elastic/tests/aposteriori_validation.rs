@@ -81,10 +81,11 @@
 //!
 //! # Shared FEA harness
 //!
-//! The box-mesh, load and P1-solve helpers come from the shared
-//! `common/fea_harness.rs` module. The plane BC and load-face selection
-//! stays local ([`nodes_on_plane`]): unlike the harness's selectors it
-//! refuses an empty selection.
+//! The box-mesh, clamp, load and P1-solve helpers come from the shared
+//! `common/fea_harness.rs` module. Every plane BC and load face here refuses
+//! an empty selection, which the harness's selectors do not: plane loads and
+//! symmetry rollers select through [`nodes_on_plane`], and
+//! [`dirichlet_clamp_plane`] wraps the harness clamp.
 
 use reify_ir::{ElementOrderTag, Mesh, VolumeConnectivity, VolumeMesh};
 use reify_kernel_gmsh::{BackgroundSizeField, MeshingOptions, refine_volume_with_size_field};
@@ -99,8 +100,8 @@ use reify_test_support::mesh_fixtures::prismatic_box_mesh;
 #[path = "common/fea_harness.rs"]
 mod fea_harness;
 use fea_harness::{
-    box_p1_mesh, dirichlet_prescribe_boundary_field, distributed_tip_load, gather_u_p1,
-    solve_p1_pipeline, von_mises_of_tensor,
+    box_p1_mesh, dirichlet_fix_face, dirichlet_prescribe_boundary_field, distributed_tip_load,
+    gather_u_p1, solve_p1_pipeline, von_mises_of_tensor,
 };
 
 // ─── on-plane node selection for BCs and loads ─────────────────────────────
@@ -133,7 +134,7 @@ fn on_plane_tol(surface: &Mesh) -> f64 {
 }
 
 /// Indices of every node with `nodes[n][axis]` within `tol` of `value` — the
-/// one node-selection mechanism behind every plane BC and plane load below.
+/// node selection behind every plane load and symmetry roller below.
 ///
 /// # Panics
 ///
@@ -157,24 +158,22 @@ fn nodes_on_plane(nodes: &[[f64; 3]], axis: usize, value: f64, tol: f64) -> Vec<
     on_plane
 }
 
-/// Clamp BC: fix all 3 DOFs of every [`nodes_on_plane`]
-/// `nodes[n][axis] == value` (within `tol`). The refusing counterpart of the
-/// harness's `dirichlet_fix_face`, which returns no BC for an empty plane.
+/// Clamp BC: the harness's [`dirichlet_fix_face`], refusing an empty plane as
+/// [`nodes_on_plane`] does.
 fn dirichlet_clamp_plane(
     nodes: &[[f64; 3]],
     axis: usize,
     value: f64,
     tol: f64,
 ) -> Vec<DirichletBc> {
-    nodes_on_plane(nodes, axis, value, tol)
-        .into_iter()
-        .flat_map(|node| {
-            (0..3_usize).map(move |dof_idx| DirichletBc {
-                dof: node * 3 + dof_idx,
-                value: 0.0,
-            })
-        })
-        .collect()
+    let clamp = dirichlet_fix_face(nodes, axis, value, tol);
+    assert!(
+        !clamp.is_empty(),
+        "dirichlet_clamp_plane: none of the {} nodes lies within tol = {tol:e} \
+         of the plane x[{axis}] = {value}",
+        nodes.len(),
+    );
+    clamp
 }
 
 // ─── step-1/2: pure, no-FEA convergence-study helpers ──────────────────────
@@ -2155,14 +2154,14 @@ fn plate_with_hole_gmsh_problem() -> FeaAdaptiveProblem {
     )
 }
 
-/// Plate-with-hole indicator localization + peak-von-Mises convergence to the
-/// finite-width stress concentration (module doc part (b)). A single coarse
-/// solve must show the ZZ indicator concentrating on the hole perimeter;
-/// refining must raise the recovered peak von Mises to within `BAND` (either
-/// side) of [`finite_width_gross_kt`]; `run_adaptive_refinement` must spend
-/// both refines (ending `NotConverged { MaxIterations }`).
+/// Plate-with-hole indicator localization + peak von Mises rising to within a
+/// band of the finite-width stress concentration (module doc part (b)). A
+/// single coarse solve must show the ZZ indicator concentrating on the hole
+/// perimeter; refining must raise the recovered peak von Mises to within
+/// `BAND` (either side) of [`finite_width_gross_kt`]; `run_adaptive_refinement`
+/// must spend both refines (ending `NotConverged { MaxIterations }`).
 #[test]
-fn plate_with_hole_indicator_localizes_and_peak_von_mises_converges_to_finite_width_kt() {
+fn plate_with_hole_indicator_localizes_and_peak_von_mises_rises_into_finite_width_kt_band() {
     if !reify_kernel_gmsh::GMSH_AVAILABLE {
         eprintln!("skipping: libgmsh not available in this build");
         return;
@@ -2251,7 +2250,10 @@ fn plate_with_hole_indicator_localizes_and_peak_von_mises_converges_to_finite_wi
     let kt_reference = finite_width_gross_kt(PLATE_HOLE_RADIUS / PLATE_HALF_HEIGHT);
     // Measured refined_peak / kt_reference = 1.029 (3.223 / 3.133); BAND
     // leaves ~2% headroom above it. A seed-size-tied BC band's rigid-strip
-    // artefact reads 3.78 here, outside the band.
+    // artefact reads 3.78 here, outside the band. The FE peak plateaus ~3%
+    // above the reference and the coarse peak (3.044, 0.972x) is already
+    // inside the band, so this checks rise-into-band, not convergence onto
+    // the reference; do not tighten BAND without a measurement.
     const BAND: f64 = 0.05;
     let band = PLATE_SIGMA_FAR * kt_reference * (1.0 - BAND)
         ..=PLATE_SIGMA_FAR * kt_reference * (1.0 + BAND);
