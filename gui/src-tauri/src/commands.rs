@@ -33,16 +33,19 @@ pub struct AppState {
     pub initial_file: Mutex<Option<std::path::PathBuf>>,
     /// In-flight FEA solve cancellation handle.
     ///
-    /// Published by the engine-side dispatch wiring (follow-on task) when a
-    /// `solve_elastic_static` dispatch starts; cleared on completion.  The
-    /// `cancel_solve` Tauri command reads this slot, calls `.cancel()` if
+    /// Written by [`PendingSolveCancelSink`], which the GUI's Tauri setup hook
+    /// installs on the engine session: `EngineSession::with_solve_slot`
+    /// publishes a fresh handle before every engine check it wraps (every
+    /// mutating entry point) and clears the slot when that check finishes.
+    /// The `cancel_solve` Tauri command reads this slot, calls `.cancel()` if
     /// present, and clears the slot.  A `None` value means no solve is
     /// currently running.
     ///
     /// Design: the engine mutex is held for the duration of a solve, so we
     /// cannot reach the `CancellationHandle` through `AppState::engine` without
-    /// deadlocking.  Publishing a clone here (the same pattern used by
-    /// `cancellation_compute_dispatch.rs:124-127`) sidesteps the lock order
+    /// deadlocking.  Publishing a clone here (which is what
+    /// `EngineSession::with_solve_slot` does through
+    /// `PendingSolveCancelSink::solve_started`) sidesteps the lock order
     /// issue.  PRD §11 Q2 / compute-node-contract §2 SLA.
     ///
     /// # Stale-handle invariant
@@ -51,7 +54,9 @@ pub struct AppState {
     /// handle.  If the producer fails to clear the slot on solve completion
     /// (early-return, panic, or oversight), a stale handle lingers: the next
     /// `cancel_solve` call will fire `.cancel()` on a completed run (no
-    /// effect), and the following solve will inherit the stale cancelled flag.
+    /// effect).  The next solve is unaffected: `with_solve_slot` mints a fresh
+    /// handle for every check, and `PendingSolveCancelSink::solve_started`
+    /// overwrites a stale entry (logging a warning).
     ///
     /// The engine-side publisher **must** `debug_assert!(slot.lock().unwrap().is_none())`
     /// before inserting a new handle.  `cancel_solve_impl` always clears the
