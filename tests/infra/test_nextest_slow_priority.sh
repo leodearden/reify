@@ -978,6 +978,7 @@ _release_scoped_roles_for_file() {
 # pass-level wall really binds them and their ceiling must stay under it.
 GATE_RESIDENT_FILTERS=(
     'package(reify-eval) & binary(representation_within_assertion)'
+    'package(reify-eval-core) & binary(eval_core) & test(/^sequences::reduce::tests::every_candidate_of_gate_shard_/)'
 )
 GATE_RESIDENT_CEILING_SECONDS=1800
 

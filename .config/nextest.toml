@@ -431,6 +431,19 @@ slow-timeout = { period = "120s", terminate-after = 18 }
 filter = 'package(reify-eval-core) & binary(eval_core) & test(/^store_validity_wider::/)'
 slow-timeout = { period = "120s", terminate-after = 18 }
 
+# The reduce gate shards: TEST-scoped, same eval_core binary. Unlike the wider
+# store-validity walk these RUN ON THE GATE (gate-resident, not heavy), so the
+# ceiling is the gate-resident 1800s (120s x 15), under the debug gate wall.
+# On the remote-laptop verify host (verify_task_host_policy remote_all) the
+# eight shards take 880-1200s+ against 320-415s on the workstation, and the
+# default 1200s ceiling killed 2 of 8 (task 10977's verify) and 6 of 8
+# (task 11180's) with a TIMEOUT unrelated to the task's diff (task 11244).
+# Cheaper alternatives if this is rejected: more shards in reduce.rs's
+# gate_shards! list, or the cost cut tracked by #10849.
+[[profile.default.overrides]]
+filter = 'package(reify-eval-core) & binary(eval_core) & test(/^sequences::reduce::tests::every_candidate_of_gate_shard_/)'
+slow-timeout = { period = "120s", terminate-after = 15 }
+
 # solve_elastic_static_body_e2e (reify-eval): NO override. It inherits
 # [profile.default]'s 1200s ceiling (task 9910). Task 7339's 1800s
 # contention-headroom block was retired: the binary timed out at 1800s four
